@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_S3VIRGE
+	tristate "S3 ViRGE/Trio3D 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the 3D engine of S3 ViRGE, ViRGE/VX,
+	  ViRGE/DX/GX, ViRGE/GX2, ViRGE/MX and Trio3D cards, used by the
+	  Mesa s3virge DRI2 driver. Display is left to the X driver.
+
+	  The same PCI IDs are claimed by s3fb, only one of the two drivers
+	  can bind to a card.
+
+	  If M is selected, the module will be called s3virge.
