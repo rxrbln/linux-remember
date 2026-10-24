@@ -162,8 +162,11 @@ static void mach64_emit_texture(struct mach64_submit *s)
 	mach64_out_reg(mdev, MACH64_DP_PIX_WIDTH,
 		       mach64_pix_width(s->color_format, tex1, tex0));
 
-	if (!s->tex_valid[0])
+	/* No composite texture either, TEX_n_OFF hold stale addresses */
+	if (!s->tex_valid[0]) {
+		mach64_out_reg(mdev, MACH64_TEX_CNTL, 0);
 		return;
+	}
 
 	tex_cntl = s->tex_cntl | MACH64_TEX_CACHE_FLUSH;
 	if (s->tex_agp)
@@ -392,7 +395,10 @@ static int mach64_pkt_texture(struct mach64_submit *s, const u32 *data)
 
 	s->tex_agp = s->tex_valid[0] && sbo[0]->agp;
 	s->tex_size_pitch = size_pitch;
+	/* Only linear uncompressed images are validated */
 	s->tex_cntl = pkt.tex_cntl & ~(MACH64_TEX_SRC_AGP | MACH64_TEX_CACHE_FLUSH |
+				       MACH64_TEXTURE_TILING |
+				       MACH64_COMPOSITE_TEX_TILING |
 				       MACH64_TEX_VQ_COMPRESSED |
 				       MACH64_COMP_TEX_VQ_COMPRESSED);
 	s->dirty |= MACH64_UPLOAD_TEXTURE;

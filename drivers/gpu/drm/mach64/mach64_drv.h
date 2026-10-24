@@ -391,6 +391,8 @@ void mach64_engine_release(struct mach64_device *mdev,
 #define MACH64_TEX_SIZE_PITCH			0x0770
 #define MACH64_TEX_CNTL				0x0774
 #	define MACH64_TEXTURE_COMPOSITE			(1 << 8)
+#	define MACH64_TEXTURE_TILING			(1 << 14)
+#	define MACH64_COMPOSITE_TEX_TILING		(1 << 15)
 #	define MACH64_TEX_SRC_AGP			(1 << 20)
 #	define MACH64_TEX_VQ_COMPRESSED			(1 << 21)
 #	define MACH64_COMP_TEX_VQ_COMPRESSED		(1 << 22)

@@ -185,7 +185,7 @@ struct drm_mach64_tex_unit {
 
 /* Primary and secondary (composite) texture.  Both are fetched from the
  * same memory, TEX_SRC_AGP and TEX_CACHE_FLUSH of tex_cntl are set by the
- * kernel.
+ * kernel, tiling and VQ compression are not supported.
  */
 struct drm_mach64_pkt_texture {
 	__u32 tex_cntl;
