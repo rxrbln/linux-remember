@@ -71,10 +71,10 @@ static void mga_agp_tt_release(struct ttm_tt *tt)
 }
 #endif
 
-static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
-		       struct ttm_operation_ctx *ctx,
-		       struct ttm_resource *new_mem,
-		       struct ttm_place *hop)
+static int mga_bo_move_mem(struct ttm_buffer_object *bo, bool evict,
+			   struct ttm_operation_ctx *ctx,
+			   struct ttm_resource *new_mem,
+			   struct ttm_place *hop)
 {
 	struct ttm_resource *old_mem = bo->resource;
 	int ret;
@@ -131,6 +131,26 @@ static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
 	}
 #endif
 	return ttm_bo_move_memcpy(bo, ctx, new_mem);
+}
+
+static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
+		       struct ttm_operation_ctx *ctx,
+		       struct ttm_resource *new_mem,
+		       struct ttm_place *hop)
+{
+	struct mga_stats *st = &bdev_to_mga(bo->bdev)->stats;
+	u32 from = bo->resource ? bo->resource->mem_type : TTM_PL_SYSTEM;
+	u32 to = new_mem->mem_type;
+	ktime_t t0 = ktime_get();
+	int ret;
+
+	ret = mga_bo_move_mem(bo, evict, ctx, new_mem, hop);
+	if (!ret && from <= TTM_PL_VRAM && to <= TTM_PL_VRAM) {
+		atomic64_inc(&st->moves[from][to]);
+		atomic64_add(new_mem->size, &st->move_bytes[from][to]);
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &st->move_ns);
+	}
+	return ret;
 }
 
 static int mga_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)

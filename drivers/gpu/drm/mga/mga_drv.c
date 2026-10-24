@@ -231,6 +231,8 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_irq;
 
+	mga_stats_init(mdev);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;

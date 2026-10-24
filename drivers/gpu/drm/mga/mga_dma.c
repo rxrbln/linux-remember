@@ -38,6 +38,9 @@
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/seq_file.h>
+
+#include <drm/drm_debugfs.h>
 
 #include "mga_drv.h"
 
@@ -85,9 +88,13 @@ void mga_engine_reset(struct mga_device *mdev)
 
 	mga_warp_init(mdev);
 	mdev->warp_pipe = ~0;
-	mdev->prim_half = 0;
 	mdev->prim_tail = 0;
 	mdev->dma_started = false;
+
+	/* Queued batches are dropped and fail with the started ones */
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	mdev->seq_emitted = mdev->seq_queued;
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
 
 	mga_fence_fail_all(mdev);
 }
@@ -97,8 +104,9 @@ void mga_engine_reset(struct mga_device *mdev)
  *
  * Batches are built into one half of the primary buffer while the engine
  * executes the other half.  Each batch ends with a DWGSYNC tag carrying its
- * sequence number and a soft trap, the engine is idle before the next batch
- * is started.
+ * sequence number and a soft trap.  A finished batch queues behind the
+ * running one and is started on the idle engine by the fence processing,
+ * without waiting for the submitting thread.
  */
 
 static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
@@ -117,8 +125,9 @@ static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3)
 {
-	__le32 *p = (__le32 *)(mdev->prim_cpu + mdev->prim_half *
-			       MGA_PRIM_HALF_SIZE + mdev->prim_tail);
+	struct mga_prim_slot *slot =
+		&mdev->prim[(mdev->seq_queued + 1) % MGA_PRIM_SLOTS];
+	__le32 *p = (__le32 *)(slot->cpu + mdev->prim_tail);
 
 	/* The engine fetches little-endian, independent of the host */
 	p[0] = cpu_to_le32((DMAREG(reg0) << 0) | (DMAREG(reg1) << 8) |
@@ -132,11 +141,19 @@ void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 
 int mga_wait_idle_locked(struct mga_device *mdev)
 {
+	ktime_t t0 = ktime_get();
+	ktime_t t1;
 	int ret;
 
-	ret = mga_seq_wait(mdev, mdev->seq_emitted);
+	ret = mga_seq_wait(mdev, mdev->seq_queued);
+	t1 = ktime_get();
 	if (!ret)
 		ret = mga_do_wait_for_idle(mdev);
+	atomic64_add(ktime_to_ns(ktime_sub(t1, t0)), &mdev->stats.seq_wait_ns);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t1)),
+		     &mdev->stats.idle_poll_ns);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+		     &mdev->stats.kick_wait_ns);
 	if (ret) {
 		mga_engine_reset(mdev);
 		return -EIO;
@@ -166,42 +183,80 @@ void mga_dma_save_swap(struct mga_device *mdev)
 	mdev->ddx_dmadatasiz = MGA_READ(MGA_OPMODE) & MGA_OPMODE_DMADATASIZ_MASK;
 }
 
-int mga_ring_kick(struct mga_device *mdev)
+/* Start the oldest queued batch once the started ones retired, fence_lock held */
+void mga_dma_start_pending(struct mga_device *mdev)
 {
-	u32 start = mdev->prim_bus + mdev->prim_half * MGA_PRIM_HALF_SIZE;
+	struct mga_prim_slot *slot;
 	unsigned long flags;
 	u64 seq;
-	int ret;
+
+	lockdep_assert_held(&mdev->fence_lock);
+
+	if (mdev->seq_queued == mdev->seq_emitted ||
+	    mdev->seq_retired != mdev->seq_emitted)
+		return;
+
+	seq = mdev->seq_emitted + 1;
+	slot = &mdev->prim[seq % MGA_PRIM_SLOTS];
+
+	spin_lock_irqsave(&mdev->hw_lock, flags);
+	mga_dma_noswap(mdev);
+	MGA_WRITE(MGA_PRIMADDRESS, slot->bus | MGA_DMA_GENERAL);
+	MGA_WRITE(MGA_PRIMEND, (slot->bus + slot->len) | mdev->dma_access);
+	spin_unlock_irqrestore(&mdev->hw_lock, flags);
+
+	if (mdev->starved_since) {
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), mdev->starved_since)),
+			     &mdev->stats.gpu_starved_ns);
+		mdev->starved_since = 0;
+	}
+	mdev->dma_started = true;
+	mdev->seq_emitted = seq;
+	mdev->last_progress = jiffies;
+	atomic64_inc(&mdev->stats.batches);
+	mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+}
+
+/* Wait for a batch, resetting the engine when it locked up */
+static int mga_ring_wait(struct mga_device *mdev, u64 seq)
+{
+	ktime_t t0 = ktime_get();
+	int ret = mga_seq_wait(mdev, seq);
+
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+		     &mdev->stats.kick_wait_ns);
+	if (ret) {
+		mga_engine_reset(mdev);
+		return -EIO;
+	}
+	return 0;
+}
+
+int mga_ring_kick(struct mga_device *mdev)
+{
+	unsigned long flags;
+	u64 seq;
 
 	if (!mdev->prim_tail)
 		return 0;
 
-	seq = mdev->seq_emitted + 1;
+	seq = mdev->seq_queued + 1;
 	mga_ring_trailer(mdev, seq);
-
-	ret = mga_wait_idle_locked(mdev);
-	if (ret)
-		return ret;
+	mdev->prim[seq % MGA_PRIM_SLOTS].len = mdev->prim_tail;
 
 	/* Make the batch visible before the engine fetches it */
 	wmb();
 
-	spin_lock_irqsave(&mdev->hw_lock, flags);
-	mga_dma_noswap(mdev);
-	MGA_WRITE(MGA_PRIMADDRESS, start | MGA_DMA_GENERAL);
-	MGA_WRITE(MGA_PRIMEND, (start + mdev->prim_tail) | mdev->dma_access);
-	spin_unlock_irqrestore(&mdev->hw_lock, flags);
-	mdev->dma_started = true;
-
 	spin_lock_irqsave(&mdev->fence_lock, flags);
-	mdev->seq_emitted = seq;
-	mdev->last_progress = jiffies;
+	mdev->seq_queued = seq;
+	mga_dma_start_pending(mdev);
 	spin_unlock_irqrestore(&mdev->fence_lock, flags);
-	mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
 
-	mdev->prim_half ^= 1;
 	mdev->prim_tail = 0;
-	return 0;
+
+	/* The slot filled next may still hold an older batch */
+	seq++;
+	return seq > MGA_PRIM_SLOTS ? mga_ring_wait(mdev, seq - MGA_PRIM_SLOTS) : 0;
 }
 
 int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks)
@@ -209,10 +264,10 @@ int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks)
 	/* Two blocks are always kept for the batch trailer */
 	u32 need = (nblocks + 2) * DMA_BLOCK_SIZE;
 
-	if (WARN_ON(need > MGA_PRIM_HALF_SIZE))
+	if (WARN_ON(need > MGA_PRIM_SLOT_SIZE))
 		return -EINVAL;
 
-	if (mdev->prim_tail + need > MGA_PRIM_HALF_SIZE)
+	if (mdev->prim_tail + need > MGA_PRIM_SLOT_SIZE)
 		return mga_ring_kick(mdev);
 	return 0;
 }
@@ -227,14 +282,14 @@ int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk)
 	int ret;
 
 	/* Wrapped around within the batch being built */
-	if (c->seqno == mdev->seq_emitted + 1) {
+	if (c->seqno == mdev->seq_queued + 1) {
 		ret = mga_ring_kick(mdev);
 		if (ret)
 			return ret;
 	}
 
 	if (!mga_seq_retired(mdev, c->seqno)) {
-		ret = mga_wait_idle_locked(mdev);
+		ret = mga_ring_wait(mdev, c->seqno);
 		if (ret)
 			return ret;
 	}
@@ -259,10 +314,13 @@ int mga_dma_init(struct mga_device *mdev)
 
 	if (mdev->agp_mem) {
 		/* One contiguous area in the aperture, set up by mga_agp_init */
-		mdev->prim_cpu = mdev->agp_dma_cpu;
-		mdev->prim_bus = mdev->agp_dma_bus;
+		for (i = 0; i < MGA_PRIM_SLOTS; i++) {
+			mdev->prim[i].cpu = mdev->agp_dma_cpu + i * MGA_PRIM_SLOT_SIZE;
+			mdev->prim[i].bus = mdev->agp_dma_bus + i * MGA_PRIM_SLOT_SIZE;
+		}
 		for (i = 0; i < MGA_VTX_CHUNKS; i++) {
-			u32 ofs = 2 * MGA_PRIM_HALF_SIZE + i * MGA_VTX_CHUNK_SIZE;
+			u32 ofs = MGA_PRIM_SLOTS * MGA_PRIM_SLOT_SIZE +
+				  i * MGA_VTX_CHUNK_SIZE;
 
 			mdev->vtx[i].cpu = mdev->agp_dma_cpu + ofs;
 			mdev->vtx[i].bus = mdev->agp_dma_bus + ofs;
@@ -271,11 +329,14 @@ int mga_dma_init(struct mga_device *mdev)
 	} else {
 		dma_addr_t bus;
 
-		mdev->prim_cpu = dmam_alloc_coherent(dev, 2 * MGA_PRIM_HALF_SIZE,
-						     &bus, GFP_KERNEL);
-		if (!mdev->prim_cpu)
-			return -ENOMEM;
-		mdev->prim_bus = bus;
+		for (i = 0; i < MGA_PRIM_SLOTS; i++) {
+			mdev->prim[i].cpu = dmam_alloc_coherent(dev,
+								MGA_PRIM_SLOT_SIZE,
+								&bus, GFP_KERNEL);
+			if (!mdev->prim[i].cpu)
+				return -ENOMEM;
+			mdev->prim[i].bus = bus;
+		}
 
 		for (i = 0; i < MGA_VTX_CHUNKS; i++) {
 			mdev->vtx[i].cpu = dmam_alloc_coherent(dev,
@@ -320,7 +381,6 @@ int mga_dma_init(struct mga_device *mdev)
 		mdev->clear_cmd = MGA_DWGCTL_CLEAR | MGA_ATYPE_RSTR;
 
 	mdev->warp_pipe = ~0;
-	mdev->prim_half = 0;
 	mdev->prim_tail = 0;
 	mdev->dma_started = false;
 	mdev->vtx_next = 0;
@@ -333,7 +393,43 @@ int mga_dma_init(struct mga_device *mdev)
 void mga_dma_fini(struct mga_device *mdev)
 {
 	mutex_lock(&mdev->submit_lock);
-	if (mga_seq_wait(mdev, mdev->seq_emitted))
+	if (mga_seq_wait(mdev, mdev->seq_queued))
 		mga_engine_reset(mdev);
 	mutex_unlock(&mdev->submit_lock);
+}
+
+/* ================================================================
+ * Statistics
+ */
+
+static int mga_stats_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct mga_stats *st = &to_mga_device(entry->dev)->stats;
+	static const char * const pl[3] = { "system", "agp", "vram" };
+	int i, j;
+
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\n",
+		   atomic64_read(&st->submits), atomic64_read(&st->batches),
+		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->vtx_bytes));
+	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nkick_wait_ns %lld\nmove_ns %lld\n",
+		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
+		   atomic64_read(&st->kick_wait_ns), atomic64_read(&st->move_ns));
+	seq_printf(m, "seq_wait_ns %lld\nidle_poll_ns %lld\ncopy_ns %lld\ngpu_starved_ns %lld\n",
+		   atomic64_read(&st->seq_wait_ns), atomic64_read(&st->idle_poll_ns),
+		   atomic64_read(&st->copy_ns), atomic64_read(&st->gpu_starved_ns));
+	seq_printf(m, "engine_acquires %lld\nengine_held_ns %lld\n",
+		   atomic64_read(&st->engine_acquires), atomic64_read(&st->engine_held_ns));
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++)
+			if (atomic64_read(&st->moves[i][j]))
+				seq_printf(m, "move_%s_%s %lld %lld\n", pl[i], pl[j],
+					   atomic64_read(&st->moves[i][j]),
+					   atomic64_read(&st->move_bytes[i][j]));
+	return 0;
+}
+
+void mga_stats_init(struct mga_device *mdev)
+{
+	drm_debugfs_add_file(&mdev->drm, "mga_stats", mga_stats_show, NULL);
 }

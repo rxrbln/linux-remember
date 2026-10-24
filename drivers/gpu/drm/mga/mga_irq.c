@@ -61,11 +61,14 @@ bool mga_seq_retired(struct mga_device *mdev, u64 seqno)
 	return seqno <= READ_ONCE(mdev->seq_retired);
 }
 
-/* Retire batches up to the DWGSYNC tag written by the engine */
-void mga_fence_process(struct mga_device *mdev)
+#define MGA_IDLE_POLL_NS	(20 * NSEC_PER_USEC)
+
+/* Retire batches up to the DWGSYNC tag, true while drawing still runs */
+static bool __mga_fence_process(struct mga_device *mdev)
 {
 	struct mga_fence *f, *tmp;
 	unsigned long flags;
+	bool poll = false;
 	LIST_HEAD(done);
 	u64 outstanding;
 	u32 tag, delta;
@@ -76,9 +79,20 @@ void mga_fence_process(struct mga_device *mdev)
 	outstanding = mdev->seq_emitted - mdev->seq_retired;
 	delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
 	if (delta && delta <= outstanding) {
-		WRITE_ONCE(mdev->seq_retired, mdev->seq_retired + delta);
-		mdev->last_progress = jiffies;
+		/* The tag passes with the DMA, drawing may still be running */
+		if (mdev->seq_retired + delta == mdev->seq_emitted &&
+		    !mga_is_idle(mdev))
+			delta--;
+		if (delta) {
+			WRITE_ONCE(mdev->seq_retired, mdev->seq_retired + delta);
+			mdev->last_progress = jiffies;
+		}
 	}
+	mga_dma_start_pending(mdev);
+	if (mdev->seq_retired == mdev->seq_queued && !mdev->starved_since)
+		mdev->starved_since = ktime_get();
+	/* The soft trap interrupt can arrive before the tag, keep looking */
+	poll = mdev->seq_retired != mdev->seq_emitted;
 
 	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
 		if (f->base.seqno > mdev->seq_retired)
@@ -95,6 +109,22 @@ void mga_fence_process(struct mga_device *mdev)
 	}
 
 	wake_up_all(&mdev->fence_queue);
+	return poll;
+}
+
+void mga_fence_process(struct mga_device *mdev)
+{
+	if (__mga_fence_process(mdev) && !hrtimer_is_queued(&mdev->idle_timer))
+		hrtimer_start(&mdev->idle_timer, ns_to_ktime(MGA_IDLE_POLL_NS),
+			      HRTIMER_MODE_REL_HARD);
+}
+
+static enum hrtimer_restart mga_idle_timer(struct hrtimer *t)
+{
+	if (!__mga_fence_process(container_of(t, struct mga_device, idle_timer)))
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(MGA_IDLE_POLL_NS));
+	return HRTIMER_RESTART;
 }
 
 void mga_fence_fail_all(struct mga_device *mdev)
@@ -145,17 +175,20 @@ struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno)
 	return &f->base;
 }
 
-/* Uninterruptible: a submission is not restartable once batches are queued */
+/*
+ * Uninterruptible: a submission is not restartable once batches are queued.
+ * Retirement is driven by the interrupt and the idle and fallback timers;
+ * processing inside the wait condition would wake the waiter itself.
+ */
 int mga_seq_wait(struct mga_device *mdev, u64 seqno)
 {
 	long ret;
 
+	mga_fence_process(mdev);
 	if (mga_seq_retired(mdev, seqno))
 		return 0;
 
-	ret = wait_event_timeout(mdev->fence_queue,
-				 (mga_fence_process(mdev),
-				  mga_seq_retired(mdev, seqno)),
+	ret = wait_event_timeout(mdev->fence_queue, mga_seq_retired(mdev, seqno),
 				 MGA_LOCKUP_TIMEOUT);
 	return ret ? 0 : -ETIMEDOUT;
 }
@@ -237,8 +270,11 @@ int mga_irq_init(struct mga_device *mdev)
 	INIT_LIST_HEAD(&mdev->fence_list);
 	init_waitqueue_head(&mdev->fence_queue);
 	timer_setup(&mdev->fence_timer, mga_fence_timer, 0);
+	hrtimer_setup(&mdev->idle_timer, mga_idle_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_HARD);
 	INIT_WORK(&mdev->reset_work, mga_reset_work);
 	mdev->fence_context = dma_fence_context_alloc(1);
+	mdev->seq_queued = 0;
 	mdev->seq_emitted = 0;
 	mdev->seq_retired = 0;
 
@@ -268,5 +304,6 @@ void mga_irq_fini(struct mga_device *mdev)
 		free_irq(pdev->irq, mdev);
 	mdev->irq_requested = false;
 	timer_delete_sync(&mdev->fence_timer);
+	hrtimer_cancel(&mdev->idle_timer);
 	cancel_work_sync(&mdev->reset_work);
 }

@@ -79,6 +79,13 @@ struct mga_submit {
 	struct drm_mga_pkt_clip clip;
 };
 
+/* Rejections name the failed check, enable with drm.debug=0x2 */
+#define MGA_REJECT(s, fmt, ...) ({					\
+	drm_dbg_driver(&(s)->mdev->drm, "submit rejected: " fmt "\n",	\
+		       ##__VA_ARGS__);					\
+	-EINVAL;							\
+})
+
 static bool mga_is_g400(struct mga_device *mdev)
 {
 	return mdev->chipset >= MGA_CARD_TYPE_G400;
@@ -276,7 +283,7 @@ static void mga_g400_emit_pipe(struct mga_submit *s)
 				  MGA_DWGCTL, MGA_DWGCTL_FLUSH);
 
 			DMA_BLOCK(MGA_LEN + MGA_EXEC, 0x00000001,
-				  MGA_DWGSYNC, MGA_SYNC_TAG(mdev->seq_emitted &
+				  MGA_DWGSYNC, MGA_SYNC_TAG(mdev->seq_queued &
 							    MGA_SYNC_SEQ_MASK),
 				  MGA_TEXCTL2, MGA_G400_TC2_MAGIC,
 				  MGA_LEN + MGA_EXEC, 0x00000000);
@@ -359,7 +366,7 @@ static void mga_emit_state(struct mga_submit *s)
 static void mga_emit_dwgsync(struct mga_submit *s)
 {
 	struct mga_device *mdev = s->mdev;
-	u32 tag = MGA_SYNC_TAG(mdev->seq_emitted & MGA_SYNC_SEQ_MASK);
+	u32 tag = MGA_SYNC_TAG(mdev->seq_queued & MGA_SYNC_SEQ_MASK);
 
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
@@ -376,13 +383,15 @@ static int mga_check_bo(struct mga_submit *s, u32 index, u32 offset,
 	struct mga_submit_bo *sbo;
 
 	if (index >= s->nr_bos)
-		return -EINVAL;
+		return MGA_REJECT(s, "bo index %u of %u", index, s->nr_bos);
 
 	sbo = &s->bos[index];
 	if (!(sbo->flags & flags))
-		return -EINVAL;
+		return MGA_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
+				  sbo->flags, flags);
 	if ((u64)offset + size > sbo->bo->tbo.base.size)
-		return -EINVAL;
+		return MGA_REJECT(s, "bo %u access 0x%x+0x%llx beyond 0x%zx",
+				  index, offset, size, sbo->bo->tbo.base.size);
 
 	*psbo = sbo;
 	return 0;
@@ -473,19 +482,20 @@ static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 	cpp = mga_cpp_of_maccess(ctx.maccess);
 	zcpp = mga_zcpp_of_maccess(ctx.maccess);
 	if (!cpp)
-		return -EINVAL;
+		return MGA_REJECT(s, "context maccess 0x%x", ctx.maccess);
 
 	opcod = ctx.dwgctl & MGA_OPCOD_MASK;
 	if (opcod != MGA_OPCOD_TRAP && opcod != MGA_OPCOD_TEXTURE_TRAP)
-		return -EINVAL;
+		return MGA_REJECT(s, "context dwgctl 0x%x", ctx.dwgctl);
 	ctx.dwgctl &= ~MGA_CLIPDIS;
 
 	if (!ctx.pitch || ctx.pitch % 32 || ctx.pitch >= 4096 ||
 	    !ctx.width || ctx.width > ctx.pitch ||
 	    !ctx.height || ctx.height > 4096)
-		return -EINVAL;
+		return MGA_REJECT(s, "context %ux%u pitch %u", ctx.width,
+				  ctx.height, ctx.pitch);
 	if (ctx.color_offset % 64)
-		return -EINVAL;
+		return MGA_REJECT(s, "context color offset 0x%x", ctx.color_offset);
 
 	extent = (u64)ctx.pitch * ctx.height;
 	ret = mga_lookup_bo(s, ctx.color_bo, ctx.color_offset, extent * cpp,
@@ -495,7 +505,8 @@ static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 
 	if (ctx.depth_bo != MGA_NO_BO) {
 		if (ctx.depth_offset % 512)
-			return -EINVAL;
+			return MGA_REJECT(s, "context depth offset 0x%x",
+					  ctx.depth_offset);
 		ret = mga_lookup_bo(s, ctx.depth_bo, ctx.depth_offset,
 				    extent * zcpp, MGA_SUBMIT_BO_WRITE, &s->zorg);
 		if (ret)
@@ -503,7 +514,8 @@ static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 	} else {
 		/* Stray depth accesses must stay inside the color buffer */
 		if (zcpp > cpp)
-			return -EINVAL;
+			return MGA_REJECT(s, "context zwidth %u > cpp %u without depth",
+					  zcpp, cpp);
 		s->zorg = s->dstorg;
 	}
 
@@ -555,11 +567,11 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 	memcpy(&pkt, data, sizeof(pkt));
 
 	if (pkt.unit > 1 || (pkt.unit == 1 && !mga_is_g400(mdev)))
-		return -EINVAL;
+		return MGA_REJECT(s, "texture unit %u", pkt.unit);
 	if (pkt.reloc_mask & ~0x1f || !(pkt.reloc_mask & 1))
-		return -EINVAL;
+		return MGA_REJECT(s, "texture reloc mask 0x%x", pkt.reloc_mask);
 	if (!(pkt.texctl & MGA_TMC_TPITCHLIN))
-		return -EINVAL;
+		return MGA_REJECT(s, "texture texctl 0x%x", pkt.texctl);
 
 	pitch = (pkt.texctl & MGA_TMC_TPITCHEXT_MASK) >> MGA_TMC_TPITCHEXT_SHIFT;
 	if (!pitch)
@@ -578,7 +590,8 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 		u64 lsize;
 
 		if (pkt.reloc_mask != 1 || pkt.texorg[1] > mdev->vram_size)
-			return -EINVAL;
+			return MGA_REJECT(s, "texture offsetsel mask 0x%x size 0x%x",
+					  pkt.reloc_mask, pkt.texorg[1]);
 		lsize = max_t(u64, level0, pkt.texorg[1]);
 		for (extent = 0, i = 0; i < nlev; i++, lsize >>= 2)
 			extent += max_t(u64, lsize, 32);
@@ -625,7 +638,7 @@ static int mga_pkt_pipe(struct mga_submit *s, const u32 *data)
 	u32 max = mga_is_g400(s->mdev) ? MGA_MAX_G400_PIPES : MGA_MAX_G200_PIPES;
 
 	if (pkt->pipe >= max)
-		return -EINVAL;
+		return MGA_REJECT(s, "pipe %u", pkt->pipe);
 	s->pipe = pkt->pipe;
 	return 0;
 }
@@ -635,10 +648,12 @@ static int mga_pkt_clip(struct mga_submit *s, const u32 *data)
 	const struct drm_mga_pkt_clip *pkt = (const void *)data;
 
 	if (!s->ctx_valid)
-		return -EINVAL;
+		return MGA_REJECT(s, "clip without context");
 	if (pkt->x1 >= pkt->x2 || pkt->x2 > s->ctx.width ||
 	    pkt->y1 >= pkt->y2 || pkt->y2 > s->ctx.height)
-		return -EINVAL;
+		return MGA_REJECT(s, "clip %u,%u-%u,%u in %ux%u", pkt->x1,
+				  pkt->y1, pkt->x2, pkt->y2, s->ctx.width,
+				  s->ctx.height);
 	s->clip = *pkt;
 	return 0;
 }
@@ -648,16 +663,20 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	struct mga_device *mdev = s->mdev;
 	struct mga_vtx_chunk *chunk;
 	u32 bytes = ndw * sizeof(u32);
+	ktime_t tc;
 	int ret;
 
 	if (!s->ctx_valid || !bytes || bytes > MGA_VTX_CHUNK_SIZE)
-		return -EINVAL;
+		return MGA_REJECT(s, "vertex packet of %u bytes, context %d",
+				  bytes, s->ctx_valid);
 	if (!s->emit)
 		return 0;
 
 	ret = mga_vtx_alloc(mdev, &chunk);
 	if (ret)
 		return ret;
+	atomic64_add(bytes, &mdev->stats.vtx_bytes);
+	tc = ktime_get();
 #ifdef __BIG_ENDIAN
 	{
 		/* Vertices are 32-bit floats and packed colors */
@@ -670,11 +689,12 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 #else
 	memcpy(chunk->cpu, data, bytes);
 #endif
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tc)), &mdev->stats.copy_ns);
 
 	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
 	if (ret)
 		return ret;
-	chunk->seqno = mdev->seq_emitted + 1;
+	chunk->seqno = mdev->seq_queued + 1;
 
 	mga_emit_state(s);
 	mga_emit_clip_rect(s);
@@ -694,7 +714,8 @@ static int mga_check_rect(struct mga_submit *s, u32 index, u32 offset,
 
 	if (!pitch || pitch % 8 || pitch >= 4096 || !w || !h ||
 	    (u64)x + w > pitch || (u64)y + h > 4096 || offset % 8)
-		return -EINVAL;
+		return MGA_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
+				  x, y, w, h, pitch, offset);
 
 	extent = ((u64)(y + h - 1) * pitch + x + w) * cpp;
 	return mga_lookup_bo(s, index, offset, extent, flags, addr);
@@ -711,7 +732,7 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 
 	maccess = mga_maccess_for_cpp(pkt.cpp);
 	if (maccess < 0)
-		return maccess;
+		return MGA_REJECT(s, "cpp %u", pkt.cpp);
 	ret = mga_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, pkt.cpp,
 			     pkt.x, pkt.y, pkt.width, pkt.height,
 			     MGA_SUBMIT_BO_WRITE, &dst);
@@ -759,7 +780,7 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 
 	maccess = mga_maccess_for_cpp(pkt.cpp);
 	if (maccess < 0)
-		return maccess;
+		return MGA_REJECT(s, "cpp %u", pkt.cpp);
 	ret = mga_check_rect(s, pkt.src_bo, pkt.src_offset, pkt.src_pitch,
 			     pkt.cpp, pkt.src_x, pkt.src_y, pkt.width,
 			     pkt.height, MGA_SUBMIT_BO_READ, &src);
@@ -849,11 +870,12 @@ static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
 		const u32 *data = &cmds[pos];
 
 		if (len > ndw - pos)
-			return -EINVAL;
+			return MGA_REJECT(s, "packet 0x%x at %u overruns %u dwords",
+					  hdr, pos - 1, ndw);
 		if (type != MGA_PKT_VERTEX &&
 		    (type >= ARRAY_SIZE(mga_pkt_size) || !mga_pkt_size[type] ||
 		     len != mga_pkt_size[type]))
-			return -EINVAL;
+			return MGA_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
 
 		switch (type) {
 		case MGA_PKT_CONTEXT:
@@ -924,10 +946,13 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	u32 i;
 	int ret;
 
+	ktime_t t0 = ktime_get(), tv;
+
 	if (args->flags || args->pad || !args->cmds_size ||
 	    args->cmds_size % 4 || args->cmds_size > MGA_MAX_SUBMIT_SIZE ||
 	    args->nr_bos > MGA_MAX_SUBMIT_BOS)
-		return -EINVAL;
+		return MGA_REJECT(&s, "flags 0x%x, %u bytes, %u bos", args->flags,
+				  args->cmds_size, args->nr_bos);
 
 	cmds = kvmalloc(args->cmds_size, GFP_KERNEL);
 	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
@@ -937,19 +962,21 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		goto out_free;
 	}
 
+	tv = ktime_get();
 	if (copy_from_user(cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
 	    copy_from_user(ubos, u64_to_user_ptr(args->bos),
 			   args->nr_bos * sizeof(*ubos))) {
 		ret = -EFAULT;
 		goto out_free;
 	}
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)), &mdev->stats.copy_ns);
 
 	for (i = 0; i < args->nr_bos; i++) {
 		struct drm_gem_object *gem;
 
 		if (!ubos[i].flags ||
 		    ubos[i].flags & ~(MGA_SUBMIT_BO_READ | MGA_SUBMIT_BO_WRITE)) {
-			ret = -EINVAL;
+			ret = MGA_REJECT(&s, "bo %u flags 0x%x", i, ubos[i].flags);
 			goto out_put;
 		}
 		gem = drm_gem_object_lookup(file_priv, ubos[i].handle);
@@ -961,7 +988,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		s.bos[s.nr_bos].flags = ubos[i].flags;
 		s.nr_bos++;
 		if (to_mga_bo(gem)->domain != MGA_GEM_DOMAIN_VRAM) {
-			ret = -EINVAL;
+			ret = MGA_REJECT(&s, "bo %u is a system memory bo", i);
 			goto out_put;
 		}
 	}
@@ -990,14 +1017,14 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		goto out_unlock;
 
 	/* Any non texture use of a buffer listed twice keeps it in VRAM */
-	for (i = 0; i < s.nr_bos; i++) {
-		u32 j;
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].bo->submit_vram_only = false;
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].bo->submit_vram_only |= s.bos[i].vram_only;
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
 
-		for (j = 0; j < s.nr_bos && !s.bos[i].vram_only; j++)
-			if (s.bos[j].bo == s.bos[i].bo && s.bos[j].vram_only)
-				s.bos[i].vram_only = true;
-	}
-
+	tv = ktime_get();
 	for (i = 0; i < s.nr_bos; i++) {
 		struct mga_bo *bo = s.bos[i].bo;
 
@@ -1006,9 +1033,15 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		else
 			mga_bo_placement_texture(bo);
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-		if (ret)
+		if (ret) {
+			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
+				       i, bo->tbo.base.size, ret);
 			goto out_unlock;
+		}
 	}
+
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)),
+		     &mdev->stats.validate_ns);
 
 	/* Reserved buffers are not evicted by the validation of later ones */
 	for (i = 0; i < s.nr_bos; i++) {
@@ -1020,7 +1053,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 			mga_bo_vram_offset(bo);
 	}
 
-	seq_start = mdev->seq_emitted;
+	seq_start = mdev->seq_queued;
 	s.emit = true;
 	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (!ret)
@@ -1031,8 +1064,8 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	}
 
 	/* Batches queued before a failure still reference the buffers */
-	if (mdev->seq_emitted != seq_start) {
-		fence = mga_fence_create(mdev, mdev->seq_emitted);
+	if (mdev->seq_queued != seq_start) {
+		fence = mga_fence_create(mdev, mdev->seq_queued);
 		if (!fence) {
 			mga_wait_idle_locked(mdev);
 		} else {
@@ -1049,6 +1082,9 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 out_unlock:
 	drm_exec_fini(&exec);
 	mutex_unlock(&mdev->submit_lock);
+	atomic64_inc(&mdev->stats.submits);
+	atomic64_add(args->cmds_size, &mdev->stats.cmd_bytes);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &mdev->stats.submit_ns);
 out_put:
 	for (i = 0; i < s.nr_bos; i++)
 		drm_gem_object_put(&s.bos[i].bo->tbo.base);
@@ -1080,9 +1116,11 @@ int mga_engine_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 		} else {
 			ret = mga_wait_idle_locked(mdev);
-			if (!ret) {
+			if (!ret && mdev->engine_owner != file_priv) {
 				mga_dma_restore_swap(mdev);
 				mdev->engine_owner = file_priv;
+				mdev->engine_since = ktime_get();
+				atomic64_inc(&mdev->stats.engine_acquires);
 			}
 		}
 		mutex_unlock(&mdev->submit_lock);
@@ -1103,6 +1141,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv)
 	if (mdev->engine_owner == file_priv) {
 		mga_dma_save_swap(mdev);
 		mdev->engine_owner = NULL;
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), mdev->engine_since)),
+			     &mdev->stats.engine_held_ns);
 		/* The 2D driver may have clobbered any engine state */
 		mdev->warp_pipe = ~0;
 	}

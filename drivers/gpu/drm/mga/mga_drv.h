@@ -34,6 +34,7 @@
 
 #include <linux/agp_backend.h>
 #include <linux/dma-fence.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/irqreturn.h>
 #include <linux/pci.h>
@@ -60,20 +61,47 @@
 #define DRIVER_MINOR		0
 #define DRIVER_PATCHLEVEL	0
 
-#define MGA_PRIM_HALF_SIZE	(64 * 1024)
+#define MGA_PRIM_SLOTS		8	/* one running, the others queued */
+#define MGA_PRIM_SLOT_SIZE	(64 * 1024)
 #define MGA_VTX_CHUNK_SIZE	(64 * 1024)
 #define MGA_VTX_CHUNKS		32
 #define MGA_WARP_UCODE_SIZE	32768
-#define MGA_MAX_SUBMIT_BOS	256
+#define MGA_MAX_SUBMIT_BOS	65536
 #define MGA_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define MGA_LOCKUP_TIMEOUT	(2 * HZ)
-#define MGA_AGP_DMA_WARP_OFS	(2 * MGA_PRIM_HALF_SIZE + \
+#define MGA_AGP_DMA_WARP_OFS	(MGA_PRIM_SLOTS * MGA_PRIM_SLOT_SIZE + \
 				 MGA_VTX_CHUNKS * MGA_VTX_CHUNK_SIZE)
+
+struct mga_prim_slot {
+	u8 *cpu;
+	u32 bus;		/* PCI or AGP bus address */
+	u32 len;		/* bytes of the batch queued in the slot */
+};
 
 struct mga_vtx_chunk {
 	void *cpu;
 	u32 bus;		/* PCI or AGP bus address */
 	u64 seqno;		/* batch that last used the chunk */
+};
+
+/* Cumulative counters, read from debugfs mga_stats */
+struct mga_stats {
+	atomic64_t submits;
+	atomic64_t batches;
+	atomic64_t cmd_bytes;
+	atomic64_t vtx_bytes;
+	atomic64_t submit_ns;
+	atomic64_t validate_ns;
+	atomic64_t kick_wait_ns;
+	atomic64_t seq_wait_ns;
+	atomic64_t idle_poll_ns;
+	atomic64_t copy_ns;		/* user packets and vertex chunks */
+	atomic64_t gpu_starved_ns;	/* engine done and nothing queued */
+	atomic64_t engine_acquires;
+	atomic64_t engine_held_ns;
+	atomic64_t move_ns;
+	atomic64_t moves[3][3];		/* [from][to] TTM_PL_SYSTEM/TT/VRAM */
+	atomic64_t move_bytes[3][3];
 };
 
 struct mga_device {
@@ -94,11 +122,9 @@ struct mga_device {
 	u32 warp_pipe_phys[MGA_MAX_WARP_PIPES];
 	unsigned int warp_pipe;	/* currently loaded pipe, ~0 if unknown */
 
-	/* Primary DMA, two halves: one executing, one being built */
-	u8 *prim_cpu;
-	u32 prim_bus;
-	unsigned int prim_half;
-	u32 prim_tail;
+	/* Primary DMA slots, batch seq lives in slot seq % MGA_PRIM_SLOTS */
+	struct mga_prim_slot prim[MGA_PRIM_SLOTS];
+	u32 prim_tail;		/* fill of the slot being built */
 	bool dma_started;	/* primary DMA ran since init or reset */
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
@@ -116,24 +142,31 @@ struct mga_device {
 	/* DMA byte swapping of the display driver, restored on engine handover */
 	u32 ddx_dmadatasiz;
 
-	/* Batch sequence numbers, also the dma_fence seqno */
+	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
+	 * built, emitted ones started on the engine
+	 */
 	spinlock_t fence_lock;
 	u64 fence_context;
+	u64 seq_queued;
 	u64 seq_emitted;
 	u64 seq_retired;
+	ktime_t starved_since;		/* 0 while a batch runs or waits */
 	struct list_head fence_list;
 	wait_queue_head_t fence_queue;
 	struct timer_list fence_timer;
+	struct hrtimer idle_timer;	/* polls the drawing engine after the tag */
 	unsigned long last_progress;
 	struct work_struct reset_work;
 	spinlock_t hw_lock;	/* PRIMEND/ICLEAR access from irq */
 	bool irq_requested;
 
 	struct mutex submit_lock;
+	struct mga_stats stats;
 
 	/* DRM master owning the MMIO 2D engine */
 	struct drm_file *engine_owner;
 	wait_queue_head_t engine_queue;
+	ktime_t engine_since;
 
 	/* Scanout or console area pinned at the start of video memory */
 	struct mga_bo *reserve_bo;
@@ -146,6 +179,7 @@ struct mga_bo {
 	struct ttm_placement placement;
 	struct ttm_place places[2];
 	u32 domain;
+	bool submit_vram_only;	/* scratch of the submission holding the lock */
 };
 
 struct mga_fence {
@@ -196,6 +230,7 @@ int mga_ring_kick(struct mga_device *mdev);
 int mga_wait_idle_locked(struct mga_device *mdev);
 int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
 void mga_dma_save_swap(struct mga_device *mdev);
+void mga_dma_start_pending(struct mga_device *mdev);
 void mga_dma_restore_swap(struct mga_device *mdev);
 
 				/* mga_agp.c */
@@ -216,6 +251,8 @@ struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
 bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
 int mga_seq_wait(struct mga_device *mdev, u64 seqno);
 void mga_fence_fail_all(struct mga_device *mdev);
+
+void mga_stats_init(struct mga_device *mdev);
 
 				/* mga_ttm.c */
 int mga_ttm_init(struct mga_device *mdev);
