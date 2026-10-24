@@ -327,6 +327,12 @@ int ffb_hw_begin(struct ffb_device *fdev, struct drm_file *file_priv)
 			return ret;
 		mutex_lock(&fdev->hw_lock);
 	}
+
+	/* The X server uses the FBC directly while it owns the engine */
+	if (fdev->engine_owner) {
+		fdev->fifo_cache = 0;
+		fdev->hw_ctx = NULL;
+	}
 	return 0;
 }
 
