@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_VIA
+	tristate "VIA UniChrome / UniChrome Pro / Pro II 3D acceleration"
+	depends on DRM && PCI && (X86 || COMPILE_TEST)
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated command submission for the 3D engine of the VIA
+	  UniChrome, UniChrome Pro and Pro II integrated graphics (CLE266,
+	  KM400/KN400/P4M800, K8M800/K8N800, PM800/PN800/PM880/CN400,
+	  P4M800 Pro/VN800/CN700, CX700/VX700, P4M890/VN890/CN800), used by
+	  the Mesa unichrome DRI2 driver. Display is left to the X driver.
+
+	  With an AGP bridge driver (via-agp) commands are fetched from an
+	  AGP ring and textures may be placed in the GART (module parameter
+	  agpmode), otherwise commands are written through MMIO.
+
+	  The same PCI IDs are claimed by viafb, only one of the two drivers
+	  can bind to the device. Chrome9 graphics is not supported.
+
+	  If M is selected, the module will be called via.

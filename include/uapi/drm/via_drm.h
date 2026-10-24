@@ -1,6 +1,8 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright 1998-2003 VIA Technologies, Inc. All Rights Reserved.
  * Copyright 2001-2003 S3 Graphics, Inc. All Rights Reserved.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,6 +22,8 @@
  * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
+ *
+ * GEM/TTM based DRI2 interface of the UniChrome 3D engine (driver 3.x).
  */
 #ifndef _VIA_DRM_H_
 #define _VIA_DRM_H_
@@ -30,253 +34,227 @@
 extern "C" {
 #endif
 
-/* WARNING: These defines must be the same as what the Xserver uses.
- * if you change them, you must change the defines in the Xserver.
- */
+#define DRM_VIA_GETPARAM	0x00
+#define DRM_VIA_GEM_CREATE	0x01
+#define DRM_VIA_GEM_MMAP	0x02
+#define DRM_VIA_GEM_WAIT	0x03
+#define DRM_VIA_SUBMIT		0x04
+#define DRM_VIA_FB_RESERVE	0x05
+#define DRM_VIA_ENGINE		0x06
 
-#ifndef _VIA_DEFINES_
-#define _VIA_DEFINES_
+#define DRM_IOCTL_VIA_GETPARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_GETPARAM, struct drm_via_getparam)
+#define DRM_IOCTL_VIA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_GEM_CREATE, struct drm_via_gem_create)
+#define DRM_IOCTL_VIA_GEM_MMAP	 DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_GEM_MMAP, struct drm_via_gem_mmap)
+#define DRM_IOCTL_VIA_GEM_WAIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_VIA_GEM_WAIT, struct drm_via_gem_wait)
+#define DRM_IOCTL_VIA_SUBMIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_VIA_SUBMIT, struct drm_via_submit)
+#define DRM_IOCTL_VIA_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_FB_RESERVE, struct drm_via_fb_reserve)
+#define DRM_IOCTL_VIA_ENGINE	 DRM_IOW(DRM_COMMAND_BASE + DRM_VIA_ENGINE, struct drm_via_engine)
 
+#define VIA_PARAM_CHIP_ID	1	/* PCI device ID of the graphics function */
+#define VIA_PARAM_CHIP_REV	2	/* chip revision */
+#define VIA_PARAM_VRAM_SIZE	3	/* bytes of video memory */
+#define VIA_PARAM_AGP_SIZE	4	/* bytes of AGP memory for textures, 0 without */
+#define VIA_PARAM_AGP_DMA	5	/* 1: commands fetched over AGP, 0: MMIO */
+#define VIA_PARAM_HC_MAX	6	/* max payload bytes of one VIA_PKT_HC */
 
-#define VIA_NR_SAREA_CLIPRECTS		8
-#define VIA_NR_XVMC_PORTS               10
-#define VIA_NR_XVMC_LOCKS               5
-#define VIA_MAX_CACHELINE_SIZE          64
-#define XVMCLOCKPTR(saPriv,lockNo)					\
-	((volatile struct drm_hw_lock *)(((((unsigned long) (saPriv)->XvMCLockArea) + \
-				      (VIA_MAX_CACHELINE_SIZE - 1)) &	\
-				     ~(VIA_MAX_CACHELINE_SIZE - 1)) +	\
-				    VIA_MAX_CACHELINE_SIZE*(lockNo)))
-
-/* Each region is a minimum of 64k, and there are at most 64 of them.
- */
-#define VIA_NR_TEX_REGIONS 64
-#define VIA_LOG_MIN_TEX_REGION_SIZE 16
-#endif
-
-#define VIA_UPLOAD_TEX0IMAGE  0x1	/* handled clientside */
-#define VIA_UPLOAD_TEX1IMAGE  0x2	/* handled clientside */
-#define VIA_UPLOAD_CTX        0x4
-#define VIA_UPLOAD_BUFFERS    0x8
-#define VIA_UPLOAD_TEX0       0x10
-#define VIA_UPLOAD_TEX1       0x20
-#define VIA_UPLOAD_CLIPRECTS  0x40
-#define VIA_UPLOAD_ALL        0xff
-
-/* VIA specific ioctls */
-#define DRM_VIA_ALLOCMEM	0x00
-#define DRM_VIA_FREEMEM	        0x01
-#define DRM_VIA_AGP_INIT	0x02
-#define DRM_VIA_FB_INIT	        0x03
-#define DRM_VIA_MAP_INIT	0x04
-#define DRM_VIA_DEC_FUTEX       0x05
-#define NOT_USED
-#define DRM_VIA_DMA_INIT	0x07
-#define DRM_VIA_CMDBUFFER	0x08
-#define DRM_VIA_FLUSH	        0x09
-#define DRM_VIA_PCICMD	        0x0a
-#define DRM_VIA_CMDBUF_SIZE	0x0b
-#define NOT_USED
-#define DRM_VIA_WAIT_IRQ        0x0d
-#define DRM_VIA_DMA_BLIT        0x0e
-#define DRM_VIA_BLIT_SYNC       0x0f
-
-#define DRM_IOCTL_VIA_ALLOCMEM	  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_ALLOCMEM, drm_via_mem_t)
-#define DRM_IOCTL_VIA_FREEMEM	  DRM_IOW( DRM_COMMAND_BASE + DRM_VIA_FREEMEM, drm_via_mem_t)
-#define DRM_IOCTL_VIA_AGP_INIT	  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_AGP_INIT, drm_via_agp_t)
-#define DRM_IOCTL_VIA_FB_INIT	  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_FB_INIT, drm_via_fb_t)
-#define DRM_IOCTL_VIA_MAP_INIT	  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_MAP_INIT, drm_via_init_t)
-#define DRM_IOCTL_VIA_DEC_FUTEX   DRM_IOW( DRM_COMMAND_BASE + DRM_VIA_DEC_FUTEX, drm_via_futex_t)
-#define DRM_IOCTL_VIA_DMA_INIT	  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_DMA_INIT, drm_via_dma_init_t)
-#define DRM_IOCTL_VIA_CMDBUFFER	  DRM_IOW( DRM_COMMAND_BASE + DRM_VIA_CMDBUFFER, drm_via_cmdbuffer_t)
-#define DRM_IOCTL_VIA_FLUSH	  DRM_IO(  DRM_COMMAND_BASE + DRM_VIA_FLUSH)
-#define DRM_IOCTL_VIA_PCICMD	  DRM_IOW( DRM_COMMAND_BASE + DRM_VIA_PCICMD, drm_via_cmdbuffer_t)
-#define DRM_IOCTL_VIA_CMDBUF_SIZE DRM_IOWR( DRM_COMMAND_BASE + DRM_VIA_CMDBUF_SIZE, \
-					    drm_via_cmdbuf_size_t)
-#define DRM_IOCTL_VIA_WAIT_IRQ    DRM_IOWR( DRM_COMMAND_BASE + DRM_VIA_WAIT_IRQ, drm_via_irqwait_t)
-#define DRM_IOCTL_VIA_DMA_BLIT    DRM_IOW(DRM_COMMAND_BASE + DRM_VIA_DMA_BLIT, drm_via_dmablit_t)
-#define DRM_IOCTL_VIA_BLIT_SYNC   DRM_IOW(DRM_COMMAND_BASE + DRM_VIA_BLIT_SYNC, drm_via_blitsync_t)
-
-/* Indices into buf.Setup where various bits of state are mirrored per
- * context and per buffer.  These can be fired at the card as a unit,
- * or in a piecewise fashion as required.
- */
-
-#define VIA_TEX_SETUP_SIZE 8
-
-/* Flags for clear ioctl
- */
-#define VIA_FRONT   0x1
-#define VIA_BACK    0x2
-#define VIA_DEPTH   0x4
-#define VIA_STENCIL 0x8
-#define VIA_MEM_VIDEO   0	/* matches drm constant */
-#define VIA_MEM_AGP     1	/* matches drm constant */
-#define VIA_MEM_SYSTEM  2
-#define VIA_MEM_MIXED   3
-#define VIA_MEM_UNKNOWN 4
-
-typedef struct {
-	__u32 offset;
-	__u32 size;
-} drm_via_agp_t;
-
-typedef struct {
-	__u32 offset;
-	__u32 size;
-} drm_via_fb_t;
-
-typedef struct {
-	__u32 context;
-	__u32 type;
-	__u32 size;
-	unsigned long index;
-	unsigned long offset;
-} drm_via_mem_t;
-
-typedef struct _drm_via_init {
-	enum {
-		VIA_INIT_MAP = 0x01,
-		VIA_CLEANUP_MAP = 0x02
-	} func;
-
-	unsigned long sarea_priv_offset;
-	unsigned long fb_offset;
-	unsigned long mmio_offset;
-	unsigned long agpAddr;
-} drm_via_init_t;
-
-typedef struct _drm_via_futex {
-	enum {
-		VIA_FUTEX_WAIT = 0x00,
-		VIA_FUTEX_WAKE = 0X01
-	} func;
-	__u32 ms;
-	__u32 lock;
-	__u32 val;
-} drm_via_futex_t;
-
-typedef struct _drm_via_dma_init {
-	enum {
-		VIA_INIT_DMA = 0x01,
-		VIA_CLEANUP_DMA = 0x02,
-		VIA_DMA_INITIALIZED = 0x03
-	} func;
-
-	unsigned long offset;
-	unsigned long size;
-	unsigned long reg_pause_addr;
-} drm_via_dma_init_t;
-
-typedef struct _drm_via_cmdbuffer {
-	char __user *buf;
-	unsigned long size;
-} drm_via_cmdbuffer_t;
-
-/* Warning: If you change the SAREA structure you must change the Xserver
- * structure as well */
-
-typedef struct _drm_via_tex_region {
-	unsigned char next, prev;	/* indices to form a circular LRU  */
-	unsigned char inUse;	/* owned by a client, or free? */
-	int age;		/* tracked by clients to update local LRU's */
-} drm_via_tex_region_t;
-
-typedef struct _drm_via_sarea {
-	unsigned int dirty;
-	unsigned int nbox;
-	struct drm_clip_rect boxes[VIA_NR_SAREA_CLIPRECTS];
-	drm_via_tex_region_t texList[VIA_NR_TEX_REGIONS + 1];
-	int texAge;		/* last time texture was uploaded */
-	int ctxOwner;		/* last context to upload state */
-	int vertexPrim;
-
-	/*
-	 * Below is for XvMC.
-	 * We want the lock integers alone on, and aligned to, a cache line.
-	 * Therefore this somewhat strange construct.
-	 */
-
-	char XvMCLockArea[VIA_MAX_CACHELINE_SIZE * (VIA_NR_XVMC_LOCKS + 1)];
-
-	unsigned int XvMCDisplaying[VIA_NR_XVMC_PORTS];
-	unsigned int XvMCSubPicOn[VIA_NR_XVMC_PORTS];
-	unsigned int XvMCCtxNoGrabbed;	/* Last context to hold decoder */
-
-	/* Used by the 3d driver only at this point, for pageflipping:
-	 */
-	unsigned int pfCurrentOffset;
-} drm_via_sarea_t;
-
-typedef struct _drm_via_cmdbuf_size {
-	enum {
-		VIA_CMDBUF_SPACE = 0x01,
-		VIA_CMDBUF_LAG = 0x02
-	} func;
-	int wait;
-	__u32 size;
-} drm_via_cmdbuf_size_t;
-
-typedef enum {
-	VIA_IRQ_ABSOLUTE = 0x0,
-	VIA_IRQ_RELATIVE = 0x1,
-	VIA_IRQ_SIGNAL = 0x10000000,
-	VIA_IRQ_FORCE_SEQUENCE = 0x20000000
-} via_irq_seq_type_t;
-
-#define VIA_IRQ_FLAGS_MASK 0xF0000000
-
-enum drm_via_irqs {
-	drm_via_irq_hqv0 = 0,
-	drm_via_irq_hqv1,
-	drm_via_irq_dma0_dd,
-	drm_via_irq_dma0_td,
-	drm_via_irq_dma1_dd,
-	drm_via_irq_dma1_td,
-	drm_via_irq_num
+struct drm_via_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
 };
 
-struct drm_via_wait_irq_request {
-	unsigned irq;
-	via_irq_seq_type_t type;
-	__u32 sequence;
-	__u32 signal;
+/* Placement domain of a buffer object */
+#define VIA_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
+#define VIA_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+
+struct drm_via_gem_create {
+	__u64 size;
+	__u32 flags;		/* VIA_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
 };
 
-typedef union drm_via_irqwait {
-	struct drm_via_wait_irq_request request;
-	struct drm_wait_vblank_reply reply;
-} drm_via_irqwait_t;
+struct drm_via_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
 
-typedef struct drm_via_blitsync {
-	__u32 sync_handle;
-	unsigned engine;
-} drm_via_blitsync_t;
+#define VIA_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define VIA_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
 
-/* - * Below,"flags" is currently unused but will be used for possible future
- * extensions like kernel space bounce buffers for bad alignments and
- * blit engine busy-wait polling for better latency in the absence of
- * interrupts.
- */
-
-typedef struct drm_via_dmablit {
-	__u32 num_lines;
-	__u32 line_length;
-
-	__u32 fb_addr;
-	__u32 fb_stride;
-
-	unsigned char *mem_addr;
-	__u32 mem_stride;
-
+struct drm_via_gem_wait {
+	__u32 handle;
 	__u32 flags;
-	int to_fb;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
 
-	drm_via_blitsync_t sync;
-} drm_via_dmablit_t;
+/*
+ * Byte order.
+ * Packets are host endian 32-bit words, the kernel converts them for the
+ * engine.  Video and AGP memory hold little-endian data, there is no
+ * aperture byte swapping.
+ */
+
+/*
+ * Command submission.
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by VIA_PKT().  Buffer objects are referenced by their index in
+ * the bo list; the kernel owns all memory addresses and locations of the 3D
+ * and 2D engine and validates every access against the buffer bounds.
+ * Hardware state is not preserved between submissions: a surface packet
+ * must precede rendering, texture units not set up in a submission sample
+ * a kernel owned dummy image.
+ */
+#define VIA_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define VIA_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define VIA_PKT_NDW(hdr)	((hdr) >> 16)
+
+#define VIA_PKT_SURFACE		0x1	/* struct drm_via_pkt_surface */
+#define VIA_PKT_CLIP		0x2	/* struct drm_via_pkt_clip */
+#define VIA_PKT_TEXTURE		0x3	/* struct drm_via_pkt_texture */
+#define VIA_PKT_HC		0x4	/* 3D engine command stream, ndw dwords */
+#define VIA_PKT_CLEAR		0x5	/* struct drm_via_pkt_clear */
+#define VIA_PKT_BLIT		0x6	/* struct drm_via_pkt_blit */
+
+#define VIA_NO_BO		0xffffffff
+
+/* Maximum render target and clip coordinates of the 3D engine */
+#define VIA_MAX_SURFACE		2048
+#define VIA_MAX_CLIP		2047
+
+/*
+ * Render target.  Pitches are in bytes, multiples of 16; offsets inside the
+ * buffer objects multiples of 64.  color_format holds the HC_HDBFM_* bits
+ * 22:16 of HDBFM, depth_format the HZWBType bits 23:20 and 17:16.  Without
+ * a depth buffer stray depth accesses go to the color buffer, which then
+ * needs at least the size of the depth format.  Resets the clip rectangle
+ * to the surface.
+ */
+struct drm_via_pkt_surface {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 color_pitch;
+	__u32 color_format;
+	__u32 depth_bo;		/* VIA_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 depth_pitch;
+	__u32 depth_format;
+	__u32 width;
+	__u32 height;
+};
+
+/* 3D clip rectangle, exclusive x2/y2, at most VIA_MAX_CLIP */
+struct drm_via_pkt_clip {
+	__u32 x1, y1;
+	__u32 x2, y2;
+};
+
+/*
+ * Texture image of unit 0 or 1.  The levels are programmed as hardware
+ * levels 0..levels-1, offsets are multiples of 32 bytes, pitches 32 bytes
+ * to 8 KiB.  format holds the HC_HTXnFM_* bits 23:16, the kernel adds the
+ * memory location.  l0os holds the level 0 offset bits 21:12 of HTXnL0OS.
+ */
+#define VIA_MAX_TEX_LEVELS	10
+
+struct drm_via_tex_level {
+	__u32 offset;
+	__u32 pitch_log2;
+	__u32 width_log2;
+	__u32 height_log2;
+};
+
+struct drm_via_pkt_texture {
+	__u32 unit;
+	__u32 bo;
+	__u32 format;
+	__u32 levels;
+	__u32 l0os;
+	__u32 pad;
+	struct drm_via_tex_level level[VIA_MAX_TEX_LEVELS];
+};
+
+/*
+ * Raw 3D engine commands (VIA_PKT_HC): HALCYON_HEADER2 sections of the
+ * parameter types 00h (command and vertex data), 01h (attributes other than
+ * texture), 02h (texture attributes of unit 0/1 and texture general) and
+ * 03h with the stipple sub type.  Each section starts at an even dword
+ * offset of the payload, primitive lists end on an even dword offset (a
+ * repeated fire command pads), the payload has an even length.  Address,
+ * format, location and clip registers are rejected, they are set up by the
+ * surface, clip and texture packets.
+ */
+
+/* Solid fill by the 2D engine; write_mask bit n enables byte n of a pixel,
+ * partial masks are only supported for 4 byte pixels.
+ */
+struct drm_via_pkt_clear {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;		/* bytes */
+	__u32 cpp;		/* 2 or 4 */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;
+	__u32 write_mask;
+};
+
+/* Screen to screen copy by the 2D engine, source and destination may overlap */
+struct drm_via_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 cpp;		/* 2 or 4 */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+};
+
+#define VIA_SUBMIT_BO_READ	0x1
+#define VIA_SUBMIT_BO_WRITE	0x2
+
+struct drm_via_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* VIA_SUBMIT_BO_* */
+};
+
+struct drm_via_submit {
+	__u64 bos;		/* struct drm_via_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
+
+/* DRM master only: pin the scanout area at the start of video memory for
+ * the display driver, replacing the console reservation made at load.
+ * Released by a request with size 0 or when the file is closed.
+ */
+struct drm_via_fb_reserve {
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/* DRM master only: exclusive MMIO engine access for the display driver,
+ * command submission is stalled until released or the file is closed.  The
+ * command regulator is stopped while the engine is held, its AGP and
+ * virtual queue setup may be changed by the owner.
+ */
+#define VIA_ENGINE_ACQUIRE	1
+#define VIA_ENGINE_RELEASE	2
+
+struct drm_via_engine {
+	__u32 op;
+	__u32 pad;
+};
 
 #if defined(__cplusplus)
 }
 #endif
 
-#endif				/* _VIA_DRM_H_ */
+#endif /* _VIA_DRM_H_ */
