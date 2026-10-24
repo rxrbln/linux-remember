@@ -430,9 +430,11 @@ static int mga_stats_show(struct seq_file *m, void *data)
 	for (i = 0; i < 3; i++)
 		for (j = 0; j < 3; j++)
 			if (atomic64_read(&st->moves[i][j]))
-				seq_printf(m, "move_%s_%s %lld %lld\n", pl[i], pl[j],
+				seq_printf(m, "move_%s_%s %lld %lld %lld\n", pl[i], pl[j],
 					   atomic64_read(&st->moves[i][j]),
-					   atomic64_read(&st->move_bytes[i][j]));
+					   atomic64_read(&st->move_bytes[i][j]),
+					   atomic64_read(&st->move_pair_ns[i][j]));
+	seq_printf(m, "evictions %lld\n", atomic64_read(&st->evictions));
 	return 0;
 }
 

@@ -146,9 +146,14 @@ static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
 
 	ret = mga_bo_move_mem(bo, evict, ctx, new_mem, hop);
 	if (!ret && from <= TTM_PL_VRAM && to <= TTM_PL_VRAM) {
+		s64 ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+
 		atomic64_inc(&st->moves[from][to]);
 		atomic64_add(new_mem->size, &st->move_bytes[from][to]);
-		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &st->move_ns);
+		atomic64_add(ns, &st->move_pair_ns[from][to]);
+		atomic64_add(ns, &st->move_ns);
+		if (evict)
+			atomic64_inc(&st->evictions);
 	}
 	return ret;
 }

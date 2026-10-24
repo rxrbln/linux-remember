@@ -102,6 +102,8 @@ struct mga_stats {
 	atomic64_t move_ns;
 	atomic64_t moves[3][3];		/* [from][to] TTM_PL_SYSTEM/TT/VRAM */
 	atomic64_t move_bytes[3][3];
+	atomic64_t move_pair_ns[3][3];
+	atomic64_t evictions;
 };
 
 struct mga_device {
