@@ -553,6 +553,10 @@ int mga_gem_wait_ioctl(struct drm_device *dev, void *data,
 			ret = 0;
 	}
 
+	/* The caller accesses the buffer by CPU next */
+	if (!ret)
+		mga_flush_host_read_cache(to_mga_device(dev));
+
 	drm_gem_object_put(gem);
 	return ret;
 }

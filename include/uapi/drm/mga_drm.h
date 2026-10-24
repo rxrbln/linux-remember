@@ -125,6 +125,10 @@ struct drm_mga_gem_mmap {
 #define MGA_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
 #define MGA_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
 
+/* A successful wait also makes GPU writes visible to CPU reads of video
+ * memory, wait before reading a buffer the GPU wrote.
+ */
+
 struct drm_mga_gem_wait {
 	__u32 handle;
 	__u32 flags;

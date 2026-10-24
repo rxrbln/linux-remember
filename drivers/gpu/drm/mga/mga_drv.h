@@ -582,4 +582,13 @@ static inline bool mga_is_idle(struct mga_device *mdev)
 	return (status & MGA_ENGINE_IDLE_MASK) == MGA_ENDPRDMASTS;
 }
 
+/* Host reads hit a cache the drawing engine does not update, a CRTC index
+ * write drops it (MGA-1064SG 5.1.6); rewriting the current index keeps the
+ * display driver's index intact
+ */
+static inline void mga_flush_host_read_cache(struct mga_device *mdev)
+{
+	MGA_WRITE8(MGA_CRTC_INDEX, MGA_READ8(MGA_CRTC_INDEX));
+}
+
 #endif

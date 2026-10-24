@@ -57,7 +57,7 @@ int mga_do_wait_for_idle(struct mga_device *mdev)
 
 	for (i = 0; i < MGA_DEFAULT_USEC_TIMEOUT; i++) {
 		if (mga_is_idle(mdev)) {
-			MGA_WRITE8(MGA_CRTC_INDEX, 0);
+			mga_flush_host_read_cache(mdev);
 			return 0;
 		}
 		udelay(1);
