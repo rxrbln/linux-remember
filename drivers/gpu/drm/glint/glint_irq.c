@@ -40,7 +40,7 @@ bool glint_seq_retired(struct glint_device *gdev, u64 seqno)
 	return seqno <= READ_ONCE(gdev->seq_retired);
 }
 
-/* Count the Sync tags in the output FIFO of one MX, hw_lock held */
+/* Count the Sync tags in the output FIFO of one MX, fence_lock and hw_lock held */
 static void glint_read_output(struct glint_device *gdev, unsigned int n,
 			      bool count)
 {
@@ -52,8 +52,9 @@ static void glint_read_output(struct glint_device *gdev, unsigned int n,
 	while (reads < GLINT_OUTPUT_MAX_READS &&
 	       (words = GLINT_READ(base + GLINT_OUTFIFOWORDS))) {
 		for (; words && reads < GLINT_OUTPUT_MAX_READS; words--, reads++) {
+			/* Tags without a started batch are stray */
 			if (GLINT_READ(base + GLINT_OUTPUTFIFO) == GLINT_TAG_SYNC &&
-			    count)
+			    count && gdev->sync_tags[n] < gdev->seq_emitted)
 				gdev->sync_tags[n]++;
 		}
 	}
