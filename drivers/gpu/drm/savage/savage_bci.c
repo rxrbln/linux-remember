@@ -1,6 +1,7 @@
 /* savage_bci.c -- BCI support for Savage
  *
  * Copyright 2004  Felix Kuehling
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -24,1059 +25,651 @@
  */
 
 #include <linux/delay.h>
-#include <linux/pci.h>
+#include <linux/dma-mapping.h>
+#include <linux/module.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
-
-#include <drm/drm_device.h>
-#include <drm/drm_file.h>
-#include <drm/drm_print.h>
-#include <drm/savage_drm.h>
+#include <linux/vmalloc.h>
 
 #include "savage_drv.h"
 
-/* Need a long timeout for shadow status updates can take a while
- * and so can waiting for events when the queue is full. */
+static bool savage_use_dma = true;
+module_param_named(dma, savage_use_dma, bool, 0444);
+MODULE_PARM_DESC(dma, "Use command DMA on the Savage4 family, otherwise BCI writes by CPU (default: true)");
+
+/* Waiting for FIFO space when the queue is full can take a while */
 #define SAVAGE_DEFAULT_USEC_TIMEOUT	1000000	/* 1s */
-#define SAVAGE_EVENT_USEC_TIMEOUT	5000000	/* 5s */
-#define SAVAGE_FREELIST_DEBUG		0
+#define SAVAGE_POLL_NS			(50 * NSEC_PER_USEC)
 
-static int savage_do_cleanup_bci(struct drm_device *dev);
-
-static int
-savage_bci_wait_fifo_shadow(drm_savage_private_t * dev_priv, unsigned int n)
-{
-	uint32_t mask = dev_priv->status_used_mask;
-	uint32_t threshold = dev_priv->bci_threshold_hi;
-	uint32_t status;
-	int i;
-
-#if SAVAGE_BCI_DEBUG
-	if (n > dev_priv->cob_size + SAVAGE_BCI_FIFO_SIZE - threshold)
-		DRM_ERROR("Trying to emit %d words "
-			  "(more than guaranteed space in COB)\n", n);
-#endif
-
-	for (i = 0; i < SAVAGE_DEFAULT_USEC_TIMEOUT; i++) {
-		mb();
-		status = dev_priv->status_ptr[0];
-		if ((status & mask) < threshold)
-			return 0;
-		udelay(1);
-	}
-
-#if SAVAGE_BCI_DEBUG
-	DRM_ERROR("failed!\n");
-	DRM_INFO("   status=0x%08x, threshold=0x%08x\n", status, threshold);
-#endif
-	return -EBUSY;
-}
-
-static int
-savage_bci_wait_fifo_s3d(drm_savage_private_t * dev_priv, unsigned int n)
-{
-	uint32_t maxUsed = dev_priv->cob_size + SAVAGE_BCI_FIFO_SIZE - n;
-	uint32_t status;
-	int i;
-
-	for (i = 0; i < SAVAGE_DEFAULT_USEC_TIMEOUT; i++) {
-		status = SAVAGE_READ(SAVAGE_STATUS_WORD0);
-		if ((status & SAVAGE_FIFO_USED_MASK_S3D) <= maxUsed)
-			return 0;
-		udelay(1);
-	}
-
-#if SAVAGE_BCI_DEBUG
-	DRM_ERROR("failed!\n");
-	DRM_INFO("   status=0x%08x\n", status);
-#endif
-	return -EBUSY;
-}
-
-static int
-savage_bci_wait_fifo_s4(drm_savage_private_t * dev_priv, unsigned int n)
-{
-	uint32_t maxUsed = dev_priv->cob_size + SAVAGE_BCI_FIFO_SIZE - n;
-	uint32_t status;
-	int i;
-
-	for (i = 0; i < SAVAGE_DEFAULT_USEC_TIMEOUT; i++) {
-		status = SAVAGE_READ(SAVAGE_ALT_STATUS_WORD0);
-		if ((status & SAVAGE_FIFO_USED_MASK_S4) <= maxUsed)
-			return 0;
-		udelay(1);
-	}
-
-#if SAVAGE_BCI_DEBUG
-	DRM_ERROR("failed!\n");
-	DRM_INFO("   status=0x%08x\n", status);
-#endif
-	return -EBUSY;
-}
-
-/*
- * Waiting for events.
- *
- * The BIOSresets the event tag to 0 on mode changes. Therefore we
- * never emit 0 to the event tag. If we find a 0 event tag we know the
- * BIOS stomped on it and return success assuming that the BIOS waited
- * for engine idle.
- *
- * Note: if the Xserver uses the event tag it has to follow the same
- * rule. Otherwise there may be glitches every 2^16 events.
+/* ================================================================
+ * Engine access
  */
-static int
-savage_bci_wait_event_shadow(drm_savage_private_t * dev_priv, uint16_t e)
+
+static void savage_crtc_unlock(struct savage_device *sdev, u8 *cr38, u8 *cr39)
 {
-	uint32_t status;
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, 0x38);
+	*cr38 = SAVAGE_READ8(SAVAGE_VGA_CRTC_DATA);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_DATA, 0x48);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, 0x39);
+	*cr39 = SAVAGE_READ8(SAVAGE_VGA_CRTC_DATA);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_DATA, 0xa5);
+}
+
+static void savage_crtc_lock(struct savage_device *sdev, u8 cr38, u8 cr39)
+{
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, 0x39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_DATA, cr39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, 0x38);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_DATA, cr38);
+}
+
+/* Extended CRTC registers, the index of the display driver is kept */
+u8 savage_crtc_read(struct savage_device *sdev, u8 reg)
+{
+	u8 idx = SAVAGE_READ8(SAVAGE_VGA_CRTC_INDEX);
+	u8 cr38, cr39, val;
+
+	savage_crtc_unlock(sdev, &cr38, &cr39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, reg);
+	val = SAVAGE_READ8(SAVAGE_VGA_CRTC_DATA);
+	savage_crtc_lock(sdev, cr38, cr39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, idx);
+	return val;
+}
+
+void savage_crtc_write(struct savage_device *sdev, u8 reg, u8 val)
+{
+	u8 idx = SAVAGE_READ8(SAVAGE_VGA_CRTC_INDEX);
+	u8 cr38, cr39;
+
+	savage_crtc_unlock(sdev, &cr38, &cr39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, reg);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_DATA, val);
+	savage_crtc_lock(sdev, cr38, cr39);
+	SAVAGE_WRITE8(SAVAGE_VGA_CRTC_INDEX, idx);
+}
+
+static u32 savage_fifo_used(struct savage_device *sdev)
+{
+	if (savage_is_s3d(sdev))
+		return SAVAGE_READ(SAVAGE_STATUS_WORD0) & SAVAGE_FIFO_USED_MASK_S3D;
+	return SAVAGE_READ(SAVAGE_ALT_STATUS_WORD0) & SAVAGE_FIFO_USED_MASK_S4;
+}
+
+/* Idle engine with an empty BCI FIFO, as the X driver's WaitIdleEmpty */
+static bool savage_idle_empty(struct savage_device *sdev)
+{
+	if (savage_is_s3d(sdev))
+		return (SAVAGE_READ(SAVAGE_STATUS_WORD0) & SAVAGE_IDLE_MASK_S3D) ==
+		       SAVAGE_IDLE_S3D;
+	return (SAVAGE_READ(SAVAGE_ALT_STATUS_WORD0) & SAVAGE_IDLE_MASK_S4) ==
+	       SAVAGE_IDLE_S4;
+}
+
+static u16 savage_hw_tag(struct savage_device *sdev)
+{
+	return SAVAGE_READ(SAVAGE_STATUS_WORD1) & SAVAGE_EVENT_TAG_MASK;
+}
+
+static int savage_wait_fifo(struct savage_device *sdev, u32 n)
+{
+	u32 max_used = sdev->bci_limit - n;
 	int i;
 
-	for (i = 0; i < SAVAGE_EVENT_USEC_TIMEOUT; i++) {
-		mb();
-		status = dev_priv->status_ptr[1];
-		if ((((status & 0xffff) - e) & 0xffff) <= 0x7fff ||
-		    (status & 0xffff) == 0)
+	for (i = 0; i < SAVAGE_DEFAULT_USEC_TIMEOUT; i++) {
+		if (savage_fifo_used(sdev) <= max_used)
 			return 0;
 		udelay(1);
 	}
-
-#if SAVAGE_BCI_DEBUG
-	DRM_ERROR("failed!\n");
-	DRM_INFO("   status=0x%08x, e=0x%04x\n", status, e);
-#endif
-
 	return -EBUSY;
 }
 
-static int
-savage_bci_wait_event_reg(drm_savage_private_t * dev_priv, uint16_t e)
+static int savage_wait_idle_empty(struct savage_device *sdev)
 {
-	uint32_t status;
 	int i;
 
-	for (i = 0; i < SAVAGE_EVENT_USEC_TIMEOUT; i++) {
-		status = SAVAGE_READ(SAVAGE_STATUS_WORD1);
-		if ((((status & 0xffff) - e) & 0xffff) <= 0x7fff ||
-		    (status & 0xffff) == 0)
+	for (i = 0; i < SAVAGE_DEFAULT_USEC_TIMEOUT; i++) {
+		if (savage_idle_empty(sdev))
 			return 0;
 		udelay(1);
 	}
-
-#if SAVAGE_BCI_DEBUG
-	DRM_ERROR("failed!\n");
-	DRM_INFO("   status=0x%08x, e=0x%04x\n", status, e);
-#endif
-
 	return -EBUSY;
 }
 
-uint16_t savage_bci_emit_event(drm_savage_private_t * dev_priv,
-			       unsigned int flags)
+/* BCI writes start at the window base, consecutive dwords follow */
+static int savage_bci_write(struct savage_device *sdev, const __le32 *val,
+			    u32 n)
 {
-	uint16_t count;
-	BCI_LOCALS;
+	u32 chunk_max = max_t(u32, sdev->bci_limit / 2, 1);
+	u32 i;
+	int ret;
 
-	if (dev_priv->status_ptr) {
-		/* coordinate with Xserver */
-		count = dev_priv->status_ptr[1023];
-		if (count < dev_priv->event_counter)
-			dev_priv->event_wrap++;
-	} else {
-		count = dev_priv->event_counter;
+	while (n) {
+		u32 chunk = min_t(u32, n, min_t(u32, chunk_max,
+					      SAVAGE_BCI_WINDOW / 4));
+
+		ret = savage_wait_fifo(sdev, chunk);
+		if (ret)
+			return ret;
+		for (i = 0; i < chunk; i++)
+			writel(le32_to_cpu(val[i]), sdev->bci + i * 4);
+		val += chunk;
+		n -= chunk;
 	}
-	count = (count + 1) & 0xffff;
-	if (count == 0) {
-		count++;	/* See the comment above savage_wait_event_*. */
-		dev_priv->event_wrap++;
-	}
-	dev_priv->event_counter = count;
-	if (dev_priv->status_ptr)
-		dev_priv->status_ptr[1023] = (uint32_t) count;
-
-	if ((flags & (SAVAGE_WAIT_2D | SAVAGE_WAIT_3D))) {
-		unsigned int wait_cmd = BCI_CMD_WAIT;
-		if ((flags & SAVAGE_WAIT_2D))
-			wait_cmd |= BCI_CMD_WAIT_2D;
-		if ((flags & SAVAGE_WAIT_3D))
-			wait_cmd |= BCI_CMD_WAIT_3D;
-		BEGIN_BCI(2);
-		BCI_WRITE(wait_cmd);
-	} else {
-		BEGIN_BCI(1);
-	}
-	BCI_WRITE(BCI_CMD_UPDATE_EVENT_TAG | (uint32_t) count);
-
-	return count;
-}
-
-/*
- * Freelist management
- */
-static int savage_freelist_init(struct drm_device * dev)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	struct drm_device_dma *dma = dev->dma;
-	struct drm_buf *buf;
-	drm_savage_buf_priv_t *entry;
-	int i;
-	DRM_DEBUG("count=%d\n", dma->buf_count);
-
-	dev_priv->head.next = &dev_priv->tail;
-	dev_priv->head.prev = NULL;
-	dev_priv->head.buf = NULL;
-
-	dev_priv->tail.next = NULL;
-	dev_priv->tail.prev = &dev_priv->head;
-	dev_priv->tail.buf = NULL;
-
-	for (i = 0; i < dma->buf_count; i++) {
-		buf = dma->buflist[i];
-		entry = buf->dev_private;
-
-		SET_AGE(&entry->age, 0, 0);
-		entry->buf = buf;
-
-		entry->next = dev_priv->head.next;
-		entry->prev = &dev_priv->head;
-		dev_priv->head.next->prev = entry;
-		dev_priv->head.next = entry;
-	}
-
 	return 0;
 }
 
-static struct drm_buf *savage_freelist_get(struct drm_device * dev)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	drm_savage_buf_priv_t *tail = dev_priv->tail.prev;
-	uint16_t event;
-	unsigned int wrap;
-	DRM_DEBUG("\n");
-
-	UPDATE_EVENT_COUNTER();
-	if (dev_priv->status_ptr)
-		event = dev_priv->status_ptr[1] & 0xffff;
-	else
-		event = SAVAGE_READ(SAVAGE_STATUS_WORD1) & 0xffff;
-	wrap = dev_priv->event_wrap;
-	if (event > dev_priv->event_counter)
-		wrap--;		/* hardware hasn't passed the last wrap yet */
-
-	DRM_DEBUG("   tail=0x%04x %d\n", tail->age.event, tail->age.wrap);
-	DRM_DEBUG("   head=0x%04x %d\n", event, wrap);
-
-	if (tail->buf && (TEST_AGE(&tail->age, event, wrap) || event == 0)) {
-		drm_savage_buf_priv_t *next = tail->next;
-		drm_savage_buf_priv_t *prev = tail->prev;
-		prev->next = next;
-		next->prev = prev;
-		tail->next = tail->prev = NULL;
-		return tail->buf;
-	}
-
-	DRM_DEBUG("returning NULL, tail->buf=%p!\n", tail->buf);
-	return NULL;
-}
-
-void savage_freelist_put(struct drm_device * dev, struct drm_buf * buf)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	drm_savage_buf_priv_t *entry = buf->dev_private, *prev, *next;
-
-	DRM_DEBUG("age=0x%04x wrap=%d\n", entry->age.event, entry->age.wrap);
-
-	if (entry->next != NULL || entry->prev != NULL) {
-		DRM_ERROR("entry already on freelist.\n");
-		return;
-	}
-
-	prev = &dev_priv->head;
-	next = prev->next;
-	prev->next = entry;
-	next->prev = entry;
-	entry->prev = prev;
-	entry->next = next;
-}
-
 /*
- * Command DMA
+ * The BCI and its overflow buffer are set up by the X driver; without it
+ * the BCI is enabled without overflow buffer.  The overflow buffer is only
+ * used when it has the size the X driver configures.
  */
-static int savage_dma_init(drm_savage_private_t * dev_priv)
+void savage_bci_setup(struct savage_device *sdev)
 {
-	unsigned int i;
+	u32 ctl = SAVAGE_READ(SAVAGE_BCI_CONTROL);
+	u32 index = SAVAGE_READ(SAVAGE_COB_CONFIG) >> 29;
 
-	dev_priv->nr_dma_pages = dev_priv->cmd_dma->size /
-	    (SAVAGE_DMA_PAGE_SIZE * 4);
-	dev_priv->dma_pages = kmalloc_array(dev_priv->nr_dma_pages,
-					    sizeof(drm_savage_dma_page_t),
-					    GFP_KERNEL);
-	if (dev_priv->dma_pages == NULL)
-		return -ENOMEM;
-
-	for (i = 0; i < dev_priv->nr_dma_pages; ++i) {
-		SET_AGE(&dev_priv->dma_pages[i].age, 0, 0);
-		dev_priv->dma_pages[i].used = 0;
-		dev_priv->dma_pages[i].flushed = 0;
+	if (!(ctl & SAVAGE_BCI_CTL_ENABLE)) {
+		SAVAGE_WRITE(SAVAGE_BCI_CONTROL, (ctl & 0x3ff0) |
+			     SAVAGE_BCI_CTL_ENABLE);
+		ctl = SAVAGE_READ(SAVAGE_BCI_CONTROL);
+		if (sdev->family <= S3_SAVAGE4)
+			SAVAGE_WRITE(SAVAGE_BCI_GLB_BD_HIGH,
+				     SAVAGE_READ(SAVAGE_BCI_GLB_BD_HIGH) |
+				     SAVAGE_GBD_BCI_ENABLE);
+		drm_info(&sdev->drm, "enabled the BCI without overflow buffer\n");
 	}
-	SET_AGE(&dev_priv->last_dma_age, 0, 0);
 
-	dev_priv->first_dma_page = 0;
-	dev_priv->current_dma_page = 0;
-
-	return 0;
+	sdev->bci_limit = SAVAGE_BCI_FIFO_SIZE;
+	if ((ctl & SAVAGE_BCI_CTL_COB) &&
+	    index == (savage_is_s3d(sdev) ? SAVAGE_COB_INDEX_S3D :
+					    SAVAGE_COB_INDEX_S4))
+		sdev->bci_limit += SAVAGE_COB_ENTRIES;
 }
 
-void savage_dma_reset(drm_savage_private_t * dev_priv)
+/* Event tags of other engine users are replaced by the current one */
+static int savage_tag_resync(struct savage_device *sdev)
 {
-	uint16_t event;
-	unsigned int wrap, i;
-	event = savage_bci_emit_event(dev_priv, 0);
-	wrap = dev_priv->event_wrap;
-	for (i = 0; i < dev_priv->nr_dma_pages; ++i) {
-		SET_AGE(&dev_priv->dma_pages[i].age, event, wrap);
-		dev_priv->dma_pages[i].used = 0;
-		dev_priv->dma_pages[i].flushed = 0;
-	}
-	SET_AGE(&dev_priv->last_dma_age, event, wrap);
-	dev_priv->first_dma_page = dev_priv->current_dma_page = 0;
-}
+	__le32 cmd[2];
+	int ret;
 
-void savage_dma_wait(drm_savage_private_t * dev_priv, unsigned int page)
-{
-	uint16_t event;
-	unsigned int wrap;
-
-	/* Faked DMA buffer pages don't age. */
-	if (dev_priv->cmd_dma == &dev_priv->fake_dma)
-		return;
-
-	UPDATE_EVENT_COUNTER();
-	if (dev_priv->status_ptr)
-		event = dev_priv->status_ptr[1] & 0xffff;
-	else
-		event = SAVAGE_READ(SAVAGE_STATUS_WORD1) & 0xffff;
-	wrap = dev_priv->event_wrap;
-	if (event > dev_priv->event_counter)
-		wrap--;		/* hardware hasn't passed the last wrap yet */
-
-	if (dev_priv->dma_pages[page].age.wrap > wrap ||
-	    (dev_priv->dma_pages[page].age.wrap == wrap &&
-	     dev_priv->dma_pages[page].age.event > event)) {
-		if (dev_priv->wait_evnt(dev_priv,
-					dev_priv->dma_pages[page].age.event)
-		    < 0)
-			DRM_ERROR("wait_evnt failed!\n");
-	}
-}
-
-uint32_t *savage_dma_alloc(drm_savage_private_t * dev_priv, unsigned int n)
-{
-	unsigned int cur = dev_priv->current_dma_page;
-	unsigned int rest = SAVAGE_DMA_PAGE_SIZE -
-	    dev_priv->dma_pages[cur].used;
-	unsigned int nr_pages = (n - rest + SAVAGE_DMA_PAGE_SIZE - 1) /
-	    SAVAGE_DMA_PAGE_SIZE;
-	uint32_t *dma_ptr;
-	unsigned int i;
-
-	DRM_DEBUG("cur=%u, cur->used=%u, n=%u, rest=%u, nr_pages=%u\n",
-		  cur, dev_priv->dma_pages[cur].used, n, rest, nr_pages);
-
-	if (cur + nr_pages < dev_priv->nr_dma_pages) {
-		dma_ptr = (uint32_t *) dev_priv->cmd_dma->handle +
-		    cur * SAVAGE_DMA_PAGE_SIZE + dev_priv->dma_pages[cur].used;
-		if (n < rest)
-			rest = n;
-		dev_priv->dma_pages[cur].used += rest;
-		n -= rest;
-		cur++;
-	} else {
-		dev_priv->dma_flush(dev_priv);
-		nr_pages =
-		    (n + SAVAGE_DMA_PAGE_SIZE - 1) / SAVAGE_DMA_PAGE_SIZE;
-		for (i = cur; i < dev_priv->nr_dma_pages; ++i) {
-			dev_priv->dma_pages[i].age = dev_priv->last_dma_age;
-			dev_priv->dma_pages[i].used = 0;
-			dev_priv->dma_pages[i].flushed = 0;
-		}
-		dma_ptr = (uint32_t *) dev_priv->cmd_dma->handle;
-		dev_priv->first_dma_page = cur = 0;
-	}
-	for (i = cur; nr_pages > 0; ++i, --nr_pages) {
-#if SAVAGE_DMA_DEBUG
-		if (dev_priv->dma_pages[i].used) {
-			DRM_ERROR("unflushed page %u: used=%u\n",
-				  i, dev_priv->dma_pages[i].used);
-		}
-#endif
-		if (n > SAVAGE_DMA_PAGE_SIZE)
-			dev_priv->dma_pages[i].used = SAVAGE_DMA_PAGE_SIZE;
-		else
-			dev_priv->dma_pages[i].used = n;
-		n -= SAVAGE_DMA_PAGE_SIZE;
-	}
-	dev_priv->current_dma_page = --i;
-
-	DRM_DEBUG("cur=%u, cur->used=%u, n=%u\n",
-		  i, dev_priv->dma_pages[i].used, n);
-
-	savage_dma_wait(dev_priv, dev_priv->current_dma_page);
-
-	return dma_ptr;
-}
-
-static void savage_dma_flush(drm_savage_private_t * dev_priv)
-{
-	unsigned int first = dev_priv->first_dma_page;
-	unsigned int cur = dev_priv->current_dma_page;
-	uint16_t event;
-	unsigned int wrap, pad, align, len, i;
-	unsigned long phys_addr;
-	BCI_LOCALS;
-
-	if (first == cur &&
-	    dev_priv->dma_pages[cur].used == dev_priv->dma_pages[cur].flushed)
-		return;
-
-	/* pad length to multiples of 2 entries
-	 * align start of next DMA block to multiles of 8 entries */
-	pad = -dev_priv->dma_pages[cur].used & 1;
-	align = -(dev_priv->dma_pages[cur].used + pad) & 7;
-
-	DRM_DEBUG("first=%u, cur=%u, first->flushed=%u, cur->used=%u, "
-		  "pad=%u, align=%u\n",
-		  first, cur, dev_priv->dma_pages[first].flushed,
-		  dev_priv->dma_pages[cur].used, pad, align);
-
-	/* pad with noops */
-	if (pad) {
-		uint32_t *dma_ptr = (uint32_t *) dev_priv->cmd_dma->handle +
-		    cur * SAVAGE_DMA_PAGE_SIZE + dev_priv->dma_pages[cur].used;
-		dev_priv->dma_pages[cur].used += pad;
-		while (pad != 0) {
-			*dma_ptr++ = BCI_CMD_WAIT;
-			pad--;
-		}
-	}
-
-	mb();
-
-	/* do flush ... */
-	phys_addr = dev_priv->cmd_dma->offset +
-	    (first * SAVAGE_DMA_PAGE_SIZE +
-	     dev_priv->dma_pages[first].flushed) * 4;
-	len = (cur - first) * SAVAGE_DMA_PAGE_SIZE +
-	    dev_priv->dma_pages[cur].used - dev_priv->dma_pages[first].flushed;
-
-	DRM_DEBUG("phys_addr=%lx, len=%u\n",
-		  phys_addr | dev_priv->dma_type, len);
-
-	BEGIN_BCI(3);
-	BCI_SET_REGISTERS(SAVAGE_DMABUFADDR, 1);
-	BCI_WRITE(phys_addr | dev_priv->dma_type);
-	BCI_DMA(len);
-
-	/* fix alignment of the start of the next block */
-	dev_priv->dma_pages[cur].used += align;
-
-	/* age DMA pages */
-	event = savage_bci_emit_event(dev_priv, 0);
-	wrap = dev_priv->event_wrap;
-	for (i = first; i < cur; ++i) {
-		SET_AGE(&dev_priv->dma_pages[i].age, event, wrap);
-		dev_priv->dma_pages[i].used = 0;
-		dev_priv->dma_pages[i].flushed = 0;
-	}
-	/* age the current page only when it's full */
-	if (dev_priv->dma_pages[cur].used == SAVAGE_DMA_PAGE_SIZE) {
-		SET_AGE(&dev_priv->dma_pages[cur].age, event, wrap);
-		dev_priv->dma_pages[cur].used = 0;
-		dev_priv->dma_pages[cur].flushed = 0;
-		/* advance to next page */
-		cur++;
-		if (cur == dev_priv->nr_dma_pages)
-			cur = 0;
-		dev_priv->first_dma_page = dev_priv->current_dma_page = cur;
-	} else {
-		dev_priv->first_dma_page = cur;
-		dev_priv->dma_pages[cur].flushed = dev_priv->dma_pages[i].used;
-	}
-	SET_AGE(&dev_priv->last_dma_age, event, wrap);
-
-	DRM_DEBUG("first=cur=%u, cur->used=%u, cur->flushed=%u\n", cur,
-		  dev_priv->dma_pages[cur].used,
-		  dev_priv->dma_pages[cur].flushed);
-}
-
-static void savage_fake_dma_flush(drm_savage_private_t * dev_priv)
-{
-	unsigned int i, j;
-	BCI_LOCALS;
-
-	if (dev_priv->first_dma_page == dev_priv->current_dma_page &&
-	    dev_priv->dma_pages[dev_priv->current_dma_page].used == 0)
-		return;
-
-	DRM_DEBUG("first=%u, cur=%u, cur->used=%u\n",
-		  dev_priv->first_dma_page, dev_priv->current_dma_page,
-		  dev_priv->dma_pages[dev_priv->current_dma_page].used);
-
-	for (i = dev_priv->first_dma_page;
-	     i <= dev_priv->current_dma_page && dev_priv->dma_pages[i].used;
-	     ++i) {
-		uint32_t *dma_ptr = (uint32_t *) dev_priv->cmd_dma->handle +
-		    i * SAVAGE_DMA_PAGE_SIZE;
-#if SAVAGE_DMA_DEBUG
-		/* Sanity check: all pages except the last one must be full. */
-		if (i < dev_priv->current_dma_page &&
-		    dev_priv->dma_pages[i].used != SAVAGE_DMA_PAGE_SIZE) {
-			DRM_ERROR("partial DMA page %u: used=%u",
-				  i, dev_priv->dma_pages[i].used);
-		}
-#endif
-		BEGIN_BCI(dev_priv->dma_pages[i].used);
-		for (j = 0; j < dev_priv->dma_pages[i].used; ++j) {
-			BCI_WRITE(dma_ptr[j]);
-		}
-		dev_priv->dma_pages[i].used = 0;
-	}
-
-	/* reset to first page */
-	dev_priv->first_dma_page = dev_priv->current_dma_page = 0;
-}
-
-int savage_driver_load(struct drm_device *dev, unsigned long chipset)
-{
-	struct pci_dev *pdev = to_pci_dev(dev->dev);
-	drm_savage_private_t *dev_priv;
-
-	dev_priv = kzalloc(sizeof(drm_savage_private_t), GFP_KERNEL);
-	if (dev_priv == NULL)
-		return -ENOMEM;
-
-	dev->dev_private = (void *)dev_priv;
-
-	dev_priv->chipset = (enum savage_family)chipset;
-
-	pci_set_master(pdev);
-
-	return 0;
-}
-
-
-/*
- * Initialize mappings. On Savage4 and SavageIX the alignment
- * and size of the aperture is not suitable for automatic MTRR setup
- * in drm_legacy_addmap. Therefore we add them manually before the maps are
- * initialized, and tear them down on last close.
- */
-int savage_driver_firstopen(struct drm_device *dev)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	struct pci_dev *pdev = to_pci_dev(dev->dev);
-	unsigned long mmio_base, fb_base, fb_size, aperture_base;
-	int ret = 0;
-
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		fb_base = pci_resource_start(pdev, 0);
-		fb_size = SAVAGE_FB_SIZE_S3;
-		mmio_base = fb_base + SAVAGE_FB_SIZE_S3;
-		aperture_base = fb_base + SAVAGE_APERTURE_OFFSET;
-		/* this should always be true */
-		if (pci_resource_len(pdev, 0) == 0x08000000) {
-			/* Don't make MMIO write-cobining! We need 3
-			 * MTRRs. */
-			dev_priv->mtrr_handles[0] =
-				arch_phys_wc_add(fb_base, 0x01000000);
-			dev_priv->mtrr_handles[1] =
-				arch_phys_wc_add(fb_base + 0x02000000,
-						 0x02000000);
-			dev_priv->mtrr_handles[2] =
-				arch_phys_wc_add(fb_base + 0x04000000,
-						0x04000000);
-		} else {
-			DRM_ERROR("strange pci_resource_len %08llx\n",
-				  (unsigned long long)
-				  pci_resource_len(pdev, 0));
-		}
-	} else if (dev_priv->chipset != S3_SUPERSAVAGE &&
-		   dev_priv->chipset != S3_SAVAGE2000) {
-		mmio_base = pci_resource_start(pdev, 0);
-		fb_base = pci_resource_start(pdev, 1);
-		fb_size = SAVAGE_FB_SIZE_S4;
-		aperture_base = fb_base + SAVAGE_APERTURE_OFFSET;
-		/* this should always be true */
-		if (pci_resource_len(pdev, 1) == 0x08000000) {
-			/* Can use one MTRR to cover both fb and
-			 * aperture. */
-			dev_priv->mtrr_handles[0] =
-				arch_phys_wc_add(fb_base,
-						 0x08000000);
-		} else {
-			DRM_ERROR("strange pci_resource_len %08llx\n",
-				  (unsigned long long)
-				  pci_resource_len(pdev, 1));
-		}
-	} else {
-		mmio_base = pci_resource_start(pdev, 0);
-		fb_base = pci_resource_start(pdev, 1);
-		fb_size = pci_resource_len(pdev, 1);
-		aperture_base = pci_resource_start(pdev, 2);
-		/* Automatic MTRR setup will do the right thing. */
-	}
-
-	ret = drm_legacy_addmap(dev, mmio_base, SAVAGE_MMIO_SIZE,
-				_DRM_REGISTERS, _DRM_READ_ONLY,
-				&dev_priv->mmio);
-	if (ret)
-		return ret;
-
-	ret = drm_legacy_addmap(dev, fb_base, fb_size, _DRM_FRAME_BUFFER,
-				_DRM_WRITE_COMBINING, &dev_priv->fb);
-	if (ret)
-		return ret;
-
-	ret = drm_legacy_addmap(dev, aperture_base, SAVAGE_APERTURE_SIZE,
-				_DRM_FRAME_BUFFER, _DRM_WRITE_COMBINING,
-				&dev_priv->aperture);
+	cmd[0] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
+	cmd[1] = cpu_to_le32(BCI_CMD_UPDATE_EVENT_TAG |
+			     SAVAGE_TAG(sdev->seq_emitted));
+	ret = savage_bci_write(sdev, cmd, 2);
+	if (!ret)
+		ret = savage_wait_idle_empty(sdev);
+	if (!ret)
+		sdev->tag_resync = false;
 	return ret;
 }
 
-/*
- * Delete MTRRs and free device-private data.
- */
-void savage_driver_lastclose(struct drm_device *dev)
+void savage_engine_reset(struct savage_device *sdev)
 {
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	int i;
+	u32 fifo = 0, miu = 0, streams = 0, misc = 0;
+	u32 bci_ctl, cob, thresh, shadow, gbd_lo, gbd_hi;
+	bool save = !S3_SAVAGE_MOBILE_SERIES(sdev->family);
+	unsigned long flags;
+	int r;
+	u8 cr66;
 
-	for (i = 0; i < 3; ++i) {
-		arch_phys_wc_del(dev_priv->mtrr_handles[i]);
-		dev_priv->mtrr_handles[i] = 0;
+	drm_err(&sdev->drm, "engine lockup, resetting (status 0x%08x 0x%08x)\n",
+		SAVAGE_READ(savage_is_s3d(sdev) ? SAVAGE_STATUS_WORD0 :
+						  SAVAGE_ALT_STATUS_WORD0),
+		SAVAGE_READ(SAVAGE_STATUS_WORD1));
+
+	hrtimer_cancel(&sdev->poll_timer);
+
+	/* The reset clears the memory port setup of the desktop chips */
+	if (save) {
+		fifo = SAVAGE_READ(SAVAGE_FIFO_CONTROL);
+		miu = SAVAGE_READ(SAVAGE_MIU_CONTROL);
+		streams = SAVAGE_READ(SAVAGE_STREAMS_TIMEOUT);
+		misc = SAVAGE_READ(SAVAGE_MISC_TIMEOUT);
 	}
+	bci_ctl = SAVAGE_READ(SAVAGE_BCI_CONTROL);
+	cob = SAVAGE_READ(SAVAGE_COB_CONFIG);
+	thresh = SAVAGE_READ(SAVAGE_BCI_THRESHOLDS);
+	shadow = SAVAGE_READ(SAVAGE_SHADOW_STATUS_ADDR);
+	gbd_lo = SAVAGE_READ(SAVAGE_BCI_GLB_BD_LOW);
+	gbd_hi = SAVAGE_READ(SAVAGE_BCI_GLB_BD_HIGH);
+
+	cr66 = savage_crtc_read(sdev, 0x66);
+	usleep_range(10000, 11000);
+	for (r = 1; r < 10; r++) {
+		savage_crtc_write(sdev, 0x66, cr66 | 0x02);
+		usleep_range(10000, 11000);
+		savage_crtc_write(sdev, 0x66, cr66 & ~0x02);
+		usleep_range(10000, 11000);
+		if (savage_idle_empty(sdev))
+			break;
+	}
+
+	if (save) {
+		SAVAGE_WRITE(SAVAGE_FIFO_CONTROL, fifo);
+		SAVAGE_WRITE(SAVAGE_MIU_CONTROL, miu);
+		SAVAGE_WRITE(SAVAGE_STREAMS_TIMEOUT, streams);
+		SAVAGE_WRITE(SAVAGE_MISC_TIMEOUT, misc);
+	}
+	SAVAGE_WRITE(SAVAGE_BCI_CONTROL, bci_ctl & 0x3ff0);
+	SAVAGE_WRITE(SAVAGE_BCI_THRESHOLDS, thresh);
+	SAVAGE_WRITE(SAVAGE_COB_CONFIG, cob);
+	SAVAGE_WRITE(SAVAGE_SHADOW_STATUS_ADDR, shadow);
+	SAVAGE_WRITE(SAVAGE_BCI_CONTROL, bci_ctl);
+	SAVAGE_WRITE(SAVAGE_BCI_GLB_BD_LOW, gbd_lo);
+	SAVAGE_WRITE(SAVAGE_BCI_GLB_BD_HIGH, gbd_hi);
+
+	sdev->tail = 0;
+
+	/* Queued batches are dropped and fail with the started ones */
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	sdev->seq_emitted = sdev->seq_queued;
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+
+	savage_fence_fail_all(sdev);
+	sdev->tag_resync = true;
 }
 
-void savage_driver_unload(struct drm_device *dev)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-
-	kfree(dev_priv);
-}
-
-static int savage_do_init_bci(struct drm_device * dev, drm_savage_init_t * init)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-
-	if (init->fb_bpp != 16 && init->fb_bpp != 32) {
-		DRM_ERROR("invalid frame buffer bpp %d!\n", init->fb_bpp);
-		return -EINVAL;
-	}
-	if (init->depth_bpp != 16 && init->depth_bpp != 32) {
-		DRM_ERROR("invalid depth buffer bpp %d!\n", init->fb_bpp);
-		return -EINVAL;
-	}
-	if (init->dma_type != SAVAGE_DMA_AGP &&
-	    init->dma_type != SAVAGE_DMA_PCI) {
-		DRM_ERROR("invalid dma memory type %d!\n", init->dma_type);
-		return -EINVAL;
-	}
-
-	dev_priv->cob_size = init->cob_size;
-	dev_priv->bci_threshold_lo = init->bci_threshold_lo;
-	dev_priv->bci_threshold_hi = init->bci_threshold_hi;
-	dev_priv->dma_type = init->dma_type;
-
-	dev_priv->fb_bpp = init->fb_bpp;
-	dev_priv->front_offset = init->front_offset;
-	dev_priv->front_pitch = init->front_pitch;
-	dev_priv->back_offset = init->back_offset;
-	dev_priv->back_pitch = init->back_pitch;
-	dev_priv->depth_bpp = init->depth_bpp;
-	dev_priv->depth_offset = init->depth_offset;
-	dev_priv->depth_pitch = init->depth_pitch;
-
-	dev_priv->texture_offset = init->texture_offset;
-	dev_priv->texture_size = init->texture_size;
-
-	dev_priv->sarea = drm_legacy_getsarea(dev);
-	if (!dev_priv->sarea) {
-		DRM_ERROR("could not find sarea!\n");
-		savage_do_cleanup_bci(dev);
-		return -EINVAL;
-	}
-	if (init->status_offset != 0) {
-		dev_priv->status = drm_legacy_findmap(dev, init->status_offset);
-		if (!dev_priv->status) {
-			DRM_ERROR("could not find shadow status region!\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-	} else {
-		dev_priv->status = NULL;
-	}
-	if (dev_priv->dma_type == SAVAGE_DMA_AGP && init->buffers_offset) {
-		dev->agp_buffer_token = init->buffers_offset;
-		dev->agp_buffer_map = drm_legacy_findmap(dev,
-						       init->buffers_offset);
-		if (!dev->agp_buffer_map) {
-			DRM_ERROR("could not find DMA buffer region!\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-		drm_legacy_ioremap(dev->agp_buffer_map, dev);
-		if (!dev->agp_buffer_map->handle) {
-			DRM_ERROR("failed to ioremap DMA buffer region!\n");
-			savage_do_cleanup_bci(dev);
-			return -ENOMEM;
-		}
-	}
-	if (init->agp_textures_offset) {
-		dev_priv->agp_textures =
-		    drm_legacy_findmap(dev, init->agp_textures_offset);
-		if (!dev_priv->agp_textures) {
-			DRM_ERROR("could not find agp texture region!\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-	} else {
-		dev_priv->agp_textures = NULL;
-	}
-
-	if (init->cmd_dma_offset) {
-		if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-			DRM_ERROR("command DMA not supported on "
-				  "Savage3D/MX/IX.\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-		if (dev->dma && dev->dma->buflist) {
-			DRM_ERROR("command and vertex DMA not supported "
-				  "at the same time.\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-		dev_priv->cmd_dma = drm_legacy_findmap(dev, init->cmd_dma_offset);
-		if (!dev_priv->cmd_dma) {
-			DRM_ERROR("could not find command DMA region!\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-		if (dev_priv->dma_type == SAVAGE_DMA_AGP) {
-			if (dev_priv->cmd_dma->type != _DRM_AGP) {
-				DRM_ERROR("AGP command DMA region is not a "
-					  "_DRM_AGP map!\n");
-				savage_do_cleanup_bci(dev);
-				return -EINVAL;
-			}
-			drm_legacy_ioremap(dev_priv->cmd_dma, dev);
-			if (!dev_priv->cmd_dma->handle) {
-				DRM_ERROR("failed to ioremap command "
-					  "DMA region!\n");
-				savage_do_cleanup_bci(dev);
-				return -ENOMEM;
-			}
-		} else if (dev_priv->cmd_dma->type != _DRM_CONSISTENT) {
-			DRM_ERROR("PCI command DMA region is not a "
-				  "_DRM_CONSISTENT map!\n");
-			savage_do_cleanup_bci(dev);
-			return -EINVAL;
-		}
-	} else {
-		dev_priv->cmd_dma = NULL;
-	}
-
-	dev_priv->dma_flush = savage_dma_flush;
-	if (!dev_priv->cmd_dma) {
-		DRM_DEBUG("falling back to faked command DMA.\n");
-		dev_priv->fake_dma.offset = 0;
-		dev_priv->fake_dma.size = SAVAGE_FAKE_DMA_SIZE;
-		dev_priv->fake_dma.type = _DRM_SHM;
-		dev_priv->fake_dma.handle = kmalloc(SAVAGE_FAKE_DMA_SIZE,
-						    GFP_KERNEL);
-		if (!dev_priv->fake_dma.handle) {
-			DRM_ERROR("could not allocate faked DMA buffer!\n");
-			savage_do_cleanup_bci(dev);
-			return -ENOMEM;
-		}
-		dev_priv->cmd_dma = &dev_priv->fake_dma;
-		dev_priv->dma_flush = savage_fake_dma_flush;
-	}
-
-	dev_priv->sarea_priv =
-	    (drm_savage_sarea_t *) ((uint8_t *) dev_priv->sarea->handle +
-				    init->sarea_priv_offset);
-
-	/* setup bitmap descriptors */
-	{
-		unsigned int color_tile_format;
-		unsigned int depth_tile_format;
-		unsigned int front_stride, back_stride, depth_stride;
-		if (dev_priv->chipset <= S3_SAVAGE4) {
-			color_tile_format = dev_priv->fb_bpp == 16 ?
-			    SAVAGE_BD_TILE_16BPP : SAVAGE_BD_TILE_32BPP;
-			depth_tile_format = dev_priv->depth_bpp == 16 ?
-			    SAVAGE_BD_TILE_16BPP : SAVAGE_BD_TILE_32BPP;
-		} else {
-			color_tile_format = SAVAGE_BD_TILE_DEST;
-			depth_tile_format = SAVAGE_BD_TILE_DEST;
-		}
-		front_stride = dev_priv->front_pitch / (dev_priv->fb_bpp / 8);
-		back_stride = dev_priv->back_pitch / (dev_priv->fb_bpp / 8);
-		depth_stride =
-		    dev_priv->depth_pitch / (dev_priv->depth_bpp / 8);
-
-		dev_priv->front_bd = front_stride | SAVAGE_BD_BW_DISABLE |
-		    (dev_priv->fb_bpp << SAVAGE_BD_BPP_SHIFT) |
-		    (color_tile_format << SAVAGE_BD_TILE_SHIFT);
-
-		dev_priv->back_bd = back_stride | SAVAGE_BD_BW_DISABLE |
-		    (dev_priv->fb_bpp << SAVAGE_BD_BPP_SHIFT) |
-		    (color_tile_format << SAVAGE_BD_TILE_SHIFT);
-
-		dev_priv->depth_bd = depth_stride | SAVAGE_BD_BW_DISABLE |
-		    (dev_priv->depth_bpp << SAVAGE_BD_BPP_SHIFT) |
-		    (depth_tile_format << SAVAGE_BD_TILE_SHIFT);
-	}
-
-	/* setup status and bci ptr */
-	dev_priv->event_counter = 0;
-	dev_priv->event_wrap = 0;
-	dev_priv->bci_ptr = (volatile uint32_t *)
-	    ((uint8_t *) dev_priv->mmio->handle + SAVAGE_BCI_OFFSET);
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		dev_priv->status_used_mask = SAVAGE_FIFO_USED_MASK_S3D;
-	} else {
-		dev_priv->status_used_mask = SAVAGE_FIFO_USED_MASK_S4;
-	}
-	if (dev_priv->status != NULL) {
-		dev_priv->status_ptr =
-		    (volatile uint32_t *)dev_priv->status->handle;
-		dev_priv->wait_fifo = savage_bci_wait_fifo_shadow;
-		dev_priv->wait_evnt = savage_bci_wait_event_shadow;
-		dev_priv->status_ptr[1023] = dev_priv->event_counter;
-	} else {
-		dev_priv->status_ptr = NULL;
-		if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-			dev_priv->wait_fifo = savage_bci_wait_fifo_s3d;
-		} else {
-			dev_priv->wait_fifo = savage_bci_wait_fifo_s4;
-		}
-		dev_priv->wait_evnt = savage_bci_wait_event_reg;
-	}
-
-	/* cliprect functions */
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset))
-		dev_priv->emit_clip_rect = savage_emit_clip_rect_s3d;
-	else
-		dev_priv->emit_clip_rect = savage_emit_clip_rect_s4;
-
-	if (savage_freelist_init(dev) < 0) {
-		DRM_ERROR("could not initialize freelist\n");
-		savage_do_cleanup_bci(dev);
-		return -ENOMEM;
-	}
-
-	if (savage_dma_init(dev_priv) < 0) {
-		DRM_ERROR("could not initialize command DMA\n");
-		savage_do_cleanup_bci(dev);
-		return -ENOMEM;
-	}
-
-	return 0;
-}
-
-static int savage_do_cleanup_bci(struct drm_device * dev)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-
-	if (dev_priv->cmd_dma == &dev_priv->fake_dma) {
-		kfree(dev_priv->fake_dma.handle);
-	} else if (dev_priv->cmd_dma && dev_priv->cmd_dma->handle &&
-		   dev_priv->cmd_dma->type == _DRM_AGP &&
-		   dev_priv->dma_type == SAVAGE_DMA_AGP)
-		drm_legacy_ioremapfree(dev_priv->cmd_dma, dev);
-
-	if (dev_priv->dma_type == SAVAGE_DMA_AGP &&
-	    dev->agp_buffer_map && dev->agp_buffer_map->handle) {
-		drm_legacy_ioremapfree(dev->agp_buffer_map, dev);
-		/* make sure the next instance (which may be running
-		 * in PCI mode) doesn't try to use an old
-		 * agp_buffer_map. */
-		dev->agp_buffer_map = NULL;
-	}
-
-	kfree(dev_priv->dma_pages);
-
-	return 0;
-}
-
-static int savage_bci_init(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_savage_init_t *init = data;
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	switch (init->func) {
-	case SAVAGE_INIT_BCI:
-		return savage_do_init_bci(dev, init);
-	case SAVAGE_CLEANUP_BCI:
-		return savage_do_cleanup_bci(dev);
-	}
-
-	return -EINVAL;
-}
-
-static int savage_bci_event_emit(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	drm_savage_event_emit_t *event = data;
-
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	event->count = savage_bci_emit_event(dev_priv, event->flags);
-	event->count |= dev_priv->event_wrap << 16;
-
-	return 0;
-}
-
-static int savage_bci_event_wait(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	drm_savage_event_wait_t *event = data;
-	unsigned int event_e, hw_e;
-	unsigned int event_w, hw_w;
-
-	DRM_DEBUG("\n");
-
-	UPDATE_EVENT_COUNTER();
-	if (dev_priv->status_ptr)
-		hw_e = dev_priv->status_ptr[1] & 0xffff;
-	else
-		hw_e = SAVAGE_READ(SAVAGE_STATUS_WORD1) & 0xffff;
-	hw_w = dev_priv->event_wrap;
-	if (hw_e > dev_priv->event_counter)
-		hw_w--;		/* hardware hasn't passed the last wrap yet */
-
-	event_e = event->count & 0xffff;
-	event_w = event->count >> 16;
-
-	/* Don't need to wait if
-	 * - event counter wrapped since the event was emitted or
-	 * - the hardware has advanced up to or over the event to wait for.
-	 */
-	if (event_w < hw_w || (event_w == hw_w && event_e <= hw_e))
-		return 0;
-	else
-		return dev_priv->wait_evnt(dev_priv, event_e);
-}
-
-/*
- * DMA buffer management
+/* ================================================================
+ * Fences
  */
 
-static int savage_bci_get_buffers(struct drm_device *dev,
-				  struct drm_file *file_priv,
-				  struct drm_dma *d)
+static const char *savage_fence_get_driver_name(struct dma_fence *fence)
 {
-	struct drm_buf *buf;
-	int i;
-
-	for (i = d->granted_count; i < d->request_count; i++) {
-		buf = savage_freelist_get(dev);
-		if (!buf)
-			return -EAGAIN;
-
-		buf->file_priv = file_priv;
-
-		if (copy_to_user(&d->request_indices[i],
-				     &buf->idx, sizeof(buf->idx)))
-			return -EFAULT;
-		if (copy_to_user(&d->request_sizes[i],
-				     &buf->total, sizeof(buf->total)))
-			return -EFAULT;
-
-		d->granted_count++;
-	}
-	return 0;
+	return DRIVER_NAME;
 }
 
-int savage_bci_buffers(struct drm_device *dev, void *data, struct drm_file *file_priv)
+static const char *savage_fence_get_timeline_name(struct dma_fence *fence)
 {
-	struct drm_device_dma *dma = dev->dma;
-	struct drm_dma *d = data;
-	int ret = 0;
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	/* Please don't send us buffers.
-	 */
-	if (d->send_count != 0) {
-		DRM_ERROR("Process %d trying to send %d buffers via drmDMA\n",
-			  task_pid_nr(current), d->send_count);
-		return -EINVAL;
-	}
-
-	/* We'll send you buffers.
-	 */
-	if (d->request_count < 0 || d->request_count > dma->buf_count) {
-		DRM_ERROR("Process %d trying to get %d buffers (of %d max)\n",
-			  task_pid_nr(current), d->request_count, dma->buf_count);
-		return -EINVAL;
-	}
-
-	d->granted_count = 0;
-
-	if (d->request_count) {
-		ret = savage_bci_get_buffers(dev, file_priv, d);
-	}
-
-	return ret;
+	return "savage-bci";
 }
 
-void savage_reclaim_buffers(struct drm_device *dev, struct drm_file *file_priv)
-{
-	struct drm_device_dma *dma = dev->dma;
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	int release_idlelock = 0;
-	int i;
-
-	if (!dma)
-		return;
-	if (!dev_priv)
-		return;
-	if (!dma->buflist)
-		return;
-
-	if (file_priv->master && file_priv->master->lock.hw_lock) {
-		drm_legacy_idlelock_take(&file_priv->master->lock);
-		release_idlelock = 1;
-	}
-
-	for (i = 0; i < dma->buf_count; i++) {
-		struct drm_buf *buf = dma->buflist[i];
-		drm_savage_buf_priv_t *buf_priv = buf->dev_private;
-
-		if (buf->file_priv == file_priv && buf_priv &&
-		    buf_priv->next == NULL && buf_priv->prev == NULL) {
-			uint16_t event;
-			DRM_DEBUG("reclaimed from client\n");
-			event = savage_bci_emit_event(dev_priv, SAVAGE_WAIT_3D);
-			SET_AGE(&buf_priv->age, event, dev_priv->event_wrap);
-			savage_freelist_put(dev, buf);
-		}
-	}
-
-	if (release_idlelock)
-		drm_legacy_idlelock_release(&file_priv->master->lock);
-}
-
-const struct drm_ioctl_desc savage_ioctls[] = {
-	DRM_IOCTL_DEF_DRV(SAVAGE_BCI_INIT, savage_bci_init, DRM_AUTH|DRM_MASTER|DRM_ROOT_ONLY),
-	DRM_IOCTL_DEF_DRV(SAVAGE_BCI_CMDBUF, savage_bci_cmdbuf, DRM_AUTH),
-	DRM_IOCTL_DEF_DRV(SAVAGE_BCI_EVENT_EMIT, savage_bci_event_emit, DRM_AUTH),
-	DRM_IOCTL_DEF_DRV(SAVAGE_BCI_EVENT_WAIT, savage_bci_event_wait, DRM_AUTH),
+static const struct dma_fence_ops savage_fence_ops = {
+	.get_driver_name = savage_fence_get_driver_name,
+	.get_timeline_name = savage_fence_get_timeline_name,
 };
 
-int savage_max_ioctl = ARRAY_SIZE(savage_ioctls);
+static bool savage_seq_retired(struct savage_device *sdev, u64 seqno)
+{
+	return seqno <= READ_ONCE(sdev->seq_retired);
+}
+
+/* Batches retired according to the event tag, fence_lock held */
+static u64 savage_tag_retired(struct savage_device *sdev)
+{
+	u64 pending = sdev->seq_emitted - sdev->seq_retired;
+	u16 tag = savage_hw_tag(sdev);
+	u32 behind;
+
+	if (!pending || sdev->tag_resync)
+		return sdev->seq_retired;
+	if (savage_idle_empty(sdev))
+		return sdev->seq_emitted;
+	/* 0 is set by the BIOS, other stale values are ignored as well */
+	if (!tag)
+		return sdev->seq_retired;
+
+	behind = (SAVAGE_TAG(sdev->seq_emitted) + 0xffff - tag) % 0xffff;
+	if (behind >= pending)
+		return sdev->seq_retired;
+	return sdev->seq_emitted - behind;
+}
+
+/* Retire finished batches, true while one is still running */
+static bool savage_fence_process(struct savage_device *sdev)
+{
+	struct savage_fence *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+	u64 retired;
+	bool busy;
+
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+
+	retired = savage_tag_retired(sdev);
+	if (retired != sdev->seq_retired) {
+		WRITE_ONCE(sdev->seq_retired, retired);
+		sdev->last_progress = jiffies;
+	}
+	busy = sdev->seq_retired != sdev->seq_emitted;
+
+	list_for_each_entry_safe(f, tmp, &sdev->fence_list, node) {
+		if (f->base.seqno > sdev->seq_retired)
+			break;
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &done);
+	}
+
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &done, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&sdev->fence_queue);
+	return busy;
+}
+
+static void savage_poll_start(struct savage_device *sdev)
+{
+	if (!hrtimer_is_queued(&sdev->poll_timer))
+		hrtimer_start(&sdev->poll_timer, ns_to_ktime(SAVAGE_POLL_NS),
+			      HRTIMER_MODE_REL_SOFT);
+}
+
+/* No completion interrupt is used, batches are polled for */
+static enum hrtimer_restart savage_poll_timer(struct hrtimer *t)
+{
+	struct savage_device *sdev = container_of(t, struct savage_device,
+						  poll_timer);
+
+	if (savage_fence_process(sdev))
+		hrtimer_start(t, ns_to_ktime(SAVAGE_POLL_NS),
+			      HRTIMER_MODE_REL_SOFT);
+	return HRTIMER_NORESTART;
+}
+
+void savage_fence_fail_all(struct savage_device *sdev)
+{
+	struct savage_fence *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
+	list_for_each_entry_safe(f, tmp, &sdev->fence_list, node) {
+		dma_fence_set_error(&f->base, -EIO);
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &done);
+	}
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &done, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&sdev->fence_queue);
+}
+
+struct dma_fence *savage_fence_create(struct savage_device *sdev, u64 seqno)
+{
+	struct savage_fence *f;
+	unsigned long flags;
+
+	f = kzalloc_obj(*f);
+	if (!f)
+		return NULL;
+
+	dma_fence_init(&f->base, &savage_fence_ops, &sdev->fence_lock,
+		       sdev->fence_context, seqno);
+
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	if (seqno <= sdev->seq_retired) {
+		dma_fence_signal_locked(&f->base);
+	} else {
+		/* The pending list holds its own reference */
+		dma_fence_get(&f->base);
+		list_add_tail(&f->node, &sdev->fence_list);
+	}
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+
+	return &f->base;
+}
+
+/* Uninterruptible: a submission is not restartable once batches are queued */
+static int savage_seq_wait(struct savage_device *sdev, u64 seqno)
+{
+	long ret;
+
+	if (savage_fence_process(sdev))
+		savage_poll_start(sdev);
+	if (savage_seq_retired(sdev, seqno))
+		return 0;
+
+	ret = wait_event_timeout(sdev->fence_queue,
+				 savage_seq_retired(sdev, seqno),
+				 SAVAGE_LOCKUP_TIMEOUT);
+	return ret ? 0 : -ETIMEDOUT;
+}
+
+/* Detects lockups, the poll timer does the regular work */
+static void savage_fence_timer(struct timer_list *t)
+{
+	struct savage_device *sdev = timer_container_of(sdev, t, fence_timer);
+
+	if (savage_fence_process(sdev))
+		savage_poll_start(sdev);
+
+	if (READ_ONCE(sdev->seq_retired) == READ_ONCE(sdev->seq_emitted))
+		return;
+
+	if (time_after(jiffies, sdev->last_progress + SAVAGE_LOCKUP_TIMEOUT))
+		schedule_work(&sdev->reset_work);
+	else
+		mod_timer(&sdev->fence_timer, jiffies + msecs_to_jiffies(10));
+}
+
+static void savage_reset_work(struct work_struct *work)
+{
+	struct savage_device *sdev = container_of(work, struct savage_device,
+						  reset_work);
+
+	mutex_lock(&sdev->submit_lock);
+	savage_fence_process(sdev);
+	if (sdev->seq_retired != sdev->seq_emitted &&
+	    time_after(jiffies, sdev->last_progress + SAVAGE_LOCKUP_TIMEOUT))
+		savage_engine_reset(sdev);
+	mutex_unlock(&sdev->submit_lock);
+}
+
+void savage_fence_init(struct savage_device *sdev)
+{
+	spin_lock_init(&sdev->fence_lock);
+	INIT_LIST_HEAD(&sdev->fence_list);
+	init_waitqueue_head(&sdev->fence_queue);
+	timer_setup(&sdev->fence_timer, savage_fence_timer, 0);
+	hrtimer_setup(&sdev->poll_timer, savage_poll_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
+	INIT_WORK(&sdev->reset_work, savage_reset_work);
+	sdev->fence_context = dma_fence_context_alloc(1);
+	sdev->seq_queued = 0;
+	sdev->seq_emitted = 0;
+	sdev->seq_retired = 0;
+	sdev->tag_resync = true;
+}
+
+void savage_fence_fini(struct savage_device *sdev)
+{
+	timer_delete_sync(&sdev->fence_timer);
+	hrtimer_cancel(&sdev->poll_timer);
+	cancel_work_sync(&sdev->reset_work);
+}
+
+/* ================================================================
+ * Batches
+ *
+ * BCI commands are collected into a slot.  With command DMA (Savage4
+ * family) a finished batch is started by writing its address and length
+ * to the BCI followed by the event tag, the BCI queues it behind the
+ * running ones; up to SAVAGE_SLOTS batches are in flight.  Without command
+ * DMA the batch is written to the BCI by CPU at kick time.  Every batch
+ * ends with a wait for the 2D and 3D engines and the event tag of its
+ * sequence number.
+ */
+
+static int savage_wait_batch(struct savage_device *sdev, u64 seq)
+{
+	if (savage_seq_wait(sdev, seq)) {
+		savage_engine_reset(sdev);
+		return -EIO;
+	}
+	return 0;
+}
+
+static struct savage_slot *savage_cur_slot(struct savage_device *sdev)
+{
+	return &sdev->slot[sdev->use_dma ?
+			   (sdev->seq_queued + 1) % SAVAGE_SLOTS : 0];
+}
+
+int savage_kick(struct savage_device *sdev)
+{
+	struct savage_slot *slot = savage_cur_slot(sdev);
+	unsigned long flags;
+	__le32 kick[5];
+	u32 n = 0;
+	int ret;
+	u64 seq;
+
+	if (!sdev->tail)
+		return 0;
+
+	if (sdev->tag_resync) {
+		ret = savage_tag_resync(sdev);
+		if (ret) {
+			sdev->tail = 0;
+			savage_engine_reset(sdev);
+			return -EIO;
+		}
+	}
+
+	seq = sdev->seq_queued + 1;
+	slot->len = sdev->tail;
+	sdev->tail = 0;
+
+	if (sdev->use_dma) {
+		/* The DMA length is counted in qwords */
+		if (slot->len % 8)
+			slot->cpu[slot->len / 4] = cpu_to_le32(BCI_CMD_WAIT);
+		slot->len = ALIGN(slot->len, 8);
+
+		/* Make the batch visible before the engine fetches it */
+		wmb();
+
+		kick[n++] = cpu_to_le32(BCI_SET_REGISTERS(SAVAGE_DMABUFADDR, 1));
+		kick[n++] = cpu_to_le32(slot->bus | SAVAGE_DMA_PCI);
+		kick[n++] = cpu_to_le32(BCI_DMA(slot->len / 4));
+	} else {
+		ret = savage_bci_write(sdev, slot->cpu, slot->len / 4);
+		if (ret)
+			goto err;
+	}
+	kick[n++] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
+	kick[n++] = cpu_to_le32(BCI_CMD_UPDATE_EVENT_TAG | SAVAGE_TAG(seq));
+	ret = savage_bci_write(sdev, kick, n);
+	if (ret)
+		goto err;
+
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	sdev->seq_queued = seq;
+	sdev->seq_emitted = seq;
+	sdev->last_progress = jiffies;
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	mod_timer(&sdev->fence_timer, jiffies + msecs_to_jiffies(10));
+	savage_poll_start(sdev);
+
+	/* The slot filled next may still hold an older batch */
+	seq++;
+	if (sdev->use_dma && seq > SAVAGE_SLOTS)
+		return savage_wait_batch(sdev, seq - SAVAGE_SLOTS);
+	return 0;
+
+err:
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	sdev->seq_queued = seq;
+	sdev->seq_emitted = seq;
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	savage_engine_reset(sdev);
+	return -EIO;
+}
+
+/* Room for n dwords in the current batch, kicked first if full */
+__le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret)
+{
+	/* the padding dword of a DMA batch stays free */
+	const u32 usable = SAVAGE_SLOT_SIZE - 8;
+
+	*ret = 0;
+	if (WARN_ON(!n || n * 4 > usable)) {
+		*ret = -EINVAL;
+		return NULL;
+	}
+
+	if (sdev->tail + n * 4 > usable) {
+		*ret = savage_kick(sdev);
+		if (*ret)
+			return NULL;
+	}
+	return savage_cur_slot(sdev)->cpu + sdev->tail / 4;
+}
+
+void savage_emit_end(struct savage_device *sdev, __le32 *p)
+{
+	sdev->tail = (p - savage_cur_slot(sdev)->cpu) * 4;
+}
+
+/* Wait for all batches and the engine to finish, resets it on a lockup */
+int savage_wait_idle_locked(struct savage_device *sdev)
+{
+	int ret;
+
+	ret = savage_seq_wait(sdev, sdev->seq_queued);
+	if (!ret)
+		ret = savage_wait_idle_empty(sdev);
+	if (ret) {
+		savage_engine_reset(sdev);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* ================================================================
+ * Initialization
+ */
+
+int savage_dma_init(struct savage_device *sdev)
+{
+	struct device *dev = sdev->drm.dev;
+	int ret, i;
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	sdev->use_dma = savage_use_dma && !savage_is_s3d(sdev);
+
+	if (sdev->use_dma) {
+		for (i = 0; i < SAVAGE_SLOTS; i++) {
+			dma_addr_t bus;
+
+			sdev->slot[i].cpu = dmam_alloc_coherent(dev,
+					SAVAGE_SLOT_SIZE, &bus, GFP_KERNEL);
+			if (!sdev->slot[i].cpu)
+				return -ENOMEM;
+			sdev->slot[i].bus = bus;
+		}
+	} else {
+		sdev->slot[0].cpu = devm_kmalloc(dev, SAVAGE_SLOT_SIZE,
+						 GFP_KERNEL);
+		if (!sdev->slot[0].cpu)
+			return -ENOMEM;
+	}
+
+	sdev->tail = 0;
+	savage_bci_setup(sdev);
+
+	if (savage_wait_idle_empty(sdev))
+		drm_warn(&sdev->drm, "engine busy at load (status 0x%08x)\n",
+			 SAVAGE_READ(savage_is_s3d(sdev) ? SAVAGE_STATUS_WORD0 :
+							   SAVAGE_ALT_STATUS_WORD0));
+	return 0;
+}
+
+void savage_dma_fini(struct savage_device *sdev)
+{
+	mutex_lock(&sdev->submit_lock);
+	if (savage_seq_wait(sdev, sdev->seq_queued))
+		savage_engine_reset(sdev);
+	mutex_unlock(&sdev->submit_lock);
+}

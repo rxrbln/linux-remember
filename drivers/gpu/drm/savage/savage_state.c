@@ -1,6 +1,7 @@
 /* savage_state.c -- State and drawing support for Savage
  *
  * Copyright 2004  Felix Kuehling
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,1147 +24,1140 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/bitmap.h>
+#include <linux/dma-resv.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
-#include <drm/drm_device.h>
-#include <drm/drm_file.h>
-#include <drm/drm_print.h>
-#include <drm/savage_drm.h>
+#include <drm/drm_exec.h>
 
 #include "savage_drv.h"
 
-void savage_emit_clip_rect_s3d(drm_savage_private_t * dev_priv,
-			       const struct drm_clip_rect * pbox)
-{
-	uint32_t scstart = dev_priv->state.s3d.new_scstart;
-	uint32_t scend = dev_priv->state.s3d.new_scend;
-	scstart = (scstart & ~SAVAGE_SCISSOR_MASK_S3D) |
-	    ((uint32_t) pbox->x1 & 0x000007ff) |
-	    (((uint32_t) pbox->y1 << 16) & 0x07ff0000);
-	scend = (scend & ~SAVAGE_SCISSOR_MASK_S3D) |
-	    (((uint32_t) pbox->x2 - 1) & 0x000007ff) |
-	    ((((uint32_t) pbox->y2 - 1) << 16) & 0x07ff0000);
-	if (scstart != dev_priv->state.s3d.scstart ||
-	    scend != dev_priv->state.s3d.scend) {
-		DMA_LOCALS;
-		BEGIN_DMA(4);
-		DMA_WRITE(BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
-		DMA_SET_REGISTERS(SAVAGE_SCSTART_S3D, 2);
-		DMA_WRITE(scstart);
-		DMA_WRITE(scend);
-		dev_priv->state.s3d.scstart = scstart;
-		dev_priv->state.s3d.scend = scend;
-		dev_priv->waiting = 1;
-		DMA_COMMIT();
-	}
-}
+#define SAVAGE_NR_REGS		(SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1)
+#define R(reg)			((reg) - SAVAGE_REG_FIRST)
 
-void savage_emit_clip_rect_s4(drm_savage_private_t * dev_priv,
-			      const struct drm_clip_rect * pbox)
-{
-	uint32_t drawctrl0 = dev_priv->state.s4.new_drawctrl0;
-	uint32_t drawctrl1 = dev_priv->state.s4.new_drawctrl1;
-	drawctrl0 = (drawctrl0 & ~SAVAGE_SCISSOR_MASK_S4) |
-	    ((uint32_t) pbox->x1 & 0x000007ff) |
-	    (((uint32_t) pbox->y1 << 12) & 0x00fff000);
-	drawctrl1 = (drawctrl1 & ~SAVAGE_SCISSOR_MASK_S4) |
-	    (((uint32_t) pbox->x2 - 1) & 0x000007ff) |
-	    ((((uint32_t) pbox->y2 - 1) << 12) & 0x00fff000);
-	if (drawctrl0 != dev_priv->state.s4.drawctrl0 ||
-	    drawctrl1 != dev_priv->state.s4.drawctrl1) {
-		DMA_LOCALS;
-		BEGIN_DMA(4);
-		DMA_WRITE(BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
-		DMA_SET_REGISTERS(SAVAGE_DRAWCTRL0_S4, 2);
-		DMA_WRITE(drawctrl0);
-		DMA_WRITE(drawctrl1);
-		dev_priv->state.s4.drawctrl0 = drawctrl0;
-		dev_priv->state.s4.drawctrl1 = drawctrl1;
-		dev_priv->waiting = 1;
-		DMA_COMMIT();
-	}
-}
+/* Default watermarks of the DRI driver */
+#define SAVAGE_ZWATERMARK_S4_DEFAULT	0x00001818
+#define SAVAGE_ZWATERMARK_S3D_DEFAULT	0x18001808
+#define SAVAGE_DESTTEXWATERMARK_DEFAULT	0x4f000000
 
-static int savage_verify_texaddr(drm_savage_private_t * dev_priv, int unit,
-				 uint32_t addr)
+enum savage_engine {
+	SAVAGE_ENGINE_NONE,
+	SAVAGE_ENGINE_2D,
+	SAVAGE_ENGINE_3D,
+};
+
+struct savage_submit_bo {
+	struct savage_bo *bo;
+	u32 flags;
+	u32 addr;		/* engine address once validated */
+	bool agp;		/* placed in AGP memory */
+	bool vram_only;		/* used other than as texture */
+};
+
+struct savage_tex_bind {
+	bool valid;
+	u32 addr;		/* with the VRAM/AGP bits */
+	u64 avail;		/* bytes from the image to the buffer end */
+};
+
+struct savage_submit {
+	struct savage_device *sdev;
+	struct savage_submit_bo *bos;
+	u32 nr_bos;
+	bool emit;
+
+	u32 regs[SAVAGE_NR_REGS];	/* client values */
+	u32 hw[SAVAGE_NR_REGS];		/* emitted in this submission */
+	DECLARE_BITMAP(hw_valid, SAVAGE_NR_REGS);
+	bool tex_checked;
+
+	bool target_valid;
+	bool have_depth;
+	u32 destctrl;
+	u32 zbufoff;
+	u32 width, height;
+	u32 clip_x1, clip_y1, clip_x2, clip_y2;	/* clamped, exclusive */
+
+	struct savage_tex_bind tex[2];
+	enum savage_engine last;
+	bool planemask_set;
+};
+
+/* Rejections name the failed check, enable with drm.debug=0x2 */
+#define SAVAGE_REJECT(s, fmt, ...) ({					\
+	drm_dbg_driver(&(s)->sdev->drm, "submit rejected: " fmt "\n",	\
+		       ##__VA_ARGS__);					\
+	-EINVAL;							\
+})
+
+/* ================================================================
+ * Buffer validation
+ */
+
+static int savage_check_bo(struct savage_submit *s, u32 index, u64 offset,
+			   u64 size, u32 flags, struct savage_submit_bo **psbo)
 {
-	if ((addr & 6) != 2) {	/* reserved bits */
-		DRM_ERROR("bad texAddr%d %08x (reserved bits)\n", unit, addr);
-		return -EINVAL;
-	}
-	if (!(addr & 1)) {	/* local */
-		addr &= ~7;
-		if (addr < dev_priv->texture_offset ||
-		    addr >= dev_priv->texture_offset + dev_priv->texture_size) {
-			DRM_ERROR
-			    ("bad texAddr%d %08x (local addr out of range)\n",
-			     unit, addr);
-			return -EINVAL;
-		}
-	} else {		/* AGP */
-		if (!dev_priv->agp_textures) {
-			DRM_ERROR("bad texAddr%d %08x (AGP not available)\n",
-				  unit, addr);
-			return -EINVAL;
-		}
-		addr &= ~7;
-		if (addr < dev_priv->agp_textures->offset ||
-		    addr >= (dev_priv->agp_textures->offset +
-			     dev_priv->agp_textures->size)) {
-			DRM_ERROR
-			    ("bad texAddr%d %08x (AGP addr out of range)\n",
-			     unit, addr);
-			return -EINVAL;
-		}
-	}
+	struct savage_submit_bo *sbo;
+
+	if (index >= s->nr_bos)
+		return SAVAGE_REJECT(s, "bo index %u of %u", index, s->nr_bos);
+
+	sbo = &s->bos[index];
+	if (!(sbo->flags & flags))
+		return SAVAGE_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
+				     sbo->flags, flags);
+	if (offset + size > sbo->bo->tbo.base.size)
+		return SAVAGE_REJECT(s, "bo %u access 0x%llx+0x%llx beyond 0x%zx",
+				     index, offset, size,
+				     sbo->bo->tbo.base.size);
+
+	*psbo = sbo;
 	return 0;
 }
 
-#define SAVE_STATE(reg,where)			\
-	if(start <= reg && start+count > reg)	\
-		dev_priv->state.where = regs[reg - start]
-#define SAVE_STATE_MASK(reg,where,mask) do {			\
-	if(start <= reg && start+count > reg) {			\
-		uint32_t tmp;					\
-		tmp = regs[reg - start];			\
-		dev_priv->state.where = (tmp & (mask)) |	\
-			(dev_priv->state.where & ~(mask));	\
-	}							\
-} while (0)
-
-static int savage_verify_state_s3d(drm_savage_private_t * dev_priv,
-				   unsigned int start, unsigned int count,
-				   const uint32_t *regs)
+/* Render targets and 2D surfaces only work in video memory */
+static int savage_lookup_bo(struct savage_submit *s, u32 index, u32 offset,
+			    u64 size, u32 flags, u32 *addr)
 {
-	if (start < SAVAGE_TEXPALADDR_S3D ||
-	    start + count - 1 > SAVAGE_DESTTEXRWWATERMARK_S3D) {
-		DRM_ERROR("invalid register range (0x%04x-0x%04x)\n",
-			  start, start + count - 1);
-		return -EINVAL;
-	}
+	struct savage_submit_bo *sbo;
+	int ret;
 
-	SAVE_STATE_MASK(SAVAGE_SCSTART_S3D, s3d.new_scstart,
-			~SAVAGE_SCISSOR_MASK_S3D);
-	SAVE_STATE_MASK(SAVAGE_SCEND_S3D, s3d.new_scend,
-			~SAVAGE_SCISSOR_MASK_S3D);
+	ret = savage_check_bo(s, index, offset, size, flags, &sbo);
+	if (ret)
+		return ret;
 
-	/* if any texture regs were changed ... */
-	if (start <= SAVAGE_TEXCTRL_S3D &&
-	    start + count > SAVAGE_TEXPALADDR_S3D) {
-		/* ... check texture state */
-		SAVE_STATE(SAVAGE_TEXCTRL_S3D, s3d.texctrl);
-		SAVE_STATE(SAVAGE_TEXADDR_S3D, s3d.texaddr);
-		if (dev_priv->state.s3d.texctrl & SAVAGE_TEXCTRL_TEXEN_MASK)
-			return savage_verify_texaddr(dev_priv, 0,
-						dev_priv->state.s3d.texaddr);
-	}
-
+	sbo->vram_only = true;
+	*addr = sbo->addr + offset;
 	return 0;
 }
 
-static int savage_verify_state_s4(drm_savage_private_t * dev_priv,
-				  unsigned int start, unsigned int count,
-				  const uint32_t *regs)
+/* Bitmap descriptor tile format of a tiled surface */
+static u32 savage_bd_tile(struct savage_device *sdev, u32 cpp)
+{
+	if (sdev->family <= S3_SAVAGE4)
+		return cpp == 2 ? SAVAGE_BD_TILE_16BPP : SAVAGE_BD_TILE_32BPP;
+	return SAVAGE_BD_TILE_DEST;
+}
+
+/* A tiled surface of height rows ends at the last full tile row */
+static u64 savage_tiled_size(u32 pitch, u32 height)
+{
+	return (u64)ALIGN(height, SAVAGE_TILE_ROWS) * pitch;
+}
+
+/* ================================================================
+ * BCI emission
+ */
+
+static int savage_out(struct savage_submit *s, const u32 *val, u32 n)
+{
+	__le32 *p;
+	int ret;
+	u32 i;
+
+	if (!s->emit)
+		return 0;
+	p = savage_emit_begin(s->sdev, n, &ret);
+	if (!p)
+		return ret;
+	for (i = 0; i < n; i++)
+		*p++ = cpu_to_le32(val[i]);
+	savage_emit_end(s->sdev, p);
+	return 0;
+}
+
+static int savage_out1(struct savage_submit *s, u32 val)
+{
+	return savage_out(s, &val, 1);
+}
+
+static int savage_switch_engine(struct savage_submit *s, enum savage_engine e)
 {
 	int ret = 0;
 
-	if (start < SAVAGE_DRAWLOCALCTRL_S4 ||
-	    start + count - 1 > SAVAGE_TEXBLENDCOLOR_S4) {
-		DRM_ERROR("invalid register range (0x%04x-0x%04x)\n",
-			  start, start + count - 1);
-		return -EINVAL;
-	}
-
-	SAVE_STATE_MASK(SAVAGE_DRAWCTRL0_S4, s4.new_drawctrl0,
-			~SAVAGE_SCISSOR_MASK_S4);
-	SAVE_STATE_MASK(SAVAGE_DRAWCTRL1_S4, s4.new_drawctrl1,
-			~SAVAGE_SCISSOR_MASK_S4);
-
-	/* if any texture regs were changed ... */
-	if (start <= SAVAGE_TEXDESCR_S4 &&
-	    start + count > SAVAGE_TEXPALADDR_S4) {
-		/* ... check texture state */
-		SAVE_STATE(SAVAGE_TEXDESCR_S4, s4.texdescr);
-		SAVE_STATE(SAVAGE_TEXADDR0_S4, s4.texaddr0);
-		SAVE_STATE(SAVAGE_TEXADDR1_S4, s4.texaddr1);
-		if (dev_priv->state.s4.texdescr & SAVAGE_TEXDESCR_TEX0EN_MASK)
-			ret |= savage_verify_texaddr(dev_priv, 0,
-						dev_priv->state.s4.texaddr0);
-		if (dev_priv->state.s4.texdescr & SAVAGE_TEXDESCR_TEX1EN_MASK)
-			ret |= savage_verify_texaddr(dev_priv, 1,
-						dev_priv->state.s4.texaddr1);
-	}
-
+	if (s->last == SAVAGE_ENGINE_3D && e == SAVAGE_ENGINE_2D)
+		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
+	else if (s->last == SAVAGE_ENGINE_2D && e == SAVAGE_ENGINE_3D)
+		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_2D);
+	s->last = e;
 	return ret;
 }
 
-#undef SAVE_STATE
-#undef SAVE_STATE_MASK
+/* ================================================================
+ * 3D state
+ */
 
-static int savage_dispatch_state(drm_savage_private_t * dev_priv,
-				 const drm_savage_cmd_header_t * cmd_header,
-				 const uint32_t *regs)
+static bool savage_reg_allowed(struct savage_device *sdev, u32 reg)
 {
-	unsigned int count = cmd_header->state.count;
-	unsigned int start = cmd_header->state.start;
-	unsigned int count2 = 0;
-	unsigned int bci_size;
-	int ret;
-	DMA_LOCALS;
-
-	if (!count)
-		return 0;
-
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		ret = savage_verify_state_s3d(dev_priv, start, count, regs);
-		if (ret != 0)
-			return ret;
-		/* scissor regs are emitted in savage_dispatch_draw */
-		if (start < SAVAGE_SCSTART_S3D) {
-			if (start + count > SAVAGE_SCEND_S3D + 1)
-				count2 = count - (SAVAGE_SCEND_S3D + 1 - start);
-			if (start + count > SAVAGE_SCSTART_S3D)
-				count = SAVAGE_SCSTART_S3D - start;
-		} else if (start <= SAVAGE_SCEND_S3D) {
-			if (start + count > SAVAGE_SCEND_S3D + 1) {
-				count -= SAVAGE_SCEND_S3D + 1 - start;
-				start = SAVAGE_SCEND_S3D + 1;
-			} else
-				return 0;
-		}
-	} else {
-		ret = savage_verify_state_s4(dev_priv, start, count, regs);
-		if (ret != 0)
-			return ret;
-		/* scissor regs are emitted in savage_dispatch_draw */
-		if (start < SAVAGE_DRAWCTRL0_S4) {
-			if (start + count > SAVAGE_DRAWCTRL1_S4 + 1)
-				count2 = count -
-					 (SAVAGE_DRAWCTRL1_S4 + 1 - start);
-			if (start + count > SAVAGE_DRAWCTRL0_S4)
-				count = SAVAGE_DRAWCTRL0_S4 - start;
-		} else if (start <= SAVAGE_DRAWCTRL1_S4) {
-			if (start + count > SAVAGE_DRAWCTRL1_S4 + 1) {
-				count -= SAVAGE_DRAWCTRL1_S4 + 1 - start;
-				start = SAVAGE_DRAWCTRL1_S4 + 1;
-			} else
-				return 0;
-		}
-	}
-
-	bci_size = count + (count + 254) / 255 + count2 + (count2 + 254) / 255;
-
-	if (cmd_header->state.global) {
-		BEGIN_DMA(bci_size + 1);
-		DMA_WRITE(BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
-		dev_priv->waiting = 1;
-	} else {
-		BEGIN_DMA(bci_size);
-	}
-
-	do {
-		while (count > 0) {
-			unsigned int n = count < 255 ? count : 255;
-			DMA_SET_REGISTERS(start, n);
-			DMA_COPY(regs, n);
-			count -= n;
-			start += n;
-			regs += n;
-		}
-		start += 2;
-		regs += 2;
-		count = count2;
-		count2 = 0;
-	} while (count);
-
-	DMA_COMMIT();
-
-	return 0;
+	if (savage_is_s3d(sdev))
+		return (reg >= SAVAGE_REG_TEXPALADDR_S3D &&
+			reg <= SAVAGE_REG_TEXCTRL_S3D) ||
+		       (reg >= SAVAGE_REG_FOGTABLE_S3D &&
+			reg <= SAVAGE_REG_DESTTEXRWWATERMARK_S3D);
+	return reg >= SAVAGE_REG_DRAWLOCALCTRL_S4 &&
+	       reg <= SAVAGE_REG_TEXBLENDCOLOR_S4;
 }
 
-static int savage_dispatch_dma_prim(drm_savage_private_t * dev_priv,
-				    const drm_savage_cmd_header_t * cmd_header,
-				    const struct drm_buf * dmabuf)
+/* Texture registers and DrawLocalCtrl (S4), fog control (S3D) are local */
+static bool savage_reg_global(struct savage_submit *s, u32 reg, u32 val)
 {
-	unsigned char reorder = 0;
-	unsigned int prim = cmd_header->prim.prim;
-	unsigned int skip = cmd_header->prim.skip;
-	unsigned int n = cmd_header->prim.count;
-	unsigned int start = cmd_header->prim.start;
-	unsigned int i;
-	BCI_LOCALS;
+	if (!savage_is_s3d(s->sdev))
+		return reg > SAVAGE_REG_TEXDESCR_S4;
 
-	if (!dmabuf) {
-		DRM_ERROR("called without dma buffers!\n");
-		return -EINVAL;
+	if (reg <= SAVAGE_REG_TEXCTRL_S3D || reg == SAVAGE_REG_FOGCTRL_S3D)
+		return false;
+	if (!test_bit(R(reg), s->hw_valid))
+		return true;
+	if (reg == SAVAGE_REG_DRAWCTRL_S3D)
+		return (val ^ s->hw[R(reg)]) & SAVAGE_DRAWCTRL_S3D_GLOBAL;
+	if (reg == SAVAGE_REG_ZBUFCTRL_S3D)
+		return (val ^ s->hw[R(reg)]) & SAVAGE_ZBUFCTRL_S3D_GLOBAL;
+	return true;
+}
+
+static void savage_state_init(struct savage_submit *s)
+{
+	memset(s->regs, 0, sizeof(s->regs));
+	bitmap_zero(s->hw_valid, SAVAGE_NR_REGS);
+	s->regs[R(SAVAGE_REG_DESTTEXRWWATERMARK_S4)] =
+		SAVAGE_DESTTEXWATERMARK_DEFAULT;
+	s->regs[R(SAVAGE_REG_ZWATERMARK_S4)] = savage_is_s3d(s->sdev) ?
+		SAVAGE_ZWATERMARK_S3D_DEFAULT : SAVAGE_ZWATERMARK_S4_DEFAULT;
+	s->tex_checked = false;
+	s->target_valid = false;
+	memset(s->tex, 0, sizeof(s->tex));
+	s->last = SAVAGE_ENGINE_NONE;
+	s->planemask_set = false;
+}
+
+/* Hardware values: client state with the kernel owned fields */
+static void savage_state_compute(struct savage_submit *s, u32 *out)
+{
+	u32 x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+
+	/* Primitives are dropped while the clip rectangle is empty */
+	if (s->clip_x1 < s->clip_x2 && s->clip_y1 < s->clip_y2) {
+		x1 = s->clip_x1;
+		y1 = s->clip_y1;
+		x2 = s->clip_x2 - 1;
+		y2 = s->clip_y2 - 1;
 	}
 
-	if (!n)
-		return 0;
+	memcpy(out, s->regs, sizeof(s->regs));
 
-	switch (prim) {
-	case SAVAGE_PRIM_TRILIST_201:
-		reorder = 1;
-		prim = SAVAGE_PRIM_TRILIST;
-		fallthrough;
-	case SAVAGE_PRIM_TRILIST:
-		if (n % 3 != 0) {
-			DRM_ERROR("wrong number of vertices %u in TRILIST\n",
-				  n);
-			return -EINVAL;
+	/* zbufoff and destctrl have the same position and layout */
+	out[R(SAVAGE_REG_ZBUFOFF_S4)] = s->zbufoff;
+	out[R(SAVAGE_REG_DESTCTRL_S4)] = s->destctrl;
+
+	if (savage_is_s3d(s->sdev)) {
+		out[R(SAVAGE_REG_TEXPALADDR_S3D)] = 0;
+		out[R(SAVAGE_REG_TEXADDR_S3D)] = s->tex[0].valid ?
+			s->tex[0].addr : SAVAGE_TEXADDR_VRAM;
+		out[R(SAVAGE_REG_TEXDESCR_S3D)] &= ~SAVAGE_TEXDESCR_NEWPAL;
+		out[R(SAVAGE_REG_DRAWCTRL_S3D)] &= ~SAVAGE_DRAWCTRL_XYOFFSET_S3D;
+		out[R(SAVAGE_REG_SCSTART_S3D)] &= ~SAVAGE_SCISSOR_MASK_S3D;
+		out[R(SAVAGE_REG_SCSTART_S3D)] |= x1 | (y1 << 16);
+		out[R(SAVAGE_REG_SCEND_S3D)] &= ~SAVAGE_SCISSOR_MASK_S3D;
+		out[R(SAVAGE_REG_SCEND_S3D)] |= x2 | (y2 << 16);
+		if (!s->have_depth)
+			out[R(SAVAGE_REG_ZBUFCTRL_S3D)] &=
+				~SAVAGE_ZBUFCTRL_ZUPDATE_S3D;
+	} else {
+		out[R(SAVAGE_REG_TEXPALADDR_S4)] = 0;
+		out[R(SAVAGE_REG_TEXADDR0_S4)] = s->tex[0].valid ?
+			s->tex[0].addr : SAVAGE_TEXADDR_VRAM;
+		out[R(SAVAGE_REG_TEXADDR1_S4)] = s->tex[1].valid ?
+			s->tex[1].addr : SAVAGE_TEXADDR_VRAM;
+		out[R(SAVAGE_REG_TEXDESCR_S4)] &= ~SAVAGE_TEXDESCR_NEWPAL;
+		out[R(SAVAGE_REG_ZBUFCTRL_S4)] &= ~SAVAGE_ZBUFCTRL_AUTOZ_S4;
+		out[R(SAVAGE_REG_DRAWCTRL0_S4)] &= ~SAVAGE_SCISSOR_MASK_S4;
+		out[R(SAVAGE_REG_DRAWCTRL0_S4)] |= x1 | (y1 << 12);
+		out[R(SAVAGE_REG_DRAWCTRL1_S4)] &= ~(SAVAGE_SCISSOR_MASK_S4 |
+						    SAVAGE_DRAWCTRL1_XYOFFSET_S4);
+		out[R(SAVAGE_REG_DRAWCTRL1_S4)] |= x2 | (y2 << 12);
+		if (!s->have_depth) {
+			out[R(SAVAGE_REG_DRAWLOCALCTRL_S4)] &=
+				~SAVAGE_DRAWLOCAL_ZUPDATE_S4;
+			out[R(SAVAGE_REG_STENCILCTRL_S4)] &=
+				~SAVAGE_STENCILCTRL_EN_S4;
 		}
-		break;
-	case SAVAGE_PRIM_TRISTRIP:
-	case SAVAGE_PRIM_TRIFAN:
-		if (n < 3) {
-			DRM_ERROR
-			    ("wrong number of vertices %u in TRIFAN/STRIP\n",
-			     n);
-			return -EINVAL;
-		}
-		break;
+	}
+}
+
+static bool savage_texfmt_allowed(struct savage_device *sdev, u32 fmt)
+{
+	switch (fmt) {
+	case SAVAGE_TEXFMT_DXT1:
+	case SAVAGE_TEXFMT_ARGB8888:
+	case SAVAGE_TEXFMT_ARGB1555:
+	case SAVAGE_TEXFMT_ARGB4444:
+	case SAVAGE_TEXFMT_RGB565:
+		return true;
+	case SAVAGE_TEXFMT_DXT3:
+	case SAVAGE_TEXFMT_DXT5:
+	case SAVAGE_TEXFMT_L8:
+	case SAVAGE_TEXFMT_A4L4:
+	case SAVAGE_TEXFMT_I8:
+	case SAVAGE_TEXFMT_A8:
+		return !savage_is_s3d(sdev);
 	default:
-		DRM_ERROR("invalid primitive type %u\n", prim);
-		return -EINVAL;
+		return false;
 	}
+}
 
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		if (skip != 0) {
-			DRM_ERROR("invalid skip flags 0x%04x for DMA\n", skip);
-			return -EINVAL;
-		}
+/* The mip map chain of an enabled unit must lie inside its buffer */
+static int savage_check_texture(struct savage_submit *s, const u32 *out,
+				u32 unit)
+{
+	u32 descr, ctrl, wl, hl, fmt, levels, l;
+	bool mip;
+	u64 size = 0;
+
+	if (savage_is_s3d(s->sdev)) {
+		descr = out[R(SAVAGE_REG_TEXDESCR_S3D)];
+		ctrl = out[R(SAVAGE_REG_TEXCTRL_S3D)];
+		if (!(ctrl & SAVAGE_TEXCTRL_TEXEN_MASK))
+			return 0;
+		wl = descr & 0xf;
+		hl = (descr >> 8) & 0xf;
+		fmt = (descr >> 16) & 0x7;
+		mip = !(ctrl & SAVAGE_TEXCTRL_MIPMAP_DISABLE_S3D);
 	} else {
-		unsigned int size = 10 - (skip & 1) - (skip >> 1 & 1) -
-		    (skip >> 2 & 1) - (skip >> 3 & 1) - (skip >> 4 & 1) -
-		    (skip >> 5 & 1) - (skip >> 6 & 1) - (skip >> 7 & 1);
-		if (skip > SAVAGE_SKIP_ALL_S4 || size != 8) {
-			DRM_ERROR("invalid skip flags 0x%04x for DMA\n", skip);
-			return -EINVAL;
-		}
-		if (reorder) {
-			DRM_ERROR("TRILIST_201 used on Savage4 hardware\n");
-			return -EINVAL;
-		}
+		descr = out[R(SAVAGE_REG_TEXDESCR_S4)];
+		ctrl = out[R(SAVAGE_REG_TEXCTRL0_S4) + unit];
+		if (!(descr & (unit ? SAVAGE_TEXDESCR_TEX1EN_MASK :
+				      SAVAGE_TEXDESCR_TEX0EN_MASK)))
+			return 0;
+		wl = (descr >> (unit ? 12 : 0)) & 0xf;
+		hl = (descr >> (unit ? 16 : 4)) & 0xf;
+		fmt = (descr >> (unit ? 20 : 8)) & 0xf;
+		mip = ctrl & SAVAGE_TEXCTRL_MIPMAP_ENABLE_S4;
 	}
 
-	if (start + n > dmabuf->total / 32) {
-		DRM_ERROR("vertex indices (%u-%u) out of range (0-%u)\n",
-			  start, start + n - 1, dmabuf->total / 32);
-		return -EINVAL;
+	if (!s->tex[unit].valid)
+		return SAVAGE_REJECT(s, "texture unit %u enabled without image",
+				     unit);
+	if (!savage_texfmt_allowed(s->sdev, fmt) || wl > SAVAGE_TEX_MAX_LOG2 ||
+	    hl > SAVAGE_TEX_MAX_LOG2)
+		return SAVAGE_REJECT(s, "texture unit %u format %u 2^%ux2^%u",
+				     unit, fmt, wl, hl);
+
+	levels = mip ? max(wl, hl) + 1 : 1;
+	for (l = 0; l < levels; l++) {
+		u32 w = max(1u, (1u << wl) >> l), h = max(1u, (1u << hl) >> l);
+
+		size += SAVAGE_TEX_LEVEL_BOUND(fmt, w, h);
 	}
-
-	/* Vertex DMA doesn't work with command DMA at the same time,
-	 * so we use BCI_... to submit commands here. Flush buffered
-	 * faked DMA first. */
-	DMA_FLUSH();
-
-	if (dmabuf->bus_address != dev_priv->state.common.vbaddr) {
-		BEGIN_BCI(2);
-		BCI_SET_REGISTERS(SAVAGE_VERTBUFADDR, 1);
-		BCI_WRITE(dmabuf->bus_address | dev_priv->dma_type);
-		dev_priv->state.common.vbaddr = dmabuf->bus_address;
-	}
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset) && dev_priv->waiting) {
-		/* Workaround for what looks like a hardware bug. If a
-		 * WAIT_3D_IDLE was emitted some time before the
-		 * indexed drawing command then the engine will lock
-		 * up. There are two known workarounds:
-		 * WAIT_IDLE_EMPTY or emit at least 63 NOPs. */
-		BEGIN_BCI(63);
-		for (i = 0; i < 63; ++i)
-			BCI_WRITE(BCI_CMD_WAIT);
-		dev_priv->waiting = 0;
-	}
-
-	prim <<= 25;
-	while (n != 0) {
-		/* Can emit up to 255 indices (85 triangles) at once. */
-		unsigned int count = n > 255 ? 255 : n;
-		if (reorder) {
-			/* Need to reorder indices for correct flat
-			 * shading while preserving the clock sense
-			 * for correct culling. Only on Savage3D. */
-			int reorder[3] = { -1, -1, -1 };
-			reorder[start % 3] = 2;
-
-			BEGIN_BCI((count + 1 + 1) / 2);
-			BCI_DRAW_INDICES_S3D(count, prim, start + 2);
-
-			for (i = start + 1; i + 1 < start + count; i += 2)
-				BCI_WRITE((i + reorder[i % 3]) |
-					  ((i + 1 +
-					    reorder[(i + 1) % 3]) << 16));
-			if (i < start + count)
-				BCI_WRITE(i + reorder[i % 3]);
-		} else if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-			BEGIN_BCI((count + 1 + 1) / 2);
-			BCI_DRAW_INDICES_S3D(count, prim, start);
-
-			for (i = start + 1; i + 1 < start + count; i += 2)
-				BCI_WRITE(i | ((i + 1) << 16));
-			if (i < start + count)
-				BCI_WRITE(i);
-		} else {
-			BEGIN_BCI((count + 2 + 1) / 2);
-			BCI_DRAW_INDICES_S4(count, prim, skip);
-
-			for (i = start; i + 1 < start + count; i += 2)
-				BCI_WRITE(i | ((i + 1) << 16));
-			if (i < start + count)
-				BCI_WRITE(i);
-		}
-
-		start += count;
-		n -= count;
-
-		prim |= BCI_CMD_DRAW_CONT;
-	}
-
+	if (size > s->tex[unit].avail)
+		return SAVAGE_REJECT(s, "texture unit %u needs %llu bytes, %llu left",
+				     unit, size, s->tex[unit].avail);
 	return 0;
 }
 
-static int savage_dispatch_vb_prim(drm_savage_private_t * dev_priv,
-				   const drm_savage_cmd_header_t * cmd_header,
-				   const uint32_t *vtxbuf, unsigned int vb_size,
-				   unsigned int vb_stride)
+/* Emit the registers whose hardware value changed, ahead of a primitive */
+static int savage_flush_state(struct savage_submit *s)
 {
-	unsigned char reorder = 0;
-	unsigned int prim = cmd_header->prim.prim;
-	unsigned int skip = cmd_header->prim.skip;
-	unsigned int n = cmd_header->prim.count;
-	unsigned int start = cmd_header->prim.start;
-	unsigned int vtx_size;
-	unsigned int i;
-	DMA_LOCALS;
-
-	if (!n)
-		return 0;
-
-	switch (prim) {
-	case SAVAGE_PRIM_TRILIST_201:
-		reorder = 1;
-		prim = SAVAGE_PRIM_TRILIST;
-		fallthrough;
-	case SAVAGE_PRIM_TRILIST:
-		if (n % 3 != 0) {
-			DRM_ERROR("wrong number of vertices %u in TRILIST\n",
-				  n);
-			return -EINVAL;
-		}
-		break;
-	case SAVAGE_PRIM_TRISTRIP:
-	case SAVAGE_PRIM_TRIFAN:
-		if (n < 3) {
-			DRM_ERROR
-			    ("wrong number of vertices %u in TRIFAN/STRIP\n",
-			     n);
-			return -EINVAL;
-		}
-		break;
-	default:
-		DRM_ERROR("invalid primitive type %u\n", prim);
-		return -EINVAL;
-	}
-
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		if (skip > SAVAGE_SKIP_ALL_S3D) {
-			DRM_ERROR("invalid skip flags 0x%04x\n", skip);
-			return -EINVAL;
-		}
-		vtx_size = 8;	/* full vertex */
-	} else {
-		if (skip > SAVAGE_SKIP_ALL_S4) {
-			DRM_ERROR("invalid skip flags 0x%04x\n", skip);
-			return -EINVAL;
-		}
-		vtx_size = 10;	/* full vertex */
-	}
-
-	vtx_size -= (skip & 1) + (skip >> 1 & 1) +
-	    (skip >> 2 & 1) + (skip >> 3 & 1) + (skip >> 4 & 1) +
-	    (skip >> 5 & 1) + (skip >> 6 & 1) + (skip >> 7 & 1);
-
-	if (vtx_size > vb_stride) {
-		DRM_ERROR("vertex size greater than vb stride (%u > %u)\n",
-			  vtx_size, vb_stride);
-		return -EINVAL;
-	}
-
-	if (start + n > vb_size / (vb_stride * 4)) {
-		DRM_ERROR("vertex indices (%u-%u) out of range (0-%u)\n",
-			  start, start + n - 1, vb_size / (vb_stride * 4));
-		return -EINVAL;
-	}
-
-	prim <<= 25;
-	while (n != 0) {
-		/* Can emit up to 255 vertices (85 triangles) at once. */
-		unsigned int count = n > 255 ? 255 : n;
-		if (reorder) {
-			/* Need to reorder vertices for correct flat
-			 * shading while preserving the clock sense
-			 * for correct culling. Only on Savage3D. */
-			int reorder[3] = { -1, -1, -1 };
-			reorder[start % 3] = 2;
-
-			BEGIN_DMA(count * vtx_size + 1);
-			DMA_DRAW_PRIMITIVE(count, prim, skip);
-
-			for (i = start; i < start + count; ++i) {
-				unsigned int j = i + reorder[i % 3];
-				DMA_COPY(&vtxbuf[vb_stride * j], vtx_size);
-			}
-
-			DMA_COMMIT();
-		} else {
-			BEGIN_DMA(count * vtx_size + 1);
-			DMA_DRAW_PRIMITIVE(count, prim, skip);
-
-			if (vb_stride == vtx_size) {
-				DMA_COPY(&vtxbuf[vb_stride * start],
-					 vtx_size * count);
-			} else {
-				for (i = start; i < start + count; ++i) {
-					DMA_COPY(&vtxbuf [vb_stride * i],
-						 vtx_size);
-				}
-			}
-
-			DMA_COMMIT();
-		}
-
-		start += count;
-		n -= count;
-
-		prim |= BCI_CMD_DRAW_CONT;
-	}
-
-	return 0;
-}
-
-static int savage_dispatch_dma_idx(drm_savage_private_t * dev_priv,
-				   const drm_savage_cmd_header_t * cmd_header,
-				   const uint16_t *idx,
-				   const struct drm_buf * dmabuf)
-{
-	unsigned char reorder = 0;
-	unsigned int prim = cmd_header->idx.prim;
-	unsigned int skip = cmd_header->idx.skip;
-	unsigned int n = cmd_header->idx.count;
-	unsigned int i;
-	BCI_LOCALS;
-
-	if (!dmabuf) {
-		DRM_ERROR("called without dma buffers!\n");
-		return -EINVAL;
-	}
-
-	if (!n)
-		return 0;
-
-	switch (prim) {
-	case SAVAGE_PRIM_TRILIST_201:
-		reorder = 1;
-		prim = SAVAGE_PRIM_TRILIST;
-		fallthrough;
-	case SAVAGE_PRIM_TRILIST:
-		if (n % 3 != 0) {
-			DRM_ERROR("wrong number of indices %u in TRILIST\n", n);
-			return -EINVAL;
-		}
-		break;
-	case SAVAGE_PRIM_TRISTRIP:
-	case SAVAGE_PRIM_TRIFAN:
-		if (n < 3) {
-			DRM_ERROR
-			    ("wrong number of indices %u in TRIFAN/STRIP\n", n);
-			return -EINVAL;
-		}
-		break;
-	default:
-		DRM_ERROR("invalid primitive type %u\n", prim);
-		return -EINVAL;
-	}
-
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		if (skip != 0) {
-			DRM_ERROR("invalid skip flags 0x%04x for DMA\n", skip);
-			return -EINVAL;
-		}
-	} else {
-		unsigned int size = 10 - (skip & 1) - (skip >> 1 & 1) -
-		    (skip >> 2 & 1) - (skip >> 3 & 1) - (skip >> 4 & 1) -
-		    (skip >> 5 & 1) - (skip >> 6 & 1) - (skip >> 7 & 1);
-		if (skip > SAVAGE_SKIP_ALL_S4 || size != 8) {
-			DRM_ERROR("invalid skip flags 0x%04x for DMA\n", skip);
-			return -EINVAL;
-		}
-		if (reorder) {
-			DRM_ERROR("TRILIST_201 used on Savage4 hardware\n");
-			return -EINVAL;
-		}
-	}
-
-	/* Vertex DMA doesn't work with command DMA at the same time,
-	 * so we use BCI_... to submit commands here. Flush buffered
-	 * faked DMA first. */
-	DMA_FLUSH();
-
-	if (dmabuf->bus_address != dev_priv->state.common.vbaddr) {
-		BEGIN_BCI(2);
-		BCI_SET_REGISTERS(SAVAGE_VERTBUFADDR, 1);
-		BCI_WRITE(dmabuf->bus_address | dev_priv->dma_type);
-		dev_priv->state.common.vbaddr = dmabuf->bus_address;
-	}
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset) && dev_priv->waiting) {
-		/* Workaround for what looks like a hardware bug. If a
-		 * WAIT_3D_IDLE was emitted some time before the
-		 * indexed drawing command then the engine will lock
-		 * up. There are two known workarounds:
-		 * WAIT_IDLE_EMPTY or emit at least 63 NOPs. */
-		BEGIN_BCI(63);
-		for (i = 0; i < 63; ++i)
-			BCI_WRITE(BCI_CMD_WAIT);
-		dev_priv->waiting = 0;
-	}
-
-	prim <<= 25;
-	while (n != 0) {
-		/* Can emit up to 255 indices (85 triangles) at once. */
-		unsigned int count = n > 255 ? 255 : n;
-
-		/* check indices */
-		for (i = 0; i < count; ++i) {
-			if (idx[i] > dmabuf->total / 32) {
-				DRM_ERROR("idx[%u]=%u out of range (0-%u)\n",
-					  i, idx[i], dmabuf->total / 32);
-				return -EINVAL;
-			}
-		}
-
-		if (reorder) {
-			/* Need to reorder indices for correct flat
-			 * shading while preserving the clock sense
-			 * for correct culling. Only on Savage3D. */
-			int reorder[3] = { 2, -1, -1 };
-
-			BEGIN_BCI((count + 1 + 1) / 2);
-			BCI_DRAW_INDICES_S3D(count, prim, idx[2]);
-
-			for (i = 1; i + 1 < count; i += 2)
-				BCI_WRITE(idx[i + reorder[i % 3]] |
-					  (idx[i + 1 +
-					   reorder[(i + 1) % 3]] << 16));
-			if (i < count)
-				BCI_WRITE(idx[i + reorder[i % 3]]);
-		} else if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-			BEGIN_BCI((count + 1 + 1) / 2);
-			BCI_DRAW_INDICES_S3D(count, prim, idx[0]);
-
-			for (i = 1; i + 1 < count; i += 2)
-				BCI_WRITE(idx[i] | (idx[i + 1] << 16));
-			if (i < count)
-				BCI_WRITE(idx[i]);
-		} else {
-			BEGIN_BCI((count + 2 + 1) / 2);
-			BCI_DRAW_INDICES_S4(count, prim, skip);
-
-			for (i = 0; i + 1 < count; i += 2)
-				BCI_WRITE(idx[i] | (idx[i + 1] << 16));
-			if (i < count)
-				BCI_WRITE(idx[i]);
-		}
-
-		idx += count;
-		n -= count;
-
-		prim |= BCI_CMD_DRAW_CONT;
-	}
-
-	return 0;
-}
-
-static int savage_dispatch_vb_idx(drm_savage_private_t * dev_priv,
-				  const drm_savage_cmd_header_t * cmd_header,
-				  const uint16_t *idx,
-				  const uint32_t *vtxbuf,
-				  unsigned int vb_size, unsigned int vb_stride)
-{
-	unsigned char reorder = 0;
-	unsigned int prim = cmd_header->idx.prim;
-	unsigned int skip = cmd_header->idx.skip;
-	unsigned int n = cmd_header->idx.count;
-	unsigned int vtx_size;
-	unsigned int i;
-	DMA_LOCALS;
-
-	if (!n)
-		return 0;
-
-	switch (prim) {
-	case SAVAGE_PRIM_TRILIST_201:
-		reorder = 1;
-		prim = SAVAGE_PRIM_TRILIST;
-		fallthrough;
-	case SAVAGE_PRIM_TRILIST:
-		if (n % 3 != 0) {
-			DRM_ERROR("wrong number of indices %u in TRILIST\n", n);
-			return -EINVAL;
-		}
-		break;
-	case SAVAGE_PRIM_TRISTRIP:
-	case SAVAGE_PRIM_TRIFAN:
-		if (n < 3) {
-			DRM_ERROR
-			    ("wrong number of indices %u in TRIFAN/STRIP\n", n);
-			return -EINVAL;
-		}
-		break;
-	default:
-		DRM_ERROR("invalid primitive type %u\n", prim);
-		return -EINVAL;
-	}
-
-	if (S3_SAVAGE3D_SERIES(dev_priv->chipset)) {
-		if (skip > SAVAGE_SKIP_ALL_S3D) {
-			DRM_ERROR("invalid skip flags 0x%04x\n", skip);
-			return -EINVAL;
-		}
-		vtx_size = 8;	/* full vertex */
-	} else {
-		if (skip > SAVAGE_SKIP_ALL_S4) {
-			DRM_ERROR("invalid skip flags 0x%04x\n", skip);
-			return -EINVAL;
-		}
-		vtx_size = 10;	/* full vertex */
-	}
-
-	vtx_size -= (skip & 1) + (skip >> 1 & 1) +
-	    (skip >> 2 & 1) + (skip >> 3 & 1) + (skip >> 4 & 1) +
-	    (skip >> 5 & 1) + (skip >> 6 & 1) + (skip >> 7 & 1);
-
-	if (vtx_size > vb_stride) {
-		DRM_ERROR("vertex size greater than vb stride (%u > %u)\n",
-			  vtx_size, vb_stride);
-		return -EINVAL;
-	}
-
-	prim <<= 25;
-	while (n != 0) {
-		/* Can emit up to 255 vertices (85 triangles) at once. */
-		unsigned int count = n > 255 ? 255 : n;
-
-		/* Check indices */
-		for (i = 0; i < count; ++i) {
-			if (idx[i] > vb_size / (vb_stride * 4)) {
-				DRM_ERROR("idx[%u]=%u out of range (0-%u)\n",
-					  i, idx[i], vb_size / (vb_stride * 4));
-				return -EINVAL;
-			}
-		}
-
-		if (reorder) {
-			/* Need to reorder vertices for correct flat
-			 * shading while preserving the clock sense
-			 * for correct culling. Only on Savage3D. */
-			int reorder[3] = { 2, -1, -1 };
-
-			BEGIN_DMA(count * vtx_size + 1);
-			DMA_DRAW_PRIMITIVE(count, prim, skip);
-
-			for (i = 0; i < count; ++i) {
-				unsigned int j = idx[i + reorder[i % 3]];
-				DMA_COPY(&vtxbuf[vb_stride * j], vtx_size);
-			}
-
-			DMA_COMMIT();
-		} else {
-			BEGIN_DMA(count * vtx_size + 1);
-			DMA_DRAW_PRIMITIVE(count, prim, skip);
-
-			for (i = 0; i < count; ++i) {
-				unsigned int j = idx[i];
-				DMA_COPY(&vtxbuf[vb_stride * j], vtx_size);
-			}
-
-			DMA_COMMIT();
-		}
-
-		idx += count;
-		n -= count;
-
-		prim |= BCI_CMD_DRAW_CONT;
-	}
-
-	return 0;
-}
-
-static int savage_dispatch_clear(drm_savage_private_t * dev_priv,
-				 const drm_savage_cmd_header_t * cmd_header,
-				 const drm_savage_cmd_header_t *data,
-				 unsigned int nbox,
-				 const struct drm_clip_rect *boxes)
-{
-	unsigned int flags = cmd_header->clear0.flags;
-	unsigned int clear_cmd;
-	unsigned int i, nbufs;
-	DMA_LOCALS;
-
-	if (nbox == 0)
-		return 0;
-
-	clear_cmd = BCI_CMD_RECT | BCI_CMD_RECT_XP | BCI_CMD_RECT_YP |
-	    BCI_CMD_SEND_COLOR | BCI_CMD_DEST_PBD_NEW;
-	BCI_CMD_SET_ROP(clear_cmd, 0xCC);
-
-	nbufs = ((flags & SAVAGE_FRONT) ? 1 : 0) +
-	    ((flags & SAVAGE_BACK) ? 1 : 0) + ((flags & SAVAGE_DEPTH) ? 1 : 0);
-	if (nbufs == 0)
-		return 0;
-
-	if (data->clear1.mask != 0xffffffff) {
-		/* set mask */
-		BEGIN_DMA(2);
-		DMA_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
-		DMA_WRITE(data->clear1.mask);
-		DMA_COMMIT();
-	}
-	for (i = 0; i < nbox; ++i) {
-		unsigned int x, y, w, h;
-		unsigned int buf;
-		x = boxes[i].x1, y = boxes[i].y1;
-		w = boxes[i].x2 - boxes[i].x1;
-		h = boxes[i].y2 - boxes[i].y1;
-		BEGIN_DMA(nbufs * 6);
-		for (buf = SAVAGE_FRONT; buf <= SAVAGE_DEPTH; buf <<= 1) {
-			if (!(flags & buf))
-				continue;
-			DMA_WRITE(clear_cmd);
-			switch (buf) {
-			case SAVAGE_FRONT:
-				DMA_WRITE(dev_priv->front_offset);
-				DMA_WRITE(dev_priv->front_bd);
-				break;
-			case SAVAGE_BACK:
-				DMA_WRITE(dev_priv->back_offset);
-				DMA_WRITE(dev_priv->back_bd);
-				break;
-			case SAVAGE_DEPTH:
-				DMA_WRITE(dev_priv->depth_offset);
-				DMA_WRITE(dev_priv->depth_bd);
-				break;
-			}
-			DMA_WRITE(data->clear1.value);
-			DMA_WRITE(BCI_X_Y(x, y));
-			DMA_WRITE(BCI_W_H(w, h));
-		}
-		DMA_COMMIT();
-	}
-	if (data->clear1.mask != 0xffffffff) {
-		/* reset mask */
-		BEGIN_DMA(2);
-		DMA_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
-		DMA_WRITE(0xffffffff);
-		DMA_COMMIT();
-	}
-
-	return 0;
-}
-
-static int savage_dispatch_swap(drm_savage_private_t * dev_priv,
-				unsigned int nbox, const struct drm_clip_rect *boxes)
-{
-	unsigned int swap_cmd;
-	unsigned int i;
-	DMA_LOCALS;
-
-	if (nbox == 0)
-		return 0;
-
-	swap_cmd = BCI_CMD_RECT | BCI_CMD_RECT_XP | BCI_CMD_RECT_YP |
-	    BCI_CMD_SRC_PBD_COLOR_NEW | BCI_CMD_DEST_GBD;
-	BCI_CMD_SET_ROP(swap_cmd, 0xCC);
-
-	for (i = 0; i < nbox; ++i) {
-		BEGIN_DMA(6);
-		DMA_WRITE(swap_cmd);
-		DMA_WRITE(dev_priv->back_offset);
-		DMA_WRITE(dev_priv->back_bd);
-		DMA_WRITE(BCI_X_Y(boxes[i].x1, boxes[i].y1));
-		DMA_WRITE(BCI_X_Y(boxes[i].x1, boxes[i].y1));
-		DMA_WRITE(BCI_W_H(boxes[i].x2 - boxes[i].x1,
-				  boxes[i].y2 - boxes[i].y1));
-		DMA_COMMIT();
-	}
-
-	return 0;
-}
-
-static int savage_dispatch_draw(drm_savage_private_t * dev_priv,
-				const drm_savage_cmd_header_t *start,
-				const drm_savage_cmd_header_t *end,
-				const struct drm_buf * dmabuf,
-				const unsigned int *vtxbuf,
-				unsigned int vb_size, unsigned int vb_stride,
-				unsigned int nbox,
-				const struct drm_clip_rect *boxes)
-{
-	unsigned int i, j;
+	DECLARE_BITMAP(todo, SAVAGE_NR_REGS);
+	u32 out[SAVAGE_NR_REGS];
+	bool wait = false;
+	u32 i, u;
 	int ret;
 
-	for (i = 0; i < nbox; ++i) {
-		const drm_savage_cmd_header_t *cmdbuf;
-		dev_priv->emit_clip_rect(dev_priv, &boxes[i]);
+	savage_state_compute(s, out);
 
-		cmdbuf = start;
-		while (cmdbuf < end) {
-			drm_savage_cmd_header_t cmd_header;
-			cmd_header = *cmdbuf;
-			cmdbuf++;
-			switch (cmd_header.cmd.cmd) {
-			case SAVAGE_CMD_DMA_PRIM:
-				ret = savage_dispatch_dma_prim(
-					dev_priv, &cmd_header, dmabuf);
-				break;
-			case SAVAGE_CMD_VB_PRIM:
-				ret = savage_dispatch_vb_prim(
-					dev_priv, &cmd_header,
-					vtxbuf, vb_size, vb_stride);
-				break;
-			case SAVAGE_CMD_DMA_IDX:
-				j = (cmd_header.idx.count + 3) / 4;
-				/* j was check in savage_bci_cmdbuf */
-				ret = savage_dispatch_dma_idx(dev_priv,
-					&cmd_header, (const uint16_t *)cmdbuf,
-					dmabuf);
-				cmdbuf += j;
-				break;
-			case SAVAGE_CMD_VB_IDX:
-				j = (cmd_header.idx.count + 3) / 4;
-				/* j was check in savage_bci_cmdbuf */
-				ret = savage_dispatch_vb_idx(dev_priv,
-					&cmd_header, (const uint16_t *)cmdbuf,
-					(const uint32_t *)vtxbuf, vb_size,
-					vb_stride);
-				cmdbuf += j;
-				break;
-			default:
-				/* What's the best return code? EFAULT? */
-				DRM_ERROR("IMPLEMENTATION ERROR: "
-					  "non-drawing-command %d\n",
-					  cmd_header.cmd.cmd);
-				return -EINVAL;
-			}
-
-			if (ret != 0)
+	if (!s->tex_checked) {
+		for (u = 0; u < (savage_is_s3d(s->sdev) ? 1 : 2); u++) {
+			ret = savage_check_texture(s, out, u);
+			if (ret)
 				return ret;
 		}
+		s->tex_checked = true;
 	}
 
+	bitmap_zero(todo, SAVAGE_NR_REGS);
+	for (i = 0; i < SAVAGE_NR_REGS; i++) {
+		u32 reg = SAVAGE_REG_FIRST + i;
+
+		if (!savage_reg_allowed(s->sdev, reg))
+			continue;
+		if (test_bit(i, s->hw_valid) && s->hw[i] == out[i])
+			continue;
+		__set_bit(i, todo);
+		wait |= savage_reg_global(s, reg, out[i]);
+	}
+
+	/* Savage3D texture registers need to be emitted in one chunk */
+	if (savage_is_s3d(s->sdev) &&
+	    (test_bit(R(SAVAGE_REG_TEXADDR_S3D), todo) ||
+	     test_bit(R(SAVAGE_REG_TEXDESCR_S3D), todo) ||
+	     test_bit(R(SAVAGE_REG_TEXCTRL_S3D), todo)))
+		for (i = SAVAGE_REG_TEXADDR_S3D; i <= SAVAGE_REG_TEXCTRL_S3D; i++)
+			__set_bit(R(i), todo);
+
+	ret = savage_switch_engine(s, SAVAGE_ENGINE_3D);
+	if (ret || bitmap_empty(todo, SAVAGE_NR_REGS) || !s->emit)
+		return ret;
+
+	if (wait) {
+		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < SAVAGE_NR_REGS; ) {
+		u32 start, n, buf[SAVAGE_NR_REGS + 1];
+
+		if (!test_bit(i, todo)) {
+			i++;
+			continue;
+		}
+		start = i;
+		while (i < SAVAGE_NR_REGS && test_bit(i, todo))
+			i++;
+		n = i - start;
+		buf[0] = BCI_SET_REGISTERS(SAVAGE_REG_FIRST + start, n);
+		memcpy(&buf[1], &out[start], n * 4);
+		ret = savage_out(s, buf, n + 1);
+		if (ret)
+			return ret;
+		memcpy(&s->hw[start], &out[start], n * 4);
+		bitmap_set(s->hw_valid, start, n);
+	}
 	return 0;
 }
 
-int savage_bci_cmdbuf(struct drm_device *dev, void *data, struct drm_file *file_priv)
+/* ================================================================
+ * Packets
+ */
+
+static int savage_pkt_state(struct savage_submit *s, const u32 *data, u32 ndw)
 {
-	drm_savage_private_t *dev_priv = dev->dev_private;
-	struct drm_device_dma *dma = dev->dma;
-	struct drm_buf *dmabuf;
-	drm_savage_cmdbuf_t *cmdbuf = data;
-	drm_savage_cmd_header_t *kcmd_addr = NULL;
-	drm_savage_cmd_header_t *first_draw_cmd;
-	unsigned int *kvb_addr = NULL;
-	struct drm_clip_rect *kbox_addr = NULL;
-	unsigned int i, j;
+	u32 start, count, i;
+
+	if (ndw < 2)
+		return SAVAGE_REJECT(s, "state packet of %u dwords", ndw);
+	start = data[0];
+	count = ndw - 1;
+	if (start < SAVAGE_REG_FIRST || start > SAVAGE_REG_LAST ||
+	    count > SAVAGE_REG_LAST - start + 1)
+		return SAVAGE_REJECT(s, "state registers 0x%x+%u", start, count);
+	for (i = 0; i < count; i++) {
+		if (!savage_reg_allowed(s->sdev, start + i))
+			return SAVAGE_REJECT(s, "state register 0x%x", start + i);
+	}
+
+	memcpy(&s->regs[R(start)], &data[1], count * 4);
+	s->tex_checked = false;
+	return 0;
+}
+
+static int savage_check_tiled(struct savage_submit *s, const char *what,
+			      u32 offset, u32 pitch, u32 cpp, u32 width,
+			      u32 max_tiles)
+{
+	if ((cpp != 2 && cpp != 4) || offset % SAVAGE_TILE_SIZE ||
+	    !pitch || pitch % SAVAGE_TILE_PITCH ||
+	    pitch / SAVAGE_TILE_PITCH > max_tiles || (u64)width * cpp > pitch)
+		return SAVAGE_REJECT(s, "%s offset 0x%x pitch %u cpp %u width %u",
+				     what, offset, pitch, cpp, width);
+	return 0;
+}
+
+static int savage_pkt_target(struct savage_submit *s, const u32 *data)
+{
+	struct drm_savage_pkt_target t;
+	u32 color, depth;
+	int ret;
+
+	memcpy(&t, data, sizeof(t));
+
+	if (!t.width || t.width > SAVAGE_MAX_COORD ||
+	    !t.height || t.height > SAVAGE_MAX_COORD)
+		return SAVAGE_REJECT(s, "target %ux%u", t.width, t.height);
+
+	ret = savage_check_tiled(s, "color", t.color_offset, t.color_pitch,
+				 t.color_cpp, t.width, 127);
+	if (ret)
+		return ret;
+	ret = savage_lookup_bo(s, t.color_bo, t.color_offset,
+			       savage_tiled_size(t.color_pitch, t.height),
+			       SAVAGE_SUBMIT_BO_WRITE, &color);
+	if (ret)
+		return ret;
+
+	s->have_depth = t.depth_bo != SAVAGE_NO_BO;
+	if (s->have_depth) {
+		ret = savage_check_tiled(s, "depth", t.depth_offset,
+					 t.depth_pitch, t.depth_cpp, t.width, 63);
+		if (ret)
+			return ret;
+		ret = savage_lookup_bo(s, t.depth_bo, t.depth_offset,
+				       savage_tiled_size(t.depth_pitch, t.height),
+				       SAVAGE_SUBMIT_BO_WRITE, &depth);
+		if (ret)
+			return ret;
+	} else {
+		/* Depth reads stay inside the color buffer, writes are off */
+		if (t.color_pitch / SAVAGE_TILE_PITCH > 63)
+			return SAVAGE_REJECT(s, "color pitch %u without depth",
+					     t.color_pitch);
+		depth = color;
+		t.depth_pitch = t.color_pitch;
+		t.depth_cpp = 2;
+	}
+
+	s->destctrl = (t.color_pitch / SAVAGE_TILE_PITCH) |
+		      SAVAGE_DESTCTRL_RESERVED7 |
+		      ((color / SAVAGE_TILE_SIZE) << 8) |
+		      (t.color_cpp == 4 ? SAVAGE_DESTCTRL_8888 : 0);
+	s->zbufoff = (depth / SAVAGE_TILE_SIZE) |
+		     ((t.depth_pitch / SAVAGE_TILE_PITCH) << 25) |
+		     (t.depth_cpp == 4 ? SAVAGE_ZBUFOFF_DEPTH24 : 0);
+	s->width = t.width;
+	s->height = t.height;
+	s->clip_x1 = 0;
+	s->clip_y1 = 0;
+	s->clip_x2 = t.width;
+	s->clip_y2 = t.height;
+	s->target_valid = true;
+	return 0;
+}
+
+static int savage_pkt_clip(struct savage_submit *s, const u32 *data)
+{
+	const struct drm_savage_pkt_clip *c = (const void *)data;
+
+	if (!s->target_valid)
+		return SAVAGE_REJECT(s, "clip without target");
+
+	s->clip_x1 = min(c->x1, s->width);
+	s->clip_y1 = min(c->y1, s->height);
+	s->clip_x2 = min(c->x2, s->width);
+	s->clip_y2 = min(c->y2, s->height);
+	return 0;
+}
+
+static int savage_pkt_texture(struct savage_submit *s, const u32 *data)
+{
+	const struct drm_savage_pkt_texture *t = (const void *)data;
+	struct savage_submit_bo *sbo;
+	u32 units = savage_is_s3d(s->sdev) ? 1 : 2;
+	int ret;
+
+	if (t->unit >= units || t->pad || t->offset % SAVAGE_TILE_SIZE)
+		return SAVAGE_REJECT(s, "texture unit %u offset 0x%x", t->unit,
+				     t->offset);
+	ret = savage_check_bo(s, t->bo, t->offset, 1, SAVAGE_SUBMIT_BO_READ,
+			      &sbo);
+	if (ret)
+		return ret;
+
+	s->tex[t->unit].valid = true;
+	s->tex[t->unit].avail = sbo->bo->tbo.base.size - t->offset;
+	s->tex[t->unit].addr = (sbo->addr + t->offset) |
+			       (sbo->agp ? SAVAGE_TEXADDR_AGP : SAVAGE_TEXADDR_VRAM);
+	s->tex_checked = false;
+
+	/* A new address also flushes the texture cache */
+	clear_bit(R(savage_is_s3d(s->sdev) ? SAVAGE_REG_TEXADDR_S3D :
+		    SAVAGE_REG_TEXADDR0_S4 + t->unit), s->hw_valid);
+	return 0;
+}
+
+static u32 savage_vertex_size(struct savage_device *sdev, u32 skip)
+{
+	return (savage_is_s3d(sdev) ? 8 : 10) - hweight8(skip);
+}
+
+/* Validates the primitive dword, returns the vertex size or 0 */
+static u32 savage_check_prim(struct savage_submit *s, u32 primw, u32 n,
+			     u32 *prim, u32 *skip)
+{
+	u32 all = savage_is_s3d(s->sdev) ? SAVAGE_SKIP_ALL_S3D :
+					   SAVAGE_SKIP_ALL_S4;
+
+	*prim = primw & 0xff;
+	*skip = primw >> 8;
+
+	if (*skip & ~all) {
+		SAVAGE_REJECT(s, "skip flags 0x%x", *skip);
+		return 0;
+	}
+	switch (*prim) {
+	case SAVAGE_PRIM_TRILIST:
+	case SAVAGE_PRIM_TRILIST_201:
+		if (n % 3) {
+			SAVAGE_REJECT(s, "%u vertices in a triangle list", n);
+			return 0;
+		}
+		break;
+	case SAVAGE_PRIM_TRISTRIP:
+	case SAVAGE_PRIM_TRIFAN:
+		if (n < 3) {
+			SAVAGE_REJECT(s, "%u vertices in a strip or fan", n);
+			return 0;
+		}
+		break;
+	default:
+		SAVAGE_REJECT(s, "primitive type %u", *prim);
+		return 0;
+	}
+	return savage_vertex_size(s->sdev, *skip);
+}
+
+/*
+ * Draw n vertices given by index (or in order without indices) in
+ * commands of up to 255 vertices, the continuation flag keeps strips and
+ * fans going.  TRILIST_201 rotates each triangle to (2, 0, 1).
+ */
+static int savage_emit_vertices(struct savage_submit *s, u32 prim, u32 skip,
+				u32 vsize, const u32 *verts, const u16 *idx,
+				u32 n)
+{
+	u32 hwprim = prim == SAVAGE_PRIM_TRILIST_201 ? SAVAGE_PRIM_TRILIST :
+						       prim;
+	u32 cont = 0, i = 0, j, k;
+	int ret;
+
+	while (i < n) {
+		u32 count = min_t(u32, n - i, BCI_CMD_DRAW_MAX);
+		__le32 *p;
+
+		p = savage_emit_begin(s->sdev, 1 + count * vsize, &ret);
+		if (!p)
+			return ret;
+		*p++ = cpu_to_le32(BCI_CMD_DRAW_PRIM | cont | skip |
+				   (hwprim << BCI_CMD_DRAW_PRIM_SHIFT) |
+				   (count << 16));
+		for (j = i; j < i + count; j++) {
+			u32 v = j;
+
+			if (prim == SAVAGE_PRIM_TRILIST_201)
+				v = j % 3 ? j - 1 : j + 2;
+			if (idx)
+				v = idx[v];
+			for (k = 0; k < vsize; k++)
+				*p++ = cpu_to_le32(verts[v * vsize + k]);
+		}
+		savage_emit_end(s->sdev, p);
+		i += count;
+		cont = BCI_CMD_DRAW_CONT;
+	}
+	return 0;
+}
+
+static bool savage_clip_empty(struct savage_submit *s)
+{
+	return s->clip_x1 >= s->clip_x2 || s->clip_y1 >= s->clip_y2;
+}
+
+static int savage_pkt_prim(struct savage_submit *s, const u32 *data, u32 ndw)
+{
+	u32 prim, skip, vsize, n;
+	int ret;
+
+	if (ndw < 2)
+		return SAVAGE_REJECT(s, "primitive packet of %u dwords", ndw);
+	n = data[1];
+	vsize = savage_check_prim(s, data[0], n, &prim, &skip);
+	if (!vsize)
+		return -EINVAL;
+	if ((u64)n * vsize != ndw - 2)
+		return SAVAGE_REJECT(s, "%u vertices of %u dwords in %u dwords",
+				     n, vsize, ndw);
+	if (!s->target_valid)
+		return SAVAGE_REJECT(s, "primitive without target");
+
+	ret = savage_flush_state(s);
+	if (ret || !s->emit || savage_clip_empty(s))
+		return ret;
+	return savage_emit_vertices(s, prim, skip, vsize, &data[2], NULL, n);
+}
+
+static int savage_pkt_prim_idx(struct savage_submit *s, const u32 *data,
+			       u32 ndw)
+{
+	u32 prim, skip, vsize, nv, ni, i;
+	const u16 *idx;
+	int ret;
+
+	if (ndw < 3)
+		return SAVAGE_REJECT(s, "indexed packet of %u dwords", ndw);
+	nv = data[1];
+	ni = data[2];
+	vsize = savage_check_prim(s, data[0], ni, &prim, &skip);
+	if (!vsize)
+		return -EINVAL;
+	if ((u64)nv * vsize + DIV_ROUND_UP(ni, 2) != ndw - 3)
+		return SAVAGE_REJECT(s, "%u vertices, %u indices in %u dwords",
+				     nv, ni, ndw);
+	if (!s->target_valid)
+		return SAVAGE_REJECT(s, "primitive without target");
+
+	idx = (const u16 *)&data[3 + nv * vsize];
+	for (i = 0; i < ni; i++) {
+		if (idx[i] >= nv)
+			return SAVAGE_REJECT(s, "index %u of %u", idx[i], nv);
+	}
+
+	ret = savage_flush_state(s);
+	if (ret || !s->emit || savage_clip_empty(s))
+		return ret;
+	return savage_emit_vertices(s, prim, skip, vsize, &data[3], idx, ni);
+}
+
+/* A 2D surface rectangle, returns the engine address and descriptor */
+static int savage_check_surface(struct savage_submit *s, u32 index,
+				u32 offset, u32 pitch, u32 cpp, u32 tiled,
+				u32 x, u32 y, u32 w, u32 h, u32 flags,
+				u32 *addr, u32 *bd)
+{
+	u64 size;
+	int ret;
+
+	if (!w || !h || (u64)x + w > SAVAGE_2D_MAX_COORD ||
+	    (u64)y + h > SAVAGE_2D_MAX_COORD || tiled > 1 ||
+	    (cpp != 1 && cpp != 2 && cpp != 4) || (tiled && cpp == 1) ||
+	    !pitch || pitch % cpp || (u64)(x + w) * cpp > pitch ||
+	    pitch / cpp > SAVAGE_2D_MAX_COORD * 4)
+		return SAVAGE_REJECT(s, "surface %u,%u %ux%u pitch %u cpp %u",
+				     x, y, w, h, pitch, cpp);
+
+	if (tiled) {
+		if (offset % SAVAGE_TILE_SIZE || pitch % SAVAGE_TILE_PITCH)
+			return SAVAGE_REJECT(s, "tiled surface offset 0x%x pitch %u",
+					     offset, pitch);
+		size = savage_tiled_size(pitch, y + h);
+	} else {
+		if (offset % 16 || pitch % 32)
+			return SAVAGE_REJECT(s, "linear surface offset 0x%x pitch %u",
+					     offset, pitch);
+		size = (u64)(y + h - 1) * pitch + (u64)(x + w) * cpp;
+	}
+
+	ret = savage_lookup_bo(s, index, offset, size, flags, addr);
+	if (ret)
+		return ret;
+
+	*bd = (pitch / cpp) | ((cpp * 8) << SAVAGE_BD_BPP_SHIFT) |
+	      SAVAGE_BD_BW_DISABLE |
+	      ((tiled ? savage_bd_tile(s->sdev, cpp) : SAVAGE_BD_TILE_LINEAR) <<
+	       SAVAGE_BD_TILE_SHIFT);
+	return 0;
+}
+
+static int savage_begin_2d(struct savage_submit *s)
+{
+	u32 buf[2];
+	int ret;
+
+	ret = savage_switch_engine(s, SAVAGE_ENGINE_2D);
+	if (ret || s->planemask_set)
+		return ret;
+
+	/* The display driver leaves its own plane mask */
+	buf[0] = BCI_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
+	buf[1] = ~0u;
+	s->planemask_set = true;
+	return savage_out(s, buf, 2);
+}
+
+static int savage_pkt_fill(struct savage_submit *s, const u32 *data)
+{
+	struct drm_savage_pkt_fill f;
+	u32 addr, bd, buf[10], n = 0, cmd;
+	int ret;
+
+	memcpy(&f, data, sizeof(f));
+
+	ret = savage_check_surface(s, f.bo, f.offset, f.pitch, f.cpp, f.tiled,
+				   f.x, f.y, f.width, f.height,
+				   SAVAGE_SUBMIT_BO_WRITE, &addr, &bd);
+	if (ret || !s->emit)
+		return ret;
+
+	ret = savage_begin_2d(s);
+	if (ret)
+		return ret;
+
+	cmd = BCI_CMD_RECT | BCI_CMD_RECT_XP | BCI_CMD_RECT_YP |
+	      BCI_CMD_SEND_COLOR | BCI_CMD_DEST_PBD_NEW | BCI_CMD_SRC_SOLID;
+	BCI_CMD_SET_ROP(cmd, 0xCC);
+
+	if (f.mask != ~0u) {
+		buf[n++] = BCI_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
+		buf[n++] = f.mask;
+	}
+	buf[n++] = cmd;
+	buf[n++] = addr;
+	buf[n++] = bd;
+	buf[n++] = f.color;
+	buf[n++] = BCI_X_Y(f.x, f.y);
+	buf[n++] = BCI_W_H(f.width, f.height);
+	if (f.mask != ~0u) {
+		buf[n++] = BCI_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
+		buf[n++] = ~0u;
+	}
+	return savage_out(s, buf, n);
+}
+
+static int savage_pkt_blit(struct savage_submit *s, const u32 *data)
+{
+	struct drm_savage_pkt_blit b;
+	u32 src, dst, sbd, dbd, cmd, buf[10];
+	u32 sx, sy, dx, dy;
+	int ret;
+
+	memcpy(&b, data, sizeof(b));
+
+	ret = savage_check_surface(s, b.src_bo, b.src_offset, b.src_pitch,
+				   b.cpp, b.src_tiled, b.src_x, b.src_y,
+				   b.width, b.height, SAVAGE_SUBMIT_BO_READ,
+				   &src, &sbd);
+	if (ret)
+		return ret;
+	ret = savage_check_surface(s, b.dst_bo, b.dst_offset, b.dst_pitch,
+				   b.cpp, b.dst_tiled, b.dst_x, b.dst_y,
+				   b.width, b.height, SAVAGE_SUBMIT_BO_WRITE,
+				   &dst, &dbd);
+	if (ret || !s->emit)
+		return ret;
+
+	ret = savage_begin_2d(s);
+	if (ret)
+		return ret;
+
+	cmd = BCI_CMD_RECT | BCI_CMD_DEST_PBD | BCI_CMD_SRC_SBD_COLOR;
+	BCI_CMD_SET_ROP(cmd, 0xCC);
+
+	sx = b.src_x;
+	sy = b.src_y;
+	dx = b.dst_x;
+	dy = b.dst_y;
+
+	/* Overlapping copies inside one surface run against the move */
+	if (src == dst && sbd == dbd) {
+		if (sy >= dy)
+			cmd |= BCI_CMD_RECT_YP;
+		if (sy != dy || sx >= dx)
+			cmd |= BCI_CMD_RECT_XP;
+	} else {
+		cmd |= BCI_CMD_RECT_XP | BCI_CMD_RECT_YP;
+	}
+
+	/* The X driver's convention: negative directions start at the end */
+	if (!(cmd & BCI_CMD_RECT_XP)) {
+		sx += b.width - 1;
+		dx += b.width - 1;
+	}
+	if (!(cmd & BCI_CMD_RECT_YP)) {
+		sy += b.height - 1;
+		dy += b.height - 1;
+	}
+
+	buf[0] = BCI_SET_REGISTERS(SAVAGE_SBD_1, 2);
+	buf[1] = src;
+	buf[2] = sbd;
+	buf[3] = BCI_SET_REGISTERS(SAVAGE_PBD_1, 2);
+	buf[4] = dst;
+	buf[5] = dbd;
+	buf[6] = cmd;
+	buf[7] = BCI_X_Y(sx, sy);
+	buf[8] = BCI_X_Y(dx, dy);
+	buf[9] = BCI_W_H(b.width, b.height);
+	return savage_out(s, buf, 10);
+}
+
+static const u32 savage_pkt_size[] = {
+	[SAVAGE_PKT_TARGET] = sizeof(struct drm_savage_pkt_target) / 4,
+	[SAVAGE_PKT_CLIP] = sizeof(struct drm_savage_pkt_clip) / 4,
+	[SAVAGE_PKT_TEXTURE] = sizeof(struct drm_savage_pkt_texture) / 4,
+	[SAVAGE_PKT_FILL] = sizeof(struct drm_savage_pkt_fill) / 4,
+	[SAVAGE_PKT_BLIT] = sizeof(struct drm_savage_pkt_blit) / 4,
+};
+
+static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw)
+{
+	u32 pos = 0;
+	int ret;
+
+	savage_state_init(s);
+
+	while (pos < ndw) {
+		u32 hdr = cmds[pos++];
+		u32 type = SAVAGE_PKT_TYPE(hdr);
+		u32 len = SAVAGE_PKT_NDW(hdr);
+		const u32 *data = &cmds[pos];
+
+		if (len > ndw - pos)
+			return SAVAGE_REJECT(s, "packet 0x%x at %u overruns %u dwords",
+					     hdr, pos - 1, ndw);
+		if (type != SAVAGE_PKT_STATE && type != SAVAGE_PKT_PRIM &&
+		    type != SAVAGE_PKT_PRIM_IDX &&
+		    (type >= ARRAY_SIZE(savage_pkt_size) ||
+		     !savage_pkt_size[type] || len != savage_pkt_size[type]))
+			return SAVAGE_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
+
+		switch (type) {
+		case SAVAGE_PKT_STATE:
+			ret = savage_pkt_state(s, data, len);
+			break;
+		case SAVAGE_PKT_TARGET:
+			ret = savage_pkt_target(s, data);
+			break;
+		case SAVAGE_PKT_CLIP:
+			ret = savage_pkt_clip(s, data);
+			break;
+		case SAVAGE_PKT_TEXTURE:
+			ret = savage_pkt_texture(s, data);
+			break;
+		case SAVAGE_PKT_PRIM:
+			ret = savage_pkt_prim(s, data, len);
+			break;
+		case SAVAGE_PKT_PRIM_IDX:
+			ret = savage_pkt_prim_idx(s, data, len);
+			break;
+		case SAVAGE_PKT_FILL:
+			ret = savage_pkt_fill(s, data);
+			break;
+		case SAVAGE_PKT_BLIT:
+			ret = savage_pkt_blit(s, data);
+			break;
+		default:
+			ret = -EINVAL;
+		}
+		if (ret)
+			return ret;
+		pos += len;
+	}
+	return 0;
+}
+
+/* ================================================================
+ * Submission
+ */
+
+static int savage_engine_wait(struct savage_device *sdev,
+			      struct drm_file *file_priv)
+{
+	int ret;
+
+	for (;;) {
+		ret = wait_event_interruptible(sdev->engine_queue,
+				!sdev->engine_owner ||
+				sdev->engine_owner == file_priv);
+		if (ret)
+			return ret;
+
+		mutex_lock(&sdev->submit_lock);
+		if (!sdev->engine_owner || sdev->engine_owner == file_priv)
+			return 0;
+		mutex_unlock(&sdev->submit_lock);
+	}
+}
+
+int savage_submit_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct savage_device *sdev = to_savage_device(dev);
+	struct drm_savage_submit *args = data;
+	struct drm_savage_submit_bo *ubos = NULL;
+	struct savage_submit *s;
+	struct dma_fence *fence;
+	struct drm_exec exec;
+	u64 seq_start;
+	u32 *cmds = NULL;
+	u32 i;
+	int ret;
+
+	s = kzalloc_obj(*s);
+	if (!s)
+		return -ENOMEM;
+	s->sdev = sdev;
+
+	if (args->flags || args->pad || !args->cmds_size ||
+	    args->cmds_size % 4 || args->cmds_size > SAVAGE_MAX_SUBMIT_SIZE ||
+	    args->nr_bos > SAVAGE_MAX_SUBMIT_BOS) {
+		ret = SAVAGE_REJECT(s, "flags 0x%x, %u bytes, %u bos",
+				    args->flags, args->cmds_size, args->nr_bos);
+		goto out_free;
+	}
+
+	cmds = kvmalloc(args->cmds_size, GFP_KERNEL);
+	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
+	s->bos = kvcalloc(args->nr_bos, sizeof(*s->bos), GFP_KERNEL);
+	if (!cmds || (args->nr_bos && (!ubos || !s->bos))) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	if (copy_from_user(cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
+	    copy_from_user(ubos, u64_to_user_ptr(args->bos),
+			   args->nr_bos * sizeof(*ubos))) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+
+	for (i = 0; i < args->nr_bos; i++) {
+		struct drm_gem_object *gem;
+
+		if (!ubos[i].flags ||
+		    ubos[i].flags & ~(SAVAGE_SUBMIT_BO_READ | SAVAGE_SUBMIT_BO_WRITE)) {
+			ret = SAVAGE_REJECT(s, "bo %u flags 0x%x", i, ubos[i].flags);
+			goto out_put;
+		}
+		gem = drm_gem_object_lookup(file_priv, ubos[i].handle);
+		if (!gem) {
+			ret = -ENOENT;
+			goto out_put;
+		}
+		s->bos[s->nr_bos].bo = to_savage_bo(gem);
+		s->bos[s->nr_bos].flags = ubos[i].flags;
+		s->nr_bos++;
+		if (to_savage_bo(gem)->domain != SAVAGE_GEM_DOMAIN_VRAM) {
+			ret = SAVAGE_REJECT(s, "bo %u is a system memory bo", i);
+			goto out_put;
+		}
+	}
+
+	ret = savage_engine_wait(sdev, file_priv);
+	if (ret)
+		goto out_put;
+
+	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
+		      DRM_EXEC_IGNORE_DUPLICATES, s->nr_bos);
+	drm_exec_until_all_locked(&exec) {
+		for (i = 0; i < s->nr_bos; i++) {
+			ret = drm_exec_prepare_obj(&exec,
+						   &s->bos[i].bo->tbo.base, 1);
+			drm_exec_retry_on_contention(&exec);
+			if (ret)
+				goto out_unlock;
+		}
+	}
+
+	/* Validate the whole stream before anything reaches the engine, this
+	 * also finds the buffers used only as textures
+	 */
+	ret = savage_submit_parse(s, cmds, args->cmds_size / 4);
+	if (ret)
+		goto out_unlock;
+
+	/* Any non texture use of a buffer listed twice keeps it in VRAM */
+	for (i = 0; i < s->nr_bos; i++)
+		s->bos[i].bo->submit_vram_only = false;
+	for (i = 0; i < s->nr_bos; i++)
+		s->bos[i].bo->submit_vram_only |= s->bos[i].vram_only;
+	for (i = 0; i < s->nr_bos; i++)
+		s->bos[i].vram_only = s->bos[i].bo->submit_vram_only;
+
+	for (i = 0; i < s->nr_bos; i++) {
+		struct savage_bo *bo = s->bos[i].bo;
+
+		if (s->bos[i].vram_only)
+			savage_bo_placement(bo, SAVAGE_GEM_DOMAIN_VRAM);
+		else
+			savage_bo_placement_texture(bo);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret) {
+			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
+				       i, bo->tbo.base.size, ret);
+			goto out_unlock;
+		}
+	}
+
+	/* Reserved buffers are not evicted by the validation of later ones */
+	for (i = 0; i < s->nr_bos; i++) {
+		s->bos[i].agp = savage_bo_in_agp(s->bos[i].bo);
+		s->bos[i].addr = savage_bo_addr(sdev, s->bos[i].bo);
+	}
+
+	seq_start = sdev->seq_queued;
+	s->emit = true;
+	ret = savage_submit_parse(s, cmds, args->cmds_size / 4);
+	if (!ret)
+		ret = savage_kick(sdev);
+	if (ret)
+		sdev->tail = 0;
+
+	/* Batches queued before a failure still reference the buffers */
+	if (sdev->seq_queued != seq_start) {
+		fence = savage_fence_create(sdev, sdev->seq_queued);
+		if (!fence) {
+			savage_wait_idle_locked(sdev);
+		} else {
+			for (i = 0; i < s->nr_bos; i++)
+				dma_resv_add_fence(s->bos[i].bo->tbo.base.resv,
+						   fence,
+						   (s->bos[i].flags & SAVAGE_SUBMIT_BO_WRITE) ?
+						   DMA_RESV_USAGE_WRITE :
+						   DMA_RESV_USAGE_READ);
+			dma_fence_put(fence);
+		}
+	}
+
+out_unlock:
+	drm_exec_fini(&exec);
+	mutex_unlock(&sdev->submit_lock);
+out_put:
+	for (i = 0; i < s->nr_bos; i++)
+		drm_gem_object_put(&s->bos[i].bo->tbo.base);
+out_free:
+	kvfree(s->bos);
+	kvfree(ubos);
+	kvfree(cmds);
+	kfree(s);
+	return ret;
+}
+
+/* ================================================================
+ * Engine ownership of the display driver
+ */
+
+int savage_engine_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv)
+{
+	struct savage_device *sdev = to_savage_device(dev);
+	struct drm_savage_engine *args = data;
 	int ret = 0;
 
-	DRM_DEBUG("\n");
+	if (args->pad)
+		return -EINVAL;
 
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	if (dma && dma->buflist) {
-		if (cmdbuf->dma_idx >= dma->buf_count) {
-			DRM_ERROR
-			    ("vertex buffer index %u out of range (0-%u)\n",
-			     cmdbuf->dma_idx, dma->buf_count - 1);
+	switch (args->op) {
+	case SAVAGE_ENGINE_ACQUIRE:
+		mutex_lock(&sdev->submit_lock);
+		if (sdev->engine_owner && sdev->engine_owner != file_priv) {
+			ret = -EBUSY;
+		} else {
+			ret = savage_wait_idle_locked(sdev);
+			if (!ret)
+				sdev->engine_owner = file_priv;
+		}
+		mutex_unlock(&sdev->submit_lock);
+		return ret;
+	case SAVAGE_ENGINE_RELEASE:
+		if (sdev->engine_owner != file_priv)
 			return -EINVAL;
-		}
-		dmabuf = dma->buflist[cmdbuf->dma_idx];
-	} else {
-		dmabuf = NULL;
+		savage_engine_release(sdev, file_priv);
+		return 0;
+	default:
+		return -EINVAL;
 	}
+}
 
-	/* Copy the user buffers into kernel temporary areas.  This hasn't been
-	 * a performance loss compared to VERIFYAREA_READ/
-	 * COPY_FROM_USER_UNCHECKED when done in other drivers, and is correct
-	 * for locking on FreeBSD.
-	 */
-	if (cmdbuf->size) {
-		kcmd_addr = kmalloc_array(cmdbuf->size, 8, GFP_KERNEL);
-		if (kcmd_addr == NULL)
-			return -ENOMEM;
-
-		if (copy_from_user(kcmd_addr, cmdbuf->cmd_addr,
-				       cmdbuf->size * 8))
-		{
-			kfree(kcmd_addr);
-			return -EFAULT;
-		}
-		cmdbuf->cmd_addr = kcmd_addr;
+void savage_engine_release(struct savage_device *sdev,
+			   struct drm_file *file_priv)
+{
+	mutex_lock(&sdev->submit_lock);
+	if (sdev->engine_owner == file_priv) {
+		sdev->engine_owner = NULL;
+		/* The display driver may have set up the BCI and used tags */
+		savage_bci_setup(sdev);
+		sdev->tag_resync = true;
 	}
-	if (cmdbuf->vb_size) {
-		kvb_addr = memdup_user(cmdbuf->vb_addr, cmdbuf->vb_size);
-		if (IS_ERR(kvb_addr)) {
-			ret = PTR_ERR(kvb_addr);
-			kvb_addr = NULL;
-			goto done;
-		}
-		cmdbuf->vb_addr = kvb_addr;
-	}
-	if (cmdbuf->nbox) {
-		kbox_addr = kmalloc_array(cmdbuf->nbox, sizeof(struct drm_clip_rect),
-					  GFP_KERNEL);
-		if (kbox_addr == NULL) {
-			ret = -ENOMEM;
-			goto done;
-		}
-
-		if (copy_from_user(kbox_addr, cmdbuf->box_addr,
-				       cmdbuf->nbox * sizeof(struct drm_clip_rect))) {
-			ret = -EFAULT;
-			goto done;
-		}
-	cmdbuf->box_addr = kbox_addr;
-	}
-
-	/* Make sure writes to DMA buffers are finished before sending
-	 * DMA commands to the graphics hardware. */
-	mb();
-
-	/* Coming from user space. Don't know if the Xserver has
-	 * emitted wait commands. Assuming the worst. */
-	dev_priv->waiting = 1;
-
-	i = 0;
-	first_draw_cmd = NULL;
-	while (i < cmdbuf->size) {
-		drm_savage_cmd_header_t cmd_header;
-		cmd_header = *(drm_savage_cmd_header_t *)cmdbuf->cmd_addr;
-		cmdbuf->cmd_addr++;
-		i++;
-
-		/* Group drawing commands with same state to minimize
-		 * iterations over clip rects. */
-		j = 0;
-		switch (cmd_header.cmd.cmd) {
-		case SAVAGE_CMD_DMA_IDX:
-		case SAVAGE_CMD_VB_IDX:
-			j = (cmd_header.idx.count + 3) / 4;
-			if (i + j > cmdbuf->size) {
-				DRM_ERROR("indexed drawing command extends "
-					  "beyond end of command buffer\n");
-				DMA_FLUSH();
-				ret = -EINVAL;
-				goto done;
-			}
-			fallthrough;
-		case SAVAGE_CMD_DMA_PRIM:
-		case SAVAGE_CMD_VB_PRIM:
-			if (!first_draw_cmd)
-				first_draw_cmd = cmdbuf->cmd_addr - 1;
-			cmdbuf->cmd_addr += j;
-			i += j;
-			break;
-		default:
-			if (first_draw_cmd) {
-				ret = savage_dispatch_draw(
-				      dev_priv, first_draw_cmd,
-				      cmdbuf->cmd_addr - 1,
-				      dmabuf, cmdbuf->vb_addr, cmdbuf->vb_size,
-				      cmdbuf->vb_stride,
-				      cmdbuf->nbox, cmdbuf->box_addr);
-				if (ret != 0)
-					goto done;
-				first_draw_cmd = NULL;
-			}
-		}
-		if (first_draw_cmd)
-			continue;
-
-		switch (cmd_header.cmd.cmd) {
-		case SAVAGE_CMD_STATE:
-			j = (cmd_header.state.count + 1) / 2;
-			if (i + j > cmdbuf->size) {
-				DRM_ERROR("command SAVAGE_CMD_STATE extends "
-					  "beyond end of command buffer\n");
-				DMA_FLUSH();
-				ret = -EINVAL;
-				goto done;
-			}
-			ret = savage_dispatch_state(dev_priv, &cmd_header,
-				(const uint32_t *)cmdbuf->cmd_addr);
-			cmdbuf->cmd_addr += j;
-			i += j;
-			break;
-		case SAVAGE_CMD_CLEAR:
-			if (i + 1 > cmdbuf->size) {
-				DRM_ERROR("command SAVAGE_CMD_CLEAR extends "
-					  "beyond end of command buffer\n");
-				DMA_FLUSH();
-				ret = -EINVAL;
-				goto done;
-			}
-			ret = savage_dispatch_clear(dev_priv, &cmd_header,
-						    cmdbuf->cmd_addr,
-						    cmdbuf->nbox,
-						    cmdbuf->box_addr);
-			cmdbuf->cmd_addr++;
-			i++;
-			break;
-		case SAVAGE_CMD_SWAP:
-			ret = savage_dispatch_swap(dev_priv, cmdbuf->nbox,
-						   cmdbuf->box_addr);
-			break;
-		default:
-			DRM_ERROR("invalid command 0x%x\n",
-				  cmd_header.cmd.cmd);
-			DMA_FLUSH();
-			ret = -EINVAL;
-			goto done;
-		}
-
-		if (ret != 0) {
-			DMA_FLUSH();
-			goto done;
-		}
-	}
-
-	if (first_draw_cmd) {
-		ret = savage_dispatch_draw (
-			dev_priv, first_draw_cmd, cmdbuf->cmd_addr, dmabuf,
-			cmdbuf->vb_addr, cmdbuf->vb_size, cmdbuf->vb_stride,
-			cmdbuf->nbox, cmdbuf->box_addr);
-		if (ret != 0) {
-			DMA_FLUSH();
-			goto done;
-		}
-	}
-
-	DMA_FLUSH();
-
-	if (dmabuf && cmdbuf->discard) {
-		drm_savage_buf_priv_t *buf_priv = dmabuf->dev_private;
-		uint16_t event;
-		event = savage_bci_emit_event(dev_priv, SAVAGE_WAIT_3D);
-		SET_AGE(&buf_priv->age, event, dev_priv->event_wrap);
-		savage_freelist_put(dev, dmabuf);
-	}
-
-done:
-	/* If we didn't need to allocate them, these'll be NULL */
-	kfree(kcmd_addr);
-	kfree(kvb_addr);
-	kfree(kbox_addr);
-
-	return ret;
+	mutex_unlock(&sdev->submit_lock);
+	wake_up_all(&sdev->engine_queue);
 }
