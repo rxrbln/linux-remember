@@ -119,12 +119,12 @@ void mga_fence_process(struct mga_device *mdev)
 			      HRTIMER_MODE_REL_HARD);
 }
 
+/* Re-armed by hrtimer_start, the interrupt may have queued it meanwhile */
 static enum hrtimer_restart mga_idle_timer(struct hrtimer *t)
 {
-	if (!__mga_fence_process(container_of(t, struct mga_device, idle_timer)))
-		return HRTIMER_NORESTART;
-	hrtimer_forward_now(t, ns_to_ktime(MGA_IDLE_POLL_NS));
-	return HRTIMER_RESTART;
+	if (__mga_fence_process(container_of(t, struct mga_device, idle_timer)))
+		hrtimer_start(t, ns_to_ktime(MGA_IDLE_POLL_NS), HRTIMER_MODE_REL_HARD);
+	return HRTIMER_NORESTART;
 }
 
 void mga_fence_fail_all(struct mga_device *mdev)
