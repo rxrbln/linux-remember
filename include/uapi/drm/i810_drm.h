@@ -1,4 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * Public header for the Intel i810/i815 driver.
+ *
+ * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * GEM/TTM based DRI2 interface (driver version 2.x):
+ *    René Rebe <rene@exactco.de>
+ */
+
 #ifndef _I810_DRM_H_
 #define _I810_DRM_H_
 
@@ -8,282 +19,224 @@
 extern "C" {
 #endif
 
-/* WARNING: These defines must be the same as what the Xserver uses.
- * if you change them, you must change the defines in the Xserver.
- */
+#define DRM_I810_GETPARAM	0x00
+#define DRM_I810_GEM_CREATE	0x01
+#define DRM_I810_GEM_MMAP	0x02
+#define DRM_I810_GEM_WAIT	0x03
+#define DRM_I810_SUBMIT		0x04
+#define DRM_I810_FB_RESERVE	0x05
+#define DRM_I810_ENGINE		0x06
 
-#ifndef _I810_DEFINES_
-#define _I810_DEFINES_
+#define DRM_IOCTL_I810_GETPARAM		DRM_IOWR(DRM_COMMAND_BASE + DRM_I810_GETPARAM, struct drm_i810_getparam)
+#define DRM_IOCTL_I810_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_I810_GEM_CREATE, struct drm_i810_gem_create)
+#define DRM_IOCTL_I810_GEM_MMAP		DRM_IOWR(DRM_COMMAND_BASE + DRM_I810_GEM_MMAP, struct drm_i810_gem_mmap)
+#define DRM_IOCTL_I810_GEM_WAIT		DRM_IOW(DRM_COMMAND_BASE + DRM_I810_GEM_WAIT, struct drm_i810_gem_wait)
+#define DRM_IOCTL_I810_SUBMIT		DRM_IOW(DRM_COMMAND_BASE + DRM_I810_SUBMIT, struct drm_i810_submit)
+#define DRM_IOCTL_I810_FB_RESERVE	DRM_IOWR(DRM_COMMAND_BASE + DRM_I810_FB_RESERVE, struct drm_i810_fb_reserve)
+#define DRM_IOCTL_I810_ENGINE		DRM_IOW(DRM_COMMAND_BASE + DRM_I810_ENGINE, struct drm_i810_engine)
 
-#define I810_DMA_BUF_ORDER		12
-#define I810_DMA_BUF_SZ 		(1<<I810_DMA_BUF_ORDER)
-#define I810_DMA_BUF_NR 		256
-#define I810_NR_SAREA_CLIPRECTS 	8
+#define I810_PARAM_CHIPSET	1	/* PCI device ID */
+#define I810_PARAM_APERTURE_SIZE 2	/* bytes of the graphics aperture */
+#define I810_PARAM_DISPLAY_SIZE	3	/* bytes at the aperture start left to the display driver */
+#define I810_PARAM_TT_SIZE	4	/* bytes of aperture for buffer objects */
+#define I810_PARAM_VERTEX_MAX	5	/* max vertex bytes of one vertex packet */
 
-/* Each region is a minimum of 64k, and there are at most 64 of them.
- */
-#define I810_NR_TEX_REGIONS 64
-#define I810_LOG_MIN_TEX_REGION_SIZE 16
-#endif
+struct drm_i810_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
 
-#define I810_UPLOAD_TEX0IMAGE  0x1	/* handled clientside */
-#define I810_UPLOAD_TEX1IMAGE  0x2	/* handled clientside */
-#define I810_UPLOAD_CTX        0x4
-#define I810_UPLOAD_BUFFERS    0x8
-#define I810_UPLOAD_TEX0       0x10
-#define I810_UPLOAD_TEX1       0x20
-#define I810_UPLOAD_CLIPRECTS  0x40
-
-/* Indices into buf.Setup where various bits of state are mirrored per
- * context and per buffer.  These can be fired at the card as a unit,
- * or in a piecewise fashion as required.
- */
-
-/* Destbuffer state
- *    - backbuffer linear offset and pitch -- invarient in the current dri
- *    - zbuffer linear offset and pitch -- also invarient
- *    - drawing origin in back and depth buffers.
+/*
+ * Memory.
  *
- * Keep the depth/back buffer state here to accommodate private buffers
- * in the future.
- */
-#define I810_DESTREG_DI0  0	/* CMD_OP_DESTBUFFER_INFO (2 dwords) */
-#define I810_DESTREG_DI1  1
-#define I810_DESTREG_DV0  2	/* GFX_OP_DESTBUFFER_VARS (2 dwords) */
-#define I810_DESTREG_DV1  3
-#define I810_DESTREG_DR0  4	/* GFX_OP_DRAWRECT_INFO (4 dwords) */
-#define I810_DESTREG_DR1  5
-#define I810_DESTREG_DR2  6
-#define I810_DESTREG_DR3  7
-#define I810_DESTREG_DR4  8
-#define I810_DEST_SETUP_SIZE 10
-
-/* Context state
- */
-#define I810_CTXREG_CF0   0	/* GFX_OP_COLOR_FACTOR */
-#define I810_CTXREG_CF1   1
-#define I810_CTXREG_ST0   2	/* GFX_OP_STIPPLE */
-#define I810_CTXREG_ST1   3
-#define I810_CTXREG_VF    4	/* GFX_OP_VERTEX_FMT */
-#define I810_CTXREG_MT    5	/* GFX_OP_MAP_TEXELS */
-#define I810_CTXREG_MC0   6	/* GFX_OP_MAP_COLOR_STAGES - stage 0 */
-#define I810_CTXREG_MC1   7	/* GFX_OP_MAP_COLOR_STAGES - stage 1 */
-#define I810_CTXREG_MC2   8	/* GFX_OP_MAP_COLOR_STAGES - stage 2 */
-#define I810_CTXREG_MA0   9	/* GFX_OP_MAP_ALPHA_STAGES - stage 0 */
-#define I810_CTXREG_MA1   10	/* GFX_OP_MAP_ALPHA_STAGES - stage 1 */
-#define I810_CTXREG_MA2   11	/* GFX_OP_MAP_ALPHA_STAGES - stage 2 */
-#define I810_CTXREG_SDM   12	/* GFX_OP_SRC_DEST_MONO */
-#define I810_CTXREG_FOG   13	/* GFX_OP_FOG_COLOR */
-#define I810_CTXREG_B1    14	/* GFX_OP_BOOL_1 */
-#define I810_CTXREG_B2    15	/* GFX_OP_BOOL_2 */
-#define I810_CTXREG_LCS   16	/* GFX_OP_LINEWIDTH_CULL_SHADE_MODE */
-#define I810_CTXREG_PV    17	/* GFX_OP_PV_RULE -- Invarient! */
-#define I810_CTXREG_ZA    18	/* GFX_OP_ZBIAS_ALPHAFUNC */
-#define I810_CTXREG_AA    19	/* GFX_OP_ANTIALIAS */
-#define I810_CTX_SETUP_SIZE 20
-
-/* Texture state (per tex unit)
- */
-#define I810_TEXREG_MI0  0	/* GFX_OP_MAP_INFO (4 dwords) */
-#define I810_TEXREG_MI1  1
-#define I810_TEXREG_MI2  2
-#define I810_TEXREG_MI3  3
-#define I810_TEXREG_MF   4	/* GFX_OP_MAP_FILTER */
-#define I810_TEXREG_MLC  5	/* GFX_OP_MAP_LOD_CTL */
-#define I810_TEXREG_MLL  6	/* GFX_OP_MAP_LOD_LIMITS */
-#define I810_TEXREG_MCS  7	/* GFX_OP_MAP_COORD_SETS ??? */
-#define I810_TEX_SETUP_SIZE 8
-
-/* Flags for clear ioctl
- */
-#define I810_FRONT   0x1
-#define I810_BACK    0x2
-#define I810_DEPTH   0x4
-
-typedef enum _drm_i810_init_func {
-	I810_INIT_DMA = 0x01,
-	I810_CLEANUP_DMA = 0x02,
-	I810_INIT_DMA_1_4 = 0x03
-} drm_i810_init_func_t;
-
-/* This is the init structure after v1.2 */
-typedef struct _drm_i810_init {
-	drm_i810_init_func_t func;
-	unsigned int mmio_offset;
-	unsigned int buffers_offset;
-	int sarea_priv_offset;
-	unsigned int ring_start;
-	unsigned int ring_end;
-	unsigned int ring_size;
-	unsigned int front_offset;
-	unsigned int back_offset;
-	unsigned int depth_offset;
-	unsigned int overlay_offset;
-	unsigned int overlay_physical;
-	unsigned int w;
-	unsigned int h;
-	unsigned int pitch;
-	unsigned int pitch_bits;
-} drm_i810_init_t;
-
-/* This is the init structure prior to v1.2 */
-typedef struct _drm_i810_pre12_init {
-	drm_i810_init_func_t func;
-	unsigned int mmio_offset;
-	unsigned int buffers_offset;
-	int sarea_priv_offset;
-	unsigned int ring_start;
-	unsigned int ring_end;
-	unsigned int ring_size;
-	unsigned int front_offset;
-	unsigned int back_offset;
-	unsigned int depth_offset;
-	unsigned int w;
-	unsigned int h;
-	unsigned int pitch;
-	unsigned int pitch_bits;
-} drm_i810_pre12_init_t;
-
-/* Warning: If you change the SAREA structure you must change the Xserver
- * structure as well */
-
-typedef struct _drm_i810_tex_region {
-	unsigned char next, prev;	/* indices to form a circular LRU  */
-	unsigned char in_use;	/* owned by a client, or free? */
-	int age;		/* tracked by clients to update local LRU's */
-} drm_i810_tex_region_t;
-
-typedef struct _drm_i810_sarea {
-	unsigned int ContextState[I810_CTX_SETUP_SIZE];
-	unsigned int BufferState[I810_DEST_SETUP_SIZE];
-	unsigned int TexState[2][I810_TEX_SETUP_SIZE];
-	unsigned int dirty;
-
-	unsigned int nbox;
-	struct drm_clip_rect boxes[I810_NR_SAREA_CLIPRECTS];
-
-	/* Maintain an LRU of contiguous regions of texture space.  If
-	 * you think you own a region of texture memory, and it has an
-	 * age different to the one you set, then you are mistaken and
-	 * it has been stolen by another client.  If global texAge
-	 * hasn't changed, there is no need to walk the list.
-	 *
-	 * These regions can be used as a proxy for the fine-grained
-	 * texture information of other clients - by maintaining them
-	 * in the same lru which is used to age their own textures,
-	 * clients have an approximate lru for the whole of global
-	 * texture space, and can make informed decisions as to which
-	 * areas to kick out.  There is no need to choose whether to
-	 * kick out your own texture or someone else's - simply eject
-	 * them all in LRU order.
-	 */
-
-	drm_i810_tex_region_t texList[I810_NR_TEX_REGIONS + 1];
-	/* Last elt is sentinal */
-	int texAge;		/* last time texture was uploaded */
-	int last_enqueue;	/* last time a buffer was enqueued */
-	int last_dispatch;	/* age of the most recently dispatched buffer */
-	int last_quiescent;	/*  */
-	int ctxOwner;		/* last context to upload state */
-
-	int vertex_prim;
-
-	int pf_enabled;		/* is pageflipping allowed? */
-	int pf_active;
-	int pf_current_page;	/* which buffer is being displayed? */
-} drm_i810_sarea_t;
-
-/* WARNING: If you change any of these defines, make sure to change the
- * defines in the Xserver file (xf86drmMga.h)
+ * The chip has no video memory, everything lives in system memory mapped
+ * through the GTT of the intel-agp driver.  The aperture is split: the
+ * first I810_PARAM_DISPLAY_SIZE bytes are left to the display driver (the X
+ * server binds its frame buffer, cursor and ring there through agpgart),
+ * buffer objects are bound into the rest when a submission uses them.  CPU
+ * mappings of buffer objects are write-combined mappings of their pages.
  */
 
-/* i810 specific ioctls
- * The device specific ioctl range is 0x40 to 0x79.
+struct drm_i810_gem_create {
+	__u64 size;
+	__u32 flags;		/* must be zero */
+	__u32 handle;		/* out */
+};
+
+struct drm_i810_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
+
+#define I810_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define I810_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+struct drm_i810_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
+
+/*
+ * Command submission.
+ *
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by I810_PKT().  The kernel validates every packet, resolves
+ * buffer object references (indices into the bo list) into aperture
+ * addresses and writes the resulting instructions into its own ring buffer.
+ * Data is host endian.  Hardware state is not preserved between
+ * submissions: a DEST packet must precede any VERTEX packet, texture maps
+ * not set by a TEXTURE packet point to a kernel scratch page.
  */
-#define DRM_I810_INIT		0x00
-#define DRM_I810_VERTEX		0x01
-#define DRM_I810_CLEAR		0x02
-#define DRM_I810_FLUSH		0x03
-#define DRM_I810_GETAGE		0x04
-#define DRM_I810_GETBUF		0x05
-#define DRM_I810_SWAP		0x06
-#define DRM_I810_COPY		0x07
-#define DRM_I810_DOCOPY		0x08
-#define DRM_I810_OV0INFO	0x09
-#define DRM_I810_FSTATUS	0x0a
-#define DRM_I810_OV0FLIP	0x0b
-#define DRM_I810_MC		0x0c
-#define DRM_I810_RSTATUS	0x0d
-#define DRM_I810_FLIP		0x0e
+#define I810_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define I810_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define I810_PKT_NDW(hdr)	((hdr) >> 16)
 
-#define DRM_IOCTL_I810_INIT		DRM_IOW( DRM_COMMAND_BASE + DRM_I810_INIT, drm_i810_init_t)
-#define DRM_IOCTL_I810_VERTEX		DRM_IOW( DRM_COMMAND_BASE + DRM_I810_VERTEX, drm_i810_vertex_t)
-#define DRM_IOCTL_I810_CLEAR		DRM_IOW( DRM_COMMAND_BASE + DRM_I810_CLEAR, drm_i810_clear_t)
-#define DRM_IOCTL_I810_FLUSH		DRM_IO(  DRM_COMMAND_BASE + DRM_I810_FLUSH)
-#define DRM_IOCTL_I810_GETAGE		DRM_IO(  DRM_COMMAND_BASE + DRM_I810_GETAGE)
-#define DRM_IOCTL_I810_GETBUF		DRM_IOWR(DRM_COMMAND_BASE + DRM_I810_GETBUF, drm_i810_dma_t)
-#define DRM_IOCTL_I810_SWAP		DRM_IO(  DRM_COMMAND_BASE + DRM_I810_SWAP)
-#define DRM_IOCTL_I810_COPY		DRM_IOW( DRM_COMMAND_BASE + DRM_I810_COPY, drm_i810_copy_t)
-#define DRM_IOCTL_I810_DOCOPY		DRM_IO(  DRM_COMMAND_BASE + DRM_I810_DOCOPY)
-#define DRM_IOCTL_I810_OV0INFO		DRM_IOR( DRM_COMMAND_BASE + DRM_I810_OV0INFO, drm_i810_overlay_t)
-#define DRM_IOCTL_I810_FSTATUS		DRM_IO ( DRM_COMMAND_BASE + DRM_I810_FSTATUS)
-#define DRM_IOCTL_I810_OV0FLIP		DRM_IO ( DRM_COMMAND_BASE + DRM_I810_OV0FLIP)
-#define DRM_IOCTL_I810_MC		DRM_IOW( DRM_COMMAND_BASE + DRM_I810_MC, drm_i810_mc_t)
-#define DRM_IOCTL_I810_RSTATUS		DRM_IO ( DRM_COMMAND_BASE + DRM_I810_RSTATUS)
-#define DRM_IOCTL_I810_FLIP             DRM_IO ( DRM_COMMAND_BASE + DRM_I810_FLIP)
+#define I810_PKT_DEST		0x1	/* struct drm_i810_pkt_dest */
+#define I810_PKT_STATE		0x2	/* render state instructions, ndw dwords */
+#define I810_PKT_TEXTURE	0x3	/* struct drm_i810_pkt_texture */
+#define I810_PKT_VERTEX		0x4	/* primitive dword + vertex data */
+#define I810_PKT_CLEAR		0x5	/* struct drm_i810_pkt_clear */
+#define I810_PKT_BLIT		0x6	/* struct drm_i810_pkt_blit */
 
-typedef struct _drm_i810_clear {
-	int clear_color;
-	int clear_depth;
-	int flags;
-} drm_i810_clear_t;
+#define I810_NO_BO		0xffffffff
 
-/* These may be placeholders if we have more cliprects than
- * I810_NR_SAREA_CLIPRECTS.  In that case, the client sets discard to
- * false, indicating that the buffer will be dispatched again with a
- * new set of cliprects.
+/* Render target.  Color and depth buffer are 16 bits per pixel and share
+ * the pitch, offsets are 4 KiB aligned.  Rendering is clipped to the
+ * drawing rectangle (exclusive x2/y2), which must lie inside the surface.
+ * Without a depth buffer depth accesses go to the color buffer, depth test
+ * and depth writes have to be disabled then.
  */
-typedef struct _drm_i810_vertex {
-	int idx;		/* buffer index */
-	int used;		/* nr bytes in use */
-	int discard;		/* client is finished with the buffer? */
-} drm_i810_vertex_t;
+#define I810_DEST_ARGB1555	1
+#define I810_DEST_RGB565	2
 
-typedef struct _drm_i810_copy_t {
-	int idx;		/* buffer index */
-	int used;		/* nr bytes in use */
-	void *address;		/* Address to copy from */
-} drm_i810_copy_t;
+struct drm_i810_pkt_dest {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 depth_bo;		/* I810_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 pitch;		/* bytes: 512, 1024, 2048 or 4096 */
+	__u32 width;		/* surface size in pixels */
+	__u32 height;
+	__u32 format;		/* I810_DEST_* */
+	__u32 dither;		/* x/y dither bias, bits 27:24 of DRAWRECT_INFO dword 1 */
+	__u32 x1, y1;		/* drawing rectangle */
+	__u32 x2, y2;
+	__s32 xorg, yorg;	/* drawing origin, may lie outside the surface */
+};
 
-#define PR_TRIANGLES         (0x0<<18)
-#define PR_TRISTRIP_0        (0x1<<18)
-#define PR_TRISTRIP_1        (0x2<<18)
-#define PR_TRIFAN            (0x3<<18)
-#define PR_POLYGON           (0x4<<18)
-#define PR_LINES             (0x5<<18)
-#define PR_LINESTRIP         (0x6<<18)
-#define PR_RECTS             (0x7<<18)
-#define PR_MASK              (0x7<<18)
+/*
+ * I810_PKT_STATE carries 3D render state instructions as built by the
+ * client (GFXRENDERSTATE, instruction type 3).  Accepted are, with all
+ * reserved bits clear:
+ *   single dword: MAP_COLOR_STAGES, MAP_ALPHA_STAGES, LINEWIDTH_CULL_SHADE,
+ *     BOOL_1, BOOL_2, VERTEX_FMT, ANTIALIAS, PV_RULE, SRC_DEST_MONO,
+ *     ZBIAS_ALPHAFUNC, FOG_COLOR, MAP_TEXELS, SCISSOR_ENABLE
+ *   multi dword: COLOR_FACTOR (2), STIPPLE (2), SCISSOR_INFO (3),
+ *     MAP_PALETTE_LOAD (257, 16 bit entries)
+ * Texture map instructions are generated by the kernel from TEXTURE
+ * packets, destination buffer state from DEST packets.
+ */
 
-typedef struct drm_i810_dma {
-	void *virtual;
-	int request_idx;
-	int request_size;
-	int granted;
-} drm_i810_dma_t;
+/* Texture map state of one unit, the instruction dwords of the matching
+ * GFXRENDERSTATE instructions; the map and coordinate set IDs are taken
+ * from the unit.  Dimensions are log2 or exact (MI2), all mip levels share
+ * the pitch and follow each other, the last level is the min mip of mll.
+ */
+struct drm_i810_pkt_texture {
+	__u32 unit;		/* 0 or 1 */
+	__u32 bo;
+	__u32 offset;		/* 16 byte aligned */
+	__u32 mi1;		/* MAP_INFO dword 1: format and pitch */
+	__u32 mi2;		/* MAP_INFO dword 2: dimensions */
+	__u32 mf;		/* MAP_FILTER */
+	__u32 mlc;		/* MAP_LOD_CTL */
+	__u32 mll;		/* MAP_LOD_LIMITS */
+	__u32 mcs;		/* MAP_COORD_SETS */
+};
 
-typedef struct _drm_i810_overlay_t {
-	unsigned int offset;	/* Address of the Overlay Regs */
-	unsigned int physical;
-} drm_i810_overlay_t;
+/* I810_PKT_VERTEX: dword 0 is the primitive type, followed by 1 to
+ * I810_PARAM_VERTEX_MAX / 4 dwords of vertices in the current vertex format.
+ */
+#define I810_PRIM_TRIANGLES	0
+#define I810_PRIM_TRISTRIP	1
+#define I810_PRIM_TRISTRIP_RVS	2
+#define I810_PRIM_TRIFAN	3
+#define I810_PRIM_POLYGON	4
+#define I810_PRIM_LINES		5
+#define I810_PRIM_LINESTRIP	6
+#define I810_PRIM_RECTS		7
 
-typedef struct _drm_i810_mc {
-	int idx;		/* buffer index */
-	int used;		/* nr bytes in use */
-	int num_blocks;		/* number of GFXBlocks */
-	int *length;		/* List of lengths for GFXBlocks (FUTURE) */
-	unsigned int last_render;	/* Last Render Request */
-} drm_i810_mc_t;
+/* Solid fill of a 16 bpp buffer by the blitter, also for depth buffers */
+struct drm_i810_pkt_clear {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;		/* bytes */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;
+};
+
+/* Copy by the blitter, source and destination may overlap */
+struct drm_i810_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 cpp;		/* 1, 2 or 4 */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+};
+
+#define I810_SUBMIT_BO_READ	0x1
+#define I810_SUBMIT_BO_WRITE	0x2
+
+struct drm_i810_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* I810_SUBMIT_BO_* */
+};
+
+struct drm_i810_submit {
+	__u64 bos;		/* struct drm_i810_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
+
+/* DRM master only: describe [offset, offset + size) of the display range,
+ * e.g. the front buffer of the X server, as a buffer object.  It is not
+ * moved or backed by kernel pages, the display driver owns the memory bound
+ * there.  Released by a request with size 0 or when the file is closed.
+ */
+struct drm_i810_fb_reserve {
+	__u64 offset;		/* page aligned */
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/*
+ * DRM master only: exclusive engine access for the 2D display driver.
+ * Acquiring waits for the kernel's commands and hands over the low priority
+ * ring: the display driver programs its own ring buffer before use.  Before
+ * the release it waits for its ring to drain, the kernel then programs its
+ * ring again.  Submissions of others wait meanwhile, those of the owner
+ * fail with -EBUSY.  Closing the file releases the engine.
+ */
+#define I810_ENGINE_ACQUIRE	1
+#define I810_ENGINE_RELEASE	2
+
+struct drm_i810_engine {
+	__u32 op;
+	__u32 pad;
+};
 
 #if defined(__cplusplus)
 }

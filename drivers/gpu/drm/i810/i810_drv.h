@@ -1,8 +1,9 @@
-/* i810_drv.h -- Private header for the Matrox g200/g400 driver -*- linux-c -*-
+/* i810_drv.h -- Private header for the Intel i810/i815 driver -*- linux-c -*-
  * Created: Mon Dec 13 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,215 +33,269 @@
 #ifndef _I810_DRV_H_
 #define _I810_DRV_H_
 
-#include <drm/drm_ioctl.h>
-#include <drm/drm_legacy.h>
-#include <drm/i810_drm.h>
+#include <linux/agp_backend.h>
+#include <linux/dma-fence.h>
+#include <linux/hrtimer.h>
+#include <linux/io.h>
+#include <linux/pci.h>
+#include <linux/timer.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
-/* General customization:
- */
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
+#include <drm/i810_drm.h>
+#include <drm/ttm/ttm_bo.h>
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_placement.h>
 
 #define DRIVER_AUTHOR		"VA Linux Systems Inc."
 
 #define DRIVER_NAME		"i810"
 #define DRIVER_DESC		"Intel i810"
-#define DRIVER_DATE		"20030605"
 
-/* Interface history
- *
- * 1.1   - XFree86 4.1
- * 1.2   - XvMC interfaces
- *       - XFree86 4.2
- * 1.2.1 - Disable copying code (leave stub ioctls for backwards compatibility)
- *       - Remove requirement for interrupt (leave stubs again)
- * 1.3   - Add page flipping.
- * 1.4   - fix DRM interface
- */
-#define DRIVER_MAJOR		1
-#define DRIVER_MINOR		4
+/* 2.0 - GEM/TTM render driver for DRI2 */
+#define DRIVER_MAJOR		2
+#define DRIVER_MINOR		0
 #define DRIVER_PATCHLEVEL	0
 
-typedef struct drm_i810_buf_priv {
-	u32 *in_use;
-	int my_use_idx;
-	int currently_mapped;
-	void *virtual;
-	void *kernel_virtual;
-	drm_local_map_t map;
-} drm_i810_buf_priv_t;
+/* Kernel area at the top of the aperture: scratch page, then the ring */
+#define I810_SCRATCH_SIZE	PAGE_SIZE
+#define I810_RING_SIZE		(128 * 1024)
+#define I810_KAREA_SIZE		(I810_SCRATCH_SIZE + I810_RING_SIZE)
 
-typedef struct _drm_i810_ring_buffer {
-	int tail_mask;
-	unsigned long Start;
-	unsigned long End;
-	unsigned long Size;
-	u8 *virtual_start;
-	int head;
-	int tail;
-	int space;
-	drm_local_map_t map;
-} drm_i810_ring_buffer_t;
+#define I810_VERTEX_MAX_DWORDS	1023	/* DRI1 limit: 4 KiB buffer with header */
+#define I810_MAX_SUBMIT_BOS	65536
+#define I810_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
+#define I810_LOCKUP_TIMEOUT	(2 * HZ)
 
-typedef struct drm_i810_private {
-	struct drm_local_map *sarea_map;
-	struct drm_local_map *mmio_map;
+/* Status page dword written with the sequence number of each submission */
+#define I810_HWS_SEQ		32
 
-	drm_i810_sarea_t *sarea_priv;
-	drm_i810_ring_buffer_t ring;
+struct i810_stats {
+	atomic64_t submits;
+	atomic64_t cmd_bytes;
+	atomic64_t ring_bytes;
+	atomic64_t ring_waits;
+	atomic64_t ring_wait_ns;
+	atomic64_t engine_acquires;
+	atomic64_t lockups;
+};
 
-	void *hw_status_page;
-	unsigned long counter;
+struct i810_device {
+	struct drm_device drm;
+	struct ttm_device bdev;
 
-	dma_addr_t dma_status_page;
+	void __iomem *mmio;
+	u16 chipset;		/* PCI device ID */
 
-	struct drm_buf *mmap_buffer;
+	/* GTT through the intel-agp bridge, not acquired after setup */
+	struct agp_bridge_data *agp_bridge;
+	resource_size_t aper_base;
+	u64 aper_size;
+	unsigned long display_pages;	/* [0, display) for the display driver */
+	unsigned long tt_pages;		/* buffer objects in [display, tt) */
+	struct agp_memory *karea;
+	u32 karea_gtt;
+	void __iomem *karea_cpu;
 
-	u32 front_di1, back_di1, zi1;
+	/* Low priority ring and hardware status page */
+	u32 ring_gtt;
+	void __iomem *ring;
+	u32 tail;
+	u32 space;
+	bool ring_active;	/* programmed by us since the last handover */
+	u32 scratch_gtt;
+	__le32 *hws;
+	dma_addr_t hws_bus;
+	u8 ddx_colexp;		/* BITBLT_CNTL color depth of the display driver */
 
-	int back_offset;
-	int depth_offset;
-	int overlay_offset;
-	int overlay_physical;
-	int w, h;
-	int pitch;
-	int back_pitch;
-	int depth_pitch;
+	/* Submissions are numbered, the number is also the dma_fence seqno */
+	spinlock_t fence_lock;
+	u64 fence_context;
+	u64 seq_emitted;
+	u64 seq_retired;
+	struct list_head fence_list;
+	wait_queue_head_t fence_queue;
+	struct timer_list fence_timer;	/* lockup detection, irq fallback */
+	struct hrtimer poll_timer;	/* polls the status page without irq */
+	unsigned long last_progress;
+	u32 last_head;
+	struct work_struct reset_work;
+	bool irq_requested;
 
-	int do_boxes;
-	int dma_used;
+	struct mutex submit_lock;
+	struct i810_stats stats;
 
-	int current_page;
-	int page_flipping;
+	/* DRM master owning the engine for 2D */
+	struct drm_file *engine_owner;
+	wait_queue_head_t engine_queue;
 
-	wait_queue_head_t irq_queue;
-	atomic_t irq_received;
-	atomic_t irq_emitted;
+	/* Front buffer of the display driver as a buffer object */
+	struct i810_bo *reserve_bo;
+	struct drm_file *reserve_owner;
+};
 
-	int front_offset;
-} drm_i810_private_t;
+struct i810_bo {
+	struct ttm_buffer_object tbo;
+	struct ttm_placement placement;
+	struct ttm_place place;
+	bool display;		/* describes display driver memory, pinned */
+};
+
+struct i810_fence {
+	struct dma_fence base;
+	struct list_head node;
+};
+
+static inline struct i810_device *to_i810_device(struct drm_device *dev)
+{
+	return container_of(dev, struct i810_device, drm);
+}
+
+static inline struct i810_device *bdev_to_i810(struct ttm_device *bdev)
+{
+	return container_of(bdev, struct i810_device, bdev);
+}
+
+static inline struct i810_bo *to_i810_bo(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct i810_bo, tbo.base);
+}
+
+static inline struct i810_bo *ttm_to_i810_bo(struct ttm_buffer_object *tbo)
+{
+	return container_of(tbo, struct i810_bo, tbo);
+}
+
+/* Aperture address of a buffer, both memory types start at offset 0 */
+static inline u32 i810_bo_gtt_offset(struct i810_bo *bo)
+{
+	return bo->tbo.resource->start << PAGE_SHIFT;
+}
+
+				/* i810_drv.c */
+extern int i810_irq;
 
 				/* i810_dma.c */
-extern int i810_driver_dma_quiescent(struct drm_device *dev);
-void i810_driver_reclaim_buffers(struct drm_device *dev,
-			         struct drm_file *file_priv);
-extern int i810_driver_load(struct drm_device *, unsigned long flags);
-extern void i810_driver_lastclose(struct drm_device *dev);
-extern void i810_driver_preclose(struct drm_device *dev,
-				 struct drm_file *file_priv);
+int i810_dma_init(struct i810_device *idev);
+void i810_dma_fini(struct i810_device *idev);
+int i810_ring_begin(struct i810_device *idev, unsigned int ndw);
+void i810_ring_advance(struct i810_device *idev);
+int i810_ring_start(struct i810_device *idev);
+int i810_ring_emit_seq(struct i810_device *idev, u64 *seq);
+int i810_wait_idle_locked(struct i810_device *idev);
+void i810_engine_handover(struct i810_device *idev);
+struct dma_fence *i810_fence_create(struct i810_device *idev, u64 seqno);
+void i810_fence_process(struct i810_device *idev);
+int i810_irq_init(struct i810_device *idev);
+void i810_irq_fini(struct i810_device *idev);
+void i810_stats_init(struct i810_device *idev);
 
-extern long i810_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
-extern const struct drm_ioctl_desc i810_ioctls[];
-extern int i810_max_ioctl;
+static inline void i810_out_ring(struct i810_device *idev, u32 val)
+{
+	writel_relaxed(val, idev->ring + idev->tail);
+	idev->tail = (idev->tail + 4) & (I810_RING_SIZE - 1);
+}
 
-#define I810_BASE(reg)		((unsigned long) \
-				dev_priv->mmio_map->handle)
-#define I810_ADDR(reg)		(I810_BASE(reg) + reg)
-#define I810_DEREF(reg)		(*(__volatile__ int *)I810_ADDR(reg))
-#define I810_READ(reg)		I810_DEREF(reg)
-#define I810_WRITE(reg, val)	do { I810_DEREF(reg) = val; } while (0)
-#define I810_DEREF16(reg)	(*(__volatile__ u16 *)I810_ADDR(reg))
-#define I810_READ16(reg)	I810_DEREF16(reg)
-#define I810_WRITE16(reg, val)	do { I810_DEREF16(reg) = val; } while (0)
+void i810_out_ring_data(struct i810_device *idev, const u32 *data,
+			unsigned int ndw);
 
-#define I810_VERBOSE 0
-#define RING_LOCALS	unsigned int outring, ringmask; \
-			volatile char *virt;
+				/* i810_ttm.c */
+int i810_ttm_init(struct i810_device *idev);
+void i810_ttm_fini(struct i810_device *idev);
+void i810_bo_placement_tt(struct i810_bo *bo);
+int i810_gem_create_ioctl(struct drm_device *dev, void *data,
+			  struct drm_file *file_priv);
+int i810_gem_mmap_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv);
+int i810_gem_wait_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv);
+int i810_fb_reserve_ioctl(struct drm_device *dev, void *data,
+			  struct drm_file *file_priv);
+void i810_reserve_file_close(struct i810_device *idev,
+			     struct drm_file *file_priv);
+void i810_reserve_release(struct i810_device *idev);
 
-#define BEGIN_LP_RING(n) do {					\
-	if (I810_VERBOSE)					\
-		DRM_DEBUG("BEGIN_LP_RING(%d)\n", n);		\
-	if (dev_priv->ring.space < n*4)				\
-		i810_wait_ring(dev, n*4);			\
-	dev_priv->ring.space -= n*4;				\
-	outring = dev_priv->ring.tail;				\
-	ringmask = dev_priv->ring.tail_mask;			\
-	virt = dev_priv->ring.virtual_start;			\
-} while (0)
+				/* i810_submit.c */
+int i810_submit_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv);
+int i810_engine_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv);
+void i810_engine_release(struct i810_device *idev, struct drm_file *file_priv);
 
-#define ADVANCE_LP_RING() do {					\
-	if (I810_VERBOSE)					\
-		DRM_DEBUG("ADVANCE_LP_RING\n");			\
-	dev_priv->ring.tail = outring;				\
-	I810_WRITE(LP_RING + RING_TAIL, outring);		\
-} while (0)
+#define I810_READ(reg)		readl(idev->mmio + (reg))
+#define I810_WRITE(reg, val)	writel(val, idev->mmio + (reg))
+#define I810_READ16(reg)	readw(idev->mmio + (reg))
+#define I810_WRITE16(reg, val)	writew(val, idev->mmio + (reg))
+#define I810_READ8(reg)		readb(idev->mmio + (reg))
+#define I810_WRITE8(reg, val)	writeb(val, idev->mmio + (reg))
 
-#define OUT_RING(n) do {					\
-	if (I810_VERBOSE)					\
-		DRM_DEBUG("   OUT_RING %x\n", (int)(n));	\
-	*(volatile unsigned int *)(virt + outring) = n;		\
-	outring += 4;						\
-	outring &= ringmask;					\
-} while (0)
-
-#define GFX_OP_USER_INTERRUPT		((0<<29)|(2<<23))
-#define GFX_OP_BREAKPOINT_INTERRUPT	((0<<29)|(1<<23))
-#define CMD_REPORT_HEAD			(7<<23)
-#define CMD_STORE_DWORD_IDX		((0x21<<23) | 0x1)
-#define CMD_OP_BATCH_BUFFER  ((0x0<<29)|(0x30<<23)|0x1)
-
-#define INST_PARSER_CLIENT   0x00000000
-#define INST_OP_FLUSH        0x02000000
-#define INST_FLUSH_MAP_CACHE 0x00000001
-
-#define BB1_START_ADDR_MASK   (~0x7)
-#define BB1_PROTECTED         (1<<0)
-#define BB1_UNPROTECTED       (0<<0)
-#define BB2_END_ADDR_MASK     (~0x7)
-
-#define I810REG_HWSTAM		0x02098
-#define I810REG_INT_IDENTITY_R	0x020a4
-#define I810REG_INT_MASK_R	0x020a8
-#define I810REG_INT_ENABLE_R	0x020a0
-
+/* Registers, from the DRI1 kernel driver and the X driver */
 #define LP_RING			0x2030
-#define HP_RING			0x2040
 #define RING_TAIL		0x00
 #define TAIL_ADDR		0x000FFFF8
 #define RING_HEAD		0x04
-#define HEAD_WRAP_COUNT		0xFFE00000
-#define HEAD_WRAP_ONE		0x00200000
 #define HEAD_ADDR		0x001FFFFC
 #define RING_START		0x08
-#define START_ADDR		0x00FFFFF8
+#define START_ADDR		0x03FFFFF8
 #define RING_LEN		0x0C
-#define RING_NR_PAGES		0x000FF000
+#define RING_NR_PAGES		0x001FF000
 #define RING_REPORT_MASK	0x00000006
-#define RING_REPORT_64K		0x00000002
-#define RING_REPORT_128K	0x00000004
 #define RING_NO_REPORT		0x00000000
 #define RING_VALID_MASK		0x00000001
 #define RING_VALID		0x00000001
-#define RING_INVALID		0x00000000
 
-#define GFX_OP_SCISSOR         ((0x3<<29)|(0x1c<<24)|(0x10<<19))
-#define SC_UPDATE_SCISSOR       (0x1<<1)
-#define SC_ENABLE_MASK          (0x1<<0)
-#define SC_ENABLE               (0x1<<0)
+#define HWS_PGA			0x2080
+#define IPEIR			0x2088
+#define IPEHR			0x208C
+#define INST_DONE		0x2090
+#define HWSTAM			0x2098
+#define IER			0x20a0
+#define IIR			0x20a4
+#define IMR			0x20a8
+#	define USER_INTERRUPT		0x0002
+#define EIR			0x20b0
+#define EMR			0x20b4
+#define ESR			0x20b8
+#define INST_PM			0x20c0
 
-#define GFX_OP_SCISSOR_INFO    ((0x3<<29)|(0x1d<<24)|(0x81<<16)|(0x1))
-#define SCI_YMIN_MASK      (0xffff<<16)
-#define SCI_XMIN_MASK      (0xffff<<0)
-#define SCI_YMAX_MASK      (0xffff<<16)
-#define SCI_XMAX_MASK      (0xffff<<0)
+#define BITBLT_CNTL		0x7000c
+#	define COLEXP_MODE		0x30
+#	define COLEXP_16BPP		0x10
 
-#define GFX_OP_COLOR_FACTOR      ((0x3<<29)|(0x1d<<24)|(0x1<<16)|0x0)
-#define GFX_OP_STIPPLE           ((0x3<<29)|(0x1d<<24)|(0x83<<16))
-#define GFX_OP_MAP_INFO          ((0x3<<29)|(0x1d<<24)|0x2)
-#define GFX_OP_DESTBUFFER_VARS   ((0x3<<29)|(0x1d<<24)|(0x85<<16)|0x0)
-#define GFX_OP_DRAWRECT_INFO     ((0x3<<29)|(0x1d<<24)|(0x80<<16)|(0x3))
-#define GFX_OP_PRIMITIVE         ((0x3<<29)|(0x1f<<24))
+/* Instructions */
+#define MI_NOOP			0x00000000
+#define INST_PARSER_CLIENT	0x00000000
+#define INST_OP_FLUSH		0x02000000
+#define INST_FLUSH_MAP_CACHE	0x00000001
+#define MI_FLUSH		(INST_PARSER_CLIENT | INST_OP_FLUSH | \
+				 INST_FLUSH_MAP_CACHE)
+#define CMD_STORE_DWORD_IDX	((0x21 << 23) | 0x1)
+#define GFX_OP_USER_INTERRUPT	((0 << 29) | (2 << 23))
 
-#define CMD_OP_Z_BUFFER_INFO     ((0x0<<29)|(0x16<<23))
-#define CMD_OP_DESTBUFFER_INFO   ((0x0<<29)|(0x15<<23))
-#define CMD_OP_FRONTBUFFER_INFO  ((0x0<<29)|(0x14<<23))
-#define CMD_OP_WAIT_FOR_EVENT    ((0x0<<29)|(0x03<<23))
+#define CMD_OP_Z_BUFFER_INFO	((0x0 << 29) | (0x16 << 23))
+#define CMD_OP_DESTBUFFER_INFO	((0x0 << 29) | (0x15 << 23))
+#define GFX_OP_DESTBUFFER_VARS	((0x3 << 29) | (0x1d << 24) | (0x85 << 16) | 0x0)
+#	define DV_PF_555		(0x1 << 8)
+#	define DV_PF_565		(0x2 << 8)
+#define GFX_OP_DRAWRECT_INFO	((0x3 << 29) | (0x1d << 24) | (0x80 << 16) | (0x3))
+#	define DR1_RECT_CLIP_ENABLE	(0x0 << 31)
+#	define DR1_DITHER_BIAS_MASK	(0xf << 24)
+#define GFX_OP_MAP_INFO		((0x3 << 29) | (0x1d << 24) | 0x2)
+#define GFX_OP_MAP_LOD_LIMITS	((0x3 << 29) | (0x1c << 24) | (0x3 << 19))
+#	define MLL_UPDATE_MAX_MIP	(1 << 13)
+#	define MLL_UPDATE_MIN_MIP	(1 << 4)
+#define GFX_OP_PRIMITIVE	((0x3 << 29) | (0x1f << 24))
+#	define PR_SHIFT			18
 
-#define BR00_BITBLT_CLIENT   0x40000000
-#define BR00_OP_COLOR_BLT    0x10000000
-#define BR00_OP_SRC_COPY_BLT 0x10C00000
-#define BR13_SOLID_PATTERN   0x80000000
-
-#define WAIT_FOR_PLANE_A_SCANLINES (1<<1)
-#define WAIT_FOR_PLANE_A_FLIP      (1<<2)
-#define WAIT_FOR_VBLANK (1<<3)
+#define BR00_BITBLT_CLIENT	0x40000000
+#define BR00_OP_COLOR_BLT	0x10000000
+#define BR00_OP_SRC_COPY_BLT	0x10C00000
+#define BR13_SOLID_PATTERN	0x80000000
+#define BR13_RIGHT_TO_LEFT	0x40000000
 
 #endif

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_I810
+	tristate "Intel i810/i815 3D acceleration"
+	depends on DRM && PCI && AGP_INTEL && X86
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed buffers and
+	  validated command submission for the 3D engine and blitter of the
+	  Intel i810, i810-DC100, i810E and i815 integrated graphics, used by
+	  the Mesa i810 DRI2 driver. Display is left to the X driver. Later
+	  Intel chips are driven by i915.
+
+	  All memory is system memory mapped through the GTT of the
+	  intel-agp driver, which has to be loaded. The aperture is split
+	  between the X server (module parameter display_mb) and buffer
+	  objects. i810fb claims the same PCI IDs, only one of the two
+	  drivers can bind to the device.
+
+	  If M is selected, the module will be called i810.
