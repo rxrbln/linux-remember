@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_MGA
+	tristate "Matrox G200/G400/G550 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	select FW_LOADER
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the 3D engine of Matrox G200, G400, G450
+	  and G550 cards, used by the Mesa mga DRI2 driver. Display is left
+	  to the X driver or another display driver. The WARP microcode
+	  matrox/g200_warp.fw or matrox/g400_warp.fw is required.
+
+	  The desktop G200 PCI IDs are also claimed by mgag200, only one
+	  of the two drivers can bind to such a card.
+
+	  If M is selected, the module will be called mga.

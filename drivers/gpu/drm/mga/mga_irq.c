@@ -2,6 +2,7 @@
  */
 /*
  * Copyright (C) The Weather Channel, Inc.  2002.  All Rights Reserved.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * The Weather Channel (TM) funded Tungsten Graphics to develop the
  * initial release of the Radeon 8500 driver under the XFree86 license.
@@ -31,139 +32,241 @@
  *    Eric Anholt <anholt@FreeBSD.org>
  */
 
+#include <linux/interrupt.h>
+#include <linux/slab.h>
+
 #include "mga_drv.h"
 
-u32 mga_get_vblank_counter(struct drm_device *dev, unsigned int pipe)
+/* ================================================================
+ * Fences
+ */
+
+static const char *mga_fence_get_driver_name(struct dma_fence *fence)
 {
-	const drm_mga_private_t *const dev_priv =
-		(drm_mga_private_t *) dev->dev_private;
-
-	if (pipe != 0)
-		return 0;
-
-	return atomic_read(&dev_priv->vbl_received);
+	return "mga";
 }
 
-
-irqreturn_t mga_driver_irq_handler(int irq, void *arg)
+static const char *mga_fence_get_timeline_name(struct dma_fence *fence)
 {
-	struct drm_device *dev = (struct drm_device *) arg;
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
-	int status;
-	int handled = 0;
+	return "mga-dma";
+}
 
-	status = MGA_READ(MGA_STATUS);
+static const struct dma_fence_ops mga_fence_ops = {
+	.get_driver_name = mga_fence_get_driver_name,
+	.get_timeline_name = mga_fence_get_timeline_name,
+};
 
-	/* VBLANK interrupt */
-	if (status & MGA_VLINEPEN) {
-		MGA_WRITE(MGA_ICLEAR, MGA_VLINEICLR);
-		atomic_inc(&dev_priv->vbl_received);
-		drm_handle_vblank(dev, 0);
-		handled = 1;
+bool mga_seq_retired(struct mga_device *mdev, u64 seqno)
+{
+	return seqno <= READ_ONCE(mdev->seq_retired);
+}
+
+/* Retire batches up to the DWGSYNC tag written by the engine */
+void mga_fence_process(struct mga_device *mdev)
+{
+	struct mga_fence *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+	u64 outstanding;
+	u32 tag, delta;
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+
+	tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
+	outstanding = mdev->seq_emitted - mdev->seq_retired;
+	delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
+	if (delta && delta <= outstanding) {
+		WRITE_ONCE(mdev->seq_retired, mdev->seq_retired + delta);
+		mdev->last_progress = jiffies;
 	}
 
-	/* SOFTRAP interrupt */
-	if (status & MGA_SOFTRAPEN) {
+	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
+		if (f->base.seqno > mdev->seq_retired)
+			break;
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &done);
+	}
+
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &done, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&mdev->fence_queue);
+}
+
+void mga_fence_fail_all(struct mga_device *mdev)
+{
+	struct mga_fence *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	WRITE_ONCE(mdev->seq_retired, mdev->seq_emitted);
+	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
+		dma_fence_set_error(&f->base, -EIO);
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &done);
+	}
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &done, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&mdev->fence_queue);
+}
+
+struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno)
+{
+	struct mga_fence *f;
+	unsigned long flags;
+
+	f = kzalloc_obj(*f);
+	if (!f)
+		return NULL;
+
+	dma_fence_init(&f->base, &mga_fence_ops, &mdev->fence_lock,
+		       mdev->fence_context, seqno);
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	if (seqno <= mdev->seq_retired) {
+		dma_fence_signal_locked(&f->base);
+	} else {
+		/* The pending list holds its own reference */
+		dma_fence_get(&f->base);
+		list_add_tail(&f->node, &mdev->fence_list);
+	}
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	return &f->base;
+}
+
+/* Uninterruptible: a submission is not restartable once batches are queued */
+int mga_seq_wait(struct mga_device *mdev, u64 seqno)
+{
+	long ret;
+
+	if (mga_seq_retired(mdev, seqno))
+		return 0;
+
+	ret = wait_event_timeout(mdev->fence_queue,
+				 (mga_fence_process(mdev),
+				  mga_seq_retired(mdev, seqno)),
+				 MGA_LOCKUP_TIMEOUT);
+	return ret ? 0 : -ETIMEDOUT;
+}
+
+/* ================================================================
+ * Interrupts
+ */
+
+/* Acknowledge a soft trap and continue the primary DMA behind it */
+static bool mga_softrap_ack(struct mga_device *mdev)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&mdev->hw_lock, flags);
+	pending = MGA_READ(MGA_STATUS) & MGA_SOFTRAPEN;
+	if (pending) {
 		const u32 prim_start = MGA_READ(MGA_PRIMADDRESS);
 		const u32 prim_end = MGA_READ(MGA_PRIMEND);
 
-
 		MGA_WRITE(MGA_ICLEAR, MGA_SOFTRAPICLR);
 
-		/* In addition to clearing the interrupt-pending bit, we
-		 * have to write to MGA_PRIMEND to re-start the DMA operation.
-		 */
 		if ((prim_start & ~0x03) != (prim_end & ~0x03))
 			MGA_WRITE(MGA_PRIMEND, prim_end);
-
-		atomic_inc(&dev_priv->last_fence_retired);
-		wake_up(&dev_priv->fence_queue);
-		handled = 1;
 	}
+	spin_unlock_irqrestore(&mdev->hw_lock, flags);
 
-	if (handled)
-		return IRQ_HANDLED;
-	return IRQ_NONE;
+	return pending;
 }
 
-int mga_enable_vblank(struct drm_device *dev, unsigned int pipe)
+static irqreturn_t mga_irq_handler(int irq, void *arg)
 {
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
+	struct mga_device *mdev = arg;
 
-	if (pipe != 0) {
-		DRM_ERROR("tried to enable vblank on non-existent crtc %u\n",
-			  pipe);
+	if (!mga_softrap_ack(mdev))
+		return IRQ_NONE;
+
+	mga_fence_process(mdev);
+	return IRQ_HANDLED;
+}
+
+/* Polls for progress in case an interrupt got lost and detects lockups */
+static void mga_fence_timer(struct timer_list *t)
+{
+	struct mga_device *mdev = timer_container_of(mdev, t, fence_timer);
+
+	mga_softrap_ack(mdev);
+	mga_fence_process(mdev);
+
+	if (READ_ONCE(mdev->seq_retired) == READ_ONCE(mdev->seq_emitted))
+		return;
+
+	if (time_after(jiffies, mdev->last_progress + MGA_LOCKUP_TIMEOUT))
+		schedule_work(&mdev->reset_work);
+	else
+		mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+}
+
+static void mga_reset_work(struct work_struct *work)
+{
+	struct mga_device *mdev = container_of(work, struct mga_device,
+					       reset_work);
+
+	mutex_lock(&mdev->submit_lock);
+	mga_fence_process(mdev);
+	if (mdev->seq_retired != mdev->seq_emitted &&
+	    time_after(jiffies, mdev->last_progress + MGA_LOCKUP_TIMEOUT))
+		mga_engine_reset(mdev);
+	mutex_unlock(&mdev->submit_lock);
+}
+
+int mga_irq_init(struct mga_device *mdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mdev->drm.dev);
+	int ret;
+
+	spin_lock_init(&mdev->fence_lock);
+	spin_lock_init(&mdev->hw_lock);
+	INIT_LIST_HEAD(&mdev->fence_list);
+	init_waitqueue_head(&mdev->fence_queue);
+	timer_setup(&mdev->fence_timer, mga_fence_timer, 0);
+	INIT_WORK(&mdev->reset_work, mga_reset_work);
+	mdev->fence_context = dma_fence_context_alloc(1);
+	mdev->seq_emitted = 0;
+	mdev->seq_retired = 0;
+
+	/* Disable all interrupts and clear stale ones */
+	MGA_WRITE(MGA_IEN, 0);
+	MGA_WRITE(MGA_ICLEAR, ~0);
+
+	ret = request_irq(pdev->irq, mga_irq_handler, IRQF_SHARED,
+			  DRIVER_NAME, mdev);
+	if (ret) {
+		drm_warn(&mdev->drm, "no interrupt (%d), polling for fences\n",
+			 ret);
 		return 0;
 	}
 
-	MGA_WRITE(MGA_IEN, MGA_VLINEIEN | MGA_SOFTRAPEN);
+	mdev->irq_requested = true;
+	MGA_WRITE(MGA_IEN, MGA_SOFTRAPIEN);
 	return 0;
 }
 
-
-void mga_disable_vblank(struct drm_device *dev, unsigned int pipe)
+void mga_irq_fini(struct mga_device *mdev)
 {
-	if (pipe != 0) {
-		DRM_ERROR("tried to disable vblank on non-existent crtc %u\n",
-			  pipe);
-	}
+	struct pci_dev *pdev = to_pci_dev(mdev->drm.dev);
 
-	/* Do *NOT* disable the vertical refresh interrupt.  MGA doesn't have
-	 * a nice hardware counter that tracks the number of refreshes when
-	 * the interrupt is disabled, and the kernel doesn't know the refresh
-	 * rate to calculate an estimate.
-	 */
-	/* MGA_WRITE(MGA_IEN, MGA_VLINEIEN | MGA_SOFTRAPEN); */
-}
-
-void mga_driver_fence_wait(struct drm_device *dev, unsigned int *sequence)
-{
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
-	unsigned int cur_fence;
-
-	/* Assume that the user has missed the current sequence number
-	 * by about a day rather than she wants to wait for years
-	 * using fences.
-	 */
-	wait_event_timeout(dev_priv->fence_queue,
-		    (((cur_fence = atomic_read(&dev_priv->last_fence_retired))
-		      - *sequence) <= (1 << 23)),
-		    msecs_to_jiffies(3000));
-
-	*sequence = cur_fence;
-}
-
-void mga_driver_irq_preinstall(struct drm_device *dev)
-{
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
-
-	/* Disable *all* interrupts */
 	MGA_WRITE(MGA_IEN, 0);
-	/* Clear bits if they're already high */
-	MGA_WRITE(MGA_ICLEAR, ~0);
-}
-
-int mga_driver_irq_postinstall(struct drm_device *dev)
-{
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
-
-	init_waitqueue_head(&dev_priv->fence_queue);
-
-	/* Turn on soft trap interrupt.  Vertical blank interrupts are enabled
-	 * in mga_enable_vblank.
-	 */
-	MGA_WRITE(MGA_IEN, MGA_SOFTRAPEN);
-	return 0;
-}
-
-void mga_driver_irq_uninstall(struct drm_device *dev)
-{
-	drm_mga_private_t *dev_priv = (drm_mga_private_t *) dev->dev_private;
-	if (!dev_priv)
-		return;
-
-	/* Disable *all* interrupts */
-	MGA_WRITE(MGA_IEN, 0);
-
-	dev->irq_enabled = false;
+	if (mdev->irq_requested)
+		free_irq(pdev->irq, mdev);
+	mdev->irq_requested = false;
+	timer_delete_sync(&mdev->fence_timer);
+	cancel_work_sync(&mdev->reset_work);
 }

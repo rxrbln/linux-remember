@@ -1,0 +1,1025 @@
+/* mga_submit.c -- Command submission for MGA G200/G400 -*- linux-c -*-
+ * Created: Thu Jan 27 02:53:43 2000 by jhartmann@precisioninsight.com
+ *
+ * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
+ * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * VA LINUX SYSTEMS AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ *
+ * Authors:
+ *    Jeff Hartmann <jhartmann@valinux.com>
+ *    Keith Whitwell <keith@tungstengraphics.com>
+ *
+ * Rewritten by:
+ *    Gareth Hughes <gareth@valinux.com>
+ */
+
+#include <linux/dma-resv.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_exec.h>
+
+#include "mga_drv.h"
+
+#define MGA_UPLOAD_CONTEXT	0x1
+#define MGA_UPLOAD_TEX0		0x2
+#define MGA_UPLOAD_TEX1		0x4
+
+struct mga_submit_bo {
+	struct mga_bo *bo;
+	u32 flags;
+	u32 offset;		/* video memory address once validated */
+};
+
+struct mga_tex_regs {
+	u32 texorg[5];
+	u32 texctl;
+	u32 texctl2;
+	u32 texfilter;
+	u32 texbordercol;
+	u32 texwidth;
+	u32 texheight;
+};
+
+struct mga_submit {
+	struct mga_device *mdev;
+	struct mga_submit_bo *bos;
+	u32 nr_bos;
+	bool emit;
+
+	struct drm_mga_pkt_context ctx;
+	bool ctx_valid;
+	u32 dstorg;
+	u32 zorg;
+	struct mga_tex_regs tex[2];
+	u32 pipe;
+	u32 dirty;
+	struct drm_mga_pkt_clip clip;
+};
+
+static bool mga_is_g400(struct mga_device *mdev)
+{
+	return mdev->chipset >= MGA_CARD_TYPE_G400;
+}
+
+/* ================================================================
+ * DMA hardware state programming functions
+ */
+
+static void mga_emit_clip_rect(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_clip *box = &s->clip;
+	unsigned int pitch = s->ctx.pitch;
+
+	/* Force reset of DWGCTL on G400 (eliminates clip disable bit).
+	 */
+	if (mga_is_g400(mdev)) {
+		DMA_BLOCK(MGA_DWGCTL, s->ctx.dwgctl,
+			  MGA_LEN + MGA_EXEC, 0x80000000,
+			  MGA_DWGCTL, s->ctx.dwgctl,
+			  MGA_LEN + MGA_EXEC, 0x80000000);
+	}
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_CXBNDRY, ((box->x2 - 1) << 16) | box->x1,
+		  MGA_YTOP, box->y1 * pitch, MGA_YBOT, (box->y2 - 1) * pitch);
+}
+
+static void mga_emit_context(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_context *ctx = &s->ctx;
+
+	DMA_BLOCK(MGA_DSTORG, s->dstorg,
+		  MGA_MACCESS, ctx->maccess,
+		  MGA_PLNWT, ctx->plnwt, MGA_DWGCTL, ctx->dwgctl);
+
+	DMA_BLOCK(MGA_ALPHACTRL, ctx->alphactrl,
+		  MGA_FOGCOL, ctx->fogcolor,
+		  MGA_WFLAG, ctx->wflag, MGA_ZORG, s->zorg);
+
+	/* Per drawable pitch, the DRI1 X server programmed these once */
+	DMA_BLOCK(MGA_PITCH, ctx->pitch,
+		  MGA_YDSTORG, 0x00000000,
+		  MGA_SRCORG, s->dstorg, MGA_DMAPAD, 0x00000000);
+
+	if (mga_is_g400(mdev)) {
+		DMA_BLOCK(MGA_WFLAG1, ctx->wflag,
+			  MGA_TDUALSTAGE0, ctx->tdualstage0,
+			  MGA_TDUALSTAGE1, ctx->tdualstage1, MGA_FCOL, ctx->fcol);
+
+		DMA_BLOCK(MGA_STENCIL, ctx->stencil,
+			  MGA_STENCILCTL, ctx->stencilctl,
+			  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
+	} else {
+		DMA_BLOCK(MGA_FCOL, ctx->fcol,
+			  MGA_DMAPAD, 0x00000000,
+			  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
+	}
+}
+
+static void mga_g200_emit_tex0(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct mga_tex_regs *tex = &s->tex[0];
+
+	DMA_BLOCK(MGA_TEXCTL2, tex->texctl2,
+		  MGA_TEXCTL, tex->texctl,
+		  MGA_TEXFILTER, tex->texfilter,
+		  MGA_TEXBORDERCOL, tex->texbordercol);
+
+	DMA_BLOCK(MGA_TEXORG, tex->texorg[0],
+		  MGA_TEXORG1, tex->texorg[1],
+		  MGA_TEXORG2, tex->texorg[2], MGA_TEXORG3, tex->texorg[3]);
+
+	DMA_BLOCK(MGA_TEXORG4, tex->texorg[4],
+		  MGA_TEXWIDTH, tex->texwidth,
+		  MGA_TEXHEIGHT, tex->texheight, MGA_WR24, tex->texwidth);
+
+	DMA_BLOCK(MGA_WR34, tex->texheight,
+		  MGA_TEXTRANS, 0x0000ffff,
+		  MGA_TEXTRANSHIGH, 0x0000ffff, MGA_DMAPAD, 0x00000000);
+}
+
+static void mga_g400_emit_tex0(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct mga_tex_regs *tex = &s->tex[0];
+
+	DMA_BLOCK(MGA_TEXCTL2, tex->texctl2 | MGA_G400_TC2_MAGIC,
+		  MGA_TEXCTL, tex->texctl,
+		  MGA_TEXFILTER, tex->texfilter,
+		  MGA_TEXBORDERCOL, tex->texbordercol);
+
+	DMA_BLOCK(MGA_TEXORG, tex->texorg[0],
+		  MGA_TEXORG1, tex->texorg[1],
+		  MGA_TEXORG2, tex->texorg[2], MGA_TEXORG3, tex->texorg[3]);
+
+	DMA_BLOCK(MGA_TEXORG4, tex->texorg[4],
+		  MGA_TEXWIDTH, tex->texwidth,
+		  MGA_TEXHEIGHT, tex->texheight, MGA_WR49, 0x00000000);
+
+	DMA_BLOCK(MGA_WR57, 0x00000000,
+		  MGA_WR53, 0x00000000,
+		  MGA_WR61, 0x00000000, MGA_WR52, MGA_G400_WR_MAGIC);
+
+	DMA_BLOCK(MGA_WR60, MGA_G400_WR_MAGIC,
+		  MGA_WR54, tex->texwidth | MGA_G400_WR_MAGIC,
+		  MGA_WR62, tex->texheight | MGA_G400_WR_MAGIC,
+		  MGA_DMAPAD, 0x00000000);
+
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_TEXTRANS, 0x0000ffff, MGA_TEXTRANSHIGH, 0x0000ffff);
+}
+
+static void mga_g400_emit_tex1(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct mga_tex_regs *tex = &s->tex[1];
+
+	DMA_BLOCK(MGA_TEXCTL2, (tex->texctl2 |
+				MGA_MAP1_ENABLE |
+				MGA_G400_TC2_MAGIC),
+		  MGA_TEXCTL, tex->texctl,
+		  MGA_TEXFILTER, tex->texfilter,
+		  MGA_TEXBORDERCOL, tex->texbordercol);
+
+	DMA_BLOCK(MGA_TEXORG, tex->texorg[0],
+		  MGA_TEXORG1, tex->texorg[1],
+		  MGA_TEXORG2, tex->texorg[2], MGA_TEXORG3, tex->texorg[3]);
+
+	DMA_BLOCK(MGA_TEXORG4, tex->texorg[4],
+		  MGA_TEXWIDTH, tex->texwidth,
+		  MGA_TEXHEIGHT, tex->texheight, MGA_WR49, 0x00000000);
+
+	DMA_BLOCK(MGA_WR57, 0x00000000,
+		  MGA_WR53, 0x00000000,
+		  MGA_WR61, 0x00000000,
+		  MGA_WR52, tex->texwidth | MGA_G400_WR_MAGIC);
+
+	DMA_BLOCK(MGA_WR60, tex->texheight | MGA_G400_WR_MAGIC,
+		  MGA_TEXTRANS, 0x0000ffff,
+		  MGA_TEXTRANSHIGH, 0x0000ffff,
+		  MGA_TEXCTL2, tex->texctl2 | MGA_G400_TC2_MAGIC);
+}
+
+static void mga_g200_emit_pipe(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	unsigned int pipe = s->pipe;
+
+	DMA_BLOCK(MGA_WIADDR, MGA_WMODE_SUSPEND,
+		  MGA_WVRTXSZ, 0x00000007,
+		  MGA_WFLAG, 0x00000000, MGA_WR24, 0x00000000);
+
+	DMA_BLOCK(MGA_WR25, 0x00000100,
+		  MGA_WR34, 0x00000000,
+		  MGA_WR42, 0x0000ffff, MGA_WR60, 0x0000ffff);
+
+	/* Padding required due to hardware bug.
+	 */
+	DMA_BLOCK(MGA_DMAPAD, 0xffffffff,
+		  MGA_DMAPAD, 0xffffffff,
+		  MGA_DMAPAD, 0xffffffff,
+		  MGA_WIADDR, (mdev->warp_pipe_phys[pipe] |
+			       MGA_WMODE_START));
+}
+
+static void mga_g400_emit_pipe(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	unsigned int pipe = s->pipe;
+
+	DMA_BLOCK(MGA_WIADDR2, MGA_WMODE_SUSPEND,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
+
+	if (pipe & MGA_T2) {
+		DMA_BLOCK(MGA_WVRTXSZ, 0x00001e09,
+			  MGA_DMAPAD, 0x00000000,
+			  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
+
+		DMA_BLOCK(MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x1e000000);
+	} else {
+		/* Unknown previous pipe after reset or MMIO use counts as T2 */
+		if (mdev->warp_pipe & MGA_T2) {
+			/* Flush the WARP pipe */
+			DMA_BLOCK(MGA_YDST, 0x00000000,
+				  MGA_FXLEFT, 0x00000000,
+				  MGA_FXRIGHT, 0x00000001,
+				  MGA_DWGCTL, MGA_DWGCTL_FLUSH);
+
+			DMA_BLOCK(MGA_LEN + MGA_EXEC, 0x00000001,
+				  MGA_DWGSYNC, MGA_SYNC_TAG(mdev->seq_emitted &
+							    MGA_SYNC_SEQ_MASK),
+				  MGA_TEXCTL2, MGA_G400_TC2_MAGIC,
+				  MGA_LEN + MGA_EXEC, 0x00000000);
+
+			DMA_BLOCK(MGA_TEXCTL2, (MGA_DUALTEX |
+						MGA_G400_TC2_MAGIC),
+				  MGA_LEN + MGA_EXEC, 0x00000000,
+				  MGA_TEXCTL2, MGA_G400_TC2_MAGIC,
+				  MGA_DMAPAD, 0x00000000);
+		}
+
+		DMA_BLOCK(MGA_WVRTXSZ, 0x00001807,
+			  MGA_DMAPAD, 0x00000000,
+			  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
+
+		DMA_BLOCK(MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x00000000,
+			  MGA_WACCEPTSEQ, 0x18000000);
+	}
+
+	DMA_BLOCK(MGA_WFLAG, 0x00000000,
+		  MGA_WFLAG1, 0x00000000,
+		  MGA_WR56, MGA_G400_WR56_MAGIC, MGA_DMAPAD, 0x00000000);
+
+	DMA_BLOCK(MGA_WR49, 0x00000000,	/* tex0              */
+		  MGA_WR57, 0x00000000,	/* tex0              */
+		  MGA_WR53, 0x00000000,	/* tex1              */
+		  MGA_WR61, 0x00000000);	/* tex1              */
+
+	DMA_BLOCK(MGA_WR54, MGA_G400_WR_MAGIC,	/* tex0 width        */
+		  MGA_WR62, MGA_G400_WR_MAGIC,	/* tex0 height       */
+		  MGA_WR52, MGA_G400_WR_MAGIC,	/* tex1 width        */
+		  MGA_WR60, MGA_G400_WR_MAGIC);	/* tex1 height       */
+
+	/* Padding required due to hardware bug */
+	DMA_BLOCK(MGA_DMAPAD, 0xffffffff,
+		  MGA_DMAPAD, 0xffffffff,
+		  MGA_DMAPAD, 0xffffffff,
+		  MGA_WIADDR2, (mdev->warp_pipe_phys[pipe] |
+				MGA_WMODE_START));
+}
+
+/* Worst case number of DMA blocks emitted by mga_emit_state() */
+#define MGA_STATE_BLOCKS	(10 + 5 + 6 + 5)
+
+static void mga_emit_state(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	bool multitex = s->pipe & MGA_T2;
+
+	if (s->pipe != mdev->warp_pipe) {
+		if (mga_is_g400(mdev))
+			mga_g400_emit_pipe(s);
+		else
+			mga_g200_emit_pipe(s);
+		mdev->warp_pipe = s->pipe;
+	}
+
+	if (s->dirty & MGA_UPLOAD_CONTEXT) {
+		mga_emit_context(s);
+		s->dirty &= ~MGA_UPLOAD_CONTEXT;
+	}
+
+	if (s->dirty & MGA_UPLOAD_TEX0) {
+		if (mga_is_g400(mdev))
+			mga_g400_emit_tex0(s);
+		else
+			mga_g200_emit_tex0(s);
+		s->dirty &= ~MGA_UPLOAD_TEX0;
+	}
+
+	if ((s->dirty & MGA_UPLOAD_TEX1) && multitex) {
+		mga_g400_emit_tex1(s);
+		s->dirty &= ~MGA_UPLOAD_TEX1;
+	}
+}
+
+/* Wait for drawing to finish, tags of completed batches keep fences intact */
+static void mga_emit_dwgsync(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	u32 tag = MGA_SYNC_TAG(mdev->seq_emitted & MGA_SYNC_SEQ_MASK);
+
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_DWGSYNC, tag, MGA_DWGSYNC, tag);
+}
+
+/* ================================================================
+ * Packet validation
+ */
+
+static int mga_lookup_bo(struct mga_submit *s, u32 index, u32 offset,
+			 u64 size, u32 flags, u32 *addr)
+{
+	struct mga_submit_bo *sbo;
+
+	if (index >= s->nr_bos)
+		return -EINVAL;
+
+	sbo = &s->bos[index];
+	if (!(sbo->flags & flags))
+		return -EINVAL;
+	if ((u64)offset + size > sbo->bo->tbo.base.size)
+		return -EINVAL;
+
+	*addr = sbo->offset + offset;
+	return 0;
+}
+
+static int mga_cpp_of_maccess(u32 maccess)
+{
+	switch (maccess & MGA_MA_PWIDTH_MASK) {
+	case MGA_MA_PWIDTH_16:
+		return 2;
+	case MGA_MA_PWIDTH_32:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+static int mga_zcpp_of_maccess(u32 maccess)
+{
+	switch (maccess & MGA_MA_ZWIDTH_MASK) {
+	case MGA_MA_ZWIDTH_32:
+	case MGA_MA_ZWIDTH_24:
+		return 4;
+	default:
+		return 2;
+	}
+}
+
+static int mga_maccess_for_cpp(u32 cpp)
+{
+	switch (cpp) {
+	case 1:
+		return MGA_MA_PWIDTH_8;
+	case 2:
+		return MGA_MA_PWIDTH_16;
+	case 4:
+		return MGA_MA_PWIDTH_32;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int mga_pkt_context(struct mga_submit *s, const u32 *data)
+{
+	struct drm_mga_pkt_context ctx;
+	u32 opcod, cpp, zcpp;
+	u64 extent;
+	int ret;
+
+	memcpy(&ctx, data, sizeof(ctx));
+
+	/* Memory reset and palette load are left to the display driver */
+	ctx.maccess &= MGA_MA_PWIDTH_MASK | MGA_MA_ZWIDTH_MASK | MGA_MA_FOGEN |
+		       MGA_MA_NODITHER | MGA_MA_DIT555;
+	cpp = mga_cpp_of_maccess(ctx.maccess);
+	zcpp = mga_zcpp_of_maccess(ctx.maccess);
+	if (!cpp)
+		return -EINVAL;
+
+	opcod = ctx.dwgctl & MGA_OPCOD_MASK;
+	if (opcod != MGA_OPCOD_TRAP && opcod != MGA_OPCOD_TEXTURE_TRAP)
+		return -EINVAL;
+	ctx.dwgctl &= ~MGA_CLIPDIS;
+
+	if (!ctx.pitch || ctx.pitch % 32 || ctx.pitch >= 4096 ||
+	    !ctx.width || ctx.width > ctx.pitch ||
+	    !ctx.height || ctx.height > 4096)
+		return -EINVAL;
+	if (ctx.color_offset % 64)
+		return -EINVAL;
+
+	extent = (u64)ctx.pitch * ctx.height;
+	ret = mga_lookup_bo(s, ctx.color_bo, ctx.color_offset, extent * cpp,
+			    MGA_SUBMIT_BO_WRITE, &s->dstorg);
+	if (ret)
+		return ret;
+
+	if (ctx.depth_bo != MGA_NO_BO) {
+		if (ctx.depth_offset % 512)
+			return -EINVAL;
+		ret = mga_lookup_bo(s, ctx.depth_bo, ctx.depth_offset,
+				    extent * zcpp, MGA_SUBMIT_BO_WRITE, &s->zorg);
+		if (ret)
+			return ret;
+	} else {
+		/* Stray depth accesses must stay inside the color buffer */
+		if (zcpp > cpp)
+			return -EINVAL;
+		s->zorg = s->dstorg;
+	}
+
+	s->ctx = ctx;
+	s->ctx_valid = true;
+	s->dirty |= MGA_UPLOAD_CONTEXT;
+	s->clip.x1 = 0;
+	s->clip.y1 = 0;
+	s->clip.x2 = ctx.width;
+	s->clip.y2 = ctx.height;
+	return 0;
+}
+
+static u32 mga_texel_bytes(u32 texctl)
+{
+	switch (texctl & MGA_TMC_TFORMAT_MASK) {
+	case 0x2: /* tw15 */
+	case 0x3: /* tw16 */
+	case 0x4: /* tw12 */
+	case 0xa: /* tw422 */
+	case 0xb: /* tw422uyvy */
+		return 2;
+	case 0x6: /* tw32 */
+		return 4;
+	default:
+		return 1;
+	}
+}
+
+static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_texture pkt;
+	struct mga_tex_regs *tex;
+	u32 pitch, height, level0, base;
+	bool offsetsel;
+	u64 extent;
+	int i, ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	if (pkt.unit > 1 || (pkt.unit == 1 && !mga_is_g400(mdev)))
+		return -EINVAL;
+	if (pkt.reloc_mask & ~0x1f || !(pkt.reloc_mask & 1))
+		return -EINVAL;
+	if (!(pkt.texctl & MGA_TMC_TPITCHLIN))
+		return -EINVAL;
+
+	pitch = (pkt.texctl & MGA_TMC_TPITCHEXT_MASK) >> MGA_TMC_TPITCHEXT_SHIFT;
+	if (!pitch)
+		pitch = 2048;
+	height = ((pkt.texheight & MGA_TH_THMASK_MASK) >> MGA_TH_THMASK_SHIFT) + 1;
+	level0 = pitch * height * mga_texel_bytes(pkt.texctl);
+
+	offsetsel = mga_is_g400(mdev) && (pkt.texorg[0] & MGA_TEXORGOFFSETSEL);
+	tex = &s->tex[pkt.unit];
+
+	if (offsetsel) {
+		/* texorg[1] is the size of the base level, the hardware
+		 * derives all further levels from it
+		 */
+		if (pkt.reloc_mask != 1 || pkt.texorg[1] > mdev->vram_size)
+			return -EINVAL;
+		extent = max_t(u64, level0, pkt.texorg[1]);
+		extent += extent / 3 + 32;
+		ret = mga_lookup_bo(s, pkt.bo, pkt.texorg[0] & MGA_TEXORG_ADDR_MASK,
+				    extent, MGA_SUBMIT_BO_READ, &base);
+		if (ret)
+			return ret;
+		tex->texorg[0] = base | MGA_TEXORGOFFSETSEL;
+		tex->texorg[1] = pkt.texorg[1];
+		tex->texorg[2] = 0;
+		tex->texorg[3] = 0;
+		tex->texorg[4] = 0;
+	} else {
+		for (i = 0; i < 5; i++) {
+			u32 lsize = max_t(u32, level0 >> (2 * i), 32);
+
+			if (!(pkt.reloc_mask & (1 << i))) {
+				tex->texorg[i] = tex->texorg[0];
+				continue;
+			}
+			ret = mga_lookup_bo(s, pkt.bo,
+					    pkt.texorg[i] & MGA_TEXORG_ADDR_MASK,
+					    lsize, MGA_SUBMIT_BO_READ, &base);
+			if (ret)
+				return ret;
+			tex->texorg[i] = base;
+		}
+	}
+
+	tex->texctl = pkt.texctl;
+	tex->texctl2 = pkt.texctl2 & ~(MGA_MAP1_ENABLE | MGA_G400_TC2_MAGIC);
+	tex->texfilter = pkt.texfilter;
+	tex->texbordercol = pkt.texbordercol;
+	tex->texwidth = pkt.texwidth;
+	tex->texheight = pkt.texheight;
+	s->dirty |= pkt.unit ? MGA_UPLOAD_TEX1 : MGA_UPLOAD_TEX0;
+	return 0;
+}
+
+static int mga_pkt_pipe(struct mga_submit *s, const u32 *data)
+{
+	const struct drm_mga_pkt_pipe *pkt = (const void *)data;
+	u32 max = mga_is_g400(s->mdev) ? MGA_MAX_G400_PIPES : MGA_MAX_G200_PIPES;
+
+	if (pkt->pipe >= max)
+		return -EINVAL;
+	s->pipe = pkt->pipe;
+	return 0;
+}
+
+static int mga_pkt_clip(struct mga_submit *s, const u32 *data)
+{
+	const struct drm_mga_pkt_clip *pkt = (const void *)data;
+
+	if (!s->ctx_valid)
+		return -EINVAL;
+	if (pkt->x1 >= pkt->x2 || pkt->x2 > s->ctx.width ||
+	    pkt->y1 >= pkt->y2 || pkt->y2 > s->ctx.height)
+		return -EINVAL;
+	s->clip = *pkt;
+	return 0;
+}
+
+static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
+{
+	struct mga_device *mdev = s->mdev;
+	struct mga_vtx_chunk *chunk;
+	u32 bytes = ndw * sizeof(u32);
+	int ret;
+
+	if (!s->ctx_valid || !bytes || bytes > MGA_VTX_CHUNK_SIZE)
+		return -EINVAL;
+	if (!s->emit)
+		return 0;
+
+	ret = mga_vtx_alloc(mdev, &chunk);
+	if (ret)
+		return ret;
+	memcpy(chunk->cpu, data, bytes);
+
+	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
+	if (ret)
+		return ret;
+	chunk->seqno = mdev->seq_emitted + 1;
+
+	mga_emit_state(s);
+	mga_emit_clip_rect(s);
+
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_SECADDRESS, (chunk->bus | MGA_DMA_VERTEX),
+		  MGA_SECEND, chunk->bus + bytes);
+	return 0;
+}
+
+static int mga_check_rect(struct mga_submit *s, u32 index, u32 offset,
+			  u32 pitch, u32 cpp, u32 x, u32 y, u32 w, u32 h,
+			  u32 flags, u32 *addr)
+{
+	u64 extent;
+
+	if (!pitch || pitch % 8 || pitch >= 4096 || !w || !h ||
+	    (u64)x + w > pitch || (u64)y + h > 4096 || offset % 8)
+		return -EINVAL;
+
+	extent = ((u64)(y + h - 1) * pitch + x + w) * cpp;
+	return mga_lookup_bo(s, index, offset, extent, flags, addr);
+}
+
+static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_clear pkt;
+	int maccess, ret;
+	u32 dst;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	maccess = mga_maccess_for_cpp(pkt.cpp);
+	if (maccess < 0)
+		return maccess;
+	ret = mga_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, pkt.cpp,
+			     pkt.x, pkt.y, pkt.width, pkt.height,
+			     MGA_SUBMIT_BO_WRITE, &dst);
+	if (ret || !s->emit)
+		return ret;
+
+	ret = mga_ring_begin(mdev, 4);
+	if (ret)
+		return ret;
+
+	mga_emit_dwgsync(s);
+
+	DMA_BLOCK(MGA_MACCESS, maccess,
+		  MGA_PITCH, pkt.pitch,
+		  MGA_YDSTORG, 0x00000000, MGA_DMAPAD, 0x00000000);
+
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_PLNWT, pkt.mask,
+		  MGA_YDSTLEN, (pkt.y << 16) | pkt.height,
+		  MGA_FXBNDRY, ((pkt.x + pkt.width) << 16) | pkt.x);
+
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_FCOL, pkt.value,
+		  MGA_DSTORG, dst,
+		  MGA_DWGCTL + MGA_EXEC, mdev->clear_cmd);
+
+	/* Make sure we restore the 3D state next time.
+	 */
+	s->dirty |= MGA_UPLOAD_CONTEXT;
+	return 0;
+}
+
+#define BLIT_LEFT	1
+#define BLIT_UP		4
+
+static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_blit pkt;
+	u32 src, dst, sgn = 0, w;
+	u32 srcy, dsty, start, end;
+	int maccess, ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	maccess = mga_maccess_for_cpp(pkt.cpp);
+	if (maccess < 0)
+		return maccess;
+	ret = mga_check_rect(s, pkt.src_bo, pkt.src_offset, pkt.src_pitch,
+			     pkt.cpp, pkt.src_x, pkt.src_y, pkt.width,
+			     pkt.height, MGA_SUBMIT_BO_READ, &src);
+	if (ret)
+		return ret;
+	ret = mga_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
+			     pkt.cpp, pkt.dst_x, pkt.dst_y, pkt.width,
+			     pkt.height, MGA_SUBMIT_BO_WRITE, &dst);
+	if (ret || !s->emit)
+		return ret;
+
+	/* Overlapping copies inside one surface run against the move */
+	if (src == dst && pkt.src_pitch == pkt.dst_pitch) {
+		if (pkt.src_y < pkt.dst_y)
+			sgn |= BLIT_UP;
+		else if (pkt.src_y == pkt.dst_y && pkt.src_x < pkt.dst_x)
+			sgn |= BLIT_LEFT;
+	}
+
+	ret = mga_ring_begin(mdev, 4);
+	if (ret)
+		return ret;
+
+	w = pkt.width - 1;
+	srcy = pkt.src_y;
+	dsty = pkt.dst_y;
+	if (sgn & BLIT_UP) {
+		srcy += pkt.height - 1;
+		dsty += pkt.height - 1;
+	}
+	start = end = srcy * pkt.src_pitch + pkt.src_x;
+	if (sgn & BLIT_LEFT)
+		start += w;
+	else
+		end += w;
+
+	mga_emit_dwgsync(s);
+
+	DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY,
+		  MGA_PLNWT, pkt.planemask,
+		  MGA_SRCORG, src, MGA_DSTORG, dst);
+
+	DMA_BLOCK(MGA_SGN, sgn,
+		  MGA_MACCESS, maccess,
+		  MGA_AR5, (sgn & BLIT_UP) ? -pkt.src_pitch : pkt.src_pitch,
+		  MGA_PITCH, pkt.dst_pitch);
+
+	DMA_BLOCK(MGA_AR0, end,
+		  MGA_AR3, start,
+		  MGA_FXBNDRY, ((pkt.dst_x + w) << 16) | pkt.dst_x,
+		  MGA_YDSTLEN + MGA_EXEC, (dsty << 16) | pkt.height);
+
+	s->dirty |= MGA_UPLOAD_CONTEXT;
+	return 0;
+}
+
+static const u32 mga_pkt_size[] = {
+	[MGA_PKT_CONTEXT] = sizeof(struct drm_mga_pkt_context) / 4,
+	[MGA_PKT_TEXTURE] = sizeof(struct drm_mga_pkt_texture) / 4,
+	[MGA_PKT_PIPE] = sizeof(struct drm_mga_pkt_pipe) / 4,
+	[MGA_PKT_CLIP] = sizeof(struct drm_mga_pkt_clip) / 4,
+	[MGA_PKT_CLEAR] = sizeof(struct drm_mga_pkt_clear) / 4,
+	[MGA_PKT_BLIT] = sizeof(struct drm_mga_pkt_blit) / 4,
+};
+
+static void mga_submit_reset_state(struct mga_submit *s)
+{
+	memset(&s->ctx, 0, sizeof(s->ctx));
+	memset(s->tex, 0, sizeof(s->tex));
+	s->ctx_valid = false;
+	s->pipe = 0;
+	/* Textures default to the reserved area at the start of VRAM */
+	s->dirty = MGA_UPLOAD_TEX0 | MGA_UPLOAD_TEX1;
+}
+
+static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
+{
+	u32 pos = 0;
+	int ret;
+
+	mga_submit_reset_state(s);
+
+	while (pos < ndw) {
+		u32 hdr = cmds[pos++];
+		u32 type = MGA_PKT_TYPE(hdr);
+		u32 len = MGA_PKT_NDW(hdr);
+		const u32 *data = &cmds[pos];
+
+		if (len > ndw - pos)
+			return -EINVAL;
+		if (type != MGA_PKT_VERTEX &&
+		    (type >= ARRAY_SIZE(mga_pkt_size) || !mga_pkt_size[type] ||
+		     len != mga_pkt_size[type]))
+			return -EINVAL;
+
+		switch (type) {
+		case MGA_PKT_CONTEXT:
+			ret = mga_pkt_context(s, data);
+			break;
+		case MGA_PKT_TEXTURE:
+			ret = mga_pkt_texture(s, data);
+			break;
+		case MGA_PKT_PIPE:
+			ret = mga_pkt_pipe(s, data);
+			break;
+		case MGA_PKT_CLIP:
+			ret = mga_pkt_clip(s, data);
+			break;
+		case MGA_PKT_VERTEX:
+			ret = mga_pkt_vertex(s, data, len);
+			break;
+		case MGA_PKT_CLEAR:
+			ret = mga_pkt_clear(s, data);
+			break;
+		case MGA_PKT_BLIT:
+			ret = mga_pkt_blit(s, data);
+			break;
+		default:
+			ret = -EINVAL;
+		}
+		if (ret)
+			return ret;
+		pos += len;
+	}
+	return 0;
+}
+
+/* ================================================================
+ * Submission
+ */
+
+static int mga_engine_wait(struct mga_device *mdev, struct drm_file *file_priv)
+{
+	int ret;
+
+	for (;;) {
+		ret = wait_event_interruptible(mdev->engine_queue,
+				!mdev->engine_owner ||
+				mdev->engine_owner == file_priv);
+		if (ret)
+			return ret;
+
+		mutex_lock(&mdev->submit_lock);
+		if (!mdev->engine_owner || mdev->engine_owner == file_priv)
+			return 0;
+		mutex_unlock(&mdev->submit_lock);
+	}
+}
+
+int mga_submit_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct mga_device *mdev = to_mga_device(dev);
+	struct drm_mga_submit *args = data;
+	struct drm_mga_submit_bo *ubos = NULL;
+	struct mga_submit s = { .mdev = mdev };
+	struct dma_fence *fence;
+	struct drm_exec exec;
+	u64 seq_start;
+	u32 *cmds = NULL;
+	u32 i;
+	int ret;
+
+	if (args->flags || args->pad || !args->cmds_size ||
+	    args->cmds_size % 4 || args->cmds_size > MGA_MAX_SUBMIT_SIZE ||
+	    args->nr_bos > MGA_MAX_SUBMIT_BOS)
+		return -EINVAL;
+
+	cmds = kvmalloc(args->cmds_size, GFP_KERNEL);
+	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
+	s.bos = kvcalloc(args->nr_bos, sizeof(*s.bos), GFP_KERNEL);
+	if (!cmds || (args->nr_bos && (!ubos || !s.bos))) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	if (copy_from_user(cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
+	    copy_from_user(ubos, u64_to_user_ptr(args->bos),
+			   args->nr_bos * sizeof(*ubos))) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+
+	for (i = 0; i < args->nr_bos; i++) {
+		struct drm_gem_object *gem;
+
+		if (!ubos[i].flags ||
+		    ubos[i].flags & ~(MGA_SUBMIT_BO_READ | MGA_SUBMIT_BO_WRITE)) {
+			ret = -EINVAL;
+			goto out_put;
+		}
+		gem = drm_gem_object_lookup(file_priv, ubos[i].handle);
+		if (!gem) {
+			ret = -ENOENT;
+			goto out_put;
+		}
+		s.bos[s.nr_bos].bo = to_mga_bo(gem);
+		s.bos[s.nr_bos].flags = ubos[i].flags;
+		s.nr_bos++;
+		if (to_mga_bo(gem)->domain != MGA_GEM_DOMAIN_VRAM) {
+			ret = -EINVAL;
+			goto out_put;
+		}
+	}
+
+	ret = mga_engine_wait(mdev, file_priv);
+	if (ret)
+		goto out_put;
+
+	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
+		      DRM_EXEC_IGNORE_DUPLICATES, s.nr_bos);
+	drm_exec_until_all_locked(&exec) {
+		for (i = 0; i < s.nr_bos; i++) {
+			ret = drm_exec_prepare_obj(&exec,
+						   &s.bos[i].bo->tbo.base, 1);
+			drm_exec_retry_on_contention(&exec);
+			if (ret)
+				goto out_unlock;
+		}
+	}
+
+	for (i = 0; i < s.nr_bos; i++) {
+		struct mga_bo *bo = s.bos[i].bo;
+
+		mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret)
+			goto out_unlock;
+		s.bos[i].offset = mga_bo_vram_offset(bo);
+	}
+
+	/* Validate the whole stream before anything reaches the engine */
+	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
+	if (ret)
+		goto out_unlock;
+
+	seq_start = mdev->seq_emitted;
+	s.emit = true;
+	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
+	if (!ret)
+		ret = mga_ring_kick(mdev);
+	if (ret) {
+		mdev->prim_tail = 0;
+		mdev->warp_pipe = ~0;
+	}
+
+	/* Batches queued before a failure still reference the buffers */
+	if (mdev->seq_emitted != seq_start) {
+		fence = mga_fence_create(mdev, mdev->seq_emitted);
+		if (!fence) {
+			mga_wait_idle_locked(mdev);
+		} else {
+			for (i = 0; i < s.nr_bos; i++)
+				dma_resv_add_fence(s.bos[i].bo->tbo.base.resv,
+						   fence,
+						   (s.bos[i].flags & MGA_SUBMIT_BO_WRITE) ?
+						   DMA_RESV_USAGE_WRITE :
+						   DMA_RESV_USAGE_READ);
+			dma_fence_put(fence);
+		}
+	}
+
+out_unlock:
+	drm_exec_fini(&exec);
+	mutex_unlock(&mdev->submit_lock);
+out_put:
+	for (i = 0; i < s.nr_bos; i++)
+		drm_gem_object_put(&s.bos[i].bo->tbo.base);
+out_free:
+	kvfree(s.bos);
+	kvfree(ubos);
+	kvfree(cmds);
+	return ret;
+}
+
+/* ================================================================
+ * MMIO engine ownership of the 2D display driver
+ */
+
+int mga_engine_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv)
+{
+	struct mga_device *mdev = to_mga_device(dev);
+	struct drm_mga_engine *args = data;
+	int ret = 0;
+
+	if (args->pad)
+		return -EINVAL;
+
+	switch (args->op) {
+	case MGA_ENGINE_ACQUIRE:
+		mutex_lock(&mdev->submit_lock);
+		if (mdev->engine_owner && mdev->engine_owner != file_priv) {
+			ret = -EBUSY;
+		} else {
+			ret = mga_wait_idle_locked(mdev);
+			if (!ret)
+				mdev->engine_owner = file_priv;
+		}
+		mutex_unlock(&mdev->submit_lock);
+		return ret;
+	case MGA_ENGINE_RELEASE:
+		if (mdev->engine_owner != file_priv)
+			return -EINVAL;
+		mga_engine_release(mdev, file_priv);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv)
+{
+	mutex_lock(&mdev->submit_lock);
+	if (mdev->engine_owner == file_priv) {
+		mdev->engine_owner = NULL;
+		/* The 2D driver may have clobbered any engine state */
+		mdev->warp_pipe = ~0;
+	}
+	mutex_unlock(&mdev->submit_lock);
+	wake_up_all(&mdev->engine_queue);
+}

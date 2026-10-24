@@ -3,6 +3,7 @@
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,193 +32,193 @@
 #ifndef __MGA_DRV_H__
 #define __MGA_DRV_H__
 
+#include <linux/dma-fence.h>
+#include <linux/io.h>
 #include <linux/irqreturn.h>
 #include <linux/pci.h>
-#include <linux/slab.h>
+#include <linux/timer.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
-#include <drm/drm_legacy.h>
 #include <drm/drm_print.h>
-#include <drm/drm_sarea.h>
-#include <drm/drm_vblank.h>
 #include <drm/mga_drm.h>
-
-/* General customization:
- */
+#include <drm/ttm/ttm_bo.h>
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_placement.h>
 
 #define DRIVER_AUTHOR		"Gareth Hughes, VA Linux Systems Inc."
 
 #define DRIVER_NAME		"mga"
 #define DRIVER_DESC		"Matrox G200/G400"
-#define DRIVER_DATE		"20051102"
 
-#define DRIVER_MAJOR		3
-#define DRIVER_MINOR		2
-#define DRIVER_PATCHLEVEL	1
+#define DRIVER_MAJOR		4
+#define DRIVER_MINOR		0
+#define DRIVER_PATCHLEVEL	0
 
-typedef struct drm_mga_primary_buffer {
-	u8 *start;
-	u8 *end;
-	int size;
+#define MGA_PRIM_HALF_SIZE	(64 * 1024)
+#define MGA_VTX_CHUNK_SIZE	(64 * 1024)
+#define MGA_VTX_CHUNKS		32
+#define MGA_WARP_UCODE_SIZE	32768
+#define MGA_MAX_SUBMIT_BOS	256
+#define MGA_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
+#define MGA_LOCKUP_TIMEOUT	(2 * HZ)
 
-	u32 tail;
-	int space;
-	volatile long wrapped;
+struct mga_vtx_chunk {
+	void *cpu;
+	dma_addr_t bus;
+	u64 seqno;		/* batch that last used the chunk */
+};
 
-	volatile u32 *status;
+struct mga_device {
+	struct drm_device drm;
+	struct ttm_device bdev;
 
-	u32 last_flush;
-	u32 last_wrap;
-
-	u32 high_mark;
-} drm_mga_primary_buffer_t;
-
-typedef struct drm_mga_freelist {
-	struct drm_mga_freelist *next;
-	struct drm_mga_freelist *prev;
-	drm_mga_age_t age;
-	struct drm_buf *buf;
-} drm_mga_freelist_t;
-
-typedef struct {
-	drm_mga_freelist_t *list_entry;
-	int discard;
-	int dispatched;
-} drm_mga_buf_priv_t;
-
-typedef struct drm_mga_private {
-	drm_mga_primary_buffer_t prim;
-	drm_mga_sarea_t *sarea_priv;
-
-	drm_mga_freelist_t *head;
-	drm_mga_freelist_t *tail;
-
-	unsigned int warp_pipe;
-	unsigned long warp_pipe_phys[MGA_MAX_WARP_PIPES];
-
+	void __iomem *mmio;
+	resource_size_t fb_base;
+	resource_size_t vram_size;
 	int chipset;
-	int usec_timeout;
-
-	/**
-	 * If set, the new DMA initialization sequence was used.  This is
-	 * primarilly used to select how the driver should uninitialized its
-	 * internal DMA structures.
-	 */
-	int used_new_dma_init;
-
-	/**
-	 * If AGP memory is used for DMA buffers, this will be the value
-	 * \c MGA_PAGPXFER.  Otherwise, it will be zero (for a PCI transfer).
-	 */
-	u32 dma_access;
-
-	/**
-	 * If AGP memory is used for DMA buffers, this will be the value
-	 * \c MGA_WAGP_ENABLE.  Otherwise, it will be zero (for a PCI
-	 * transfer).
-	 */
-	u32 wagp_enable;
-
-	/**
-	 * \name MMIO region parameters.
-	 *
-	 * \sa drm_mga_private_t::mmio
-	 */
-	/*@{ */
-	resource_size_t mmio_base;	   /**< Bus address of base of MMIO. */
-	resource_size_t mmio_size;	   /**< Size of the MMIO region. */
-	/*@} */
-
+	bool sgram;
 	u32 clear_cmd;
-	u32 maccess;
 
-	atomic_t vbl_received;          /**< Number of vblanks received. */
+	/* WARP microcode, bus addresses of the pipes */
+	void *warp_cpu;
+	dma_addr_t warp_bus;
+	u32 warp_pipe_phys[MGA_MAX_WARP_PIPES];
+	unsigned int warp_pipe;	/* currently loaded pipe, ~0 if unknown */
+
+	/* Primary DMA, two halves: one executing, one being built */
+	u8 *prim_cpu;
+	dma_addr_t prim_bus;
+	unsigned int prim_half;
+	u32 prim_tail;
+	bool dma_started;	/* primary DMA ran since init or reset */
+
+	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
+	unsigned int vtx_next;
+
+	/* Batch sequence numbers, also the dma_fence seqno */
+	spinlock_t fence_lock;
+	u64 fence_context;
+	u64 seq_emitted;
+	u64 seq_retired;
+	struct list_head fence_list;
 	wait_queue_head_t fence_queue;
-	atomic_t last_fence_retired;
-	u32 next_fence_to_post;
+	struct timer_list fence_timer;
+	unsigned long last_progress;
+	struct work_struct reset_work;
+	spinlock_t hw_lock;	/* PRIMEND/ICLEAR access from irq */
+	bool irq_requested;
 
-	unsigned int fb_cpp;
-	unsigned int front_offset;
-	unsigned int front_pitch;
-	unsigned int back_offset;
-	unsigned int back_pitch;
+	struct mutex submit_lock;
 
-	unsigned int depth_cpp;
-	unsigned int depth_offset;
-	unsigned int depth_pitch;
+	/* DRM master owning the MMIO 2D engine */
+	struct drm_file *engine_owner;
+	wait_queue_head_t engine_queue;
 
-	unsigned int texture_offset;
-	unsigned int texture_size;
+	/* Scanout or console area pinned at the start of video memory */
+	struct mga_bo *reserve_bo;
+	struct drm_file *reserve_owner;
+	u32 reserve_handle;
+};
 
-	drm_local_map_t *sarea;
-	drm_local_map_t *mmio;
-	drm_local_map_t *status;
-	drm_local_map_t *warp;
-	drm_local_map_t *primary;
-	drm_local_map_t *agp_textures;
+struct mga_bo {
+	struct ttm_buffer_object tbo;
+	struct ttm_placement placement;
+	struct ttm_place places[2];
+	u32 domain;
+};
 
-	unsigned long agp_handle;
-	unsigned int agp_size;
-} drm_mga_private_t;
+struct mga_fence {
+	struct dma_fence base;
+	struct list_head node;
+};
 
-extern const struct drm_ioctl_desc mga_ioctls[];
-extern int mga_max_ioctl;
+static inline struct mga_device *to_mga_device(struct drm_device *dev)
+{
+	return container_of(dev, struct mga_device, drm);
+}
+
+static inline struct mga_device *bdev_to_mga(struct ttm_device *bdev)
+{
+	return container_of(bdev, struct mga_device, bdev);
+}
+
+static inline struct mga_bo *to_mga_bo(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct mga_bo, tbo.base);
+}
+
+static inline struct mga_bo *ttm_to_mga_bo(struct ttm_buffer_object *tbo)
+{
+	return container_of(tbo, struct mga_bo, tbo);
+}
+
+/* Video memory address of a buffer validated into VRAM */
+static inline u32 mga_bo_vram_offset(struct mga_bo *bo)
+{
+	return bo->tbo.resource->start << PAGE_SHIFT;
+}
 
 				/* mga_dma.c */
-extern int mga_dma_bootstrap(struct drm_device *dev, void *data,
-			     struct drm_file *file_priv);
-extern int mga_dma_init(struct drm_device *dev, void *data,
-			struct drm_file *file_priv);
-extern int mga_getparam(struct drm_device *dev, void *data,
-			struct drm_file *file_priv);
-extern int mga_dma_flush(struct drm_device *dev, void *data,
-			 struct drm_file *file_priv);
-extern int mga_dma_reset(struct drm_device *dev, void *data,
-			 struct drm_file *file_priv);
-extern int mga_dma_buffers(struct drm_device *dev, void *data,
-			   struct drm_file *file_priv);
-extern int mga_driver_load(struct drm_device *dev, unsigned long flags);
-extern void mga_driver_unload(struct drm_device *dev);
-extern void mga_driver_lastclose(struct drm_device *dev);
-extern int mga_driver_dma_quiescent(struct drm_device *dev);
-
-extern int mga_do_wait_for_idle(drm_mga_private_t *dev_priv);
-
-extern void mga_do_dma_flush(drm_mga_private_t *dev_priv);
-extern void mga_do_dma_wrap_start(drm_mga_private_t *dev_priv);
-extern void mga_do_dma_wrap_end(drm_mga_private_t *dev_priv);
-
-extern int mga_freelist_put(struct drm_device *dev, struct drm_buf *buf);
+int mga_dma_init(struct mga_device *mdev);
+void mga_dma_fini(struct mga_device *mdev);
+int mga_do_wait_for_idle(struct mga_device *mdev);
+void mga_engine_reset(struct mga_device *mdev);
+int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks);
+void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
+		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3);
+int mga_ring_kick(struct mga_device *mdev);
+int mga_wait_idle_locked(struct mga_device *mdev);
+int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
 
 				/* mga_warp.c */
-extern int mga_warp_install_microcode(drm_mga_private_t *dev_priv);
-extern int mga_warp_init(drm_mga_private_t *dev_priv);
+int mga_warp_install_microcode(struct mga_device *mdev);
+int mga_warp_init(struct mga_device *mdev);
 
 				/* mga_irq.c */
-extern int mga_enable_vblank(struct drm_device *dev, unsigned int pipe);
-extern void mga_disable_vblank(struct drm_device *dev, unsigned int pipe);
-extern u32 mga_get_vblank_counter(struct drm_device *dev, unsigned int pipe);
-extern void mga_driver_fence_wait(struct drm_device *dev, unsigned int *sequence);
-extern int mga_driver_vblank_wait(struct drm_device *dev, unsigned int *sequence);
-extern irqreturn_t mga_driver_irq_handler(int irq, void *arg);
-extern void mga_driver_irq_preinstall(struct drm_device *dev);
-extern int mga_driver_irq_postinstall(struct drm_device *dev);
-extern void mga_driver_irq_uninstall(struct drm_device *dev);
-extern long mga_compat_ioctl(struct file *filp, unsigned int cmd,
-			     unsigned long arg);
+int mga_irq_init(struct mga_device *mdev);
+void mga_irq_fini(struct mga_device *mdev);
+void mga_fence_process(struct mga_device *mdev);
+struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
+bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
+int mga_seq_wait(struct mga_device *mdev, u64 seqno);
+void mga_fence_fail_all(struct mga_device *mdev);
 
-#define mga_flush_write_combine()	wmb()
+				/* mga_ttm.c */
+int mga_ttm_init(struct mga_device *mdev);
+void mga_ttm_fini(struct mga_device *mdev);
+int mga_bo_create(struct mga_device *mdev, u64 size, u32 domain,
+		  struct mga_bo **pbo);
+int mga_bo_create_pinned(struct mga_device *mdev, u64 size,
+			 struct mga_bo **pbo);
+void mga_bo_put(struct mga_bo *bo);
+void mga_bo_placement(struct mga_bo *bo, u32 domain);
+int mga_gem_create_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+int mga_gem_mmap_ioctl(struct drm_device *dev, void *data,
+		       struct drm_file *file_priv);
+int mga_gem_wait_ioctl(struct drm_device *dev, void *data,
+		       struct drm_file *file_priv);
+int mga_fb_reserve_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+int mga_reserve_console(struct mga_device *mdev);
+void mga_reserve_file_close(struct mga_device *mdev, struct drm_file *file_priv);
 
-#define MGA_READ8(reg) \
-	readb(((void __iomem *)dev_priv->mmio->handle) + (reg))
-#define MGA_READ(reg) \
-	readl(((void __iomem *)dev_priv->mmio->handle) + (reg))
-#define MGA_WRITE8(reg, val) \
-	writeb(val, ((void __iomem *)dev_priv->mmio->handle) + (reg))
-#define MGA_WRITE(reg, val) \
-	writel(val, ((void __iomem *)dev_priv->mmio->handle) + (reg))
+				/* mga_submit.c */
+int mga_submit_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+int mga_engine_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
+
+#define MGA_READ8(reg)		readb(mdev->mmio + (reg))
+#define MGA_READ(reg)		readl(mdev->mmio + (reg))
+#define MGA_WRITE8(reg, val)	writeb(val, mdev->mmio + (reg))
+#define MGA_WRITE(reg, val)	writel(val, mdev->mmio + (reg))
 
 #define DWGREG0		0x1c00
 #define DWGREG0_END	0x1dff
@@ -229,167 +230,22 @@ extern long mga_compat_ioctl(struct file *filp, unsigned int cmd,
 #define DMAREG1(r)	(u8)(((r - DWGREG1) >> 2) | 0x80)
 #define DMAREG(r)	(ISREG0(r) ? DMAREG0(r) : DMAREG1(r))
 
-/* ================================================================
- * Helper macross...
- */
-
-#define MGA_EMIT_STATE(dev_priv, dirty)					\
-do {									\
-	if ((dirty) & ~MGA_UPLOAD_CLIPRECTS) {				\
-		if (dev_priv->chipset >= MGA_CARD_TYPE_G400)		\
-			mga_g400_emit_state(dev_priv);			\
-		else							\
-			mga_g200_emit_state(dev_priv);			\
-	}								\
-} while (0)
-
-#define WRAP_TEST_WITH_RETURN(dev_priv)					\
-do {									\
-	if (test_bit(0, &dev_priv->prim.wrapped)) {			\
-		if (mga_is_idle(dev_priv)) {				\
-			mga_do_dma_wrap_end(dev_priv);			\
-		} else if (dev_priv->prim.space <			\
-			   dev_priv->prim.high_mark) {			\
-			if (MGA_DMA_DEBUG)				\
-				DRM_INFO("wrap...\n");			\
-			return -EBUSY;					\
-		}							\
-	}								\
-} while (0)
-
-#define WRAP_WAIT_WITH_RETURN(dev_priv)					\
-do {									\
-	if (test_bit(0, &dev_priv->prim.wrapped)) {			\
-		if (mga_do_wait_for_idle(dev_priv) < 0) {		\
-			if (MGA_DMA_DEBUG)				\
-				DRM_INFO("wrap...\n");			\
-			return -EBUSY;					\
-		}							\
-		mga_do_dma_wrap_end(dev_priv);				\
-	}								\
-} while (0)
-
-/* ================================================================
- * Primary DMA command stream
- */
-
-#define MGA_VERBOSE	0
-
-#define DMA_LOCALS	unsigned int write; volatile u8 *prim;
-
 #define DMA_BLOCK_SIZE	(5 * sizeof(u32))
 
-#define BEGIN_DMA(n)							\
-do {									\
-	if (MGA_VERBOSE) {						\
-		DRM_INFO("BEGIN_DMA(%d)\n", (n));			\
-		DRM_INFO("   space=0x%x req=0x%zx\n",			\
-			 dev_priv->prim.space, (n) * DMA_BLOCK_SIZE);	\
-	}								\
-	prim = dev_priv->prim.start;					\
-	write = dev_priv->prim.tail;					\
-} while (0)
-
-#define BEGIN_DMA_WRAP()						\
-do {									\
-	if (MGA_VERBOSE) {						\
-		DRM_INFO("BEGIN_DMA()\n");				\
-		DRM_INFO("   space=0x%x\n", dev_priv->prim.space);	\
-	}								\
-	prim = dev_priv->prim.start;					\
-	write = dev_priv->prim.tail;					\
-} while (0)
-
-#define ADVANCE_DMA()							\
-do {									\
-	dev_priv->prim.tail = write;					\
-	if (MGA_VERBOSE)						\
-		DRM_INFO("ADVANCE_DMA() tail=0x%05x sp=0x%x\n",		\
-			 write, dev_priv->prim.space);			\
-} while (0)
-
-#define FLUSH_DMA()							\
-do {									\
-	if (0) {							\
-		DRM_INFO("\n");						\
-		DRM_INFO("   tail=0x%06x head=0x%06lx\n",		\
-			 dev_priv->prim.tail,				\
-			 (unsigned long)(MGA_READ(MGA_PRIMADDRESS) -	\
-					 dev_priv->primary->offset));	\
-	}								\
-	if (!test_bit(0, &dev_priv->prim.wrapped)) {			\
-		if (dev_priv->prim.space < dev_priv->prim.high_mark)	\
-			mga_do_dma_wrap_start(dev_priv);		\
-		else							\
-			mga_do_dma_flush(dev_priv);			\
-	}								\
-} while (0)
-
-/* Never use this, always use DMA_BLOCK(...) for primary DMA output.
- */
-#define DMA_WRITE(offset, val)						\
-do {									\
-	if (MGA_VERBOSE)						\
-		DRM_INFO("   DMA_WRITE( 0x%08x ) at 0x%04zx\n",		\
-			 (u32)(val), write + (offset) * sizeof(u32));	\
-	*(volatile u32 *)(prim + write + (offset) * sizeof(u32)) = val;	\
-} while (0)
-
-#define DMA_BLOCK(reg0, val0, reg1, val1, reg2, val2, reg3, val3)	\
-do {									\
-	DMA_WRITE(0, ((DMAREG(reg0) << 0) |				\
-		      (DMAREG(reg1) << 8) |				\
-		      (DMAREG(reg2) << 16) |				\
-		      (DMAREG(reg3) << 24)));				\
-	DMA_WRITE(1, val0);						\
-	DMA_WRITE(2, val1);						\
-	DMA_WRITE(3, val2);						\
-	DMA_WRITE(4, val3);						\
-	write += DMA_BLOCK_SIZE;					\
-} while (0)
-
-/* Buffer aging via primary DMA stream head pointer.
- */
-
-#define SET_AGE(age, h, w)						\
-do {									\
-	(age)->head = h;						\
-	(age)->wrap = w;						\
-} while (0)
-
-#define TEST_AGE(age, h, w)		((age)->wrap < w ||		\
-					 ((age)->wrap == w &&		\
-					  (age)->head < h))
-
-#define AGE_BUFFER(buf_priv)						\
-do {									\
-	drm_mga_freelist_t *entry = (buf_priv)->list_entry;		\
-	if ((buf_priv)->dispatched) {					\
-		entry->age.head = (dev_priv->prim.tail +		\
-				   dev_priv->primary->offset);		\
-		entry->age.wrap = dev_priv->sarea_priv->last_wrap;	\
-	} else {							\
-		entry->age.head = 0;					\
-		entry->age.wrap = 0;					\
-	}								\
-} while (0)
+#define DMA_BLOCK(r0, v0, r1, v1, r2, v2, r3, v3) \
+	mga_ring_block(mdev, r0, v0, r1, v1, r2, v2, r3, v3)
 
 #define MGA_ENGINE_IDLE_MASK		(MGA_SOFTRAPEN |		\
 					 MGA_DWGENGSTS |		\
 					 MGA_ENDPRDMASTS)
-#define MGA_DMA_IDLE_MASK		(MGA_SOFTRAPEN |		\
-					 MGA_ENDPRDMASTS)
-
-#define MGA_DMA_DEBUG			0
 
 /* A reduced set of the mga registers.
  */
 #define MGA_CRTC_INDEX			0x1fd4
 #define MGA_CRTC_DATA			0x1fd5
-
-/* CRTC11 */
-#define MGA_VINTCLR			(1 << 4)
-#define MGA_VINTEN			(1 << 5)
+#define MGA_CRTCEXT_INDEX		0x1fde
+#define MGA_CRTCEXT_DATA		0x1fdf
+#	define MGA_CRTCEXT3_MGAMODE		(1 << 7)
 
 #define MGA_ALPHACTRL			0x2c7c
 #define MGA_AR0				0x1c60
@@ -469,6 +325,18 @@ do {									\
 #define MGA_LEN				0x1c5c
 
 #define MGA_MACCESS			0x1c04
+#	define MGA_MA_PWIDTH_MASK		(3 << 0)
+#	define MGA_MA_PWIDTH_8			(0 << 0)
+#	define MGA_MA_PWIDTH_16			(1 << 0)
+#	define MGA_MA_PWIDTH_32			(2 << 0)
+#	define MGA_MA_ZWIDTH_MASK		(3 << 3)
+#	define MGA_MA_ZWIDTH_16			(0 << 3)
+#	define MGA_MA_ZWIDTH_32			(1 << 3)
+#	define MGA_MA_ZWIDTH_15			(2 << 3)
+#	define MGA_MA_ZWIDTH_24			(3 << 3)
+#	define MGA_MA_FOGEN			(1 << 26)
+#	define MGA_MA_NODITHER			(1 << 30)
+#	define MGA_MA_DIT555			(1u << 31)
 
 #define MGA_PITCH			0x1c8c
 #define MGA_PLNWT			0x1c1c
@@ -514,12 +382,18 @@ do {									\
 #define MGA_TDUALSTAGE1			0x2cfc
 #define MGA_TEXBORDERCOL		0x2c5c
 #define MGA_TEXCTL			0x2c30
+#	define MGA_TMC_TFORMAT_MASK		(15 << 0)
+#	define MGA_TMC_TPITCHLIN		(1 << 8)
+#	define MGA_TMC_TPITCHEXT_SHIFT		9
+#	define MGA_TMC_TPITCHEXT_MASK		(0x7ff << 9)
 #define MGA_TEXCTL2			0x2c3c
 #	define MGA_DUALTEX			(1 << 7)
 #	define MGA_G400_TC2_MAGIC		(1 << 15)
-#	define MGA_MAP1_ENABLE			(1 << 31)
+#	define MGA_MAP1_ENABLE			(1u << 31)
 #define MGA_TEXFILTER			0x2c58
 #define MGA_TEXHEIGHT			0x2c2c
+#	define MGA_TH_THMASK_SHIFT		18
+#	define MGA_TH_THMASK_MASK		(0x7ff << 18)
 #define MGA_TEXORG			0x2c24
 #	define MGA_TEXORGMAP_MASK		(1 << 0)
 #	define MGA_TEXORGMAP_FB			(0 << 0)
@@ -527,6 +401,8 @@ do {									\
 #	define MGA_TEXORGACC_MASK		(1 << 1)
 #	define MGA_TEXORGACC_PCI		(0 << 1)
 #	define MGA_TEXORGACC_AGP		(1 << 1)
+#	define MGA_TEXORGOFFSETSEL		(1 << 2)
+#	define MGA_TEXORG_ADDR_MASK		(~0x1fu)
 #define MGA_TEXORG1			0x2ca4
 #define MGA_TEXORG2			0x2ca8
 #define MGA_TEXORG3			0x2cac
@@ -534,6 +410,8 @@ do {									\
 #define MGA_TEXTRANS			0x2c34
 #define MGA_TEXTRANSHIGH		0x2c38
 #define MGA_TEXWIDTH			0x2c28
+#	define MGA_TW_TWMASK_SHIFT		18
+#	define MGA_TW_TWMASK_MASK		(0x7ff << 18)
 
 #define MGA_WACCEPTSEQ			0x1dd4
 #define MGA_WCODEADDR			0x1e6c
@@ -567,83 +445,23 @@ do {									\
  */
 #define MGA_EXEC			0x0100
 
-/* AGP PLL encoding (for G200 only).
- */
-#define MGA_AGP_PLL			0x1e4c
-#	define MGA_AGP2XPLL_DISABLE		(0 << 0)
-#	define MGA_AGP2XPLL_ENABLE		(1 << 0)
-
 /* Warp registers
  */
-#define MGA_WR0				0x2d00
-#define MGA_WR1				0x2d04
-#define MGA_WR2				0x2d08
-#define MGA_WR3				0x2d0c
-#define MGA_WR4				0x2d10
-#define MGA_WR5				0x2d14
-#define MGA_WR6				0x2d18
-#define MGA_WR7				0x2d1c
-#define MGA_WR8				0x2d20
-#define MGA_WR9				0x2d24
-#define MGA_WR10			0x2d28
-#define MGA_WR11			0x2d2c
-#define MGA_WR12			0x2d30
-#define MGA_WR13			0x2d34
-#define MGA_WR14			0x2d38
-#define MGA_WR15			0x2d3c
-#define MGA_WR16			0x2d40
-#define MGA_WR17			0x2d44
-#define MGA_WR18			0x2d48
-#define MGA_WR19			0x2d4c
-#define MGA_WR20			0x2d50
-#define MGA_WR21			0x2d54
-#define MGA_WR22			0x2d58
-#define MGA_WR23			0x2d5c
 #define MGA_WR24			0x2d60
 #define MGA_WR25			0x2d64
-#define MGA_WR26			0x2d68
-#define MGA_WR27			0x2d6c
-#define MGA_WR28			0x2d70
-#define MGA_WR29			0x2d74
-#define MGA_WR30			0x2d78
-#define MGA_WR31			0x2d7c
-#define MGA_WR32			0x2d80
-#define MGA_WR33			0x2d84
 #define MGA_WR34			0x2d88
-#define MGA_WR35			0x2d8c
-#define MGA_WR36			0x2d90
-#define MGA_WR37			0x2d94
-#define MGA_WR38			0x2d98
-#define MGA_WR39			0x2d9c
-#define MGA_WR40			0x2da0
-#define MGA_WR41			0x2da4
 #define MGA_WR42			0x2da8
-#define MGA_WR43			0x2dac
-#define MGA_WR44			0x2db0
-#define MGA_WR45			0x2db4
-#define MGA_WR46			0x2db8
-#define MGA_WR47			0x2dbc
-#define MGA_WR48			0x2dc0
 #define MGA_WR49			0x2dc4
-#define MGA_WR50			0x2dc8
-#define MGA_WR51			0x2dcc
 #define MGA_WR52			0x2dd0
 #define MGA_WR53			0x2dd4
 #define MGA_WR54			0x2dd8
-#define MGA_WR55			0x2ddc
 #define MGA_WR56			0x2de0
 #define MGA_WR57			0x2de4
-#define MGA_WR58			0x2de8
-#define MGA_WR59			0x2dec
 #define MGA_WR60			0x2df0
 #define MGA_WR61			0x2df4
 #define MGA_WR62			0x2df8
-#define MGA_WR63			0x2dfc
 #	define MGA_G400_WR_MAGIC		(1 << 6)
 #	define MGA_G400_WR56_MAGIC		0x46480000	/* 12800.0f */
-
-#define MGA_ILOAD_ALIGN		64
-#define MGA_ILOAD_MASK		(MGA_ILOAD_ALIGN - 1)
 
 #define MGA_DWGCTL_FLUSH	(MGA_OPCOD_TEXTURE_TRAP |		\
 				 MGA_ATYPE_I |				\
@@ -674,12 +492,19 @@ do {									\
 				 MGA_BLTMOD_BFCOL |			\
 				 MGA_CLIPDIS)
 
-/* Simple idle test.
- */
-static __inline__ int mga_is_idle(drm_mga_private_t *dev_priv)
+/* DWGSYNC tag of a batch, the low byte is kept clear like the X driver does */
+#define MGA_SYNC_TAG(seq)	((u32)(seq) << 8)
+#define MGA_SYNC_TAG_SEQ(tag)	((tag) >> 8)
+#define MGA_SYNC_SEQ_MASK	0xffffff
+
+/* The end of primary DMA status is only meaningful once DMA was started */
+static inline bool mga_is_idle(struct mga_device *mdev)
 {
-	u32 status = MGA_READ(MGA_STATUS) & MGA_ENGINE_IDLE_MASK;
-	return (status == MGA_ENDPRDMASTS);
+	u32 status = MGA_READ(MGA_STATUS);
+
+	if (!mdev->dma_started)
+		return !(status & (MGA_SOFTRAPEN | MGA_DWGENGSTS));
+	return (status & MGA_ENGINE_IDLE_MASK) == MGA_ENDPRDMASTS;
 }
 
 #endif

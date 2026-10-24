@@ -3,6 +3,7 @@
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,72 +33,240 @@
 #include <linux/module.h>
 
 #include <drm/drm_drv.h>
-#include <drm/drm_pciids.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 
 #include "mga_drv.h"
 
-static struct pci_device_id pciidlist[] = {
-	mga_PCI_IDS
+#define MGA_PCI_OPTION		0x40
+#	define MGA_OPTION_SGRAM		(1 << 14)
+
+static int mga_getparam_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file_priv)
+{
+	struct mga_device *mdev = to_mga_device(dev);
+	struct drm_mga_getparam *args = data;
+
+	if (args->pad)
+		return -EINVAL;
+
+	switch (args->param) {
+	case MGA_PARAM_CARD_TYPE:
+		args->value = mdev->chipset;
+		break;
+	case MGA_PARAM_VRAM_SIZE:
+		args->value = mdev->vram_size;
+		break;
+	case MGA_PARAM_VERTEX_MAX:
+		args->value = MGA_VTX_CHUNK_SIZE;
+		break;
+	case MGA_PARAM_SGRAM:
+		args->value = mdev->sgram;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static const struct drm_ioctl_desc mga_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(MGA_GETPARAM, mga_getparam_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MGA_GEM_CREATE, mga_gem_create_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MGA_GEM_MMAP, mga_gem_mmap_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MGA_GEM_WAIT, mga_gem_wait_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MGA_SUBMIT, mga_submit_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MGA_FB_RESERVE, mga_fb_reserve_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(MGA_ENGINE, mga_engine_ioctl, DRM_MASTER),
 };
 
-static const struct file_operations mga_driver_fops = {
-	.owner = THIS_MODULE,
-	.open = drm_open,
-	.release = drm_release,
-	.unlocked_ioctl = drm_ioctl,
-	.mmap = drm_legacy_mmap,
-	.poll = drm_poll,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl = mga_compat_ioctl,
-#endif
-	.llseek = noop_llseek,
-};
+static void mga_postclose(struct drm_device *dev, struct drm_file *file_priv)
+{
+	struct mga_device *mdev = to_mga_device(dev);
 
-static struct drm_driver driver = {
-	.driver_features =
-	    DRIVER_USE_AGP | DRIVER_PCI_DMA | DRIVER_LEGACY |
-	    DRIVER_HAVE_DMA | DRIVER_HAVE_IRQ,
-	.dev_priv_size = sizeof(drm_mga_buf_priv_t),
-	.load = mga_driver_load,
-	.unload = mga_driver_unload,
-	.lastclose = mga_driver_lastclose,
-	.dma_quiescent = mga_driver_dma_quiescent,
-	.get_vblank_counter = mga_get_vblank_counter,
-	.enable_vblank = mga_enable_vblank,
-	.disable_vblank = mga_disable_vblank,
-	.irq_preinstall = mga_driver_irq_preinstall,
-	.irq_postinstall = mga_driver_irq_postinstall,
-	.irq_uninstall = mga_driver_irq_uninstall,
-	.irq_handler = mga_driver_irq_handler,
+	mga_engine_release(mdev, file_priv);
+	mga_reserve_file_close(mdev, file_priv);
+}
+
+DEFINE_DRM_GEM_FOPS(mga_driver_fops);
+
+static const struct drm_driver mga_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.postclose = mga_postclose,
 	.ioctls = mga_ioctls,
-	.dma_ioctl = mga_dma_buffers,
+	.num_ioctls = ARRAY_SIZE(mga_ioctls),
 	.fops = &mga_driver_fops,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
-	.date = DRIVER_DATE,
 	.major = DRIVER_MAJOR,
 	.minor = DRIVER_MINOR,
 	.patchlevel = DRIVER_PATCHLEVEL,
 };
 
+static void mga_ttm_release(struct drm_device *dev, void *data)
+{
+	mga_ttm_fini(data);
+}
+
+/* Size the video memory by aliasing, like the X driver does */
+static resource_size_t mga_probe_vram(struct mga_device *mdev,
+				      void __iomem *mem, resource_size_t size)
+{
+	resource_size_t offset;
+	u16 orig, orig1, orig2, test1, test2;
+	u8 crtcext3;
+
+	/* The linear aperture needs MGA mode */
+	MGA_WRITE8(MGA_CRTCEXT_INDEX, 3);
+	crtcext3 = MGA_READ8(MGA_CRTCEXT_DATA);
+	MGA_WRITE8(MGA_CRTCEXT_DATA, crtcext3 | MGA_CRTCEXT3_MGAMODE);
+
+	orig = ioread16(mem);
+	iowrite16(0, mem);
+
+	for (offset = SZ_1M; offset < size; offset += SZ_16K) {
+		orig1 = ioread16(mem + offset);
+		orig2 = ioread16(mem + offset + 0x100);
+
+		iowrite16(0xaa55, mem + offset);
+		iowrite16(0xaa55, mem + offset + 0x100);
+
+		test1 = ioread16(mem + offset);
+		test2 = ioread16(mem);
+
+		iowrite16(orig1, mem + offset);
+		iowrite16(orig2, mem + offset + 0x100);
+
+		if (test1 != 0xaa55 || test2)
+			break;
+	}
+
+	iowrite16(orig, mem);
+
+	MGA_WRITE8(MGA_CRTCEXT_INDEX, 3);
+	MGA_WRITE8(MGA_CRTCEXT_DATA, crtcext3);
+
+	return offset;
+}
+
+static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+{
+	struct mga_device *mdev;
+	struct drm_device *dev;
+	resource_size_t fb_len;
+	void __iomem *fb;
+	u32 option;
+	int ret;
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+
+	mdev = devm_drm_dev_alloc(&pdev->dev, &mga_driver, struct mga_device,
+				  drm);
+	if (IS_ERR(mdev))
+		return PTR_ERR(mdev);
+	dev = &mdev->drm;
+	pci_set_drvdata(pdev, dev);
+
+	mdev->chipset = ent->driver_data;
+	mutex_init(&mdev->submit_lock);
+	init_waitqueue_head(&mdev->engine_queue);
+
+	pci_set_master(pdev);
+
+	/* BAR 1 contains registers, BAR 0 the frame buffer aperture */
+	mdev->mmio = pcim_iomap_region(pdev, 1, "mga-mmio");
+	if (IS_ERR(mdev->mmio))
+		return PTR_ERR(mdev->mmio);
+
+	mdev->fb_base = pci_resource_start(pdev, 0);
+	fb_len = min_t(resource_size_t, pci_resource_len(pdev, 0), SZ_32M);
+
+	fb = ioremap(mdev->fb_base, fb_len);
+	if (!fb)
+		return -ENOMEM;
+	mdev->vram_size = mga_probe_vram(mdev, fb, fb_len);
+	iounmap(fb);
+	if (mdev->vram_size < SZ_2M) {
+		drm_err(dev, "unusable video memory size %pa\n",
+			&mdev->vram_size);
+		return -ENODEV;
+	}
+
+	pci_read_config_dword(pdev, MGA_PCI_OPTION, &option);
+	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 &&
+		      (option & MGA_OPTION_SGRAM);
+
+	ret = mga_irq_init(mdev);
+	if (ret)
+		return ret;
+
+	ret = mga_dma_init(mdev);
+	if (ret)
+		goto err_irq;
+
+	ret = mga_ttm_init(mdev);
+	if (ret)
+		goto err_irq;
+
+	/* Buffer objects may outlive the device until the last file closes */
+	ret = drmm_add_action_or_reset(dev, mga_ttm_release, mdev);
+	if (ret)
+		goto err_irq;
+
+	ret = mga_reserve_console(mdev);
+	if (ret)
+		goto err_irq;
+
+	ret = drm_dev_register(dev, 0);
+	if (ret)
+		goto err_reserve;
+
+	drm_info(dev, "%s, %llu KiB %s\n",
+		 mdev->chipset >= MGA_CARD_TYPE_G400 ? "G400" : "G200",
+		 (u64)mdev->vram_size >> 10, mdev->sgram ? "SGRAM" : "SDRAM");
+	return 0;
+
+err_reserve:
+	mga_bo_put(mdev->reserve_bo);
+	mdev->reserve_bo = NULL;
+err_irq:
+	mga_irq_fini(mdev);
+	return ret;
+}
+
+static void mga_pci_remove(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+	struct mga_device *mdev = to_mga_device(dev);
+
+	drm_dev_unplug(dev);
+	mga_dma_fini(mdev);
+	if (mdev->reserve_bo) {
+		mga_bo_put(mdev->reserve_bo);
+		mdev->reserve_bo = NULL;
+	}
+	mga_irq_fini(mdev);
+}
+
+static const struct pci_device_id mga_pciidlist[] = {
+	{ PCI_VDEVICE(MATROX, 0x0520), MGA_CARD_TYPE_G200 },
+	{ PCI_VDEVICE(MATROX, 0x0521), MGA_CARD_TYPE_G200 },
+	{ PCI_VDEVICE(MATROX, 0x0525), MGA_CARD_TYPE_G400 },
+	{ PCI_VDEVICE(MATROX, 0x2527), MGA_CARD_TYPE_G550 },
+	{ }
+};
+MODULE_DEVICE_TABLE(pci, mga_pciidlist);
+
 static struct pci_driver mga_pci_driver = {
 	.name = DRIVER_NAME,
-	.id_table = pciidlist,
+	.id_table = mga_pciidlist,
+	.probe = mga_pci_probe,
+	.remove = mga_pci_remove,
 };
 
-static int __init mga_init(void)
-{
-	driver.num_ioctls = mga_max_ioctl;
-	return drm_legacy_pci_init(&driver, &mga_pci_driver);
-}
-
-static void __exit mga_exit(void)
-{
-	drm_legacy_pci_exit(&driver, &mga_pci_driver);
-}
-
-module_init(mga_init);
-module_exit(mga_exit);
+module_pci_driver(mga_pci_driver);
 
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);

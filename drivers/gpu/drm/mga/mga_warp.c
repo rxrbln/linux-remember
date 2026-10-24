@@ -2,6 +2,7 @@
  * Created: Thu Jan 11 21:29:32 2001 by gareth@valinux.com
  *
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,7 +31,6 @@
 #include <linux/firmware.h>
 #include <linux/ihex.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
 
 #include "mga_drv.h"
 
@@ -44,19 +44,18 @@ MODULE_FIRMWARE(FIRMWARE_G400);
 
 #define WARP_UCODE_SIZE(size)		ALIGN(size, MGA_WARP_CODE_ALIGN)
 
-int mga_warp_install_microcode(drm_mga_private_t *dev_priv)
+int mga_warp_install_microcode(struct mga_device *mdev)
 {
-	unsigned char *vcbase = dev_priv->warp->handle;
-	unsigned long pcbase = dev_priv->warp->offset;
+	unsigned char *vcbase = mdev->warp_cpu;
+	unsigned long pcbase = mdev->warp_bus;
 	const char *firmware_name;
-	struct platform_device *pdev;
 	const struct firmware *fw = NULL;
 	const struct ihex_binrec *rec;
 	unsigned int size;
 	int n_pipes, where;
 	int rc = 0;
 
-	switch (dev_priv->chipset) {
+	switch (mdev->chipset) {
 	case MGA_CARD_TYPE_G400:
 	case MGA_CARD_TYPE_G550:
 		firmware_name = FIRMWARE_G400;
@@ -70,16 +69,10 @@ int mga_warp_install_microcode(drm_mga_private_t *dev_priv)
 		return -EINVAL;
 	}
 
-	pdev = platform_device_register_simple("mga_warp", 0, NULL, 0);
-	if (IS_ERR(pdev)) {
-		DRM_ERROR("mga: Failed to register microcode\n");
-		return PTR_ERR(pdev);
-	}
-	rc = request_ihex_firmware(&fw, firmware_name, &pdev->dev);
-	platform_device_unregister(pdev);
+	rc = request_ihex_firmware(&fw, firmware_name, mdev->drm.dev);
 	if (rc) {
-		DRM_ERROR("mga: Failed to load microcode \"%s\"\n",
-			  firmware_name);
+		drm_err(&mdev->drm, "failed to load microcode \"%s\"\n",
+			firmware_name);
 		return rc;
 	}
 
@@ -93,29 +86,28 @@ int mga_warp_install_microcode(drm_mga_private_t *dev_priv)
 	}
 
 	if (where != n_pipes) {
-		DRM_ERROR("mga: Invalid microcode \"%s\"\n", firmware_name);
+		drm_err(&mdev->drm, "invalid microcode \"%s\"\n", firmware_name);
 		rc = -EINVAL;
 		goto out;
 	}
 	size = PAGE_ALIGN(size);
-	DRM_DEBUG("MGA ucode size = %d bytes\n", size);
-	if (size > dev_priv->warp->size) {
-		DRM_ERROR("microcode too large! (%u > %lu)\n",
-			  size, dev_priv->warp->size);
+	drm_dbg_driver(&mdev->drm, "ucode size = %d bytes\n", size);
+	if (size > MGA_WARP_UCODE_SIZE) {
+		drm_err(&mdev->drm, "microcode too large! (%u > %u)\n",
+			size, MGA_WARP_UCODE_SIZE);
 		rc = -ENOMEM;
 		goto out;
 	}
 
-	memset(dev_priv->warp_pipe_phys, 0, sizeof(dev_priv->warp_pipe_phys));
+	memset(mdev->warp_pipe_phys, 0, sizeof(mdev->warp_pipe_phys));
 
 	where = 0;
 	for (rec = (const struct ihex_binrec *)fw->data;
-	     rec;
+	     rec && where < n_pipes;
 	     rec = ihex_next_binrec(rec)) {
 		unsigned int src_size, dst_size;
 
-		DRM_DEBUG(" pcbase = 0x%08lx  vcbase = %p\n", pcbase, vcbase);
-		dev_priv->warp_pipe_phys[where] = pcbase;
+		mdev->warp_pipe_phys[where] = pcbase;
 		src_size = be16_to_cpu(rec->len);
 		dst_size = WARP_UCODE_SIZE(src_size);
 		memcpy(vcbase, rec->data, src_size);
@@ -131,13 +123,13 @@ out:
 
 #define WMISC_EXPECTED		(MGA_WUCODECACHE_ENABLE | MGA_WMASTER_ENABLE)
 
-int mga_warp_init(drm_mga_private_t *dev_priv)
+int mga_warp_init(struct mga_device *mdev)
 {
 	u32 wmisc;
 
 	/* FIXME: Get rid of these damned magic numbers...
 	 */
-	switch (dev_priv->chipset) {
+	switch (mdev->chipset) {
 	case MGA_CARD_TYPE_G400:
 	case MGA_CARD_TYPE_G550:
 		MGA_WRITE(MGA_WIADDR2, MGA_WMODE_SUSPEND);
@@ -158,8 +150,8 @@ int mga_warp_init(drm_mga_private_t *dev_priv)
 			      MGA_WMASTER_ENABLE | MGA_WCACHEFLUSH_ENABLE));
 	wmisc = MGA_READ(MGA_WMISC);
 	if (wmisc != WMISC_EXPECTED) {
-		DRM_ERROR("WARP engine config failed! 0x%x != 0x%x\n",
-			  wmisc, WMISC_EXPECTED);
+		drm_err(&mdev->drm, "WARP engine config failed! 0x%x != 0x%x\n",
+			wmisc, WMISC_EXPECTED);
 		return -EINVAL;
 	}
 
