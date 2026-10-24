@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* ffb_drm.h -- Public header for the Sun Creator/Creator3D/Elite3D driver
  *
  * Copyright (C) 2000 David S. Miller (davem@redhat.com)
