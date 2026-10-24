@@ -1,0 +1,354 @@
+/* SPDX-License-Identifier: GPL-2.0 OR MIT */
+/*
+ * Private header of the 3Dlabs GLINT Gamma DRM driver.
+ *
+ * Register usage follows the removed gamma DRM driver, the gamma DRI1 Mesa
+ * driver and the xf86-video-glint X driver.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#ifndef __GLINT_DRV_H__
+#define __GLINT_DRV_H__
+
+#include <linux/agp_backend.h>
+#include <linux/dma-fence.h>
+#include <linux/hrtimer.h>
+#include <linux/io.h>
+#include <linux/pci.h>
+#include <linux/timer.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
+#include <drm/glint_drm.h>
+#include <drm/ttm/ttm_bo.h>
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_placement.h>
+
+#define DRIVER_AUTHOR		"René Rebe"
+#define DRIVER_NAME		"glint"
+#define DRIVER_DESC		"3Dlabs GLINT Gamma"
+
+#define DRIVER_MAJOR		1
+#define DRIVER_MINOR		0
+#define DRIVER_PATCHLEVEL	0
+
+#define GLINT_MAX_RASTERIZERS	2
+#define GLINT_DMA_SLOTS		8	/* one running, the others queued */
+#define GLINT_DMA_SLOT_SIZE	(64 * 1024)
+#define GLINT_DMA_SIZE		(GLINT_DMA_SLOTS * GLINT_DMA_SLOT_SIZE)
+#define GLINT_MAX_CMD		4096	/* data dwords of one GLINT command */
+#define GLINT_MAX_SUBMIT_BOS	65536
+#define GLINT_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
+#define GLINT_LOCKUP_TIMEOUT	(2 * HZ)
+
+/* The Gamma translates DMA addresses through a table of 4 KiB pages */
+#define GLINT_GPAGE_SHIFT	12
+#define GLINT_GPAGE_SIZE	(1 << GLINT_GPAGE_SHIFT)
+#define GLINT_PAGE_TABLE_SIZE	8192	/* as allocated by the DRI1 X server */
+#define GLINT_PAGE_TABLE_LENGTH	2	/* GPageTableLength of the DRI1 driver */
+#define GLINT_PTE_FLAGS		0x7
+
+struct glint_dma_slot {
+	void *cpu;
+	u32 addr;		/* logical address through the page table */
+	u32 len;		/* bytes of the batch queued in the slot */
+};
+
+struct glint_device {
+	struct drm_device drm;
+	struct ttm_device bdev;
+
+	void __iomem *mmio;	/* Gamma registers, MX register files behind */
+	resource_size_t fb_base;
+	resource_size_t fb_size;
+	u64 lb_size;		/* per rasterizer */
+	unsigned int num_rast;
+	struct pci_dev *mx[GLINT_MAX_RASTERIZERS];
+	struct pci_dev *fb_pdev;	/* MX whose aperture is used, else NULL */
+
+	/* Command DMA: slots behind the Gamma page table */
+	struct glint_dma_slot slot[GLINT_DMA_SLOTS];
+	u32 *page_table;
+	dma_addr_t page_table_bus;
+	u32 slot_tail;		/* fill of the slot being built */
+	u32 dma_control;	/* GDMAControl, AGP or PCI */
+
+	/* AGP: the slots live at the top of the aperture */
+	struct agp_bridge_data *agp_bridge;
+	struct agp_memory *agp_mem;
+	void *agp_cpu;
+	u32 agp_bus;
+
+	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
+	 * built, emitted ones started on the engine, retired ones synced
+	 */
+	spinlock_t fence_lock;
+	u64 fence_context;
+	u64 seq_queued;
+	u64 seq_emitted;
+	u64 seq_retired;
+	u64 sync_tags[GLINT_MAX_RASTERIZERS];	/* Sync tags read per MX */
+	bool fifo_owned;	/* output FIFOs belong to the engine owner */
+	struct list_head fence_list;
+	wait_queue_head_t fence_queue;
+	struct timer_list fence_timer;
+	struct hrtimer idle_timer;
+	unsigned long last_progress;
+	struct work_struct reset_work;
+	spinlock_t hw_lock;	/* DMA kick and FIFO access from irq */
+	bool irq_requested;
+
+	struct mutex submit_lock;
+
+	/* DRM master owning the MMIO engine */
+	struct drm_file *engine_owner;
+	wait_queue_head_t engine_queue;
+
+	/* Scanout area pinned at the start of the FB */
+	struct glint_bo *reserve_bo;
+	struct drm_file *reserve_owner;
+
+	/* Kernel owned LB pixels, target of unset LB addresses */
+	struct glint_bo *lb_dummy;
+};
+
+struct glint_bo {
+	struct ttm_buffer_object tbo;
+	struct ttm_placement placement;
+	struct ttm_place place;
+	u32 domain;
+};
+
+struct glint_fence {
+	struct dma_fence base;
+	struct list_head node;
+};
+
+static inline struct glint_device *to_glint_device(struct drm_device *dev)
+{
+	return container_of(dev, struct glint_device, drm);
+}
+
+static inline struct glint_device *bdev_to_glint(struct ttm_device *bdev)
+{
+	return container_of(bdev, struct glint_device, bdev);
+}
+
+static inline struct glint_bo *to_glint_bo(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct glint_bo, tbo.base);
+}
+
+static inline struct glint_bo *ttm_to_glint_bo(struct ttm_buffer_object *tbo)
+{
+	return container_of(tbo, struct glint_bo, tbo);
+}
+
+/* Byte offset of a validated buffer in the FB aperture or the LB */
+static inline u64 glint_bo_offset(struct glint_bo *bo)
+{
+	return (u64)bo->tbo.resource->start << PAGE_SHIFT;
+}
+
+/* Two rasterizers interleave the scanlines, see GLINT_PARAM_FB_STRIDE */
+struct glint_fb_layout {
+	u32 stride;		/* aperture bytes per scanline */
+	u32 pitch;		/* engine bytes per scanline */
+};
+
+				/* glint_drv.c */
+bool glint_fb_layout(struct glint_device *gdev, struct glint_fb_layout *l);
+
+				/* glint_dma.c */
+int glint_dma_init(struct glint_device *gdev);
+void glint_dma_fini(struct glint_device *gdev);
+void glint_dma_hw_init(struct glint_device *gdev);
+int glint_ring_begin(struct glint_device *gdev, unsigned int ndw);
+void glint_ring_emit(struct glint_device *gdev, u32 dw);
+void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val);
+int glint_ring_kick(struct glint_device *gdev);
+void glint_dma_start_pending(struct glint_device *gdev);
+bool glint_dma_busy(struct glint_device *gdev);
+int glint_wait_idle_locked(struct glint_device *gdev);
+void glint_engine_reset(struct glint_device *gdev);
+
+				/* glint_agp.c */
+int glint_agp_init(struct glint_device *gdev);
+void glint_agp_fini(struct glint_device *gdev);
+
+				/* glint_irq.c */
+int glint_irq_init(struct glint_device *gdev);
+void glint_irq_fini(struct glint_device *gdev);
+void glint_fence_process(struct glint_device *gdev);
+struct dma_fence *glint_fence_create(struct glint_device *gdev, u64 seqno);
+bool glint_seq_retired(struct glint_device *gdev, u64 seqno);
+int glint_seq_wait(struct glint_device *gdev, u64 seqno);
+void glint_fence_fail_all(struct glint_device *gdev);
+void glint_drain_output(struct glint_device *gdev);
+
+				/* glint_ttm.c */
+int glint_ttm_init(struct glint_device *gdev);
+void glint_ttm_fini(struct glint_device *gdev);
+int glint_bo_create(struct glint_device *gdev, u64 size, u32 domain,
+		    struct glint_bo **pbo);
+int glint_bo_create_pinned(struct glint_device *gdev, u64 size,
+			   struct glint_bo **pbo);
+void glint_bo_put(struct glint_bo *bo);
+void glint_bo_placement(struct glint_bo *bo, u32 domain);
+int glint_gem_create_ioctl(struct drm_device *dev, void *data,
+			   struct drm_file *file_priv);
+int glint_gem_mmap_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+int glint_gem_wait_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+int glint_fb_reserve_ioctl(struct drm_device *dev, void *data,
+			   struct drm_file *file_priv);
+int glint_reserve_default(struct glint_device *gdev);
+void glint_reserve_file_close(struct glint_device *gdev,
+			      struct drm_file *file_priv);
+
+				/* glint_submit.c */
+int glint_submit_ioctl(struct drm_device *dev, void *data,
+		       struct drm_file *file_priv);
+int glint_engine_ioctl(struct drm_device *dev, void *data,
+		       struct drm_file *file_priv);
+void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv);
+
+#define GLINT_READ(reg)		readl(gdev->mmio + (reg))
+#define GLINT_WRITE(reg, val)	writel(val, gdev->mmio + (reg))
+
+/* Register files of the MX rasterizers behind the Gamma */
+#define GLINT_MX_OFFSET(n)	((n) * 0x10000)
+
+/* MX control registers */
+#define GLINT_INFIFOSPACE		0x0018
+#define GLINT_OUTFIFOWORDS		0x0020
+#define GLINT_DMAADDRESS		0x0028
+#define GLINT_DMACOUNT			0x0030
+#define GLINT_LBMEMORYCTL		0x1000
+#	define GLINT_LBNUMBANKS2		(1 << 0)
+#define GLINT_LBMEMORYEDO		0x1008
+#	define GLINT_LBEDO_ENABLED		(1 << 0)
+#	define GLINT_LBEDO_BANKSIZE_SHIFT	1
+#	define GLINT_LBEDO_BANKSIZE_MASK	(7 << 1)
+#define GLINT_FBMEMORYCTL		0x1800
+#define GLINT_OUTPUTFIFO		0x2000
+
+/* Gamma control registers */
+#define GAMMA_GDMACONTROL		0x0060
+#	define GAMMA_DMA_AGP			0xe	/* DRI1 AGP setup */
+#define GAMMA_GINTENABLE		0x0808
+#define GAMMA_GINTFLAGS			0x0810
+#	define GAMMA_GINT_MASK			0x2001
+#define GAMMA_GCHIPCONFIG		0x0870
+#	define GAMMA_CHIP_AGP_CAPABLE		(1 << 0)
+#	define GAMMA_CHIP_MULTIAP_SHIFT		19
+#	define GAMMA_CHIP_MULTIAP_MASK		(3 << 19)
+#define GAMMA_GCSRAPERTURE		0x0878
+#	define GAMMA_CSR_SECONDARY_MAP		(1 << 0)
+#define GAMMA_GPAGETABLEADDR		0x0c00
+#define GAMMA_GPAGETABLELENGTH		0x0c08
+#define GAMMA_GDELAYTIMER		0x0c38
+#define GAMMA_GCOMMANDMODE		0x0c40
+#	define GAMMA_COMMAND_MODE		0x4	/* DRI1 setup */
+#define GAMMA_GCOMMANDINTENABLE		0x0c48
+#define GAMMA_GCOMMANDINTFLAGS		0x0c50
+#	define GAMMA_COMMAND_INT		0x8
+#define GAMMA_GCOMMANDSTATUS		0x0c60
+#	define GAMMA_COMMAND_READY		0x4
+#define GAMMA_GMULTGLINTAPERTURE	0x0d08
+
+/* GMultGLINTAperture fields, as encoded by the X driver */
+#define GAMMA_MULTIAP_XSPAN_MASK	0x3
+#define GAMMA_MULTIAP_16X		(1 << 2)
+#define GAMMA_MULTIAP_PRODUCT_SHIFT	3
+#define GAMMA_MULTIAP_PRODUCT_MASK	(0xf << 3)
+#define GAMMA_MULTIAP_POSTMUL_SHIFT	7
+#define GAMMA_MULTIAP_POSTMUL_MASK	(0x7 << 7)
+
+/* Tags of the GLINT DMA stream */
+#define GLINT_TAG_STARTXDOM		0x000
+#define GLINT_TAG_DXDOM			0x001
+#define GLINT_TAG_STARTXSUB		0x002
+#define GLINT_TAG_DXSUB			0x003
+#define GLINT_TAG_STARTY		0x004
+#define GLINT_TAG_DY			0x005
+#define GLINT_TAG_COUNT			0x006
+#define GLINT_TAG_RENDER		0x007
+#	define GLINT_RENDER_FASTFILL		0x00008
+#	define GLINT_RENDER_TRAPEZOID		0x00040
+#	define GLINT_RENDER_SPAN		0x40000
+#define GLINT_TAG_RASTERIZERMODE	0x014
+#	define GLINT_RM_MULTIGLINT		0x00020000
+#define GLINT_TAG_SCANLINEOWNERSHIP	0x016
+#define GLINT_TAG_WAITFORCOMPLETION	0x017
+#define GLINT_TAG_PIXELSIZE		0x018
+#define GLINT_TAG_SCISSORMODE		0x030
+#	define GLINT_SCISSOR_USER		0x1
+#	define GLINT_SCISSOR_SCREEN		0x2
+#define GLINT_TAG_SCREENSIZE		0x033
+#define GLINT_TAG_AREASTIPPLEMODE	0x034
+#define GLINT_TAG_LINESTIPPLEMODE	0x035
+#define GLINT_TAG_UPDATELINESTIPPLE	0x037
+#define GLINT_TAG_WINDOWORIGIN		0x039
+#define GLINT_TAG_TEXTUREADDRESSMODE	0x070
+#define GLINT_TAG_TEXTUREREADMODE	0x090
+#	define GLINT_TRM_WIDTH_SHIFT		1
+#	define GLINT_TRM_WIDTH_MASK		0x0000001e
+#	define GLINT_TRM_HEIGHT_SHIFT		5
+#	define GLINT_TRM_HEIGHT_MASK		0x000001e0
+#	define GLINT_TRM_BORDER			0x00001000
+#	define GLINT_TRM_FBSOURCEADDR_MASK	0x06000000
+#define GLINT_TAG_TXBASEADDR(n)		(0x0a0 + (n))
+#define GLINT_TXBASEADDR_COUNT		13
+#define GLINT_TAG_TEXTURECOLORMODE	0x0d0
+#define GLINT_TAG_FOGMODE		0x0d2
+#define GLINT_TAG_COLORDDAMODE		0x0fc
+#define GLINT_TAG_ALPHATESTMODE		0x100
+#define GLINT_TAG_ANTIALIASMODE		0x101
+#define GLINT_TAG_ALPHABLENDMODE	0x102
+#define GLINT_TAG_DITHERMODE		0x103
+#define GLINT_TAG_FBSOFTWAREWRITEMASK	0x104
+#define GLINT_TAG_LOGICALOPMODE		0x105
+#	define GLINT_LOGICOP_COPY		((3 << 1) | 1)
+#define GLINT_TAG_ROUTERMODE		0x108
+#define GLINT_TAG_LBREADMODE		0x110
+#	define GLINT_LBRM_USER			0x00030600
+#	define GLINT_LBRM_SCANLINEINT2		0x00100000
+#define GLINT_TAG_LBSOURCEOFFSET	0x112
+#define GLINT_TAG_LBWINDOWBASE		0x117
+#define GLINT_TAG_LBWRITEMODE		0x118
+#define GLINT_TAG_TEXTUREDATA		0x11d
+#define GLINT_TAG_TEXTUREDOWNLOADOFFSET	0x11e
+#define GLINT_TAG_LBWINDOWOFFSET	0x11f
+#define GLINT_TAG_WINDOW		0x130
+#define GLINT_TAG_STENCILMODE		0x131
+#define GLINT_TAG_DEPTHMODE		0x134
+#define GLINT_TAG_FBREADMODE		0x150
+#	define GLINT_FBRM_SRCENABLE		0x00000200
+#	define GLINT_FBRM_USER			0x00008600
+#	define GLINT_FBRM_SCANLINEINT2		0x00800000
+#define GLINT_TAG_FBSOURCEOFFSET	0x151
+#define GLINT_TAG_FBPIXELOFFSET		0x152
+#define GLINT_TAG_FBWINDOWBASE		0x156
+#define GLINT_TAG_FBWRITEMODE		0x157
+#define GLINT_TAG_FBHARDWAREWRITEMASK	0x158
+#define GLINT_TAG_PATTERNRAMMODE	0x15f
+#define GLINT_TAG_FILTERMODE		0x180
+#	define GLINT_FILTER_PASS_SYNC		0x400
+#define GLINT_TAG_STATISTICMODE		0x181
+#define GLINT_TAG_SYNC			0x188
+#define GLINT_TAG_CHROMATESTMODE	0x1e3
+#define GLINT_TAG_BROADCASTMASK		0x26f
+#define GLINT_TAG_COMMANDINTERRUPT	0x532
+
+#define GLINT_NUM_TAGS			0x800
+#define GLINT_CMD_RESERVED		0x3800	/* bits between tag and mode */
+
+#endif

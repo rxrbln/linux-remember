@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_GLINT
+	tristate "3Dlabs GLINT Gamma 3D acceleration"
+	depends on DRM && PCI
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the 3Dlabs GLINT Gamma geometry processor
+	  with one or two GLINT MX rasterizers (e.g. Oxygen GMX 2000), used
+	  by the Mesa glint DRI2 driver. Display is left to the X driver.
+
+	  On AGP boards the command DMA can use AGP (module parameter
+	  agpmode), otherwise PCI bus mastering is used.
+
+	  If M is selected, the module will be called glint.

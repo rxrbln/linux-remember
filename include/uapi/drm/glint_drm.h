@@ -1,0 +1,308 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * glint_drm.h -- Public header for the 3Dlabs GLINT Gamma DRM driver
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+#ifndef __GLINT_DRM_H__
+#define __GLINT_DRM_H__
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/*
+ * Render-only GEM/TTM interface for the GLINT Gamma geometry processor with
+ * one or two GLINT MX rasterizers (3Dlabs Oxygen GMX 2000 and similar
+ * boards), the configuration the removed DRI1 gamma driver supported.
+ *
+ * Memory: the rasterizers have a frame buffer (FB, color buffers, CPU
+ * visible through the PCI aperture) and a local buffer (LB, depth, stencil
+ * and texture maps, not CPU visible).  With two rasterizers the scanlines
+ * are interleaved between them; the FB aperture then shows each scanline
+ * at a stride of GLINT_PARAM_FB_STRIDE bytes, while the engine addresses
+ * GLINT_PARAM_FB_PITCH bytes per scanline.  All render targets share that
+ * layout and LB buffers hold half of the scanlines of a surface.
+ */
+
+#define DRM_GLINT_GETPARAM	0x00
+#define DRM_GLINT_GEM_CREATE	0x01
+#define DRM_GLINT_GEM_MMAP	0x02
+#define DRM_GLINT_GEM_WAIT	0x03
+#define DRM_GLINT_SUBMIT	0x04
+#define DRM_GLINT_FB_RESERVE	0x05
+#define DRM_GLINT_ENGINE	0x06
+
+#define DRM_IOCTL_GLINT_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GETPARAM, struct drm_glint_getparam)
+#define DRM_IOCTL_GLINT_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GEM_CREATE, struct drm_glint_gem_create)
+#define DRM_IOCTL_GLINT_GEM_MMAP   DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GEM_MMAP, struct drm_glint_gem_mmap)
+#define DRM_IOCTL_GLINT_GEM_WAIT   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_GEM_WAIT, struct drm_glint_gem_wait)
+#define DRM_IOCTL_GLINT_SUBMIT	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_SUBMIT, struct drm_glint_submit)
+#define DRM_IOCTL_GLINT_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_FB_RESERVE, struct drm_glint_fb_reserve)
+#define DRM_IOCTL_GLINT_ENGINE	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_ENGINE, struct drm_glint_engine)
+
+#define GLINT_CHIP_GAMMA_MX	1
+
+#define GLINT_PARAM_CHIP	1	/* GLINT_CHIP_* */
+#define GLINT_PARAM_RASTERIZERS	2	/* number of MX rasterizers, 1 or 2 */
+#define GLINT_PARAM_FB_SIZE	3	/* bytes of the FB aperture for buffers */
+#define GLINT_PARAM_LB_SIZE	4	/* bytes of LB per rasterizer, 0 if unknown */
+#define GLINT_PARAM_FB_STRIDE	5	/* two rasterizers: aperture bytes per scanline */
+#define GLINT_PARAM_FB_PITCH	6	/* two rasterizers: engine bytes per scanline */
+#define GLINT_PARAM_MAX_CMD	7	/* max data dwords of one GLINT command */
+#define GLINT_PARAM_AGP		8	/* command DMA uses AGP */
+
+/* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
+ * display driver programmed the interleaved aperture.
+ */
+
+struct drm_glint_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
+
+/* Placement domain of a buffer object */
+#define GLINT_GEM_DOMAIN_FB	0x0	/* color buffers, evicted to system memory */
+#define GLINT_GEM_DOMAIN_LB	0x1	/* depth/stencil and textures, see below */
+
+/*
+ * LB buffers are placed at creation and stay resident, creation fails with
+ * -ENOSPC when the local buffer is exhausted.  They cannot be mapped, their
+ * content is written by the engine only (TEXUPLOAD packets, rendering).
+ * Sizes and offsets in LB buffers are in bytes, one LB pixel or texel
+ * accounts for GLINT_LB_PIXEL_BYTES bytes.
+ *
+ * FB buffers on boards with two rasterizers are aligned to two scanlines of
+ * the aperture.
+ */
+#define GLINT_LB_PIXEL_BYTES	8
+
+struct drm_glint_gem_create {
+	__u64 size;
+	__u32 flags;		/* GLINT_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
+};
+
+struct drm_glint_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2), FB buffers only */
+};
+
+#define GLINT_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define GLINT_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+struct drm_glint_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
+
+/*
+ * Byte order.
+ *
+ * Packets and command data are host endian 32-bit words, the kernel
+ * converts them for the little-endian DMA engine.  The FB aperture is used
+ * without byte swapping, pixels are stored little-endian.
+ */
+
+/*
+ * Command submission.
+ *
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by GLINT_PKT().  The kernel validates every packet and copies
+ * the resulting GLINT commands into its DMA buffers.  Hardware state is not
+ * preserved between submissions: each submission starts with the engine in
+ * a reset state without render target, and with the BLIT packet the engine
+ * state is reset again.
+ */
+#define GLINT_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define GLINT_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define GLINT_PKT_NDW(hdr)	((hdr) >> 16)
+
+#define GLINT_PKT_REGS		0x1	/* GLINT commands, ndw dwords */
+#define GLINT_PKT_TARGET	0x2	/* struct drm_glint_pkt_target */
+#define GLINT_PKT_TEXTURE	0x3	/* struct drm_glint_pkt_texture */
+#define GLINT_PKT_TEXUPLOAD	0x4	/* struct drm_glint_pkt_texupload + texels */
+#define GLINT_PKT_BLIT		0x5	/* struct drm_glint_pkt_blit */
+
+#define GLINT_NO_BO		0xffffffff
+
+/*
+ * REGS packets carry GLINT DMA commands: a command dword selecting tags
+ * (register numbers) followed by the data dwords.  In hold mode all data
+ * goes to one tag, in increment mode to consecutive tags and in indexed mode
+ * to the tags of one group of 16 selected by a mask.  At most
+ * GLINT_PARAM_MAX_CMD data dwords may follow one command dword.
+ */
+#define GLINT_CMD_HOLD(tag, n)		((tag) | (((n) - 1) << 16))
+#define GLINT_CMD_INCREMENT(tag, n)	((tag) | (1 << 14) | (((n) - 1) << 16))
+#define GLINT_CMD_INDEXED(tag, mask)	((tag) | (2 << 14) | ((mask) << 16))
+
+#define GLINT_CMD_TAG(cmd)	((cmd) & 0x7ff)
+#define GLINT_CMD_MODE(cmd)	(((cmd) >> 14) & 0x3)
+#define GLINT_CMD_COUNT(cmd)	((cmd) >> 16)
+
+/*
+ * Tags accepted in REGS packets: the rasterizer, scissor, stipple, texture
+ * address and filter, color, fog, alpha, blend, dither, logic op, depth,
+ * stencil and pattern units of the MX and the geometry, lighting and
+ * material units of the Gamma.
+ *
+ * Owned by the kernel and rejected: ScanLineOwnership, PixelSize,
+ * ScreenSize, WindowOrigin, TextureReadMode (TEXTURE packet),
+ * TexelLUTAddress/Transfer, TxBaseAddr*, LBSourceOffset, LBWindowBase,
+ * TextureData, TextureDownloadOffset (TEXUPLOAD packet), LBWindowOffset,
+ * FBSourceOffset, FBPixelOffset, FBWindowBase, FilterMode, StatisticMode,
+ * the picking and Sync tags, SuspendUntilFrameBlank, ContextDump/Restore/
+ * Data, the feedback tags, EpilogueTag/Data, BroadcastMask, the DMA tags,
+ * DMAFeedback, WindowAnd/Or and LBReadModeAnd/Or.
+ *
+ * Accepted with kernel controlled bits:
+ *   RasterizerMode  the MultiGLINT bit follows the board
+ *   ScissorMode     the screen scissor is always enabled
+ *   FBReadMode      partial products, window origin (top left), scanline
+ *                   interleave and source address mode are set by the
+ *                   kernel, only the source/destination read enables and
+ *                   the data type pass
+ *   LBReadMode      as FBReadMode, the read enables and data type pass only
+ *                   with a depth buffer
+ *   FBWriteMode     only the enable bit, and only with a render target
+ *   LBWriteMode     only the enable bit, and only with a depth buffer
+ */
+
+/*
+ * Render target.  Color (FB) and depth (LB) buffer share the pitch, which
+ * must be a width supported by the partial products (a multiple of 32 up
+ * to 4096, not all of them) and with two rasterizers equal to
+ * GLINT_PARAM_FB_PITCH / cpp.  Coordinates have the origin at the top left
+ * corner of the buffer; the screen scissor is set to width x height.
+ *
+ * With one rasterizer the color buffer holds height rows of pitch * cpp
+ * bytes.  With two, the color buffer offset is a multiple of two aperture
+ * scanlines and the buffer holds the height rounded up to even rows of
+ * GLINT_PARAM_FB_STRIDE bytes; the depth buffer holds half the rows,
+ * rounded up.  Depth rows are pitch * GLINT_LB_PIXEL_BYTES bytes.
+ */
+struct drm_glint_pkt_target {
+	__u32 color_bo;		/* FB buffer */
+	__u32 color_offset;	/* bytes */
+	__u32 depth_bo;		/* LB buffer or GLINT_NO_BO */
+	__u32 depth_offset;	/* bytes, multiple of GLINT_LB_PIXEL_BYTES */
+	__u32 pitch;		/* pixels */
+	__u32 width;
+	__u32 height;
+	__u32 cpp;		/* 2 or 4 */
+};
+
+/*
+ * Texture map.  The width and height (log2) fields of read_mode bound the
+ * levels; level i holds max(width >> i, 1) * max(height >> i, 1) texels
+ * (plus the border with TRM_Border) at offset[i].  Unused levels repeat the
+ * last one.  bo GLINT_NO_BO disables texture reads.  The FB source address
+ * bits of read_mode are cleared.
+ */
+#define GLINT_TEX_MAXLEVELS	12
+
+struct drm_glint_pkt_texture {
+	__u32 bo;		/* LB buffer or GLINT_NO_BO */
+	__u32 read_mode;	/* TextureReadMode */
+	__u32 num_levels;	/* 1 .. GLINT_TEX_MAXLEVELS */
+	__u32 pad;
+	__u32 offset[GLINT_TEX_MAXLEVELS];	/* bytes, multiple of GLINT_LB_PIXEL_BYTES */
+};
+
+/*
+ * Texel download into an LB buffer, one texel per data dword following the
+ * structure (ndw - 4 of them), written to consecutive LB pixels from offset.
+ * The texture cache is not invalidated.
+ */
+struct drm_glint_pkt_texupload {
+	__u32 bo;		/* LB buffer */
+	__u32 offset;		/* bytes, multiple of GLINT_LB_PIXEL_BYTES */
+	__u32 pad[2];
+};
+
+/*
+ * Copy between FB buffers of the same pitch (pixels, rules as for the render
+ * target) and format; source and destination may overlap.  With two
+ * rasterizers src_y and dst_y must have the same parity.
+ */
+struct drm_glint_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;	/* bytes */
+	__u32 pitch;		/* pixels */
+	__u32 cpp;		/* 2 or 4 */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+};
+
+#define GLINT_SUBMIT_BO_READ	0x1
+#define GLINT_SUBMIT_BO_WRITE	0x2
+
+struct drm_glint_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* GLINT_SUBMIT_BO_* */
+};
+
+struct drm_glint_submit {
+	__u64 bos;		/* struct drm_glint_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
+
+/* DRM master only: pin the scanout area at the start of the FB for the
+ * display driver, replacing the reservation made at load.  Released by a
+ * request with size 0 or when the file is closed.
+ */
+struct drm_glint_fb_reserve {
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/* DRM master only: exclusive MMIO engine access for the display driver,
+ * command submission is stalled until released or the file is closed.
+ */
+#define GLINT_ENGINE_ACQUIRE	1
+#define GLINT_ENGINE_RELEASE	2
+
+struct drm_glint_engine {
+	__u32 op;
+	__u32 pad;
+};
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif
