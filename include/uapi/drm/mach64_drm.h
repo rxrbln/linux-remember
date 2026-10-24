@@ -5,6 +5,7 @@
  * Copyright 2000 Gareth Hughes
  * Copyright 2002 Frank C. Earl
  * Copyright 2002-2003 Leif Delgass
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,228 +30,242 @@
  *    Gareth Hughes <gareth@valinux.com>
  *    Frank C. Earl <fearl@airmail.net>
  *    Leif Delgass <ldelgass@retinalburn.net>
+ *
+ * GEM/TTM based DRI2 interface (driver version 3.x):
+ *    René Rebe <rene@exactco.de>
  */
 
 #ifndef __MACH64_DRM_H__
 #define __MACH64_DRM_H__
 
-/* WARNING: If you change any of these defines, make sure to change the
- * defines in the Xserver file (mach64_sarea.h)
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define DRM_MACH64_GETPARAM	0x00
+#define DRM_MACH64_GEM_CREATE	0x01
+#define DRM_MACH64_GEM_MMAP	0x02
+#define DRM_MACH64_GEM_WAIT	0x03
+#define DRM_MACH64_SUBMIT	0x04
+#define DRM_MACH64_FB_RESERVE	0x05
+#define DRM_MACH64_ENGINE	0x06
+
+#define DRM_IOCTL_MACH64_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_MACH64_GETPARAM, struct drm_mach64_getparam)
+#define DRM_IOCTL_MACH64_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_MACH64_GEM_CREATE, struct drm_mach64_gem_create)
+#define DRM_IOCTL_MACH64_GEM_MMAP   DRM_IOWR(DRM_COMMAND_BASE + DRM_MACH64_GEM_MMAP, struct drm_mach64_gem_mmap)
+#define DRM_IOCTL_MACH64_GEM_WAIT   DRM_IOW(DRM_COMMAND_BASE + DRM_MACH64_GEM_WAIT, struct drm_mach64_gem_wait)
+#define DRM_IOCTL_MACH64_SUBMIT     DRM_IOW(DRM_COMMAND_BASE + DRM_MACH64_SUBMIT, struct drm_mach64_submit)
+#define DRM_IOCTL_MACH64_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_MACH64_FB_RESERVE, struct drm_mach64_fb_reserve)
+#define DRM_IOCTL_MACH64_ENGINE     DRM_IOW(DRM_COMMAND_BASE + DRM_MACH64_ENGINE, struct drm_mach64_engine)
+
+#define MACH64_PARAM_CHIP_ID		1	/* PCI device ID */
+#define MACH64_PARAM_VRAM_SIZE		2	/* bytes of video memory */
+#define MACH64_PARAM_VERTEX_MAX		3	/* max payload bytes of one vertex packet */
+#define MACH64_PARAM_AGP_SIZE		4	/* bytes of AGP memory for textures, 0 without */
+#define MACH64_PARAM_APERTURE_SWAP	5	/* aperture byte swap unit: 0, 2 or 4 bytes */
+
+struct drm_mach64_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
+
+/* Placement domain of a buffer object */
+#define MACH64_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
+#define MACH64_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+
+struct drm_mach64_gem_create {
+	__u64 size;
+	__u32 flags;		/* MACH64_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
+};
+
+struct drm_mach64_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
+
+#define MACH64_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define MACH64_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+struct drm_mach64_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
+
+/* Pixel formats of render targets, textures, clears and blits (the
+ * datatypes of DP_PIX_WIDTH).  Render targets, clears and blits use
+ * ARGB1555, RGB565 or ARGB8888; depth buffers are 16-bit and cleared as
+ * RGB565.
  */
-#ifndef __MACH64_SAREA_DEFINES__
-#define __MACH64_SAREA_DEFINES__
+#define MACH64_DATATYPE_ARGB1555	3
+#define MACH64_DATATYPE_RGB565		4
+#define MACH64_DATATYPE_ARGB8888	6
+#define MACH64_DATATYPE_RGB332		7
+#define MACH64_DATATYPE_VYUY422		11
+#define MACH64_DATATYPE_YVYU422		12
+#define MACH64_DATATYPE_ARGB4444	15
 
-/* What needs to be changed for the current vertex buffer?
- * GH: We're going to be pedantic about this.  We want the card to do as
- * little as possible, so let's avoid having it fetch a whole bunch of
- * register values that don't change all that often, if at all.
- */
-#define MACH64_UPLOAD_DST_OFF_PITCH	0x0001
-#define MACH64_UPLOAD_Z_OFF_PITCH	0x0002
-#define MACH64_UPLOAD_Z_ALPHA_CNTL	0x0004
-#define MACH64_UPLOAD_SCALE_3D_CNTL	0x0008
-#define MACH64_UPLOAD_DP_FOG_CLR	0x0010
-#define MACH64_UPLOAD_DP_WRITE_MASK	0x0020
-#define MACH64_UPLOAD_DP_PIX_WIDTH	0x0040
-#define MACH64_UPLOAD_SETUP_CNTL	0x0080
-#define MACH64_UPLOAD_MISC		0x0100
-#define MACH64_UPLOAD_TEXTURE		0x0200
-#define MACH64_UPLOAD_TEX0IMAGE		0x0400
-#define MACH64_UPLOAD_TEX1IMAGE		0x0800
-#define MACH64_UPLOAD_CLIPRECTS		0x1000	/* handled client-side */
-#define MACH64_UPLOAD_CONTEXT		0x00ff
-#define MACH64_UPLOAD_ALL		0x1fff
-
-/* DMA buffer size
- */
-#define MACH64_BUFFER_SIZE		16384
-
-/* Max number of swaps allowed on the ring
- * before the client must wait
- */
-#define MACH64_MAX_QUEUED_FRAMES        3U
-
-/* Byte offsets for host blit buffer data
- */
-#define MACH64_HOSTDATA_BLIT_OFFSET	104
-
-/* Keep these small for testing.
- */
-#define MACH64_NR_SAREA_CLIPRECTS	8
-
-#define MACH64_CARD_HEAP		0
-#define MACH64_AGP_HEAP			1
-#define MACH64_NR_TEX_HEAPS		2
-#define MACH64_NR_TEX_REGIONS		64
-#define MACH64_LOG_TEX_GRANULARITY	16
-
-#define MACH64_TEX_MAXLEVELS		1
-
-#define MACH64_NR_CONTEXT_REGS		15
-#define MACH64_NR_TEXTURE_REGS		4
-
-#endif				/* __MACH64_SAREA_DEFINES__ */
-
-typedef struct {
-	unsigned int dst_off_pitch;
-
-	unsigned int z_off_pitch;
-	unsigned int z_cntl;
-	unsigned int alpha_tst_cntl;
-
-	unsigned int scale_3d_cntl;
-
-	unsigned int sc_left_right;
-	unsigned int sc_top_bottom;
-
-	unsigned int dp_fog_clr;
-	unsigned int dp_write_mask;
-	unsigned int dp_pix_width;
-	unsigned int dp_mix;
-	unsigned int dp_src;
-
-	unsigned int clr_cmp_cntl;
-	unsigned int gui_traj_cntl;
-
-	unsigned int setup_cntl;
-
-	unsigned int tex_size_pitch;
-	unsigned int tex_cntl;
-	unsigned int secondary_tex_off;
-	unsigned int tex_offset;
-} drm_mach64_context_regs_t;
-
-typedef struct drm_mach64_sarea {
-	/* The channel for communication of state information to the kernel
-	 * on firing a vertex dma buffer.
-	 */
-	drm_mach64_context_regs_t context_state;
-	unsigned int dirty;
-	unsigned int vertsize;
-
-	/* The current cliprects, or a subset thereof.
-	 */
-	struct drm_clip_rect boxes[MACH64_NR_SAREA_CLIPRECTS];
-	unsigned int nbox;
-
-	/* Counters for client-side throttling of rendering clients.
-	 */
-	unsigned int frames_queued;
-
-	/* Texture memory LRU.
-	 */
-	struct drm_tex_region tex_list[MACH64_NR_TEX_HEAPS][MACH64_NR_TEX_REGIONS +
-						       1];
-	unsigned int tex_age[MACH64_NR_TEX_HEAPS];
-	int ctx_owner;
-} drm_mach64_sarea_t;
-
-/* WARNING: If you change any of these defines, make sure to change the
- * defines in the Xserver file (mach64_common.h)
+/*
+ * Byte order.
+ *
+ * Packet headers and packet structures are host endian 32-bit words.  The
+ * payload of a vertex packet is a register write stream in the little-endian
+ * format fetched by the GUI bus master, independent of the host byte order.
+ * CPU mappings of buffers in video memory go through the little-endian frame
+ * buffer aperture, whose byte swapping is reported as
+ * MACH64_PARAM_APERTURE_SWAP (normally 0).  Buffers only used as textures may
+ * be placed in AGP memory, which is not swapped; this is only done while no
+ * aperture swapping is active, so the CPU view of a buffer does not depend on
+ * its placement.
  */
 
-/* Mach64 specific ioctls
- * The device specific ioctl range is 0x40 to 0x79.
+/*
+ * Command submission.
+ *
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by MACH64_PKT().  The kernel translates the packets into
+ * register write streams for the GUI bus master, resolves buffer object
+ * references (indices into the bo list) into video or AGP memory addresses
+ * and validates all accesses against the buffer bounds.  Hardware state is
+ * not preserved between submissions; a context packet must precede any
+ * rendering.  A context packet resets the clip rectangle to the full render
+ * target and disables texturing until the next texture packet.
  */
+#define MACH64_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define MACH64_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define MACH64_PKT_NDW(hdr)	((hdr) >> 16)
 
-#define DRM_MACH64_INIT           0x00
-#define DRM_MACH64_IDLE           0x01
-#define DRM_MACH64_RESET          0x02
-#define DRM_MACH64_SWAP           0x03
-#define DRM_MACH64_CLEAR          0x04
-#define DRM_MACH64_VERTEX         0x05
-#define DRM_MACH64_BLIT           0x06
-#define DRM_MACH64_FLUSH          0x07
-#define DRM_MACH64_GETPARAM       0x08
+#define MACH64_PKT_CONTEXT	0x1	/* struct drm_mach64_pkt_context */
+#define MACH64_PKT_TEXTURE	0x2	/* struct drm_mach64_pkt_texture */
+#define MACH64_PKT_CLIP		0x3	/* struct drm_mach64_pkt_clip */
+#define MACH64_PKT_VERTEX	0x4	/* setup engine register writes, ndw dwords */
+#define MACH64_PKT_CLEAR	0x5	/* struct drm_mach64_pkt_clear */
+#define MACH64_PKT_BLIT		0x6	/* struct drm_mach64_pkt_blit */
 
-#define DRM_IOCTL_MACH64_INIT           DRM_IOW( DRM_COMMAND_BASE + DRM_MACH64_INIT, drm_mach64_init_t)
-#define DRM_IOCTL_MACH64_IDLE           DRM_IO(  DRM_COMMAND_BASE + DRM_MACH64_IDLE )
-#define DRM_IOCTL_MACH64_RESET          DRM_IO(  DRM_COMMAND_BASE + DRM_MACH64_RESET )
-#define DRM_IOCTL_MACH64_SWAP           DRM_IO(  DRM_COMMAND_BASE + DRM_MACH64_SWAP )
-#define DRM_IOCTL_MACH64_CLEAR          DRM_IOW( DRM_COMMAND_BASE + DRM_MACH64_CLEAR, drm_mach64_clear_t)
-#define DRM_IOCTL_MACH64_VERTEX         DRM_IOW( DRM_COMMAND_BASE + DRM_MACH64_VERTEX, drm_mach64_vertex_t)
-#define DRM_IOCTL_MACH64_BLIT           DRM_IOW( DRM_COMMAND_BASE + DRM_MACH64_BLIT, drm_mach64_blit_t)
-#define DRM_IOCTL_MACH64_FLUSH          DRM_IO(  DRM_COMMAND_BASE + DRM_MACH64_FLUSH )
-#define DRM_IOCTL_MACH64_GETPARAM       DRM_IOWR( DRM_COMMAND_BASE + DRM_MACH64_GETPARAM, drm_mach64_getparam_t)
+#define MACH64_NO_BO		0xffffffff
 
-/* Buffer flags for clears
+/* Render target and 3D state.  Offsets are byte offsets inside the buffer
+ * objects (multiples of 8), pitches are in pixels (multiples of 8).  The
+ * register values are masked to the bits not affecting memory accesses,
+ * DP_PIX_WIDTH, DP_SRC and DST_CNTL are programmed by the kernel.
  */
-#define MACH64_FRONT			0x1
-#define MACH64_BACK			0x2
-#define MACH64_DEPTH			0x4
+struct drm_mach64_pkt_context {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 color_pitch;
+	__u32 color_format;	/* MACH64_DATATYPE_* */
+	__u32 depth_bo;		/* MACH64_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 depth_pitch;
+	__u32 width;
+	__u32 height;
+	__u32 z_cntl;
+	__u32 alpha_tst_cntl;
+	__u32 scale_3d_cntl;
+	__u32 setup_cntl;
+	__u32 dp_mix;
+	__u32 dp_write_mask;
+	__u32 dp_fog_clr;
+};
 
-/* Primitive types for vertex buffers
+/* One level texture images with a pitch of their width */
+struct drm_mach64_tex_unit {
+	__u32 bo;		/* MACH64_NO_BO for an unused unit */
+	__u32 offset;		/* bytes, multiple of 8 */
+	__u32 format;		/* MACH64_DATATYPE_* */
+	__u32 log2_width;	/* <= 10 */
+	__u32 log2_height;	/* <= 10 */
+};
+
+/* Primary and secondary (composite) texture.  Both are fetched from the
+ * same memory, TEX_SRC_AGP and TEX_CACHE_FLUSH of tex_cntl are set by the
+ * kernel.
  */
-#define MACH64_PRIM_POINTS		0x00000000
-#define MACH64_PRIM_LINES		0x00000001
-#define MACH64_PRIM_LINE_LOOP		0x00000002
-#define MACH64_PRIM_LINE_STRIP		0x00000003
-#define MACH64_PRIM_TRIANGLES		0x00000004
-#define MACH64_PRIM_TRIANGLE_STRIP	0x00000005
-#define MACH64_PRIM_TRIANGLE_FAN	0x00000006
-#define MACH64_PRIM_QUADS		0x00000007
-#define MACH64_PRIM_QUAD_STRIP		0x00000008
-#define MACH64_PRIM_POLYGON		0x00000009
+struct drm_mach64_pkt_texture {
+	__u32 tex_cntl;
+	__u32 pad;
+	struct drm_mach64_tex_unit unit[2];
+};
 
-typedef enum _drm_mach64_dma_mode_t {
-	MACH64_MODE_DMA_ASYNC,
-	MACH64_MODE_DMA_SYNC,
-	MACH64_MODE_MMIO
-} drm_mach64_dma_mode_t;
+/* Scissor rectangle for following vertex packets, exclusive x2/y2 */
+struct drm_mach64_pkt_clip {
+	__u32 x1, y1;
+	__u32 x2, y2;
+};
 
-typedef struct drm_mach64_init {
-	enum {
-		DRM_MACH64_INIT_DMA = 0x01,
-		DRM_MACH64_CLEANUP_DMA = 0x02
-	} func;
+/* Solid fill, also used for depth buffers */
+struct drm_mach64_pkt_clear {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;		/* pixels */
+	__u32 format;		/* MACH64_DATATYPE_* */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;
+	__u32 write_mask;
+};
 
-	unsigned long sarea_priv_offset;
-	int is_pci;
-	drm_mach64_dma_mode_t dma_mode;
+/* Screen to screen copy, source and destination may overlap */
+struct drm_mach64_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* pixels */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* pixels */
+	__u32 format;		/* MACH64_DATATYPE_* */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+	__u32 write_mask;
+};
 
-	unsigned int fb_bpp;
-	unsigned int front_offset, front_pitch;
-	unsigned int back_offset, back_pitch;
+#define MACH64_SUBMIT_BO_READ	0x1
+#define MACH64_SUBMIT_BO_WRITE	0x2
 
-	unsigned int depth_bpp;
-	unsigned int depth_offset, depth_pitch;
+struct drm_mach64_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* MACH64_SUBMIT_BO_* */
+};
 
-	unsigned long fb_offset;
-	unsigned long mmio_offset;
-	unsigned long ring_offset;
-	unsigned long buffers_offset;
-	unsigned long agp_textures_offset;
-} drm_mach64_init_t;
+struct drm_mach64_submit {
+	__u64 bos;		/* struct drm_mach64_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
 
-typedef struct drm_mach64_clear {
-	unsigned int flags;
-	int x, y, w, h;
-	unsigned int clear_color;
-	unsigned int clear_depth;
-} drm_mach64_clear_t;
+/* DRM master only: pin the scanout area at the start of video memory for
+ * the display driver, replacing the console reservation made at load.
+ * Released by a request with size 0 or when the file is closed.
+ */
+struct drm_mach64_fb_reserve {
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
 
-typedef struct drm_mach64_vertex {
-	int prim;
-	void *buf;		/* Address of vertex buffer */
-	unsigned long used;	/* Number of bytes in buffer */
-	int discard;		/* Client finished with buffer? */
-} drm_mach64_vertex_t;
+/* DRM master only: exclusive MMIO engine access for the 2D display driver,
+ * command submission is stalled until released or the file is closed.  On
+ * acquire the engine is idle and bus mastering is stopped.
+ */
+#define MACH64_ENGINE_ACQUIRE	1
+#define MACH64_ENGINE_RELEASE	2
 
-typedef struct drm_mach64_blit {
-	void *buf;
-	int pitch;
-	int offset;
-	int format;
-	unsigned short x, y;
-	unsigned short width, height;
-} drm_mach64_blit_t;
+struct drm_mach64_engine {
+	__u32 op;
+	__u32 pad;
+};
 
-typedef struct drm_mach64_getparam {
-	enum {
-		MACH64_PARAM_FRAMES_QUEUED = 0x01,
-		MACH64_PARAM_IRQ_NR = 0x02
-	} param;
-	void *value;
-} drm_mach64_getparam_t;
+#if defined(__cplusplus)
+}
+#endif
 
 #endif

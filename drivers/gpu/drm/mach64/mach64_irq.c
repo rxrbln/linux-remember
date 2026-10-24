@@ -4,6 +4,7 @@
 /*-
  * Copyright (C) The Weather Channel, Inc.  2002.
  * Copyright 2003 Leif Delgass
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * The Weather Channel (TM) funded Tungsten Graphics to develop the
@@ -24,10 +25,9 @@
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE COPYRIGHT OWNER(S) AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
- * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
- * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- * DEALINGS IN THE SOFTWARE.
+ * THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  * Authors:
  *    Keith Whitwell <keith@tungstengraphics.com>
@@ -35,126 +35,310 @@
  *    Leif Delgass <ldelgass@retinalburn.net>
  */
 
-#include <drm/drm_device.h>
-#include <drm/drm_vblank.h>
+#include <linux/interrupt.h>
+#include <linux/slab.h>
 
-#include "mach64_drm.h"
 #include "mach64_drv.h"
 
-irqreturn_t mach64_driver_irq_handler(int irq, void *arg)
+/* ================================================================
+ * Fences
+ */
+
+static const char *mach64_fence_get_driver_name(struct dma_fence *fence)
 {
-	struct drm_device *dev = arg;
-	drm_mach64_private_t *dev_priv = dev->dev_private;
-	int status;
-
-	status = MACH64_READ(MACH64_CRTC_INT_CNTL);
-
-	/* VBLANK interrupt */
-	if (status & MACH64_CRTC_VBLANK_INT) {
-		/* Mask off all interrupt ack bits before setting the ack bit, since
-		 * there may be other handlers outside the DRM.
-		 *
-		 * NOTE: On mach64, you need to keep the enable bits set when doing
-		 * the ack, despite what the docs say about not acking and enabling
-		 * in a single write.
-		 */
-		MACH64_WRITE(MACH64_CRTC_INT_CNTL,
-			     (status & ~MACH64_CRTC_INT_ACKS)
-			     | MACH64_CRTC_VBLANK_INT);
-
-		atomic_inc(&dev_priv->vbl_received);
-		drm_handle_vblank(dev, 0);
-		return IRQ_HANDLED;
-	}
-	return IRQ_NONE;
+	return "mach64";
 }
 
-u32 mach64_get_vblank_counter(struct drm_device * dev, unsigned int pipe)
+static const char *mach64_fence_get_timeline_name(struct dma_fence *fence)
 {
-	const drm_mach64_private_t *const dev_priv = dev->dev_private;
+	return "mach64-dma";
+}
 
-	if (pipe != 0)
+static const struct dma_fence_ops mach64_fence_ops = {
+	.get_driver_name = mach64_fence_get_driver_name,
+	.get_timeline_name = mach64_fence_get_timeline_name,
+};
+
+bool mach64_seq_retired(struct mach64_device *mdev, u64 seqno)
+{
+	return seqno <= READ_ONCE(mdev->seq_retired);
+}
+
+/* Without end of list interrupts the running batch is polled for */
+#define MACH64_POLL_NS		(50 * NSEC_PER_USEC)
+#define MACH64_IDLE_POLL_NS	(20 * NSEC_PER_USEC)
+
+/* Retire the running batch once done, true while it still runs */
+static bool __mach64_fence_process(struct mach64_device *mdev)
+{
+	struct mach64_fence *f, *tmp;
+	unsigned long flags;
+	bool done, poll;
+	LIST_HEAD(retired);
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+
+	if (mdev->seq_retired != mdev->seq_emitted) {
+		spin_lock(&mdev->hw_lock);
+		done = mach64_batch_done(mdev);
+		spin_unlock(&mdev->hw_lock);
+		if (done) {
+			WRITE_ONCE(mdev->seq_retired, mdev->seq_emitted);
+			mdev->last_progress = jiffies;
+		}
+	}
+	mach64_dma_start_pending(mdev);
+	poll = mdev->seq_retired != mdev->seq_emitted;
+
+	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
+		if (f->base.seqno > mdev->seq_retired)
+			break;
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &retired);
+	}
+
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &retired, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&mdev->fence_queue);
+	return poll;
+}
+
+/* Called for a newly started batch, fence_lock held */
+void mach64_poll_start(struct mach64_device *mdev)
+{
+	if (!READ_ONCE(mdev->eol_irq_seen) && !hrtimer_is_queued(&mdev->poll_timer))
+		hrtimer_start(&mdev->poll_timer, ns_to_ktime(MACH64_POLL_NS),
+			      HRTIMER_MODE_REL_HARD);
+}
+
+void mach64_fence_process(struct mach64_device *mdev)
+{
+	if (__mach64_fence_process(mdev) && !hrtimer_is_queued(&mdev->poll_timer))
+		hrtimer_start(&mdev->poll_timer,
+			      ns_to_ktime(READ_ONCE(mdev->eol_irq_seen) ?
+					  MACH64_IDLE_POLL_NS : MACH64_POLL_NS),
+			      HRTIMER_MODE_REL_HARD);
+}
+
+/* Re-armed by hrtimer_start, the interrupt may have queued it meanwhile */
+static enum hrtimer_restart mach64_poll_timer(struct hrtimer *t)
+{
+	struct mach64_device *mdev = container_of(t, struct mach64_device,
+						  poll_timer);
+
+	atomic64_inc(&mdev->stats.polls);
+	if (__mach64_fence_process(mdev))
+		hrtimer_start(t, ns_to_ktime(READ_ONCE(mdev->eol_irq_seen) ?
+					     MACH64_IDLE_POLL_NS : MACH64_POLL_NS),
+			      HRTIMER_MODE_REL_HARD);
+	return HRTIMER_NORESTART;
+}
+
+void mach64_fence_fail_all(struct mach64_device *mdev)
+{
+	struct mach64_fence *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(failed);
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	WRITE_ONCE(mdev->seq_retired, mdev->seq_emitted);
+	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
+		dma_fence_set_error(&f->base, -EIO);
+		dma_fence_signal_locked(&f->base);
+		list_move_tail(&f->node, &failed);
+	}
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	list_for_each_entry_safe(f, tmp, &failed, node) {
+		list_del(&f->node);
+		dma_fence_put(&f->base);
+	}
+
+	wake_up_all(&mdev->fence_queue);
+}
+
+struct dma_fence *mach64_fence_create(struct mach64_device *mdev, u64 seqno)
+{
+	struct mach64_fence *f;
+	unsigned long flags;
+
+	f = kzalloc_obj(*f);
+	if (!f)
+		return NULL;
+
+	dma_fence_init(&f->base, &mach64_fence_ops, &mdev->fence_lock,
+		       mdev->fence_context, seqno);
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	if (seqno <= mdev->seq_retired) {
+		dma_fence_signal_locked(&f->base);
+	} else {
+		/* The pending list holds its own reference */
+		dma_fence_get(&f->base);
+		list_add_tail(&f->node, &mdev->fence_list);
+	}
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+	return &f->base;
+}
+
+/*
+ * Uninterruptible: a submission is not restartable once batches are queued.
+ * Retirement is driven by the interrupt and the poll and fallback timers.
+ */
+int mach64_seq_wait(struct mach64_device *mdev, u64 seqno)
+{
+	long ret;
+
+	mach64_fence_process(mdev);
+	if (mach64_seq_retired(mdev, seqno))
 		return 0;
 
-	return atomic_read(&dev_priv->vbl_received);
+	ret = wait_event_timeout(mdev->fence_queue,
+				 mach64_seq_retired(mdev, seqno),
+				 MACH64_LOCKUP_TIMEOUT);
+	return ret ? 0 : -ETIMEDOUT;
 }
 
-int mach64_enable_vblank(struct drm_device * dev, unsigned int pipe)
-{
-	drm_mach64_private_t *dev_priv = dev->dev_private;
-	u32 status = MACH64_READ(MACH64_CRTC_INT_CNTL);
+/* ================================================================
+ * Interrupts
+ *
+ * CRTC_INT_CNTL is shared with the display driver: only the bus master end
+ * of list bits are touched, the other acknowledge bits are written as zero.
+ * The enable bits must stay set when acknowledging.
+ */
 
-	if (pipe != 0) {
-		DRM_ERROR("tried to enable vblank on non-existent crtc %d\n",
-			  pipe);
-		return -EINVAL;
+/* Enable the end of list interrupt, the display driver may clear it */
+void mach64_irq_enable(struct mach64_device *mdev)
+{
+	unsigned long flags;
+	u32 status;
+
+	if (!mdev->irq_requested)
+		return;
+
+	spin_lock_irqsave(&mdev->hw_lock, flags);
+	status = MACH64_READ(MACH64_CRTC_INT_CNTL) & ~MACH64_CRTC_INT_ACKS;
+	MACH64_WRITE(MACH64_CRTC_INT_CNTL, status |
+		     MACH64_CRTC_BUSMASTER_EOL_INT_EN |
+		     MACH64_CRTC_BUSMASTER_EOL_INT);
+	spin_unlock_irqrestore(&mdev->hw_lock, flags);
+}
+
+static irqreturn_t mach64_irq_handler(int irq, void *arg)
+{
+	struct mach64_device *mdev = arg;
+	u32 status;
+
+	spin_lock(&mdev->hw_lock);
+	status = MACH64_READ(MACH64_CRTC_INT_CNTL);
+	if (!(status & MACH64_CRTC_BUSMASTER_EOL_INT) ||
+	    !(status & MACH64_CRTC_BUSMASTER_EOL_INT_EN)) {
+		spin_unlock(&mdev->hw_lock);
+		return IRQ_NONE;
+	}
+	MACH64_WRITE(MACH64_CRTC_INT_CNTL, (status & ~MACH64_CRTC_INT_ACKS) |
+		     MACH64_CRTC_BUSMASTER_EOL_INT);
+	spin_unlock(&mdev->hw_lock);
+
+	WRITE_ONCE(mdev->eol_irq_seen, true);
+	atomic64_inc(&mdev->stats.eol_irqs);
+	mach64_fence_process(mdev);
+	return IRQ_HANDLED;
+}
+
+/* Polls for progress in case an interrupt got lost and detects lockups */
+static void mach64_fence_timer(struct timer_list *t)
+{
+	struct mach64_device *mdev = timer_container_of(mdev, t, fence_timer);
+
+	mach64_fence_process(mdev);
+
+	if (READ_ONCE(mdev->seq_retired) == READ_ONCE(mdev->seq_emitted))
+		return;
+
+	if (time_after(jiffies, mdev->last_progress + MACH64_LOCKUP_TIMEOUT))
+		schedule_work(&mdev->reset_work);
+	else
+		mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+}
+
+static void mach64_reset_work(struct work_struct *work)
+{
+	struct mach64_device *mdev = container_of(work, struct mach64_device,
+						  reset_work);
+
+	mutex_lock(&mdev->submit_lock);
+	mach64_fence_process(mdev);
+	if (mdev->seq_retired != mdev->seq_emitted &&
+	    time_after(jiffies, mdev->last_progress + MACH64_LOCKUP_TIMEOUT))
+		mach64_engine_reset(mdev);
+	mutex_unlock(&mdev->submit_lock);
+}
+
+int mach64_irq_init(struct mach64_device *mdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mdev->drm.dev);
+	u32 status;
+	int ret;
+
+	spin_lock_init(&mdev->fence_lock);
+	spin_lock_init(&mdev->hw_lock);
+	INIT_LIST_HEAD(&mdev->fence_list);
+	init_waitqueue_head(&mdev->fence_queue);
+	timer_setup(&mdev->fence_timer, mach64_fence_timer, 0);
+	hrtimer_setup(&mdev->poll_timer, mach64_poll_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_HARD);
+	INIT_WORK(&mdev->reset_work, mach64_reset_work);
+	mdev->fence_context = dma_fence_context_alloc(1);
+	mdev->seq_queued = 0;
+	mdev->seq_emitted = 0;
+	mdev->seq_retired = 0;
+
+	/* Disable and clear a stale end of list interrupt */
+	status = MACH64_READ(MACH64_CRTC_INT_CNTL) & ~MACH64_CRTC_INT_ACKS;
+	MACH64_WRITE(MACH64_CRTC_INT_CNTL, (status &
+		     ~MACH64_CRTC_BUSMASTER_EOL_INT_EN) |
+		     MACH64_CRTC_BUSMASTER_EOL_INT);
+
+	if (!pdev->irq) {
+		drm_info(&mdev->drm, "no interrupt assigned, polling for fences\n");
+		return 0;
 	}
 
-	DRM_DEBUG("before enable vblank CRTC_INT_CTNL: 0x%08x\n", status);
+	ret = request_irq(pdev->irq, mach64_irq_handler, IRQF_SHARED,
+			  DRIVER_NAME, mdev);
+	if (ret) {
+		drm_warn(&mdev->drm, "no interrupt (%d), polling for fences\n",
+			 ret);
+		return 0;
+	}
 
-	/* Turn on VBLANK interrupt */
-	MACH64_WRITE(MACH64_CRTC_INT_CNTL, MACH64_READ(MACH64_CRTC_INT_CNTL)
-		     | MACH64_CRTC_VBLANK_INT_EN);
-
+	mdev->irq_requested = true;
 	return 0;
 }
 
-void mach64_disable_vblank(struct drm_device * dev, unsigned int pipe)
+void mach64_irq_fini(struct mach64_device *mdev)
 {
-	if (pipe != 0) {
-		DRM_ERROR("tried to disable vblank on non-existent crtc %d\n",
-			  pipe);
-		return;
-	}
+	struct pci_dev *pdev = to_pci_dev(mdev->drm.dev);
+	unsigned long flags;
+	u32 status;
 
-	/*
-	 * FIXME: implement proper interrupt disable by using the vblank
-	 * counter register (if available).
-	 */
-}
+	spin_lock_irqsave(&mdev->hw_lock, flags);
+	status = MACH64_READ(MACH64_CRTC_INT_CNTL) & ~MACH64_CRTC_INT_ACKS;
+	MACH64_WRITE(MACH64_CRTC_INT_CNTL, status &
+		     ~MACH64_CRTC_BUSMASTER_EOL_INT_EN);
+	spin_unlock_irqrestore(&mdev->hw_lock, flags);
 
-static void mach64_disable_vblank_local(struct drm_device * dev, unsigned int pipe)
-{
-	drm_mach64_private_t *dev_priv = dev->dev_private;
-	u32 status = MACH64_READ(MACH64_CRTC_INT_CNTL);
-
-	if (pipe != 0) {
-		DRM_ERROR("tried to disable vblank on non-existent crtc %d\n",
-			  pipe);
-		return;
-	}
-
-	DRM_DEBUG("before disable vblank CRTC_INT_CTNL: 0x%08x\n", status);
-
-	/* Disable and clear VBLANK interrupt */
-	MACH64_WRITE(MACH64_CRTC_INT_CNTL, (status & ~MACH64_CRTC_VBLANK_INT_EN)
-		     | MACH64_CRTC_VBLANK_INT);
-}
-
-void mach64_driver_irq_preinstall(struct drm_device * dev)
-{
-	drm_mach64_private_t *dev_priv = dev->dev_private;
-
-	u32 status = MACH64_READ(MACH64_CRTC_INT_CNTL);
-
-	DRM_DEBUG("before install CRTC_INT_CTNL: 0x%08x\n", status);
-
-	mach64_disable_vblank_local(dev, 0);
-}
-
-int mach64_driver_irq_postinstall(struct drm_device * dev)
-{
-	return drm_vblank_init(dev, 1);
-}
-
-void mach64_driver_irq_uninstall(struct drm_device * dev)
-{
-	drm_mach64_private_t *dev_priv = dev->dev_private;
-	if (!dev_priv)
-		return;
-
-	mach64_disable_vblank_local(dev, 0);
-
-	DRM_DEBUG("after uninstall CRTC_INT_CTNL: 0x%08x\n",
-		  MACH64_READ(MACH64_CRTC_INT_CNTL));
+	if (mdev->irq_requested)
+		free_irq(pdev->irq, mdev);
+	mdev->irq_requested = false;
+	timer_delete_sync(&mdev->fence_timer);
+	hrtimer_cancel(&mdev->poll_timer);
+	cancel_work_sync(&mdev->reset_work);
 }

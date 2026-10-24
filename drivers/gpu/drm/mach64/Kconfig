@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_MACH64
+	tristate "ATI Mach64 (Rage Pro, Rage XL, Rage Mobility) 3D acceleration"
+	depends on DRM && PCI
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the 3D engine of the ATI Mach64 GT-Pro
+	  family: Rage Pro, Rage LT Pro, Rage XL/XC and Rage Mobility, used
+	  by the Mesa mach64 DRI2 driver. Display is left to the X driver.
+
+	  Commands are fetched by PCI bus mastering. On AGP cards the GART
+	  is used for texturing when an AGP bridge driver is available
+	  (module parameter agpmode).
+
+	  The cards are also claimed by the atyfb frame buffer driver, only
+	  one of the two drivers can bind to a card.
+
+	  If M is selected, the module will be called mach64.
