@@ -1,0 +1,994 @@
+/* r128_submit.c -- Command submission for r128 -*- linux-c -*-
+ * Created: Thu Jan 27 02:53:43 2000 by gareth@valinux.com
+ */
+/*
+ * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * PRECISION INSIGHT AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ *
+ * Authors:
+ *    Gareth Hughes <gareth@valinux.com>
+ *
+ * The client packet stream is validated and translated into CCE packets,
+ * the state emission follows the DRI1 driver.
+ */
+
+#include <linux/dma-resv.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_exec.h>
+
+#include "r128_drv.h"
+
+#define R128_DIRTY_CONTEXT	0x1	/* context, core, setup, masks, window */
+#define R128_DIRTY_TEX0		0x2	/* also TEX_SIZE_PITCH_C of both units */
+#define R128_DIRTY_TEX1		0x4
+#define R128_DIRTY_CLIP		0x8
+#define R128_DIRTY_ALL		0xf
+
+/* Worst case dwords of r128_emit_state() */
+#define R128_STATE_DW		(13 + 2 + 3 + 5 + 2 + 2 + 3 + 17 + 15)
+
+#define R128_MAX_PITCH		8184
+#define R128_MAX_COORD		8191
+
+struct r128_submit_bo {
+	struct r128_bo *bo;
+	u32 flags;
+	u32 addr;		/* engine address once validated */
+	bool vram_only;		/* used other than as texture */
+};
+
+struct r128_tex_regs {
+	u32 tex_cntl;
+	u32 combine;
+	u32 size_pitch;
+	u32 border;
+	u32 offset[R128_MAX_TEXTURE_LEVELS];
+};
+
+struct r128_submit {
+	struct r128_device *rdev;
+	struct r128_submit_bo *bos;
+	u32 nr_bos;
+	bool emit;
+
+	struct drm_r128_pkt_context ctx;
+	bool ctx_valid;
+	u32 dst_pitch_offset;
+	u32 z_offset;
+	u32 z_pitch;
+	u32 gui_master;
+	struct r128_tex_regs tex[2];
+	bool tex_valid[2];
+	struct drm_r128_pkt_clip clip;
+	u32 dirty;
+	bool tex_flush;
+};
+
+/* Rejections name the failed check, enable with drm.debug=0x2 */
+#define R128_REJECT(s, fmt, ...) ({					\
+	drm_dbg_driver(&(s)->rdev->drm, "submit rejected: " fmt "\n",	\
+		       ##__VA_ARGS__);					\
+	-EINVAL;							\
+})
+
+#define OUT_RING(x)	r128_ring_out(rdev, x)
+
+/* ================================================================
+ * State emission
+ */
+
+static void r128_emit_context(struct r128_submit *s)
+{
+	struct r128_device *rdev = s->rdev;
+	struct drm_r128_pkt_context *ctx = &s->ctx;
+	u32 tex_cntl_c = ctx->tex_cntl_c;
+
+	if (!s->tex_valid[0])
+		tex_cntl_c &= ~R128_TEXMAP_ENABLE;
+	if (!s->tex_valid[1])
+		tex_cntl_c &= ~R128_SEC_TEXMAP_ENABLE;
+	if (ctx->depth_bo == R128_NO_BO)
+		tex_cntl_c &= ~(R128_Z_ENABLE | R128_Z_WRITE_ENABLE |
+				R128_STENCIL_ENABLE);
+	if (s->tex_flush)
+		tex_cntl_c |= R128_TEX_CACHE_FLUSH;
+	else
+		tex_cntl_c &= ~R128_TEX_CACHE_FLUSH;
+	s->tex_flush = false;
+
+	OUT_RING(CCE_PACKET0(R128_DST_PITCH_OFFSET_C, 11));
+	OUT_RING(s->dst_pitch_offset);
+	OUT_RING(s->gui_master);
+	OUT_RING((s->clip.y1 << 16) | s->clip.x1);
+	OUT_RING(((s->clip.y2 - 1) << 16) | (s->clip.x2 - 1));
+	OUT_RING(s->z_offset);
+	OUT_RING(s->z_pitch);
+	OUT_RING(ctx->z_sten_cntl_c);
+	OUT_RING(tex_cntl_c);
+	OUT_RING(ctx->misc_3d_state_cntl_reg);
+	OUT_RING(ctx->texture_clr_cmp_clr_c);
+	OUT_RING(ctx->texture_clr_cmp_msk_c);
+	OUT_RING(ctx->fog_color_c);
+
+	OUT_RING(CCE_PACKET0(R128_SCALE_3D_CNTL, 0));
+	OUT_RING(ctx->scale_3d_cntl);
+
+	OUT_RING(CCE_PACKET1(R128_SETUP_CNTL, R128_PM4_VC_FPU_SETUP));
+	OUT_RING(ctx->setup_cntl);
+	OUT_RING(ctx->pm4_vc_fpu_setup);
+
+	OUT_RING(CCE_PACKET0(R128_DP_WRITE_MASK, 0));
+	OUT_RING(ctx->dp_write_mask);
+	OUT_RING(CCE_PACKET0(R128_STEN_REF_MASK_C, 1));
+	OUT_RING(ctx->sten_ref_mask_c);
+	OUT_RING(ctx->plane_3d_mask_c);
+
+	OUT_RING(CCE_PACKET0(R128_WINDOW_XY_OFFSET, 0));
+	OUT_RING(0);
+
+	/* Only the 3D scissor clips, no auxiliary scissors of the 2D driver */
+	OUT_RING(CCE_PACKET0(R128_AUX_SC_CNTL, 0));
+	OUT_RING(0);
+}
+
+static void r128_emit_clip(struct r128_submit *s)
+{
+	struct r128_device *rdev = s->rdev;
+
+	OUT_RING(CCE_PACKET0(R128_SC_TOP_LEFT_C, 1));
+	OUT_RING((s->clip.y1 << 16) | s->clip.x1);
+	OUT_RING(((s->clip.y2 - 1) << 16) | (s->clip.x2 - 1));
+}
+
+static void r128_emit_tex0(struct r128_submit *s)
+{
+	struct r128_device *rdev = s->rdev;
+	struct r128_tex_regs *tex = &s->tex[0];
+	int i;
+
+	OUT_RING(CCE_PACKET0(R128_PRIM_TEX_CNTL_C, 2 + R128_MAX_TEXTURE_LEVELS));
+	OUT_RING(tex->tex_cntl);
+	OUT_RING(tex->combine);
+	OUT_RING(tex->size_pitch |
+		 (s->tex[1].size_pitch << R128_SEC_TEX_SIZE_PITCH_SHIFT));
+	for (i = 0; i < R128_MAX_TEXTURE_LEVELS; i++)
+		OUT_RING(tex->offset[i]);
+
+	OUT_RING(CCE_PACKET0(R128_CONSTANT_COLOR_C, 1));
+	OUT_RING(s->ctx.constant_color_c);
+	OUT_RING(tex->border);
+}
+
+static void r128_emit_tex1(struct r128_submit *s)
+{
+	struct r128_device *rdev = s->rdev;
+	struct r128_tex_regs *tex = &s->tex[1];
+	int i;
+
+	OUT_RING(CCE_PACKET0(R128_SEC_TEX_CNTL_C, 1 + R128_MAX_TEXTURE_LEVELS));
+	OUT_RING(tex->tex_cntl);
+	OUT_RING(tex->combine);
+	for (i = 0; i < R128_MAX_TEXTURE_LEVELS; i++)
+		OUT_RING(tex->offset[i]);
+
+	OUT_RING(CCE_PACKET0(R128_SEC_TEXTURE_BORDER_COLOR_C, 0));
+	OUT_RING(tex->border);
+}
+
+static void r128_emit_state(struct r128_submit *s)
+{
+	if (s->dirty & R128_DIRTY_CONTEXT)
+		r128_emit_context(s);
+	else if (s->dirty & R128_DIRTY_CLIP)
+		r128_emit_clip(s);
+	if (s->dirty & R128_DIRTY_TEX0)
+		r128_emit_tex0(s);
+	if (s->dirty & R128_DIRTY_TEX1)
+		r128_emit_tex1(s);
+	s->dirty = 0;
+}
+
+/* ================================================================
+ * Validation helpers
+ */
+
+static int r128_check_bo(struct r128_submit *s, u32 index, u32 offset,
+			 u64 size, u32 flags, struct r128_submit_bo **psbo)
+{
+	struct r128_submit_bo *sbo;
+
+	if (index >= s->nr_bos)
+		return R128_REJECT(s, "bo index %u of %u", index, s->nr_bos);
+
+	sbo = &s->bos[index];
+	if (!(sbo->flags & flags))
+		return R128_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
+				   sbo->flags, flags);
+	if ((u64)offset + size > sbo->bo->tbo.base.size)
+		return R128_REJECT(s, "bo %u access 0x%x+0x%llx beyond 0x%zx",
+				   index, offset, size, sbo->bo->tbo.base.size);
+
+	*psbo = sbo;
+	return 0;
+}
+
+/* Render targets and blits only work in video memory */
+static int r128_lookup_bo(struct r128_submit *s, u32 index, u32 offset,
+			  u64 size, u32 flags, u32 *addr)
+{
+	struct r128_submit_bo *sbo;
+	int ret;
+
+	ret = r128_check_bo(s, index, offset, size, flags, &sbo);
+	if (ret)
+		return ret;
+
+	sbo->vram_only = true;
+	*addr = sbo->addr + offset;
+	return 0;
+}
+
+/* Bytes per pixel of render target, clear and blit formats */
+static u32 r128_cpp_2d(u32 format)
+{
+	switch (format) {
+	case R128_DATATYPE_RGB8:
+		return 1;
+	case R128_DATATYPE_ARGB1555:
+	case R128_DATATYPE_RGB565:
+		return 2;
+	case R128_DATATYPE_ARGB8888:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+static u32 r128_cpp_texture(u32 format)
+{
+	switch (format) {
+	case R128_DATATYPE_RGB8:
+		return 1;
+	case R128_DATATYPE_ARGB1555:
+	case R128_DATATYPE_RGB565:
+	case R128_DATATYPE_ARGB4444:
+	case R128_DATATYPE_YVYU422:
+	case R128_DATATYPE_VYUY422:
+		return 2;
+	case R128_DATATYPE_ARGB8888:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+static u32 r128_cpp_depth(u32 z_sten_cntl)
+{
+	switch (z_sten_cntl & R128_Z_PIX_WIDTH_MASK) {
+	case R128_Z_PIX_WIDTH_16:
+		return 2;
+	case R128_Z_PIX_WIDTH_24:
+	case R128_Z_PIX_WIDTH_32:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+static u32 r128_pitch_offset(u32 pitch, u32 addr)
+{
+	return ((pitch / 8) << R128_PITCH_SHIFT) | (addr >> 5);
+}
+
+/* ================================================================
+ * Packets
+ */
+
+static int r128_pkt_context(struct r128_submit *s, const u32 *data)
+{
+	struct drm_r128_pkt_context ctx;
+	u32 cpp, zcpp, color, depth;
+	int ret;
+
+	memcpy(&ctx, data, sizeof(ctx));
+
+	cpp = r128_cpp_2d(ctx.color_format);
+	if (!cpp)
+		return R128_REJECT(s, "context color format %u", ctx.color_format);
+	if (!ctx.color_pitch || ctx.color_pitch % 8 ||
+	    ctx.color_pitch > R128_MAX_PITCH || !ctx.width ||
+	    ctx.width > ctx.color_pitch || !ctx.height ||
+	    ctx.height > R128_MAX_COORD || ctx.color_offset % 32)
+		return R128_REJECT(s, "context %ux%u pitch %u offset 0x%x",
+				   ctx.width, ctx.height, ctx.color_pitch,
+				   ctx.color_offset);
+
+	ret = r128_lookup_bo(s, ctx.color_bo, ctx.color_offset,
+			     (u64)ctx.color_pitch * ctx.height * cpp,
+			     R128_SUBMIT_BO_WRITE, &color);
+	if (ret)
+		return ret;
+
+	if (ctx.depth_bo != R128_NO_BO) {
+		zcpp = r128_cpp_depth(ctx.z_sten_cntl_c);
+		if (!zcpp || !ctx.depth_pitch || ctx.depth_pitch % 8 ||
+		    ctx.depth_pitch > R128_MAX_PITCH ||
+		    ctx.width > ctx.depth_pitch || ctx.depth_offset % 32)
+			return R128_REJECT(s, "context depth 0x%x pitch %u offset 0x%x",
+					   ctx.z_sten_cntl_c, ctx.depth_pitch,
+					   ctx.depth_offset);
+		ret = r128_lookup_bo(s, ctx.depth_bo, ctx.depth_offset,
+				     (u64)ctx.depth_pitch * ctx.height * zcpp,
+				     R128_SUBMIT_BO_WRITE, &depth);
+		if (ret)
+			return ret;
+		s->z_offset = depth;
+		s->z_pitch = ctx.depth_pitch / 8;
+	} else {
+		/* Depth accesses are disabled, keep the registers sane */
+		s->z_offset = color;
+		s->z_pitch = ctx.color_pitch / 8;
+	}
+
+	s->dst_pitch_offset = r128_pitch_offset(ctx.color_pitch, color);
+	s->gui_master = (ctx.dp_gui_master_cntl_c &
+			 ~(R128_GMC_SRC_PITCH_OFFSET_CNTL |
+			   R128_GMC_SRC_CLIPPING |
+			   R128_GMC_DST_DATATYPE_MASK)) |
+			R128_GMC_DST_PITCH_OFFSET_CNTL |
+			R128_GMC_DST_CLIPPING |
+			(ctx.color_format << R128_GMC_DST_DATATYPE_SHIFT);
+
+	s->ctx = ctx;
+	s->ctx_valid = true;
+	s->clip.x1 = 0;
+	s->clip.y1 = 0;
+	s->clip.x2 = ctx.width;
+	s->clip.y2 = ctx.height;
+	/* The constant color is emitted with the primary texture */
+	s->dirty |= R128_DIRTY_CONTEXT | R128_DIRTY_TEX0;
+	return 0;
+}
+
+static int r128_pkt_texture(struct r128_submit *s, const u32 *data)
+{
+	struct drm_r128_pkt_texture pkt;
+	struct r128_submit_bo *sbo;
+	struct r128_tex_regs *tex;
+	u32 lp, ls, lh, lmin, cpp, n, k, j;
+	u32 addr[R128_MAX_TEXTURE_LEVELS];
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	if (pkt.unit > 1)
+		return R128_REJECT(s, "texture unit %u", pkt.unit);
+
+	cpp = r128_cpp_texture((pkt.tex_cntl & R128_TEX_DATATYPE_MASK) >>
+			       R128_TEX_DATATYPE_SHIFT);
+	lp = (pkt.tex_size_pitch >> R128_TEX_PITCH_SHIFT) & 0xf;
+	ls = (pkt.tex_size_pitch >> R128_TEX_SIZE_SHIFT) & 0xf;
+	lh = (pkt.tex_size_pitch >> R128_TEX_HEIGHT_SHIFT) & 0xf;
+	lmin = (pkt.tex_size_pitch >> R128_TEX_MIN_SIZE_SHIFT) & 0xf;
+	if (!cpp || pkt.tex_size_pitch > 0xffff || lp > 10 || lh > 10 ||
+	    ls != max(lp, lh) || lmin > ls)
+		return R128_REJECT(s, "texture cntl 0x%x size_pitch 0x%x",
+				   pkt.tex_cntl, pkt.tex_size_pitch);
+
+	n = (pkt.tex_cntl & R128_MIP_MAP_DISABLE) ? 1 : ls - lmin + 1;
+	for (k = 0; k < n; k++) {
+		u64 bytes = (u64)max(1u, (1u << lp) >> k) *
+			    max(1u, (1u << lh) >> k) * cpp;
+
+		if (pkt.offset[k] % 32)
+			return R128_REJECT(s, "texture level %u offset 0x%x",
+					   k, pkt.offset[k]);
+		/* Levels are fetched in units of at least 32 bytes */
+		ret = r128_check_bo(s, pkt.bo, pkt.offset[k],
+				    max_t(u64, bytes, 32), R128_SUBMIT_BO_READ,
+				    &sbo);
+		if (ret)
+			return ret;
+		addr[k] = (sbo->addr + pkt.offset[k]) & R128_TEX_OFFSET_ADDR_MASK;
+	}
+
+	/* The hardware counts levels from the smallest one */
+	tex = &s->tex[pkt.unit];
+	for (j = 0; j < R128_MAX_TEXTURE_LEVELS; j++)
+		tex->offset[j] = j < n ? addr[n - 1 - j] : addr[0];
+	tex->tex_cntl = pkt.tex_cntl;
+	tex->combine = pkt.tex_combine_cntl;
+	tex->size_pitch = pkt.tex_size_pitch;
+	tex->border = pkt.tex_border_color;
+
+	s->tex_valid[pkt.unit] = true;
+	s->tex_flush = true;
+	s->dirty |= R128_DIRTY_CONTEXT | R128_DIRTY_TEX0 |
+		    (pkt.unit ? R128_DIRTY_TEX1 : 0);
+	return 0;
+}
+
+static int r128_pkt_clip(struct r128_submit *s, const u32 *data)
+{
+	const struct drm_r128_pkt_clip *pkt = (const void *)data;
+
+	if (!s->ctx_valid)
+		return R128_REJECT(s, "clip without context");
+	if (pkt->x1 >= pkt->x2 || pkt->x2 > s->ctx.width ||
+	    pkt->y1 >= pkt->y2 || pkt->y2 > s->ctx.height)
+		return R128_REJECT(s, "clip %u,%u-%u,%u in %ux%u", pkt->x1,
+				   pkt->y1, pkt->x2, pkt->y2, s->ctx.width,
+				   s->ctx.height);
+	s->clip = *pkt;
+	s->dirty |= R128_DIRTY_CLIP;
+	return 0;
+}
+
+static u32 r128_vertex_dwords(u32 format)
+{
+	const u32 known = R128_VC_FRMT_RHW | R128_VC_FRMT_DIFFUSE_ARGB |
+			  R128_VC_FRMT_SPEC_FRGB | R128_VC_FRMT_S_T |
+			  R128_VC_FRMT_S2_T2;
+
+	if (format & ~known)
+		return 0;
+	return 3 + !!(format & R128_VC_FRMT_RHW) +
+	       !!(format & R128_VC_FRMT_DIFFUSE_ARGB) +
+	       !!(format & R128_VC_FRMT_SPEC_FRGB) +
+	       2 * !!(format & R128_VC_FRMT_S_T) +
+	       2 * !!(format & R128_VC_FRMT_S2_T2);
+}
+
+static int r128_pkt_vertex(struct r128_submit *s, const u32 *data, u32 ndw)
+{
+	struct r128_device *rdev = s->rdev;
+	const struct drm_r128_pkt_vertex *pkt = (const void *)data;
+	const u32 *vtx = data + sizeof(*pkt) / 4;
+	u32 vsize, bytes, gart, i;
+	__le32 *dst;
+	void *cpu;
+	int ret;
+
+	if (ndw < sizeof(*pkt) / 4)
+		return R128_REJECT(s, "vertex packet of %u dwords", ndw);
+	vsize = r128_vertex_dwords(pkt->format);
+	if (!s->ctx_valid || !vsize || pkt->prim < R128_PRIM_POINTS ||
+	    pkt->prim > R128_PRIM_TRIANGLE_STRIP || !pkt->count ||
+	    pkt->count > 0xffff ||
+	    (u64)pkt->count * vsize != ndw - sizeof(*pkt) / 4)
+		return R128_REJECT(s, "vertex prim %u format 0x%x count %u in %u dwords, context %d",
+				   pkt->prim, pkt->format, pkt->count, ndw,
+				   s->ctx_valid);
+	bytes = pkt->count * vsize * 4;
+	if (bytes > R128_VTX_CHUNK_SIZE)
+		return R128_REJECT(s, "vertex data of %u bytes", bytes);
+	if (!s->emit)
+		return 0;
+
+	ret = r128_vtx_alloc(rdev, bytes, &gart, &cpu);
+	if (ret)
+		return ret;
+
+	/* Floats and packed colors, the engine fetches little-endian */
+	dst = cpu;
+	for (i = 0; i < bytes / 4; i++)
+		dst[i] = cpu_to_le32(vtx[i]);
+	atomic64_add(bytes, &rdev->stats.vtx_bytes);
+
+	ret = r128_ring_begin(rdev, R128_STATE_DW + 5);
+	if (ret)
+		return ret;
+
+	r128_emit_state(s);
+
+	OUT_RING(CCE_PACKET3(R128_3D_RNDR_GEN_INDX_PRIM, 3));
+	OUT_RING(gart);
+	OUT_RING(pkt->count);
+	OUT_RING(pkt->format);
+	OUT_RING(pkt->prim | R128_CCE_VC_CNTL_PRIM_WALK_LIST |
+		 (pkt->count << R128_CCE_VC_CNTL_NUM_SHIFT));
+	return 0;
+}
+
+static int r128_check_rect(struct r128_submit *s, u32 index, u32 offset,
+			   u32 pitch, u32 cpp, u32 x, u32 y, u32 w, u32 h,
+			   u32 flags, u32 *addr)
+{
+	u64 extent;
+
+	if (!pitch || pitch % 8 || pitch > R128_MAX_PITCH || !w || !h ||
+	    (u64)x + w > pitch || (u64)y + h > R128_MAX_COORD + 1 ||
+	    offset % 32)
+		return R128_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
+				   x, y, w, h, pitch, offset);
+
+	extent = ((u64)(y + h - 1) * pitch + x + w) * cpp;
+	return r128_lookup_bo(s, index, offset, extent, flags, addr);
+}
+
+static void r128_emit_2d_state(struct r128_submit *s, u32 gmc, u32 mask,
+			       u32 dp_cntl, u32 dst, u32 src)
+{
+	struct r128_device *rdev = s->rdev;
+
+	OUT_RING(CCE_PACKET0(R128_DEFAULT_SC_BOTTOM_RIGHT, 0));
+	OUT_RING(R128_DEFAULT_SC_RIGHT_MAX | R128_DEFAULT_SC_BOTTOM_MAX);
+	OUT_RING(CCE_PACKET0(R128_DP_GUI_MASTER_CNTL, 0));
+	OUT_RING(gmc);
+	OUT_RING(CCE_PACKET0(R128_DP_WRITE_MASK, 0));
+	OUT_RING(mask);
+	OUT_RING(CCE_PACKET0(R128_DP_CNTL, 0));
+	OUT_RING(dp_cntl);
+	OUT_RING(CCE_PACKET0(R128_DST_PITCH_OFFSET, 0));
+	OUT_RING(dst);
+	OUT_RING(CCE_PACKET0(R128_SRC_PITCH_OFFSET, 0));
+	OUT_RING(src);
+}
+
+static int r128_pkt_clear(struct r128_submit *s, const u32 *data)
+{
+	struct r128_device *rdev = s->rdev;
+	struct drm_r128_pkt_clear pkt;
+	u32 cpp, dst, po;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	cpp = r128_cpp_2d(pkt.format);
+	if (!cpp)
+		return R128_REJECT(s, "clear format %u", pkt.format);
+	ret = r128_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, cpp,
+			      pkt.x, pkt.y, pkt.width, pkt.height,
+			      R128_SUBMIT_BO_WRITE, &dst);
+	if (ret || !s->emit)
+		return ret;
+
+	ret = r128_ring_begin(rdev, 12 + 2 + 6);
+	if (ret)
+		return ret;
+
+	po = r128_pitch_offset(pkt.pitch, dst);
+	r128_emit_2d_state(s, R128_GMC_DST_PITCH_OFFSET_CNTL |
+			   R128_GMC_BRUSH_SOLID_COLOR |
+			   (pkt.format << R128_GMC_DST_DATATYPE_SHIFT) |
+			   R128_GMC_SRC_DATATYPE_COLOR | R128_ROP3_P |
+			   R128_GMC_CLR_CMP_CNTL_DIS | R128_GMC_AUX_CLIP_DIS,
+			   pkt.write_mask,
+			   R128_DST_X_LEFT_TO_RIGHT | R128_DST_Y_TOP_TO_BOTTOM,
+			   po, po);
+	OUT_RING(CCE_PACKET0(R128_DP_BRUSH_FRGD_CLR, 0));
+	OUT_RING(pkt.value);
+	OUT_RING(CCE_PACKET0(R128_DST_Y_X, 0));
+	OUT_RING((pkt.y << 16) | pkt.x);
+	OUT_RING(CCE_PACKET0(R128_DST_WIDTH_HEIGHT, 0));
+	OUT_RING((pkt.width << 16) | pkt.height);
+
+	/* DP_WRITE_MASK is shared with the 3D engine */
+	s->dirty |= R128_DIRTY_ALL;
+	return 0;
+}
+
+static int r128_pkt_blit(struct r128_submit *s, const u32 *data)
+{
+	struct r128_device *rdev = s->rdev;
+	struct drm_r128_pkt_blit pkt;
+	u32 cpp, src, dst, sx, sy, dx, dy, dp_cntl;
+	bool backwards = false;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	cpp = r128_cpp_2d(pkt.format);
+	if (!cpp)
+		return R128_REJECT(s, "blit format %u", pkt.format);
+	ret = r128_check_rect(s, pkt.src_bo, pkt.src_offset, pkt.src_pitch,
+			      cpp, pkt.src_x, pkt.src_y, pkt.width,
+			      pkt.height, R128_SUBMIT_BO_READ, &src);
+	if (ret)
+		return ret;
+	ret = r128_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
+			      cpp, pkt.dst_x, pkt.dst_y, pkt.width,
+			      pkt.height, R128_SUBMIT_BO_WRITE, &dst);
+	if (ret || !s->emit)
+		return ret;
+
+	/* Overlapping copies with a common pitch run against the move */
+	if (pkt.src_pitch == pkt.dst_pitch) {
+		u64 sl = src + ((u64)pkt.src_y * pkt.src_pitch + pkt.src_x) * cpp;
+		u64 dl = dst + ((u64)pkt.dst_y * pkt.dst_pitch + pkt.dst_x) * cpp;
+
+		backwards = dl > sl;
+	}
+
+	sx = pkt.src_x;
+	sy = pkt.src_y;
+	dx = pkt.dst_x;
+	dy = pkt.dst_y;
+	if (backwards) {
+		sx += pkt.width - 1;
+		dx += pkt.width - 1;
+		sy += pkt.height - 1;
+		dy += pkt.height - 1;
+		dp_cntl = 0;
+	} else {
+		dp_cntl = R128_DST_X_LEFT_TO_RIGHT | R128_DST_Y_TOP_TO_BOTTOM;
+	}
+
+	ret = r128_ring_begin(rdev, 12 + 6);
+	if (ret)
+		return ret;
+
+	r128_emit_2d_state(s, R128_GMC_DST_PITCH_OFFSET_CNTL |
+			   R128_GMC_SRC_PITCH_OFFSET_CNTL |
+			   R128_GMC_BRUSH_NONE |
+			   (pkt.format << R128_GMC_DST_DATATYPE_SHIFT) |
+			   R128_GMC_SRC_DATATYPE_COLOR | R128_ROP3_S |
+			   R128_DP_SRC_SOURCE_MEMORY |
+			   R128_GMC_CLR_CMP_CNTL_DIS | R128_GMC_AUX_CLIP_DIS,
+			   pkt.write_mask, dp_cntl,
+			   r128_pitch_offset(pkt.dst_pitch, dst),
+			   r128_pitch_offset(pkt.src_pitch, src));
+	OUT_RING(CCE_PACKET0(R128_SRC_Y_X, 0));
+	OUT_RING((sy << 16) | sx);
+	OUT_RING(CCE_PACKET0(R128_DST_Y_X, 0));
+	OUT_RING((dy << 16) | dx);
+	OUT_RING(CCE_PACKET0(R128_DST_HEIGHT_WIDTH, 0));
+	OUT_RING((pkt.height << 16) | pkt.width);
+
+	s->dirty |= R128_DIRTY_ALL;
+	return 0;
+}
+
+static int r128_pkt_stipple(struct r128_submit *s, const u32 *data)
+{
+	struct r128_device *rdev = s->rdev;
+	int i, ret;
+
+	if (!s->emit)
+		return 0;
+
+	ret = r128_ring_begin(rdev, 33);
+	if (ret)
+		return ret;
+
+	OUT_RING(CCE_PACKET0(R128_BRUSH_DATA0, 31));
+	for (i = 0; i < 32; i++)
+		OUT_RING(data[i]);
+	return 0;
+}
+
+static const u32 r128_pkt_size[] = {
+	[R128_PKT_CONTEXT] = sizeof(struct drm_r128_pkt_context) / 4,
+	[R128_PKT_TEXTURE] = sizeof(struct drm_r128_pkt_texture) / 4,
+	[R128_PKT_CLIP] = sizeof(struct drm_r128_pkt_clip) / 4,
+	[R128_PKT_CLEAR] = sizeof(struct drm_r128_pkt_clear) / 4,
+	[R128_PKT_BLIT] = sizeof(struct drm_r128_pkt_blit) / 4,
+	[R128_PKT_STIPPLE] = sizeof(struct drm_r128_pkt_stipple) / 4,
+};
+
+static void r128_submit_reset_state(struct r128_submit *s)
+{
+	memset(&s->ctx, 0, sizeof(s->ctx));
+	memset(s->tex, 0, sizeof(s->tex));
+	s->ctx_valid = false;
+	s->tex_valid[0] = false;
+	s->tex_valid[1] = false;
+	s->tex_flush = true;
+	s->dirty = R128_DIRTY_ALL;
+}
+
+static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
+{
+	u32 pos = 0;
+	int ret;
+
+	r128_submit_reset_state(s);
+
+	while (pos < ndw) {
+		u32 hdr = cmds[pos++];
+		u32 type = R128_PKT_TYPE(hdr);
+		u32 len = R128_PKT_NDW(hdr);
+		const u32 *data = &cmds[pos];
+
+		if (len > ndw - pos)
+			return R128_REJECT(s, "packet 0x%x at %u overruns %u dwords",
+					   hdr, pos - 1, ndw);
+		if (type != R128_PKT_VERTEX &&
+		    (type >= ARRAY_SIZE(r128_pkt_size) || !r128_pkt_size[type] ||
+		     len != r128_pkt_size[type]))
+			return R128_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
+
+		switch (type) {
+		case R128_PKT_CONTEXT:
+			ret = r128_pkt_context(s, data);
+			break;
+		case R128_PKT_TEXTURE:
+			ret = r128_pkt_texture(s, data);
+			break;
+		case R128_PKT_CLIP:
+			ret = r128_pkt_clip(s, data);
+			break;
+		case R128_PKT_VERTEX:
+			ret = r128_pkt_vertex(s, data, len);
+			break;
+		case R128_PKT_CLEAR:
+			ret = r128_pkt_clear(s, data);
+			break;
+		case R128_PKT_BLIT:
+			ret = r128_pkt_blit(s, data);
+			break;
+		case R128_PKT_STIPPLE:
+			ret = r128_pkt_stipple(s, data);
+			break;
+		default:
+			ret = -EINVAL;
+		}
+		if (ret)
+			return ret;
+		pos += len;
+	}
+	return 0;
+}
+
+/* ================================================================
+ * Submission
+ */
+
+static int r128_engine_wait(struct r128_device *rdev,
+			    struct drm_file *file_priv)
+{
+	int ret;
+
+	for (;;) {
+		ret = wait_event_interruptible(rdev->engine_queue,
+				!rdev->engine_owner ||
+				rdev->engine_owner == file_priv);
+		if (ret)
+			return ret;
+
+		mutex_lock(&rdev->submit_lock);
+		if (!rdev->engine_owner || rdev->engine_owner == file_priv)
+			return 0;
+		mutex_unlock(&rdev->submit_lock);
+	}
+}
+
+int r128_submit_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct r128_device *rdev = to_r128_device(dev);
+	struct drm_r128_submit *args = data;
+	struct drm_r128_submit_bo *ubos = NULL;
+	struct r128_submit s = { .rdev = rdev };
+	struct dma_fence *fence;
+	struct drm_exec exec;
+	ktime_t t0 = ktime_get(), tv;
+	u64 seq_start;
+	u32 *cmds = NULL;
+	u32 i;
+	int ret;
+
+	if (args->flags || args->pad || !args->cmds_size ||
+	    args->cmds_size % 4 || args->cmds_size > R128_MAX_SUBMIT_SIZE ||
+	    args->nr_bos > R128_MAX_SUBMIT_BOS)
+		return R128_REJECT(&s, "flags 0x%x, %u bytes, %u bos",
+				   args->flags, args->cmds_size, args->nr_bos);
+
+	cmds = kvmalloc(args->cmds_size, GFP_KERNEL);
+	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
+	s.bos = kvcalloc(args->nr_bos, sizeof(*s.bos), GFP_KERNEL);
+	if (!cmds || (args->nr_bos && (!ubos || !s.bos))) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	if (copy_from_user(cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
+	    copy_from_user(ubos, u64_to_user_ptr(args->bos),
+			   args->nr_bos * sizeof(*ubos))) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+
+	for (i = 0; i < args->nr_bos; i++) {
+		struct drm_gem_object *gem;
+
+		if (!ubos[i].flags ||
+		    ubos[i].flags & ~(R128_SUBMIT_BO_READ | R128_SUBMIT_BO_WRITE)) {
+			ret = R128_REJECT(&s, "bo %u flags 0x%x", i, ubos[i].flags);
+			goto out_put;
+		}
+		gem = drm_gem_object_lookup(file_priv, ubos[i].handle);
+		if (!gem) {
+			ret = -ENOENT;
+			goto out_put;
+		}
+		s.bos[s.nr_bos].bo = to_r128_bo(gem);
+		s.bos[s.nr_bos].flags = ubos[i].flags;
+		s.nr_bos++;
+		if (to_r128_bo(gem)->domain != R128_GEM_DOMAIN_VRAM) {
+			ret = R128_REJECT(&s, "bo %u is a system memory bo", i);
+			goto out_put;
+		}
+	}
+
+	ret = r128_engine_wait(rdev, file_priv);
+	if (ret)
+		goto out_put;
+
+	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
+		      DRM_EXEC_IGNORE_DUPLICATES, s.nr_bos);
+	drm_exec_until_all_locked(&exec) {
+		for (i = 0; i < s.nr_bos; i++) {
+			ret = drm_exec_prepare_obj(&exec,
+						   &s.bos[i].bo->tbo.base, 1);
+			drm_exec_retry_on_contention(&exec);
+			if (ret)
+				goto out_unlock;
+		}
+	}
+
+	/* Validate the whole stream before anything reaches the engine, this
+	 * also finds the buffers used only as textures
+	 */
+	ret = r128_submit_parse(&s, cmds, args->cmds_size / 4);
+	if (ret)
+		goto out_unlock;
+
+	/* Any non texture use of a buffer listed twice keeps it in VRAM */
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].bo->submit_vram_only = false;
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].bo->submit_vram_only |= s.bos[i].vram_only;
+	for (i = 0; i < s.nr_bos; i++)
+		s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
+
+	tv = ktime_get();
+	for (i = 0; i < s.nr_bos; i++) {
+		struct r128_bo *bo = s.bos[i].bo;
+
+		if (s.bos[i].vram_only)
+			r128_bo_placement(bo, R128_GEM_DOMAIN_VRAM);
+		else
+			r128_bo_placement_texture(bo);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret) {
+			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
+				       i, bo->tbo.base.size, ret);
+			goto out_unlock;
+		}
+	}
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)),
+		     &rdev->stats.validate_ns);
+
+	/* Reserved buffers are not evicted by the validation of later ones */
+	for (i = 0; i < s.nr_bos; i++) {
+		struct r128_bo *bo = s.bos[i].bo;
+
+		s.bos[i].addr = r128_bo_offset(bo);
+		if (r128_bo_in_gart(bo))
+			s.bos[i].addr += R128_AGP_OFFSET;
+	}
+
+	ret = r128_cce_resume(rdev);
+	if (ret)
+		goto out_unlock;
+
+	seq_start = rdev->seq_emitted;
+	s.emit = true;
+	ret = r128_submit_parse(&s, cmds, args->cmds_size / 4);
+	r128_batch_end(rdev);
+
+	/* The engine owner keeps MMIO access, it gets the engine back idle */
+	if (rdev->engine_owner == file_priv) {
+		int err = r128_cce_stop(rdev);
+
+		if (!ret)
+			ret = err;
+	}
+
+	/* Batches emitted before a failure still reference the buffers */
+	if (rdev->seq_emitted != seq_start) {
+		fence = r128_fence_create(rdev, rdev->seq_emitted);
+		if (!fence) {
+			r128_wait_idle_locked(rdev);
+		} else {
+			for (i = 0; i < s.nr_bos; i++)
+				dma_resv_add_fence(s.bos[i].bo->tbo.base.resv,
+						   fence,
+						   (s.bos[i].flags & R128_SUBMIT_BO_WRITE) ?
+						   DMA_RESV_USAGE_WRITE :
+						   DMA_RESV_USAGE_READ);
+			dma_fence_put(fence);
+		}
+	}
+
+out_unlock:
+	drm_exec_fini(&exec);
+	mutex_unlock(&rdev->submit_lock);
+	atomic64_inc(&rdev->stats.submits);
+	atomic64_add(args->cmds_size, &rdev->stats.cmd_bytes);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+		     &rdev->stats.submit_ns);
+out_put:
+	for (i = 0; i < s.nr_bos; i++)
+		drm_gem_object_put(&s.bos[i].bo->tbo.base);
+out_free:
+	kvfree(s.bos);
+	kvfree(ubos);
+	kvfree(cmds);
+	return ret;
+}
+
+/* ================================================================
+ * MMIO engine ownership of the 2D display driver
+ */
+
+int r128_engine_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv)
+{
+	struct r128_device *rdev = to_r128_device(dev);
+	struct drm_r128_engine *args = data;
+	int ret = 0;
+
+	if (args->pad)
+		return -EINVAL;
+
+	switch (args->op) {
+	case R128_ENGINE_ACQUIRE:
+		mutex_lock(&rdev->submit_lock);
+		if (rdev->engine_owner && rdev->engine_owner != file_priv) {
+			ret = -EBUSY;
+		} else {
+			ret = r128_cce_stop(rdev);
+			if (!ret && rdev->engine_owner != file_priv) {
+				rdev->engine_owner = file_priv;
+				rdev->engine_since = ktime_get();
+				atomic64_inc(&rdev->stats.engine_acquires);
+			}
+		}
+		mutex_unlock(&rdev->submit_lock);
+		return ret;
+	case R128_ENGINE_RELEASE:
+		if (rdev->engine_owner != file_priv)
+			return -EINVAL;
+		r128_engine_release(rdev, file_priv);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv)
+{
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->engine_owner == file_priv) {
+		rdev->engine_owner = NULL;
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), rdev->engine_since)),
+			     &rdev->stats.engine_held_ns);
+	}
+	mutex_unlock(&rdev->submit_lock);
+	wake_up_all(&rdev->engine_queue);
+}

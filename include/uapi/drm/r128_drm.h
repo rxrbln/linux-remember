@@ -4,6 +4,7 @@
 /*
  * Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,6 +29,9 @@
  * Authors:
  *    Gareth Hughes <gareth@valinux.com>
  *    Kevin E. Martin <martin@valinux.com>
+ *
+ * GEM/TTM based DRI2 interface (driver version 3.x):
+ *    René Rebe <rene@exactco.de>
  */
 
 #ifndef __R128_DRM_H__
@@ -39,295 +43,287 @@
 extern "C" {
 #endif
 
-/* WARNING: If you change any of these defines, make sure to change the
- * defines in the X server file (r128_sarea.h)
+#define DRM_R128_GETPARAM	0x00
+#define DRM_R128_GEM_CREATE	0x01
+#define DRM_R128_GEM_MMAP	0x02
+#define DRM_R128_GEM_WAIT	0x03
+#define DRM_R128_SUBMIT		0x04
+#define DRM_R128_FB_RESERVE	0x05
+#define DRM_R128_ENGINE		0x06
+
+#define DRM_IOCTL_R128_GETPARAM	  DRM_IOWR(DRM_COMMAND_BASE + DRM_R128_GETPARAM, struct drm_r128_getparam)
+#define DRM_IOCTL_R128_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_R128_GEM_CREATE, struct drm_r128_gem_create)
+#define DRM_IOCTL_R128_GEM_MMAP	  DRM_IOWR(DRM_COMMAND_BASE + DRM_R128_GEM_MMAP, struct drm_r128_gem_mmap)
+#define DRM_IOCTL_R128_GEM_WAIT	  DRM_IOW(DRM_COMMAND_BASE + DRM_R128_GEM_WAIT, struct drm_r128_gem_wait)
+#define DRM_IOCTL_R128_SUBMIT	  DRM_IOW(DRM_COMMAND_BASE + DRM_R128_SUBMIT, struct drm_r128_submit)
+#define DRM_IOCTL_R128_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_R128_FB_RESERVE, struct drm_r128_fb_reserve)
+#define DRM_IOCTL_R128_ENGINE	  DRM_IOW(DRM_COMMAND_BASE + DRM_R128_ENGINE, struct drm_r128_engine)
+
+#define R128_FAMILY_R128		1	/* Rage 128 GL/VR */
+#define R128_FAMILY_R128_PRO		2	/* Rage 128 Pro */
+#define R128_FAMILY_R128_MOBILITY	3	/* Rage 128 Mobility (M3/M4) */
+
+#define R128_PARAM_CHIP_ID		1	/* PCI device ID */
+#define R128_PARAM_FAMILY		2	/* R128_FAMILY_* */
+#define R128_PARAM_VRAM_SIZE		3	/* bytes of video memory */
+#define R128_PARAM_VERTEX_MAX		4	/* max vertex data bytes of one vertex packet */
+#define R128_PARAM_GART_SIZE		5	/* bytes of AGP/PCI GART memory for textures, 0 without */
+#define R128_PARAM_APERTURE_SWAP	6	/* aperture byte swap unit: 0, 2 or 4 bytes */
+#define R128_PARAM_IS_AGP		7	/* 1 for AGP, 0 for PCI GART bus mastering */
+
+struct drm_r128_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
+
+/* Placement domain of a buffer object */
+#define R128_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
+#define R128_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+
+struct drm_r128_gem_create {
+	__u64 size;
+	__u32 flags;		/* R128_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
+};
+
+struct drm_r128_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
+
+#define R128_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define R128_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+/* A successful wait also flushes the pixel cache of the drawing engine, wait
+ * before reading a buffer the GPU wrote.
  */
-#ifndef __R128_SAREA_DEFINES__
-#define __R128_SAREA_DEFINES__
+struct drm_r128_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
 
-/* What needs to be changed for the current vertex buffer?
+/* Pixel formats (the datatypes of DP_GUI_MASTER_CNTL and PRIM_TEX_CNTL).
+ * Render targets, clears and blits use RGB8 (RGB332), ARGB1555, RGB565 or
+ * ARGB8888; depth buffers are cleared as RGB565 (16-bit) or ARGB8888 (24-bit
+ * depth with stencil, 32-bit).
  */
-#define R128_UPLOAD_CONTEXT		0x001
-#define R128_UPLOAD_SETUP		0x002
-#define R128_UPLOAD_TEX0		0x004
-#define R128_UPLOAD_TEX1		0x008
-#define R128_UPLOAD_TEX0IMAGES		0x010
-#define R128_UPLOAD_TEX1IMAGES		0x020
-#define R128_UPLOAD_CORE		0x040
-#define R128_UPLOAD_MASKS		0x080
-#define R128_UPLOAD_WINDOW		0x100
-#define R128_UPLOAD_CLIPRECTS		0x200	/* handled client-side */
-#define R128_REQUIRE_QUIESCENCE		0x400
-#define R128_UPLOAD_ALL			0x7ff
+#define R128_DATATYPE_ARGB1555		3
+#define R128_DATATYPE_RGB565		4
+#define R128_DATATYPE_ARGB8888		6
+#define R128_DATATYPE_RGB8		9	/* RGB332 */
+#define R128_DATATYPE_YVYU422		11
+#define R128_DATATYPE_VYUY422		12
+#define R128_DATATYPE_ARGB4444		15
 
-#define R128_FRONT			0x1
-#define R128_BACK			0x2
-#define R128_DEPTH			0x4
-
-/* Primitive types
- */
-#define R128_POINTS			0x1
-#define R128_LINES			0x2
-#define R128_LINE_STRIP			0x3
-#define R128_TRIANGLES			0x4
-#define R128_TRIANGLE_FAN		0x5
-#define R128_TRIANGLE_STRIP		0x6
-
-/* Vertex/indirect buffer size
- */
-#define R128_BUFFER_SIZE		16384
-
-/* Byte offsets for indirect buffer data
- */
-#define R128_INDEX_PRIM_OFFSET		20
-#define R128_HOSTDATA_BLIT_OFFSET	32
-
-/* Keep these small for testing.
- */
-#define R128_NR_SAREA_CLIPRECTS		12
-
-/* There are 2 heaps (local/AGP).  Each region within a heap is a
- *  minimum of 64k, and there are at most 64 of them per heap.
- */
-#define R128_LOCAL_TEX_HEAP		0
-#define R128_AGP_TEX_HEAP		1
-#define R128_NR_TEX_HEAPS		2
-#define R128_NR_TEX_REGIONS		64
-#define R128_LOG_TEX_GRANULARITY	16
-
-#define R128_NR_CONTEXT_REGS		12
-
-#define R128_MAX_TEXTURE_LEVELS		11
-#define R128_MAX_TEXTURE_UNITS		2
-
-#endif				/* __R128_SAREA_DEFINES__ */
-
-typedef struct {
-	/* Context state - can be written in one large chunk */
-	unsigned int dst_pitch_offset_c;
-	unsigned int dp_gui_master_cntl_c;
-	unsigned int sc_top_left_c;
-	unsigned int sc_bottom_right_c;
-	unsigned int z_offset_c;
-	unsigned int z_pitch_c;
-	unsigned int z_sten_cntl_c;
-	unsigned int tex_cntl_c;
-	unsigned int misc_3d_state_cntl_reg;
-	unsigned int texture_clr_cmp_clr_c;
-	unsigned int texture_clr_cmp_msk_c;
-	unsigned int fog_color_c;
-
-	/* Texture state */
-	unsigned int tex_size_pitch_c;
-	unsigned int constant_color_c;
-
-	/* Setup state */
-	unsigned int pm4_vc_fpu_setup;
-	unsigned int setup_cntl;
-
-	/* Mask state */
-	unsigned int dp_write_mask;
-	unsigned int sten_ref_mask_c;
-	unsigned int plane_3d_mask_c;
-
-	/* Window state */
-	unsigned int window_xy_offset;
-
-	/* Core state */
-	unsigned int scale_3d_cntl;
-} drm_r128_context_regs_t;
-
-/* Setup registers for each texture unit
- */
-typedef struct {
-	unsigned int tex_cntl;
-	unsigned int tex_combine_cntl;
-	unsigned int tex_size_pitch;
-	unsigned int tex_offset[R128_MAX_TEXTURE_LEVELS];
-	unsigned int tex_border_color;
-} drm_r128_texture_regs_t;
-
-typedef struct drm_r128_sarea {
-	/* The channel for communication of state information to the kernel
-	 * on firing a vertex buffer.
-	 */
-	drm_r128_context_regs_t context_state;
-	drm_r128_texture_regs_t tex_state[R128_MAX_TEXTURE_UNITS];
-	unsigned int dirty;
-	unsigned int vertsize;
-	unsigned int vc_format;
-
-	/* The current cliprects, or a subset thereof.
-	 */
-	struct drm_clip_rect boxes[R128_NR_SAREA_CLIPRECTS];
-	unsigned int nbox;
-
-	/* Counters for client-side throttling of rendering clients.
-	 */
-	unsigned int last_frame;
-	unsigned int last_dispatch;
-
-	struct drm_tex_region tex_list[R128_NR_TEX_HEAPS][R128_NR_TEX_REGIONS + 1];
-	unsigned int tex_age[R128_NR_TEX_HEAPS];
-	int ctx_owner;
-	int pfAllowPageFlip;	/* number of 3d windows (0,1,2 or more) */
-	int pfCurrentPage;	/* which buffer is being displayed? */
-} drm_r128_sarea_t;
-
-/* WARNING: If you change any of these defines, make sure to change the
- * defines in the Xserver file (xf86drmR128.h)
+/*
+ * Byte order.
+ *
+ * Packet headers, packet structures and vertex data are host endian 32-bit
+ * words, the kernel converts them for the little-endian command engine.  CPU
+ * mappings of buffers in video memory go through frame buffer aperture 0,
+ * whose byte swapping is configured by the display driver and reported as
+ * R128_PARAM_APERTURE_SWAP (also on big-endian hosts it may be 0).  Buffers
+ * only used as textures may be placed in AGP or PCI GART memory, which is not
+ * swapped; this is only done while no aperture swapping is active, so the CPU
+ * view of a buffer does not depend on its placement.
  */
 
-/* Rage 128 specific ioctls
- * The device specific ioctl range is 0x40 to 0x79.
+/*
+ * Command submission.
+ *
+ * The command stream is a sequence of packets, each starting with a header
+ * dword built by R128_PKT().  The kernel translates the packets into CCE
+ * (PM4) packets on the ring, resolves buffer object references (indices into
+ * the bo list) into video, AGP or PCI GART addresses and validates all
+ * accesses against the buffer bounds.  Hardware state is not preserved
+ * between submissions; a context packet must precede any rendering.  A
+ * context packet resets the clip rectangle to the full render target.
+ * Texturing of a unit is disabled until a texture packet for it was given
+ * in the same submission.
  */
-#define DRM_R128_INIT       0x00
-#define DRM_R128_CCE_START  0x01
-#define DRM_R128_CCE_STOP   0x02
-#define DRM_R128_CCE_RESET  0x03
-#define DRM_R128_CCE_IDLE   0x04
-/* 0x05 not used */
-#define DRM_R128_RESET      0x06
-#define DRM_R128_SWAP       0x07
-#define DRM_R128_CLEAR      0x08
-#define DRM_R128_VERTEX     0x09
-#define DRM_R128_INDICES    0x0a
-#define DRM_R128_BLIT       0x0b
-#define DRM_R128_DEPTH      0x0c
-#define DRM_R128_STIPPLE    0x0d
-/* 0x0e not used */
-#define DRM_R128_INDIRECT   0x0f
-#define DRM_R128_FULLSCREEN 0x10
-#define DRM_R128_CLEAR2     0x11
-#define DRM_R128_GETPARAM   0x12
-#define DRM_R128_FLIP       0x13
+#define R128_PKT(type, ndw)	((type) | ((ndw) << 16))
+#define R128_PKT_TYPE(hdr)	((hdr) & 0xffff)
+#define R128_PKT_NDW(hdr)	((hdr) >> 16)
 
-#define DRM_IOCTL_R128_INIT       DRM_IOW( DRM_COMMAND_BASE + DRM_R128_INIT, drm_r128_init_t)
-#define DRM_IOCTL_R128_CCE_START  DRM_IO(  DRM_COMMAND_BASE + DRM_R128_CCE_START)
-#define DRM_IOCTL_R128_CCE_STOP   DRM_IOW( DRM_COMMAND_BASE + DRM_R128_CCE_STOP, drm_r128_cce_stop_t)
-#define DRM_IOCTL_R128_CCE_RESET  DRM_IO(  DRM_COMMAND_BASE + DRM_R128_CCE_RESET)
-#define DRM_IOCTL_R128_CCE_IDLE   DRM_IO(  DRM_COMMAND_BASE + DRM_R128_CCE_IDLE)
-/* 0x05 not used */
-#define DRM_IOCTL_R128_RESET      DRM_IO(  DRM_COMMAND_BASE + DRM_R128_RESET)
-#define DRM_IOCTL_R128_SWAP       DRM_IO(  DRM_COMMAND_BASE + DRM_R128_SWAP)
-#define DRM_IOCTL_R128_CLEAR      DRM_IOW( DRM_COMMAND_BASE + DRM_R128_CLEAR, drm_r128_clear_t)
-#define DRM_IOCTL_R128_VERTEX     DRM_IOW( DRM_COMMAND_BASE + DRM_R128_VERTEX, drm_r128_vertex_t)
-#define DRM_IOCTL_R128_INDICES    DRM_IOW( DRM_COMMAND_BASE + DRM_R128_INDICES, drm_r128_indices_t)
-#define DRM_IOCTL_R128_BLIT       DRM_IOW( DRM_COMMAND_BASE + DRM_R128_BLIT, drm_r128_blit_t)
-#define DRM_IOCTL_R128_DEPTH      DRM_IOW( DRM_COMMAND_BASE + DRM_R128_DEPTH, drm_r128_depth_t)
-#define DRM_IOCTL_R128_STIPPLE    DRM_IOW( DRM_COMMAND_BASE + DRM_R128_STIPPLE, drm_r128_stipple_t)
-/* 0x0e not used */
-#define DRM_IOCTL_R128_INDIRECT   DRM_IOWR(DRM_COMMAND_BASE + DRM_R128_INDIRECT, drm_r128_indirect_t)
-#define DRM_IOCTL_R128_FULLSCREEN DRM_IOW( DRM_COMMAND_BASE + DRM_R128_FULLSCREEN, drm_r128_fullscreen_t)
-#define DRM_IOCTL_R128_CLEAR2     DRM_IOW( DRM_COMMAND_BASE + DRM_R128_CLEAR2, drm_r128_clear2_t)
-#define DRM_IOCTL_R128_GETPARAM   DRM_IOWR( DRM_COMMAND_BASE + DRM_R128_GETPARAM, drm_r128_getparam_t)
-#define DRM_IOCTL_R128_FLIP       DRM_IO(  DRM_COMMAND_BASE + DRM_R128_FLIP)
+#define R128_PKT_CONTEXT	0x1	/* struct drm_r128_pkt_context */
+#define R128_PKT_TEXTURE	0x2	/* struct drm_r128_pkt_texture */
+#define R128_PKT_CLIP		0x3	/* struct drm_r128_pkt_clip */
+#define R128_PKT_VERTEX		0x4	/* struct drm_r128_pkt_vertex + vertex data */
+#define R128_PKT_CLEAR		0x5	/* struct drm_r128_pkt_clear */
+#define R128_PKT_BLIT		0x6	/* struct drm_r128_pkt_blit */
+#define R128_PKT_STIPPLE	0x7	/* struct drm_r128_pkt_stipple */
 
-typedef struct drm_r128_init {
-	enum {
-		R128_INIT_CCE = 0x01,
-		R128_CLEANUP_CCE = 0x02
-	} func;
-	unsigned long sarea_priv_offset;
-	int is_pci;
-	int cce_mode;
-	int cce_secure;
-	int ring_size;
-	int usec_timeout;
+#define R128_NO_BO		0xffffffff
 
-	unsigned int fb_bpp;
-	unsigned int front_offset, front_pitch;
-	unsigned int back_offset, back_pitch;
-	unsigned int depth_bpp;
-	unsigned int depth_offset, depth_pitch;
-	unsigned int span_offset;
-
-	unsigned long fb_offset;
-	unsigned long mmio_offset;
-	unsigned long ring_offset;
-	unsigned long ring_rptr_offset;
-	unsigned long buffers_offset;
-	unsigned long agp_textures_offset;
-} drm_r128_init_t;
-
-typedef struct drm_r128_cce_stop {
-	int flush;
-	int idle;
-} drm_r128_cce_stop_t;
-
-typedef struct drm_r128_clear {
-	unsigned int flags;
-	unsigned int clear_color;
-	unsigned int clear_depth;
-	unsigned int color_mask;
-	unsigned int depth_mask;
-} drm_r128_clear_t;
-
-typedef struct drm_r128_vertex {
-	int prim;
-	int idx;		/* Index of vertex buffer */
-	int count;		/* Number of vertices in buffer */
-	int discard;		/* Client finished with buffer? */
-} drm_r128_vertex_t;
-
-typedef struct drm_r128_indices {
-	int prim;
-	int idx;
-	int start;
-	int end;
-	int discard;		/* Client finished with buffer? */
-} drm_r128_indices_t;
-
-typedef struct drm_r128_blit {
-	int idx;
-	int pitch;
-	int offset;
-	int format;
-	unsigned short x, y;
-	unsigned short width, height;
-} drm_r128_blit_t;
-
-typedef struct drm_r128_depth {
-	enum {
-		R128_WRITE_SPAN = 0x01,
-		R128_WRITE_PIXELS = 0x02,
-		R128_READ_SPAN = 0x03,
-		R128_READ_PIXELS = 0x04
-	} func;
-	int n;
-	int __user *x;
-	int __user *y;
-	unsigned int __user *buffer;
-	unsigned char __user *mask;
-} drm_r128_depth_t;
-
-typedef struct drm_r128_stipple {
-	unsigned int __user *mask;
-} drm_r128_stipple_t;
-
-typedef struct drm_r128_indirect {
-	int idx;
-	int start;
-	int end;
-	int discard;
-} drm_r128_indirect_t;
-
-typedef struct drm_r128_fullscreen {
-	enum {
-		R128_INIT_FULLSCREEN = 0x01,
-		R128_CLEANUP_FULLSCREEN = 0x02
-	} func;
-} drm_r128_fullscreen_t;
-
-/* 2.3: An ioctl to get parameters that aren't available to the 3d
- * client any other way.
+/* Render target and 3D state.  Offsets are byte offsets inside the buffer
+ * objects (multiples of 32), pitches are in pixels (multiples of 8, at most
+ * 8184), width and height at most 8191.  The color format is one of the
+ * render target datatypes; the depth format follows Z_PIX_WIDTH of
+ * z_sten_cntl_c.  Color and depth buffers are linear, tiling is not
+ * supported.  DST_PITCH_OFFSET_C, Z_OFFSET_C, Z_PITCH_C, the scissor and
+ * WINDOW_XY_OFFSET are programmed by the kernel; the pitch/offset and
+ * clipping controls and the destination datatype of dp_gui_master_cntl_c
+ * are overridden.  Without depth buffer depth and stencil test and writes
+ * are disabled.
  */
-#define R128_PARAM_IRQ_NR            1
+struct drm_r128_pkt_context {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 color_pitch;
+	__u32 color_format;	/* R128_DATATYPE_* */
+	__u32 depth_bo;		/* R128_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 depth_pitch;
+	__u32 width;
+	__u32 height;
+	__u32 dp_gui_master_cntl_c;
+	__u32 z_sten_cntl_c;
+	__u32 tex_cntl_c;
+	__u32 misc_3d_state_cntl_reg;
+	__u32 texture_clr_cmp_clr_c;
+	__u32 texture_clr_cmp_msk_c;
+	__u32 fog_color_c;
+	__u32 constant_color_c;
+	__u32 pm4_vc_fpu_setup;
+	__u32 setup_cntl;
+	__u32 dp_write_mask;
+	__u32 sten_ref_mask_c;
+	__u32 plane_3d_mask_c;
+	__u32 scale_3d_cntl;
+	__u32 pad;
+};
 
-typedef struct drm_r128_getparam {
-	int param;
-	void __user *value;
-} drm_r128_getparam_t;
+#define R128_MAX_TEXTURE_LEVELS	11
+
+/* Texture unit state.  tex_cntl is PRIM_TEX_CNTL_C or SEC_TEX_CNTL_C with
+ * the datatype in bits 16-19, tex_size_pitch the 16 bits of the unit in
+ * TEX_SIZE_PITCH_C (log2 pitch, size, height and minimum size).  offset[n]
+ * is the byte offset of mip level n (0 is the base level) inside the buffer
+ * object, a multiple of 32; levels are linear with a pitch of their width.
+ * With MIP_MAP_DISABLE only offset[0] is used.  The kernel orders the levels
+ * for the hardware and adds the memory location.
+ */
+struct drm_r128_pkt_texture {
+	__u32 unit;		/* 0 primary, 1 secondary */
+	__u32 bo;
+	__u32 tex_cntl;
+	__u32 tex_combine_cntl;
+	__u32 tex_size_pitch;
+	__u32 tex_border_color;
+	__u32 offset[R128_MAX_TEXTURE_LEVELS];
+	__u32 pad;
+};
+
+/* Scissor rectangle for following vertex packets, exclusive x2/y2 */
+struct drm_r128_pkt_clip {
+	__u32 x1, y1;
+	__u32 x2, y2;
+};
+
+/* Primitive types of a vertex packet */
+#define R128_PRIM_POINTS	0x1
+#define R128_PRIM_LINES		0x2
+#define R128_PRIM_LINE_STRIP	0x3
+#define R128_PRIM_TRIANGLES	0x4
+#define R128_PRIM_TRIANGLE_FAN	0x5
+#define R128_PRIM_TRIANGLE_STRIP 0x6
+
+/* Vertex format bits, a vertex holds x, y, z and the enabled fields in this
+ * order: rhw, diffuse ARGB, specular/fog FRGB, s/t, s2/t2.
+ */
+#define R128_VC_FRMT_RHW		0x00000001
+#define R128_VC_FRMT_DIFFUSE_ARGB	0x00000008
+#define R128_VC_FRMT_SPEC_FRGB		0x00000040
+#define R128_VC_FRMT_S_T		0x00000080
+#define R128_VC_FRMT_S2_T2		0x00000100
+
+/* Followed by count vertices of the format, the packet holds
+ * 3 + count * vertex dwords.
+ */
+struct drm_r128_pkt_vertex {
+	__u32 prim;		/* R128_PRIM_* */
+	__u32 format;		/* R128_VC_FRMT_* */
+	__u32 count;		/* vertices */
+};
+
+/* Solid fill, also used for depth buffers */
+struct drm_r128_pkt_clear {
+	__u32 bo;
+	__u32 offset;		/* bytes, multiple of 32 */
+	__u32 pitch;		/* pixels, multiple of 8 */
+	__u32 format;		/* R128_DATATYPE_* */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;
+	__u32 write_mask;
+};
+
+/* Screen to screen copy, source and destination may overlap */
+struct drm_r128_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;	/* bytes, multiple of 32 */
+	__u32 src_pitch;	/* pixels, multiple of 8 */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;
+	__u32 format;		/* R128_DATATYPE_* */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+	__u32 write_mask;
+};
+
+/* 32x32 polygon stipple pattern (BRUSH_DATA0-31) */
+struct drm_r128_pkt_stipple {
+	__u32 mask[32];
+};
+
+#define R128_SUBMIT_BO_READ	0x1
+#define R128_SUBMIT_BO_WRITE	0x2
+
+struct drm_r128_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* R128_SUBMIT_BO_* */
+};
+
+struct drm_r128_submit {
+	__u64 bos;		/* struct drm_r128_submit_bo array */
+	__u64 cmds;		/* packet stream */
+	__u32 nr_bos;
+	__u32 cmds_size;	/* bytes */
+	__u32 flags;		/* must be zero */
+	__u32 pad;
+};
+
+/* DRM master only: pin the scanout area at the start of video memory for
+ * the display driver, replacing the console reservation made at load.
+ * Released by a request with size 0 or when the file is closed.
+ */
+struct drm_r128_fb_reserve {
+	__u64 size;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/* DRM master only: exclusive MMIO engine access for the 2D display driver,
+ * command submission is stalled until released or the file is closed.  On
+ * acquire the engine is idle, the CCE is stopped and the engine was reset,
+ * the CCE is restarted by the next submission.  A submission of the owner
+ * runs synchronously and leaves the engine in the same state as an acquire,
+ * the owner restores its 2D state afterwards.  The display driver must keep
+ * bus mastering enabled (BUS_CNTL) and must not reprogram the AGP and PCI
+ * GART registers.
+ */
+#define R128_ENGINE_ACQUIRE	1
+#define R128_ENGINE_RELEASE	2
+
+struct drm_r128_engine {
+	__u32 op;
+	__u32 pad;
+};
 
 #if defined(__cplusplus)
 }

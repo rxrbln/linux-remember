@@ -4,6 +4,7 @@
 /*
  * Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.
  * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,256 +31,163 @@
  */
 
 #include <linux/delay.h>
-#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
 
-#include <drm/drm_device.h>
-#include <drm/drm_file.h>
-#include <drm/drm_legacy.h>
-#include <drm/drm_print.h>
-#include <drm/r128_drm.h>
+#include <drm/drm_debugfs.h>
 
 #include "r128_drv.h"
-
-#define R128_FIFO_DEBUG		0
 
 #define FIRMWARE_NAME		"r128/r128_cce.bin"
 
 MODULE_FIRMWARE(FIRMWARE_NAME);
 
-static int R128_READ_PLL(struct drm_device *dev, int addr)
-{
-	drm_r128_private_t *dev_priv = dev->dev_private;
+#define R128_UCODE_WORDS	256
 
-	R128_WRITE8(R128_CLOCK_CNTL_INDEX, addr & 0x1f);
-	return R128_READ(R128_CLOCK_CNTL_DATA);
-}
-
-#if R128_FIFO_DEBUG
-static void r128_status(drm_r128_private_t *dev_priv)
-{
-	printk("GUI_STAT           = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_GUI_STAT));
-	printk("PM4_STAT           = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_PM4_STAT));
-	printk("PM4_BUFFER_DL_WPTR = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_PM4_BUFFER_DL_WPTR));
-	printk("PM4_BUFFER_DL_RPTR = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_PM4_BUFFER_DL_RPTR));
-	printk("PM4_MICRO_CNTL     = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_PM4_MICRO_CNTL));
-	printk("PM4_BUFFER_CNTL    = 0x%08x\n",
-	       (unsigned int)R128_READ(R128_PM4_BUFFER_CNTL));
-}
-#endif
+/* Vertex chunks follow the ring and its read-past-the-end page */
+#define R128_VTX_AREA_OFS	(R128_RING_SIZE + PAGE_SIZE)
 
 /* ================================================================
  * Engine, FIFO control
  */
 
-static int r128_do_pixcache_flush(drm_r128_private_t *dev_priv)
+static u32 r128_pll_read(struct r128_device *rdev, u32 addr)
 {
-	u32 tmp;
+	R128_WRITE8(R128_CLOCK_CNTL_INDEX, addr & 0x1f);
+	return R128_READ(R128_CLOCK_CNTL_DATA);
+}
+
+static void r128_pll_write(struct r128_device *rdev, u32 addr, u32 val)
+{
+	R128_WRITE8(R128_CLOCK_CNTL_INDEX, (addr & 0x1f) | R128_PLL_WR_EN);
+	R128_WRITE(R128_CLOCK_CNTL_DATA, val);
+}
+
+static int r128_do_pixcache_flush(struct r128_device *rdev)
+{
 	int i;
 
-	tmp = R128_READ(R128_PC_NGUI_CTLSTAT) | R128_PC_FLUSH_ALL;
-	R128_WRITE(R128_PC_NGUI_CTLSTAT, tmp);
+	R128_WRITE(R128_PC_NGUI_CTLSTAT,
+		   R128_READ(R128_PC_NGUI_CTLSTAT) | R128_PC_FLUSH_ALL);
 
-	for (i = 0; i < dev_priv->usec_timeout; i++) {
+	for (i = 0; i < R128_USEC_TIMEOUT; i++) {
 		if (!(R128_READ(R128_PC_NGUI_CTLSTAT) & R128_PC_BUSY))
 			return 0;
 		udelay(1);
 	}
-
-#if R128_FIFO_DEBUG
-	DRM_ERROR("failed!\n");
-#endif
 	return -EBUSY;
 }
 
-static int r128_do_wait_for_fifo(drm_r128_private_t *dev_priv, int entries)
+static int r128_do_wait_for_fifo(struct r128_device *rdev, u32 entries)
 {
 	int i;
 
-	for (i = 0; i < dev_priv->usec_timeout; i++) {
-		int slots = R128_READ(R128_GUI_STAT) & R128_GUI_FIFOCNT_MASK;
-		if (slots >= entries)
+	for (i = 0; i < R128_USEC_TIMEOUT; i++) {
+		if ((R128_READ(R128_GUI_STAT) & R128_GUI_FIFOCNT_MASK) >= entries)
 			return 0;
 		udelay(1);
 	}
-
-#if R128_FIFO_DEBUG
-	DRM_ERROR("failed!\n");
-#endif
 	return -EBUSY;
 }
 
-static int r128_do_wait_for_idle(drm_r128_private_t *dev_priv)
+/* MMIO idle wait, only valid with the CCE stopped */
+static int r128_do_wait_for_idle(struct r128_device *rdev)
 {
 	int i, ret;
 
-	ret = r128_do_wait_for_fifo(dev_priv, 64);
+	ret = r128_do_wait_for_fifo(rdev, 64);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < dev_priv->usec_timeout; i++) {
-		if (!(R128_READ(R128_GUI_STAT) & R128_GUI_ACTIVE)) {
-			r128_do_pixcache_flush(dev_priv);
-			return 0;
-		}
+	for (i = 0; i < R128_USEC_TIMEOUT; i++) {
+		if (!(R128_READ(R128_GUI_STAT) & R128_GUI_ACTIVE))
+			return r128_do_pixcache_flush(rdev);
 		udelay(1);
 	}
-
-#if R128_FIFO_DEBUG
-	DRM_ERROR("failed!\n");
-#endif
 	return -EBUSY;
 }
 
 /* ================================================================
- * CCE control, initialization
+ * CCE control
  */
 
-/* Load the microcode for the CCE */
-static int r128_cce_load_microcode(drm_r128_private_t *dev_priv)
+static int r128_cce_request_microcode(struct r128_device *rdev)
 {
-	struct platform_device *pdev;
 	const struct firmware *fw;
-	const __be32 *fw_data;
-	int rc, i;
+	const __be32 *data;
+	int ret, i;
 
-	DRM_DEBUG("\n");
-
-	pdev = platform_device_register_simple("r128_cce", 0, NULL, 0);
-	if (IS_ERR(pdev)) {
-		pr_err("r128_cce: Failed to register firmware\n");
-		return PTR_ERR(pdev);
-	}
-	rc = request_firmware(&fw, FIRMWARE_NAME, &pdev->dev);
-	platform_device_unregister(pdev);
-	if (rc) {
-		pr_err("r128_cce: Failed to load firmware \"%s\"\n",
-		       FIRMWARE_NAME);
-		return rc;
+	ret = request_firmware(&fw, FIRMWARE_NAME, rdev->drm.dev);
+	if (ret) {
+		drm_err(&rdev->drm, "failed to load firmware \"%s\": %d\n",
+			FIRMWARE_NAME, ret);
+		return ret;
 	}
 
-	if (fw->size != 256 * 8) {
-		pr_err("r128_cce: Bogus length %zu in firmware \"%s\"\n",
-		       fw->size, FIRMWARE_NAME);
-		rc = -EINVAL;
-		goto out_release;
+	if (fw->size != R128_UCODE_WORDS * 8) {
+		drm_err(&rdev->drm, "bogus length %zu in firmware \"%s\"\n",
+			fw->size, FIRMWARE_NAME);
+		ret = -EINVAL;
+		goto out;
 	}
 
-	r128_do_wait_for_idle(dev_priv);
-
-	fw_data = (const __be32 *)fw->data;
-	R128_WRITE(R128_PM4_MICROCODE_ADDR, 0);
-	for (i = 0; i < 256; i++) {
-		R128_WRITE(R128_PM4_MICROCODE_DATAH,
-			   be32_to_cpup(&fw_data[i * 2]));
-		R128_WRITE(R128_PM4_MICROCODE_DATAL,
-			   be32_to_cpup(&fw_data[i * 2 + 1]));
+	rdev->ucode = kmalloc_array(R128_UCODE_WORDS * 2, sizeof(u32),
+				    GFP_KERNEL);
+	if (!rdev->ucode) {
+		ret = -ENOMEM;
+		goto out;
 	}
 
-out_release:
+	data = (const __be32 *)fw->data;
+	for (i = 0; i < R128_UCODE_WORDS * 2; i++)
+		rdev->ucode[i] = be32_to_cpu(data[i]);
+out:
 	release_firmware(fw);
-	return rc;
+	return ret;
 }
 
-/* Flush any pending commands to the CCE.  This should only be used just
- * prior to a wait for idle, as it informs the engine that the command
- * stream is ending.
- */
-static void r128_do_cce_flush(drm_r128_private_t *dev_priv)
-{
-	u32 tmp;
-
-	tmp = R128_READ(R128_PM4_BUFFER_DL_WPTR) | R128_PM4_BUFFER_DL_DONE;
-	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, tmp);
-}
-
-/* Wait for the CCE to go idle.
- */
-int r128_do_cce_idle(drm_r128_private_t *dev_priv)
+static void r128_cce_load_microcode(struct r128_device *rdev)
 {
 	int i;
 
-	for (i = 0; i < dev_priv->usec_timeout; i++) {
-		if (GET_RING_HEAD(dev_priv) == dev_priv->ring.tail) {
-			int pm4stat = R128_READ(R128_PM4_STAT);
-			if (((pm4stat & R128_PM4_FIFOCNT_MASK) >=
-			     dev_priv->cce_fifo_size) &&
-			    !(pm4stat & (R128_PM4_BUSY |
-					 R128_PM4_GUI_ACTIVE))) {
-				return r128_do_pixcache_flush(dev_priv);
-			}
-		}
-		udelay(1);
+	r128_do_wait_for_idle(rdev);
+
+	R128_WRITE(R128_PM4_MICROCODE_ADDR, 0);
+	for (i = 0; i < R128_UCODE_WORDS; i++) {
+		R128_WRITE(R128_PM4_MICROCODE_DATAH, rdev->ucode[i * 2]);
+		R128_WRITE(R128_PM4_MICROCODE_DATAL, rdev->ucode[i * 2 + 1]);
 	}
-
-#if R128_FIFO_DEBUG
-	DRM_ERROR("failed!\n");
-	r128_status(dev_priv);
-#endif
-	return -EBUSY;
 }
 
-/* Start the Concurrent Command Engine.
- */
-static void r128_do_cce_start(drm_r128_private_t *dev_priv)
-{
-	r128_do_wait_for_idle(dev_priv);
-
-	R128_WRITE(R128_PM4_BUFFER_CNTL,
-		   dev_priv->cce_mode | dev_priv->ring.size_l2qw
-		   | R128_PM4_BUFFER_CNTL_NOUPDATE);
-	R128_READ(R128_PM4_BUFFER_ADDR);	/* as per the sample code */
-	R128_WRITE(R128_PM4_MICRO_CNTL, R128_PM4_MICRO_FREERUN);
-
-	dev_priv->cce_running = 1;
-}
-
-/* Reset the Concurrent Command Engine.  This will not flush any pending
- * commands, so you must wait for the CCE command stream to complete
- * before calling this routine.
- */
-static void r128_do_cce_reset(drm_r128_private_t *dev_priv)
-{
-	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, 0);
-	R128_WRITE(R128_PM4_BUFFER_DL_RPTR, 0);
-	dev_priv->ring.tail = 0;
-}
-
-/* Stop the Concurrent Command Engine.  This will not flush any pending
- * commands, so you must flush the command stream and wait for the CCE
- * to go idle before calling this routine.
- */
-static void r128_do_cce_stop(drm_r128_private_t *dev_priv)
+static void r128_do_cce_stop(struct r128_device *rdev)
 {
 	R128_WRITE(R128_PM4_MICRO_CNTL, 0);
 	R128_WRITE(R128_PM4_BUFFER_CNTL,
 		   R128_PM4_NONPM4 | R128_PM4_BUFFER_CNTL_NOUPDATE);
-
-	dev_priv->cce_running = 0;
+	rdev->cce_running = false;
 }
 
-/* Reset the engine.  This will stop the CCE if it is running.
- */
-static int r128_do_engine_reset(struct drm_device *dev)
+static void r128_do_cce_reset_ring(struct r128_device *rdev)
 {
-	drm_r128_private_t *dev_priv = dev->dev_private;
+	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, 0);
+	R128_WRITE(R128_PM4_BUFFER_DL_RPTR, 0);
+	rdev->ring_tail = 0;
+	rdev->ring_committed = 0;
+}
+
+/* GUI soft reset, stops the CCE */
+static void r128_do_engine_reset(struct r128_device *rdev)
+{
 	u32 clock_cntl_index, mclk_cntl, gen_reset_cntl;
 
-	r128_do_pixcache_flush(dev_priv);
+	r128_do_pixcache_flush(rdev);
 
 	clock_cntl_index = R128_READ(R128_CLOCK_CNTL_INDEX);
-	mclk_cntl = R128_READ_PLL(dev, R128_MCLK_CNTL);
+	mclk_cntl = r128_pll_read(rdev, R128_MCLK_CNTL);
 
-	R128_WRITE_PLL(R128_MCLK_CNTL,
+	r128_pll_write(rdev, R128_MCLK_CNTL,
 		       mclk_cntl | R128_FORCE_GCP | R128_FORCE_PIPE3D_CP);
 
 	gen_reset_cntl = R128_READ(R128_GEN_RESET_CNTL);
@@ -290,655 +198,373 @@ static int r128_do_engine_reset(struct drm_device *dev)
 	R128_WRITE(R128_GEN_RESET_CNTL, gen_reset_cntl & ~R128_SOFT_RESET_GUI);
 	R128_READ(R128_GEN_RESET_CNTL);
 
-	R128_WRITE_PLL(R128_MCLK_CNTL, mclk_cntl);
+	r128_pll_write(rdev, R128_MCLK_CNTL, mclk_cntl);
 	R128_WRITE(R128_CLOCK_CNTL_INDEX, clock_cntl_index);
 	R128_WRITE(R128_GEN_RESET_CNTL, gen_reset_cntl);
 
-	/* Reset the CCE ring */
-	r128_do_cce_reset(dev_priv);
-
-	/* The CCE is no longer running after an engine reset */
-	dev_priv->cce_running = 0;
-
-	/* Reset any pending vertex, indirect buffers */
-	r128_freelist_reset(dev);
-
-	return 0;
+	r128_do_cce_reset_ring(rdev);
+	rdev->cce_running = false;
 }
 
-static void r128_cce_init_ring_buffer(struct drm_device *dev,
-				      drm_r128_private_t *dev_priv)
+/* Recover from a lockup, outstanding batches fail.  submit_lock held. */
+void r128_engine_reset(struct r128_device *rdev)
 {
-	u32 ring_start;
+	unsigned long flags;
+
+	drm_err(&rdev->drm, "engine lockup, resetting (GUI_STAT 0x%08x PM4_STAT 0x%08x RPTR 0x%x WPTR 0x%x)\n",
+		R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT),
+		R128_READ(R128_PM4_BUFFER_DL_RPTR),
+		R128_READ(R128_PM4_BUFFER_DL_WPTR));
+	atomic64_inc(&rdev->stats.lockups);
+
+	r128_do_cce_stop(rdev);
+	r128_do_engine_reset(rdev);
+
+	/* A partially built batch is dropped with the ring contents */
+	spin_lock_irqsave(&rdev->fence_lock, flags);
+	if (rdev->batch_open) {
+		rdev->seq_emitted++;
+		rdev->batch_open = false;
+	}
+	spin_unlock_irqrestore(&rdev->fence_lock, flags);
+
+	r128_fence_fail_all(rdev);
+	R128_WRITE(R128_FENCE_REG, lower_32_bits(rdev->seq_emitted));
+}
+
+/* Program the bus master window and the ring, load the microcode and start
+ * the CCE in bus master ring mode.  submit_lock held, engine not owned.
+ */
+int r128_cce_resume(struct r128_device *rdev)
+{
 	u32 tmp;
 
-	DRM_DEBUG("\n");
+	if (rdev->cce_running)
+		return 0;
 
-	/* The manual (p. 2) says this address is in "VM space".  This
-	 * means it's an offset from the start of AGP space.
-	 */
-#if IS_ENABLED(CONFIG_AGP)
-	if (!dev_priv->is_pci)
-		ring_start = dev_priv->cce_ring->offset - dev->agp->base;
-	else
-#endif
-		ring_start = dev_priv->cce_ring->offset -
-		    (unsigned long)dev->sg->virtual;
+	if (r128_do_wait_for_idle(rdev))
+		r128_do_engine_reset(rdev);
 
-	R128_WRITE(R128_PM4_BUFFER_OFFSET, ring_start | R128_AGP_OFFSET);
+	r128_gart_hw_setup(rdev);
 
+	/* The ring address is in bus master (AGP) space */
+	R128_WRITE(R128_PM4_BUFFER_OFFSET, rdev->ring_gart | R128_AGP_OFFSET);
 	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, 0);
 	R128_WRITE(R128_PM4_BUFFER_DL_RPTR, 0);
-
-	/* Set watermark control */
 	R128_WRITE(R128_PM4_BUFFER_WM_CNTL,
-		   ((R128_WATERMARK_L / 4) << R128_WMA_SHIFT)
-		   | ((R128_WATERMARK_M / 4) << R128_WMB_SHIFT)
-		   | ((R128_WATERMARK_N / 4) << R128_WMC_SHIFT)
-		   | ((R128_WATERMARK_K / 64) << R128_WB_WM_SHIFT));
-
-	/* Force read.  Why?  Because it's in the examples... */
+		   ((R128_WATERMARK_L / 4) << R128_WMA_SHIFT) |
+		   ((R128_WATERMARK_M / 4) << R128_WMB_SHIFT) |
+		   ((R128_WATERMARK_N / 4) << R128_WMC_SHIFT) |
+		   ((R128_WATERMARK_K / 64) << R128_WB_WM_SHIFT));
+	/* Force read, as the sample code does */
 	R128_READ(R128_PM4_BUFFER_ADDR);
 
-	/* Turn on bus mastering */
 	tmp = R128_READ(R128_BUS_CNTL) & ~R128_BUS_MASTER_DIS;
 	R128_WRITE(R128_BUS_CNTL, tmp);
-}
 
-static int r128_do_init_cce(struct drm_device *dev, drm_r128_init_t *init)
-{
-	drm_r128_private_t *dev_priv;
-	int rc;
+	r128_cce_load_microcode(rdev);
 
-	DRM_DEBUG("\n");
-
-	if (dev->dev_private) {
-		DRM_DEBUG("called when already initialized\n");
-		return -EINVAL;
+	if (rdev->need_reset) {
+		r128_do_engine_reset(rdev);
+		rdev->need_reset = false;
 	}
 
-	dev_priv = kzalloc(sizeof(drm_r128_private_t), GFP_KERNEL);
-	if (dev_priv == NULL)
-		return -ENOMEM;
+	r128_do_cce_reset_ring(rdev);
+	R128_WRITE(R128_FENCE_REG, lower_32_bits(rdev->seq_emitted));
 
-	dev_priv->is_pci = init->is_pci;
+	r128_do_wait_for_idle(rdev);
+	R128_WRITE(R128_PM4_BUFFER_CNTL, rdev->cce_mode |
+		   rdev->ring_size_l2qw | R128_PM4_BUFFER_CNTL_NOUPDATE);
+	R128_READ(R128_PM4_BUFFER_ADDR);
+	R128_WRITE(R128_PM4_MICRO_CNTL, R128_PM4_MICRO_FREERUN);
 
-	if (dev_priv->is_pci && !dev->sg) {
-		DRM_ERROR("PCI GART memory not allocated!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-
-	dev_priv->usec_timeout = init->usec_timeout;
-	if (dev_priv->usec_timeout < 1 ||
-	    dev_priv->usec_timeout > R128_MAX_USEC_TIMEOUT) {
-		DRM_DEBUG("TIMEOUT problem!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-
-	dev_priv->cce_mode = init->cce_mode;
-
-	/* GH: Simple idle check.
-	 */
-	atomic_set(&dev_priv->idle_count, 0);
-
-	/* We don't support anything other than bus-mastering ring mode,
-	 * but the ring can be in either AGP or PCI space for the ring
-	 * read pointer.
-	 */
-	if ((init->cce_mode != R128_PM4_192BM) &&
-	    (init->cce_mode != R128_PM4_128BM_64INDBM) &&
-	    (init->cce_mode != R128_PM4_64BM_128INDBM) &&
-	    (init->cce_mode != R128_PM4_64BM_64VCBM_64INDBM)) {
-		DRM_DEBUG("Bad cce_mode!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-
-	switch (init->cce_mode) {
-	case R128_PM4_NONPM4:
-		dev_priv->cce_fifo_size = 0;
-		break;
-	case R128_PM4_192PIO:
-	case R128_PM4_192BM:
-		dev_priv->cce_fifo_size = 192;
-		break;
-	case R128_PM4_128PIO_64INDBM:
-	case R128_PM4_128BM_64INDBM:
-		dev_priv->cce_fifo_size = 128;
-		break;
-	case R128_PM4_64PIO_128INDBM:
-	case R128_PM4_64BM_128INDBM:
-	case R128_PM4_64PIO_64VCBM_64INDBM:
-	case R128_PM4_64BM_64VCBM_64INDBM:
-	case R128_PM4_64PIO_64VCPIO_64INDPIO:
-		dev_priv->cce_fifo_size = 64;
-		break;
-	}
-
-	switch (init->fb_bpp) {
-	case 16:
-		dev_priv->color_fmt = R128_DATATYPE_RGB565;
-		break;
-	case 32:
-	default:
-		dev_priv->color_fmt = R128_DATATYPE_ARGB8888;
-		break;
-	}
-	dev_priv->front_offset = init->front_offset;
-	dev_priv->front_pitch = init->front_pitch;
-	dev_priv->back_offset = init->back_offset;
-	dev_priv->back_pitch = init->back_pitch;
-
-	switch (init->depth_bpp) {
-	case 16:
-		dev_priv->depth_fmt = R128_DATATYPE_RGB565;
-		break;
-	case 24:
-	case 32:
-	default:
-		dev_priv->depth_fmt = R128_DATATYPE_ARGB8888;
-		break;
-	}
-	dev_priv->depth_offset = init->depth_offset;
-	dev_priv->depth_pitch = init->depth_pitch;
-	dev_priv->span_offset = init->span_offset;
-
-	dev_priv->front_pitch_offset_c = (((dev_priv->front_pitch / 8) << 21) |
-					  (dev_priv->front_offset >> 5));
-	dev_priv->back_pitch_offset_c = (((dev_priv->back_pitch / 8) << 21) |
-					 (dev_priv->back_offset >> 5));
-	dev_priv->depth_pitch_offset_c = (((dev_priv->depth_pitch / 8) << 21) |
-					  (dev_priv->depth_offset >> 5) |
-					  R128_DST_TILE);
-	dev_priv->span_pitch_offset_c = (((dev_priv->depth_pitch / 8) << 21) |
-					 (dev_priv->span_offset >> 5));
-
-	dev_priv->sarea = drm_legacy_getsarea(dev);
-	if (!dev_priv->sarea) {
-		DRM_ERROR("could not find sarea!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-
-	dev_priv->mmio = drm_legacy_findmap(dev, init->mmio_offset);
-	if (!dev_priv->mmio) {
-		DRM_ERROR("could not find mmio region!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-	dev_priv->cce_ring = drm_legacy_findmap(dev, init->ring_offset);
-	if (!dev_priv->cce_ring) {
-		DRM_ERROR("could not find cce ring region!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-	dev_priv->ring_rptr = drm_legacy_findmap(dev, init->ring_rptr_offset);
-	if (!dev_priv->ring_rptr) {
-		DRM_ERROR("could not find ring read pointer!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-	dev->agp_buffer_token = init->buffers_offset;
-	dev->agp_buffer_map = drm_legacy_findmap(dev, init->buffers_offset);
-	if (!dev->agp_buffer_map) {
-		DRM_ERROR("could not find dma buffer region!\n");
-		dev->dev_private = (void *)dev_priv;
-		r128_do_cleanup_cce(dev);
-		return -EINVAL;
-	}
-
-	if (!dev_priv->is_pci) {
-		dev_priv->agp_textures =
-		    drm_legacy_findmap(dev, init->agp_textures_offset);
-		if (!dev_priv->agp_textures) {
-			DRM_ERROR("could not find agp texture region!\n");
-			dev->dev_private = (void *)dev_priv;
-			r128_do_cleanup_cce(dev);
-			return -EINVAL;
-		}
-	}
-
-	dev_priv->sarea_priv =
-	    (drm_r128_sarea_t *) ((u8 *) dev_priv->sarea->handle +
-				  init->sarea_priv_offset);
-
-#if IS_ENABLED(CONFIG_AGP)
-	if (!dev_priv->is_pci) {
-		drm_legacy_ioremap_wc(dev_priv->cce_ring, dev);
-		drm_legacy_ioremap_wc(dev_priv->ring_rptr, dev);
-		drm_legacy_ioremap_wc(dev->agp_buffer_map, dev);
-		if (!dev_priv->cce_ring->handle ||
-		    !dev_priv->ring_rptr->handle ||
-		    !dev->agp_buffer_map->handle) {
-			DRM_ERROR("Could not ioremap agp regions!\n");
-			dev->dev_private = (void *)dev_priv;
-			r128_do_cleanup_cce(dev);
-			return -ENOMEM;
-		}
-	} else
-#endif
-	{
-		dev_priv->cce_ring->handle =
-			(void *)(unsigned long)dev_priv->cce_ring->offset;
-		dev_priv->ring_rptr->handle =
-			(void *)(unsigned long)dev_priv->ring_rptr->offset;
-		dev->agp_buffer_map->handle =
-			(void *)(unsigned long)dev->agp_buffer_map->offset;
-	}
-
-#if IS_ENABLED(CONFIG_AGP)
-	if (!dev_priv->is_pci)
-		dev_priv->cce_buffers_offset = dev->agp->base;
-	else
-#endif
-		dev_priv->cce_buffers_offset = (unsigned long)dev->sg->virtual;
-
-	dev_priv->ring.start = (u32 *) dev_priv->cce_ring->handle;
-	dev_priv->ring.end = ((u32 *) dev_priv->cce_ring->handle
-			      + init->ring_size / sizeof(u32));
-	dev_priv->ring.size = init->ring_size;
-	dev_priv->ring.size_l2qw = order_base_2(init->ring_size / 8);
-
-	dev_priv->ring.tail_mask = (dev_priv->ring.size / sizeof(u32)) - 1;
-
-	dev_priv->ring.high_mark = 128;
-
-	dev_priv->sarea_priv->last_frame = 0;
-	R128_WRITE(R128_LAST_FRAME_REG, dev_priv->sarea_priv->last_frame);
-
-	dev_priv->sarea_priv->last_dispatch = 0;
-	R128_WRITE(R128_LAST_DISPATCH_REG, dev_priv->sarea_priv->last_dispatch);
-
-#if IS_ENABLED(CONFIG_AGP)
-	if (dev_priv->is_pci) {
-#endif
-		dev_priv->gart_info.table_mask = DMA_BIT_MASK(32);
-		dev_priv->gart_info.gart_table_location = DRM_ATI_GART_MAIN;
-		dev_priv->gart_info.table_size = R128_PCIGART_TABLE_SIZE;
-		dev_priv->gart_info.addr = NULL;
-		dev_priv->gart_info.bus_addr = 0;
-		dev_priv->gart_info.gart_reg_if = DRM_ATI_GART_PCI;
-		rc = drm_ati_pcigart_init(dev, &dev_priv->gart_info);
-		if (rc) {
-			DRM_ERROR("failed to init PCI GART!\n");
-			dev->dev_private = (void *)dev_priv;
-			r128_do_cleanup_cce(dev);
-			return rc;
-		}
-		R128_WRITE(R128_PCI_GART_PAGE, dev_priv->gart_info.bus_addr);
-#if IS_ENABLED(CONFIG_AGP)
-	}
-#endif
-
-	r128_cce_init_ring_buffer(dev, dev_priv);
-	rc = r128_cce_load_microcode(dev_priv);
-
-	dev->dev_private = (void *)dev_priv;
-
-	r128_do_engine_reset(dev);
-
-	if (rc) {
-		DRM_ERROR("Failed to load firmware!\n");
-		r128_do_cleanup_cce(dev);
-	}
-
-	return rc;
-}
-
-int r128_do_cleanup_cce(struct drm_device *dev)
-{
-
-	/* Make sure interrupts are disabled here because the uninstall ioctl
-	 * may not have been called from userspace and after dev_private
-	 * is freed, it's too late.
-	 */
-	if (dev->irq_enabled)
-		drm_legacy_irq_uninstall(dev);
-
-	if (dev->dev_private) {
-		drm_r128_private_t *dev_priv = dev->dev_private;
-
-#if IS_ENABLED(CONFIG_AGP)
-		if (!dev_priv->is_pci) {
-			if (dev_priv->cce_ring != NULL)
-				drm_legacy_ioremapfree(dev_priv->cce_ring, dev);
-			if (dev_priv->ring_rptr != NULL)
-				drm_legacy_ioremapfree(dev_priv->ring_rptr, dev);
-			if (dev->agp_buffer_map != NULL) {
-				drm_legacy_ioremapfree(dev->agp_buffer_map, dev);
-				dev->agp_buffer_map = NULL;
-			}
-		} else
-#endif
-		{
-			if (dev_priv->gart_info.bus_addr)
-				if (!drm_ati_pcigart_cleanup(dev,
-							&dev_priv->gart_info))
-					DRM_ERROR
-					    ("failed to cleanup PCI GART!\n");
-		}
-
-		kfree(dev->dev_private);
-		dev->dev_private = NULL;
-	}
-
+	rdev->cce_running = true;
+	atomic64_inc(&rdev->stats.cce_starts);
 	return 0;
 }
 
-int r128_cce_init(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_r128_init_t *init = data;
-
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	switch (init->func) {
-	case R128_INIT_CCE:
-		return r128_do_init_cce(dev, init);
-	case R128_CLEANUP_CCE:
-		return r128_do_cleanup_cce(dev);
-	}
-
-	return -EINVAL;
-}
-
-int r128_cce_start(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	DEV_INIT_TEST_WITH_RETURN(dev_priv);
-
-	if (dev_priv->cce_running || dev_priv->cce_mode == R128_PM4_NONPM4) {
-		DRM_DEBUG("while CCE running\n");
-		return 0;
-	}
-
-	r128_do_cce_start(dev_priv);
-
-	return 0;
-}
-
-/* Stop the CCE.  The engine must have been idled before calling this
- * routine.
+/* Wait for the CCE and the engine to finish, then stop the CCE and reset the
+ * engine for MMIO use like the DRI1 CCE_STOP did.  submit_lock held.
  */
-int r128_cce_stop(struct drm_device *dev, void *data, struct drm_file *file_priv)
+int r128_cce_stop(struct r128_device *rdev)
 {
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	drm_r128_cce_stop_t *stop = data;
 	int ret;
-	DRM_DEBUG("\n");
 
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
+	if (!rdev->cce_running)
+		return r128_do_wait_for_idle(rdev) ? -EBUSY : 0;
 
-	DEV_INIT_TEST_WITH_RETURN(dev_priv);
+	ret = r128_wait_idle_locked(rdev);
+	if (ret)
+		return ret;
 
-	/* Flush any pending CCE commands.  This ensures any outstanding
-	 * commands are exectuted by the engine before we turn it off.
-	 */
-	if (stop->flush)
-		r128_do_cce_flush(dev_priv);
-
-	/* If we fail to make the engine go idle, we return an error
-	 * code so that the DRM ioctl wrapper can try again.
-	 */
-	if (stop->idle) {
-		ret = r128_do_cce_idle(dev_priv);
-		if (ret)
-			return ret;
-	}
-
-	/* Finally, we can turn off the CCE.  If the engine isn't idle,
-	 * we will get some dropped triangles as they won't be fully
-	 * rendered before the CCE is shut down.
-	 */
-	r128_do_cce_stop(dev_priv);
-
-	/* Reset the engine */
-	r128_do_engine_reset(dev);
-
+	r128_do_cce_stop(rdev);
+	r128_do_engine_reset(rdev);
 	return 0;
-}
-
-/* Just reset the CCE ring.  Called as part of an X Server engine reset.
- */
-int r128_cce_reset(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	DEV_INIT_TEST_WITH_RETURN(dev_priv);
-
-	r128_do_cce_reset(dev_priv);
-
-	/* The CCE is no longer running after an engine reset */
-	dev_priv->cce_running = 0;
-
-	return 0;
-}
-
-int r128_cce_idle(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	DEV_INIT_TEST_WITH_RETURN(dev_priv);
-
-	if (dev_priv->cce_running)
-		r128_do_cce_flush(dev_priv);
-
-	return r128_do_cce_idle(dev_priv);
-}
-
-int r128_engine_reset(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	DRM_DEBUG("\n");
-
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
-
-	DEV_INIT_TEST_WITH_RETURN(dev->dev_private);
-
-	return r128_do_engine_reset(dev);
-}
-
-int r128_fullscreen(struct drm_device *dev, void *data, struct drm_file *file_priv)
-{
-	return -EINVAL;
 }
 
 /* ================================================================
- * Freelist management
+ * Ring
  */
-#define R128_BUFFER_USED	0xffffffff
-#define R128_BUFFER_FREE	0
 
-#if 0
-static int r128_freelist_init(struct drm_device *dev)
+void r128_ring_commit(struct r128_device *rdev)
 {
-	struct drm_device_dma *dma = dev->dma;
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	struct drm_buf *buf;
-	drm_r128_buf_priv_t *buf_priv;
-	drm_r128_freelist_t *entry;
-	int i;
+	if (rdev->ring_tail == rdev->ring_committed)
+		return;
 
-	dev_priv->head = kzalloc(sizeof(drm_r128_freelist_t), GFP_KERNEL);
-	if (dev_priv->head == NULL)
-		return -ENOMEM;
-
-	dev_priv->head->age = R128_BUFFER_USED;
-
-	for (i = 0; i < dma->buf_count; i++) {
-		buf = dma->buflist[i];
-		buf_priv = buf->dev_private;
-
-		entry = kmalloc(sizeof(drm_r128_freelist_t), GFP_KERNEL);
-		if (!entry)
-			return -ENOMEM;
-
-		entry->age = R128_BUFFER_FREE;
-		entry->buf = buf;
-		entry->prev = dev_priv->head;
-		entry->next = dev_priv->head->next;
-		if (!entry->next)
-			dev_priv->tail = entry;
-
-		buf_priv->discard = 0;
-		buf_priv->dispatched = 0;
-		buf_priv->list_entry = entry;
-
-		dev_priv->head->next = entry;
-
-		if (dev_priv->head->next)
-			dev_priv->head->next->prev = entry;
-	}
-
-	return 0;
-
+	/* The ring must be visible before the CCE fetches it */
+	wmb();
+	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, rdev->ring_tail);
+	R128_READ(R128_PM4_BUFFER_DL_WPTR);
+	WRITE_ONCE(rdev->ring_committed, rdev->ring_tail);
 }
-#endif
 
-static struct drm_buf *r128_freelist_get(struct drm_device * dev)
+/* Room for ndw dwords and the batch trailer */
+int r128_ring_begin(struct r128_device *rdev, u32 ndw)
 {
-	struct drm_device_dma *dma = dev->dma;
-	drm_r128_private_t *dev_priv = dev->dev_private;
-	drm_r128_buf_priv_t *buf_priv;
-	struct drm_buf *buf;
-	int i, t;
+	u32 need = ndw + R128_TRAILER_DW;
+	unsigned long progress = jiffies;
+	u32 rptr, last_rptr = ~0;
+	ktime_t t0;
 
-	/* FIXME: Optimize -- use freelist code */
+	if (WARN_ON(need > rdev->ring_dw / 2))
+		return -EINVAL;
 
-	for (i = 0; i < dma->buf_count; i++) {
-		buf = dma->buflist[i];
-		buf_priv = buf->dev_private;
-		if (!buf->file_priv)
-			return buf;
+	rdev->batch_open = true;
+	if (r128_ring_space(rdev) >= need)
+		return 0;
+
+	t0 = ktime_get();
+	r128_ring_commit(rdev);
+	while (r128_ring_space(rdev) < need) {
+		rptr = R128_READ(R128_PM4_BUFFER_DL_RPTR);
+		if (rptr != last_rptr) {
+			last_rptr = rptr;
+			progress = jiffies;
+		} else if (time_after(jiffies, progress + R128_LOCKUP_TIMEOUT)) {
+			r128_engine_reset(rdev);
+			return -EIO;
+		}
+		usleep_range(20, 100);
 	}
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+		     &rdev->stats.ring_wait_ns);
+	return 0;
+}
 
-	for (t = 0; t < dev_priv->usec_timeout; t++) {
-		u32 done_age = R128_READ(R128_LAST_DISPATCH_REG);
+/* End the batch with a pixel cache flush and its fence tag and hand it to
+ * the CCE
+ */
+int r128_batch_end(struct r128_device *rdev)
+{
+	unsigned long flags;
+	u64 seq;
 
-		for (i = 0; i < dma->buf_count; i++) {
-			buf = dma->buflist[i];
-			buf_priv = buf->dev_private;
-			if (buf->pending && buf_priv->age <= done_age) {
-				/* The buffer has been processed, so it
-				 * can now be used.
-				 */
-				buf->pending = 0;
-				return buf;
+	if (!rdev->batch_open)
+		return 0;
+
+	seq = rdev->seq_emitted + 1;
+	r128_ring_out(rdev, CCE_PACKET0(R128_PC_GUI_CTLSTAT, 0));
+	r128_ring_out(rdev, R128_PC_FLUSH_GUI);
+	r128_ring_out(rdev, CCE_PACKET0(R128_FENCE_REG, 0));
+	r128_ring_out(rdev, lower_32_bits(seq));
+
+	spin_lock_irqsave(&rdev->fence_lock, flags);
+	rdev->seq_emitted = seq;
+	rdev->batch_open = false;
+	spin_unlock_irqrestore(&rdev->fence_lock, flags);
+
+	r128_ring_commit(rdev);
+	atomic64_inc(&rdev->stats.batches);
+	r128_fence_kick(rdev);
+	return 0;
+}
+
+/* Finish all batches, resetting the engine when it locked up */
+int r128_wait_idle_locked(struct r128_device *rdev)
+{
+	int ret;
+
+	r128_batch_end(rdev);
+	if (rdev->cce_running)
+		R128_WRITE(R128_PM4_BUFFER_DL_WPTR,
+			   rdev->ring_committed | R128_PM4_BUFFER_DL_DONE);
+	ret = r128_seq_wait(rdev, rdev->seq_emitted);
+	if (ret) {
+		r128_engine_reset(rdev);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* ================================================================
+ * Vertex chunks, sub-allocated in order and recycled per batch
+ */
+
+int r128_vtx_alloc(struct r128_device *rdev, u32 bytes, u32 *gart, void **cpu)
+{
+	u32 size = ALIGN(bytes, R128_VTX_ALIGN);
+	struct r128_vtx_chunk *c;
+	u32 ofs;
+	int ret;
+
+	if (!size || size > R128_VTX_CHUNK_SIZE)
+		return -EINVAL;
+
+	if (rdev->vtx_used + size > R128_VTX_CHUNK_SIZE) {
+		unsigned int next = (rdev->vtx_cur + 1) % R128_VTX_CHUNKS;
+
+		c = &rdev->vtx[next];
+		/* Wrapped around within the batch being built */
+		if (c->seqno > rdev->seq_emitted) {
+			ret = r128_batch_end(rdev);
+			if (ret)
+				return ret;
+		}
+		if (!r128_seq_retired(rdev, c->seqno)) {
+			ret = r128_seq_wait(rdev, c->seqno);
+			if (ret) {
+				r128_engine_reset(rdev);
+				return -EIO;
 			}
 		}
-		udelay(1);
+		rdev->vtx_cur = next;
+		rdev->vtx_used = 0;
 	}
 
-	DRM_DEBUG("returning NULL!\n");
-	return NULL;
-}
+	c = &rdev->vtx[rdev->vtx_cur];
+	c->seqno = rdev->seq_emitted + 1;
+	ofs = R128_VTX_AREA_OFS + rdev->vtx_cur * R128_VTX_CHUNK_SIZE +
+	      rdev->vtx_used;
+	rdev->vtx_used += size;
 
-void r128_freelist_reset(struct drm_device *dev)
-{
-	struct drm_device_dma *dma = dev->dma;
-	int i;
-
-	for (i = 0; i < dma->buf_count; i++) {
-		struct drm_buf *buf = dma->buflist[i];
-		drm_r128_buf_priv_t *buf_priv = buf->dev_private;
-		buf_priv->age = 0;
-	}
-}
-
-/* ================================================================
- * CCE command submission
- */
-
-int r128_wait_ring(drm_r128_private_t *dev_priv, int n)
-{
-	drm_r128_ring_buffer_t *ring = &dev_priv->ring;
-	int i;
-
-	for (i = 0; i < dev_priv->usec_timeout; i++) {
-		r128_update_ring_snapshot(dev_priv);
-		if (ring->space >= n)
-			return 0;
-		udelay(1);
-	}
-
-	/* FIXME: This is being ignored... */
-	DRM_ERROR("failed!\n");
-	return -EBUSY;
-}
-
-static int r128_cce_get_buffers(struct drm_device *dev,
-				struct drm_file *file_priv,
-				struct drm_dma *d)
-{
-	int i;
-	struct drm_buf *buf;
-
-	for (i = d->granted_count; i < d->request_count; i++) {
-		buf = r128_freelist_get(dev);
-		if (!buf)
-			return -EAGAIN;
-
-		buf->file_priv = file_priv;
-
-		if (copy_to_user(&d->request_indices[i], &buf->idx,
-				     sizeof(buf->idx)))
-			return -EFAULT;
-		if (copy_to_user(&d->request_sizes[i], &buf->total,
-				     sizeof(buf->total)))
-			return -EFAULT;
-
-		d->granted_count++;
-	}
+	*gart = rdev->dma_gart + ofs;
+	*cpu = rdev->dma_cpu + ofs;
 	return 0;
 }
 
-int r128_cce_buffers(struct drm_device *dev, void *data, struct drm_file *file_priv)
+/* ================================================================
+ * Initialization
+ */
+
+int r128_cce_init(struct r128_device *rdev)
 {
-	struct drm_device_dma *dma = dev->dma;
-	int ret = 0;
-	struct drm_dma *d = data;
+	int ret, i;
 
-	LOCK_TEST_WITH_RETURN(dev, file_priv);
+	ret = r128_cce_request_microcode(rdev);
+	if (ret)
+		return ret;
 
-	/* Please don't send us buffers.
-	 */
-	if (d->send_count != 0) {
-		DRM_ERROR("Process %d trying to send %d buffers via drmDMA\n",
-			  task_pid_nr(current), d->send_count);
-		return -EINVAL;
+	ret = r128_bo_create_pinned(rdev, R128_DMA_AREA_SIZE, TTM_PL_TT,
+				    &rdev->dma_bo);
+	if (ret) {
+		drm_err(&rdev->drm, "failed to allocate the ring: %d\n", ret);
+		goto err_ucode;
 	}
 
-	/* We'll send you buffers.
-	 */
-	if (d->request_count < 0 || d->request_count > dma->buf_count) {
-		DRM_ERROR("Process %d trying to get %d buffers (of %d max)\n",
-			  task_pid_nr(current), d->request_count, dma->buf_count);
-		return -EINVAL;
-	}
+	ret = ttm_bo_reserve(&rdev->dma_bo->tbo, true, false, NULL);
+	if (ret)
+		goto err_bo;
+	ret = ttm_bo_vmap(&rdev->dma_bo->tbo, &rdev->dma_map);
+	ttm_bo_unreserve(&rdev->dma_bo->tbo);
+	if (ret)
+		goto err_bo;
 
-	d->granted_count = 0;
+	rdev->dma_cpu = rdev->dma_map.vaddr;
+	rdev->dma_gart = r128_bo_offset(rdev->dma_bo);
 
-	if (d->request_count)
-		ret = r128_cce_get_buffers(dev, file_priv, d);
+	rdev->ring = (__le32 *)rdev->dma_cpu;
+	rdev->ring_gart = rdev->dma_gart;
+	rdev->ring_dw = R128_RING_SIZE / sizeof(u32);
+	rdev->ring_mask = rdev->ring_dw - 1;
+	rdev->ring_size_l2qw = order_base_2(R128_RING_SIZE / 8);
+	rdev->ring_tail = 0;
+	rdev->ring_committed = 0;
+	rdev->cce_mode = R128_PM4_64BM_64VCBM_64INDBM;
+	rdev->cce_fifo_size = 64;
+	rdev->cce_running = false;
+	rdev->need_reset = true;
 
+	/* The first allocation moves to chunk 0 */
+	for (i = 0; i < R128_VTX_CHUNKS; i++)
+		rdev->vtx[i].seqno = 0;
+	rdev->vtx_cur = R128_VTX_CHUNKS - 1;
+	rdev->vtx_used = R128_VTX_CHUNK_SIZE;
+	return 0;
+
+err_bo:
+	r128_bo_put(rdev->dma_bo);
+	rdev->dma_bo = NULL;
+err_ucode:
+	kfree(rdev->ucode);
+	rdev->ucode = NULL;
 	return ret;
+}
+
+void r128_cce_fini(struct r128_device *rdev)
+{
+	if (!rdev->dma_bo)
+		return;
+
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->cce_running && !r128_wait_idle_locked(rdev)) {
+		r128_do_cce_stop(rdev);
+		r128_do_engine_reset(rdev);
+	}
+	mutex_unlock(&rdev->submit_lock);
+
+	ttm_bo_reserve(&rdev->dma_bo->tbo, false, false, NULL);
+	ttm_bo_vunmap(&rdev->dma_bo->tbo, &rdev->dma_map);
+	ttm_bo_unreserve(&rdev->dma_bo->tbo);
+	r128_bo_put(rdev->dma_bo);
+	rdev->dma_bo = NULL;
+	kfree(rdev->ucode);
+	rdev->ucode = NULL;
+}
+
+/* ================================================================
+ * Statistics
+ */
+
+static int r128_stats_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct r128_device *rdev = to_r128_device(entry->dev);
+	struct r128_stats *st = &rdev->stats;
+	static const char * const pl[3] = { "system", "gart", "vram" };
+	int i, j;
+
+	seq_printf(m, "seq_emitted %llu\nseq_retired %llu\nfence_reg 0x%08x\n",
+		   rdev->seq_emitted, rdev->seq_retired,
+		   R128_READ(R128_FENCE_REG));
+	seq_printf(m, "cce_running %d\nring_tail 0x%x\nring_committed 0x%x\n",
+		   rdev->cce_running, rdev->ring_tail, rdev->ring_committed);
+	seq_printf(m, "rptr 0x%08x\nwptr 0x%08x\ngui_stat 0x%08x\npm4_stat 0x%08x\n",
+		   R128_READ(R128_PM4_BUFFER_DL_RPTR),
+		   R128_READ(R128_PM4_BUFFER_DL_WPTR),
+		   R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT));
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\n",
+		   atomic64_read(&st->submits), atomic64_read(&st->batches),
+		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->vtx_bytes));
+	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nring_wait_ns %lld\nseq_wait_ns %lld\n",
+		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
+		   atomic64_read(&st->ring_wait_ns),
+		   atomic64_read(&st->seq_wait_ns));
+	seq_printf(m, "cce_starts %lld\nengine_acquires %lld\nengine_held_ns %lld\nlockups %lld\n",
+		   atomic64_read(&st->cce_starts),
+		   atomic64_read(&st->engine_acquires),
+		   atomic64_read(&st->engine_held_ns),
+		   atomic64_read(&st->lockups));
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++)
+			if (atomic64_read(&st->moves[i][j]))
+				seq_printf(m, "move_%s_%s %lld %lld\n", pl[i], pl[j],
+					   atomic64_read(&st->moves[i][j]),
+					   atomic64_read(&st->move_bytes[i][j]));
+	seq_printf(m, "evictions %lld\n", atomic64_read(&st->evictions));
+	return 0;
+}
+
+void r128_stats_init(struct r128_device *rdev)
+{
+	drm_debugfs_add_file(&rdev->drm, "r128_stats", r128_stats_show, NULL);
 }

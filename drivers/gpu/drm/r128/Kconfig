@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_R128
+	tristate "ATI Rage 128 3D acceleration"
+	depends on DRM && PCI
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	select FW_LOADER
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission through the CCE for the 3D engine of the ATI
+	  Rage 128, Rage 128 Pro and Rage 128 Mobility, used by the Mesa
+	  r128 DRI2 driver. Display is left to the X driver. The CCE
+	  microcode r128/r128_cce.bin is required.
+
+	  Commands and vertices are fetched by bus mastering through the
+	  AGP GART when an AGP bridge driver is available (module parameter
+	  agpmode), otherwise through the PCI GART of the chip.
+
+	  The cards are also claimed by the aty128fb frame buffer driver,
+	  only one of the two drivers can bind to a card.
+
+	  If M is selected, the module will be called r128.
