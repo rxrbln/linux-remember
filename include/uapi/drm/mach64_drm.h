@@ -150,7 +150,8 @@ struct drm_mach64_gem_wait {
 #define MACH64_NO_BO		0xffffffff
 
 /* Render target and 3D state.  Offsets are byte offsets inside the buffer
- * objects (multiples of 8), pitches are in pixels (multiples of 8).  The
+ * objects (multiples of 8), pitches are in pixels (multiples of 8, at most
+ * 4088, the x range of the engine is 4096 pixels).  The
  * register values are masked to the bits not affecting memory accesses,
  * DP_PIX_WIDTH, DP_SRC and DST_CNTL are programmed by the kernel.
  */

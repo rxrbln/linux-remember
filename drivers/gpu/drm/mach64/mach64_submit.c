@@ -43,8 +43,8 @@
 #define MACH64_UPLOAD_TEXTURE	0x2
 #define MACH64_UPLOAD_CLIP	0x4
 
-/* Render target and texture limits of the 13 bit x and 14 bit y scissors */
-#define MACH64_MAX_PITCH	8184
+/* The engine x range is 4096 pixels like in the X driver, y 16384 lines */
+#define MACH64_MAX_PITCH	4088
 #define MACH64_MAX_HEIGHT	16384
 #define MACH64_MAX_TEX_LOG2	10
 
