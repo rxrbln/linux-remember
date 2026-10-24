@@ -64,6 +64,13 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 	case MGA_PARAM_SGRAM:
 		args->value = mdev->sgram;
 		break;
+	case MGA_PARAM_AGP_SIZE:
+		args->value = mdev->agp_mem && !mga_aperture_swap(mdev) ?
+			(u64)mdev->agp_tt_pages << PAGE_SHIFT : 0;
+		break;
+	case MGA_PARAM_APERTURE_SWAP:
+		args->value = mga_aperture_swap(mdev);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -106,6 +113,7 @@ static const struct drm_driver mga_driver = {
 static void mga_ttm_release(struct drm_device *dev, void *data)
 {
 	mga_ttm_fini(data);
+	mga_agp_fini(data);
 }
 
 /* Size the video memory by aliasing, like the X driver does */
@@ -202,13 +210,17 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		return ret;
 
-	ret = mga_dma_init(mdev);
+	ret = mga_agp_init(mdev);
 	if (ret)
 		goto err_irq;
 
+	ret = mga_dma_init(mdev);
+	if (ret)
+		goto err_agp;
+
 	ret = mga_ttm_init(mdev);
 	if (ret)
-		goto err_irq;
+		goto err_agp;
 
 	/* Buffer objects may outlive the device until the last file closes */
 	ret = drmm_add_action_or_reset(dev, mga_ttm_release, mdev);
@@ -223,14 +235,18 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_reserve;
 
-	drm_info(dev, "%s, %llu KiB %s\n",
+	drm_info(dev, "%s, %llu KiB %s, %s DMA\n",
 		 mdev->chipset >= MGA_CARD_TYPE_G400 ? "G400" : "G200",
-		 (u64)mdev->vram_size >> 10, mdev->sgram ? "SGRAM" : "SDRAM");
+		 (u64)mdev->vram_size >> 10, mdev->sgram ? "SGRAM" : "SDRAM",
+		 mdev->agp_mem ? "AGP" : "PCI");
 	return 0;
 
 err_reserve:
 	mga_bo_put(mdev->reserve_bo);
 	mdev->reserve_bo = NULL;
+	goto err_irq;
+err_agp:
+	mga_agp_fini(mdev);
 err_irq:
 	mga_irq_fini(mdev);
 	return ret;

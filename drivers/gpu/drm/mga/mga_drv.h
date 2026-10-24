@@ -32,6 +32,7 @@
 #ifndef __MGA_DRV_H__
 #define __MGA_DRV_H__
 
+#include <linux/agp_backend.h>
 #include <linux/dma-fence.h>
 #include <linux/io.h>
 #include <linux/irqreturn.h>
@@ -66,10 +67,12 @@
 #define MGA_MAX_SUBMIT_BOS	256
 #define MGA_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define MGA_LOCKUP_TIMEOUT	(2 * HZ)
+#define MGA_AGP_DMA_WARP_OFS	(2 * MGA_PRIM_HALF_SIZE + \
+				 MGA_VTX_CHUNKS * MGA_VTX_CHUNK_SIZE)
 
 struct mga_vtx_chunk {
 	void *cpu;
-	dma_addr_t bus;
+	u32 bus;		/* PCI or AGP bus address */
 	u64 seqno;		/* batch that last used the chunk */
 };
 
@@ -86,19 +89,32 @@ struct mga_device {
 
 	/* WARP microcode, bus addresses of the pipes */
 	void *warp_cpu;
-	dma_addr_t warp_bus;
+	u32 warp_bus;
+	u32 wagp_enable;	/* MGA_WAGP_ENABLE for microcode in AGP */
 	u32 warp_pipe_phys[MGA_MAX_WARP_PIPES];
 	unsigned int warp_pipe;	/* currently loaded pipe, ~0 if unknown */
 
 	/* Primary DMA, two halves: one executing, one being built */
 	u8 *prim_cpu;
-	dma_addr_t prim_bus;
+	u32 prim_bus;
 	unsigned int prim_half;
 	u32 prim_tail;
 	bool dma_started;	/* primary DMA ran since init or reset */
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
+
+	/* AGP: DMA buffers at the top of the aperture, texturing below */
+	struct agp_bridge_data *agp_bridge;
+	struct agp_memory *agp_mem;
+	void *agp_dma_cpu;
+	u32 agp_dma_bus;
+	u32 agp_base;
+	unsigned long agp_tt_pages;
+	u32 dma_access;		/* MGA_PAGPXFER for AGP DMA */
+
+	/* DMA byte swapping of the display driver, restored on engine handover */
+	u32 ddx_dmadatasiz;
 
 	/* Batch sequence numbers, also the dma_fence seqno */
 	spinlock_t fence_lock;
@@ -163,6 +179,11 @@ static inline u32 mga_bo_vram_offset(struct mga_bo *bo)
 	return bo->tbo.resource->start << PAGE_SHIFT;
 }
 
+static inline bool mga_bo_in_agp(struct mga_bo *bo)
+{
+	return bo->tbo.resource->mem_type == TTM_PL_TT;
+}
+
 				/* mga_dma.c */
 int mga_dma_init(struct mga_device *mdev);
 void mga_dma_fini(struct mga_device *mdev);
@@ -174,6 +195,14 @@ void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 int mga_ring_kick(struct mga_device *mdev);
 int mga_wait_idle_locked(struct mga_device *mdev);
 int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
+void mga_dma_save_swap(struct mga_device *mdev);
+void mga_dma_restore_swap(struct mga_device *mdev);
+
+				/* mga_agp.c */
+int mga_agp_init(struct mga_device *mdev);
+void mga_agp_fini(struct mga_device *mdev);
+int mga_agp_ttm_init(struct mga_device *mdev);
+void mga_agp_ttm_fini(struct mga_device *mdev);
 
 				/* mga_warp.c */
 int mga_warp_install_microcode(struct mga_device *mdev);
@@ -197,6 +226,8 @@ int mga_bo_create_pinned(struct mga_device *mdev, u64 size,
 			 struct mga_bo **pbo);
 void mga_bo_put(struct mga_bo *bo);
 void mga_bo_placement(struct mga_bo *bo, u32 domain);
+void mga_bo_placement_texture(struct mga_bo *bo);
+u32 mga_aperture_swap(struct mga_device *mdev);
 int mga_gem_create_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv);
 int mga_gem_mmap_ioctl(struct drm_device *dev, void *data,
@@ -337,6 +368,11 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_MA_FOGEN			(1 << 26)
 #	define MGA_MA_NODITHER			(1 << 30)
 #	define MGA_MA_DIT555			(1u << 31)
+
+#define MGA_OPMODE			0x1e54
+#	define MGA_OPMODE_DMADATASIZ_MASK	(3 << 8)
+#	define MGA_OPMODE_DIRDATASIZ_MASK	(3 << 16)
+#	define MGA_OPMODE_DIRDATASIZ_SHIFT	16
 
 #define MGA_PITCH			0x1c8c
 #define MGA_PLNWT			0x1c1c

@@ -97,6 +97,8 @@ extern "C" {
 #define MGA_PARAM_VRAM_SIZE	3	/* bytes of video memory */
 #define MGA_PARAM_VERTEX_MAX	4	/* max payload bytes of one vertex packet */
 #define MGA_PARAM_SGRAM		5	/* block mode fills available */
+#define MGA_PARAM_AGP_SIZE	6	/* bytes of AGP memory for textures, 0 without */
+#define MGA_PARAM_APERTURE_SWAP	7	/* aperture byte swap unit: 0, 2 or 4 bytes */
 
 struct drm_mga_getparam {
 	__u32 param;
@@ -128,6 +130,18 @@ struct drm_mga_gem_wait {
 	__u32 flags;
 	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
 };
+
+/*
+ * Byte order.
+ *
+ * Packets and vertex data are host endian 32-bit words, the kernel converts
+ * them for the engine.  CPU mappings of buffers in video memory go through
+ * the frame buffer aperture, whose byte swapping is configured by the display
+ * driver (MGA_PARAM_APERTURE_SWAP, also on little-endian hosts it is usually
+ * 0).  Buffers only used as textures may be placed in AGP memory, which is
+ * not swapped; this is only done while no aperture swapping is active, so the
+ * CPU view of a buffer does not depend on its placement.
+ */
 
 /*
  * Command submission.

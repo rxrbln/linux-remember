@@ -117,15 +117,16 @@ static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3)
 {
-	u32 *p = (u32 *)(mdev->prim_cpu + mdev->prim_half * MGA_PRIM_HALF_SIZE +
-			 mdev->prim_tail);
+	__le32 *p = (__le32 *)(mdev->prim_cpu + mdev->prim_half *
+			       MGA_PRIM_HALF_SIZE + mdev->prim_tail);
 
-	p[0] = (DMAREG(reg0) << 0) | (DMAREG(reg1) << 8) |
-	       (DMAREG(reg2) << 16) | (DMAREG(reg3) << 24);
-	p[1] = val0;
-	p[2] = val1;
-	p[3] = val2;
-	p[4] = val3;
+	/* The engine fetches little-endian, independent of the host */
+	p[0] = cpu_to_le32((DMAREG(reg0) << 0) | (DMAREG(reg1) << 8) |
+			   (DMAREG(reg2) << 16) | (DMAREG(reg3) << 24));
+	p[1] = cpu_to_le32(val0);
+	p[2] = cpu_to_le32(val1);
+	p[3] = cpu_to_le32(val2);
+	p[4] = cpu_to_le32(val3);
 	mdev->prim_tail += DMA_BLOCK_SIZE;
 }
 
@@ -143,9 +144,31 @@ int mga_wait_idle_locked(struct mga_device *mdev)
 	return 0;
 }
 
+/* Our DMA data is little-endian, keep the engine from swapping it */
+static void mga_dma_noswap(struct mga_device *mdev)
+{
+	u32 opmode = MGA_READ(MGA_OPMODE);
+
+	if (opmode & MGA_OPMODE_DMADATASIZ_MASK)
+		MGA_WRITE(MGA_OPMODE, opmode & ~MGA_OPMODE_DMADATASIZ_MASK);
+}
+
+/* Hand the DMA swapping of the display driver back for its own transfers */
+void mga_dma_restore_swap(struct mga_device *mdev)
+{
+	u32 opmode = MGA_READ(MGA_OPMODE) & ~MGA_OPMODE_DMADATASIZ_MASK;
+
+	MGA_WRITE(MGA_OPMODE, opmode | mdev->ddx_dmadatasiz);
+}
+
+void mga_dma_save_swap(struct mga_device *mdev)
+{
+	mdev->ddx_dmadatasiz = MGA_READ(MGA_OPMODE) & MGA_OPMODE_DMADATASIZ_MASK;
+}
+
 int mga_ring_kick(struct mga_device *mdev)
 {
-	dma_addr_t start = mdev->prim_bus + mdev->prim_half * MGA_PRIM_HALF_SIZE;
+	u32 start = mdev->prim_bus + mdev->prim_half * MGA_PRIM_HALF_SIZE;
 	unsigned long flags;
 	u64 seq;
 	int ret;
@@ -164,8 +187,9 @@ int mga_ring_kick(struct mga_device *mdev)
 	wmb();
 
 	spin_lock_irqsave(&mdev->hw_lock, flags);
+	mga_dma_noswap(mdev);
 	MGA_WRITE(MGA_PRIMADDRESS, start | MGA_DMA_GENERAL);
-	MGA_WRITE(MGA_PRIMEND, start + mdev->prim_tail);
+	MGA_WRITE(MGA_PRIMEND, (start + mdev->prim_tail) | mdev->dma_access);
 	spin_unlock_irqrestore(&mdev->hw_lock, flags);
 	mdev->dma_started = true;
 
@@ -233,25 +257,50 @@ int mga_dma_init(struct mga_device *mdev)
 	if (ret)
 		return ret;
 
-	mdev->prim_cpu = dmam_alloc_coherent(dev, 2 * MGA_PRIM_HALF_SIZE,
-					     &mdev->prim_bus, GFP_KERNEL);
-	if (!mdev->prim_cpu)
-		return -ENOMEM;
+	if (mdev->agp_mem) {
+		/* One contiguous area in the aperture, set up by mga_agp_init */
+		mdev->prim_cpu = mdev->agp_dma_cpu;
+		mdev->prim_bus = mdev->agp_dma_bus;
+		for (i = 0; i < MGA_VTX_CHUNKS; i++) {
+			u32 ofs = 2 * MGA_PRIM_HALF_SIZE + i * MGA_VTX_CHUNK_SIZE;
 
-	for (i = 0; i < MGA_VTX_CHUNKS; i++) {
-		mdev->vtx[i].cpu = dmam_alloc_coherent(dev, MGA_VTX_CHUNK_SIZE,
-						       &mdev->vtx[i].bus,
-						       GFP_KERNEL);
-		if (!mdev->vtx[i].cpu)
+			mdev->vtx[i].cpu = mdev->agp_dma_cpu + ofs;
+			mdev->vtx[i].bus = mdev->agp_dma_bus + ofs;
+			mdev->vtx[i].seqno = 0;
+		}
+	} else {
+		dma_addr_t bus;
+
+		mdev->prim_cpu = dmam_alloc_coherent(dev, 2 * MGA_PRIM_HALF_SIZE,
+						     &bus, GFP_KERNEL);
+		if (!mdev->prim_cpu)
 			return -ENOMEM;
-		mdev->vtx[i].seqno = 0;
+		mdev->prim_bus = bus;
+
+		for (i = 0; i < MGA_VTX_CHUNKS; i++) {
+			mdev->vtx[i].cpu = dmam_alloc_coherent(dev,
+							       MGA_VTX_CHUNK_SIZE,
+							       &bus, GFP_KERNEL);
+			if (!mdev->vtx[i].cpu)
+				return -ENOMEM;
+			mdev->vtx[i].bus = bus;
+			mdev->vtx[i].seqno = 0;
+		}
 	}
 
-	/* The WARP pipes need 256 byte alignment, coherent memory is page aligned */
-	mdev->warp_cpu = dmam_alloc_coherent(dev, MGA_WARP_UCODE_SIZE,
-					     &mdev->warp_bus, GFP_KERNEL);
-	if (!mdev->warp_cpu)
-		return -ENOMEM;
+	/* The WARP pipes need 256 byte alignment, both areas are page aligned */
+	if (mdev->agp_mem) {
+		mdev->warp_cpu = mdev->agp_dma_cpu + MGA_AGP_DMA_WARP_OFS;
+		mdev->warp_bus = mdev->agp_dma_bus + MGA_AGP_DMA_WARP_OFS;
+	} else {
+		dma_addr_t bus;
+
+		mdev->warp_cpu = dmam_alloc_coherent(dev, MGA_WARP_UCODE_SIZE,
+						     &bus, GFP_KERNEL);
+		if (!mdev->warp_cpu)
+			return -ENOMEM;
+		mdev->warp_bus = bus;
+	}
 
 	ret = mga_warp_install_microcode(mdev);
 	if (ret < 0) {
@@ -276,6 +325,7 @@ int mga_dma_init(struct mga_device *mdev)
 	mdev->dma_started = false;
 	mdev->vtx_next = 0;
 
+	mga_dma_save_swap(mdev);
 	mga_do_wait_for_idle(mdev);
 	return 0;
 }

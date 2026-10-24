@@ -12,6 +12,7 @@
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
 
+
 #include "mga_drv.h"
 
 /* ================================================================
@@ -21,7 +22,13 @@
 static struct ttm_tt *mga_ttm_tt_create(struct ttm_buffer_object *bo,
 					u32 page_flags)
 {
+	struct mga_device *mdev = bdev_to_mga(bo->bdev);
 	struct ttm_tt *tt;
+
+#if IS_ENABLED(CONFIG_AGP)
+	if (mdev->agp_mem)
+		return ttm_agp_tt_create(bo, mdev->agp_bridge, page_flags);
+#endif
 
 	tt = kzalloc_obj(*tt);
 	if (!tt)
@@ -36,6 +43,12 @@ static struct ttm_tt *mga_ttm_tt_create(struct ttm_buffer_object *bo,
 
 static void mga_ttm_tt_destroy(struct ttm_device *bdev, struct ttm_tt *tt)
 {
+#if IS_ENABLED(CONFIG_AGP)
+	if (bdev_to_mga(bdev)->agp_mem) {
+		ttm_agp_destroy(tt);
+		return;
+	}
+#endif
 	ttm_tt_fini(tt);
 	kfree(tt);
 }
@@ -49,6 +62,15 @@ static void mga_evict_flags(struct ttm_buffer_object *bo,
 	placement->placement = &sys;
 }
 
+#if IS_ENABLED(CONFIG_AGP)
+/* The first unbind keeps the agp_memory, only a released one binds anew */
+static void mga_agp_tt_release(struct ttm_tt *tt)
+{
+	while (ttm_agp_is_bound(tt))
+		ttm_agp_unbind(tt);
+}
+#endif
+
 static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
 		       struct ttm_operation_ctx *ctx,
 		       struct ttm_resource *new_mem,
@@ -56,6 +78,18 @@ static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
 {
 	struct ttm_resource *old_mem = bo->resource;
 	int ret;
+
+#if IS_ENABLED(CONFIG_AGP)
+	if (new_mem->mem_type == TTM_PL_TT) {
+		ret = ttm_bo_populate(bo, ctx);
+		if (ret)
+			return ret;
+		mga_agp_tt_release(bo->ttm);
+		ret = ttm_agp_bind(bo->ttm, new_mem);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (!old_mem) {
 		if (new_mem->mem_type != TTM_PL_SYSTEM) {
@@ -76,6 +110,26 @@ static int mga_bo_move(struct ttm_buffer_object *bo, bool evict,
 		ttm_bo_move_null(bo, new_mem);
 		return 0;
 	}
+
+#if IS_ENABLED(CONFIG_AGP)
+	/* AGP and system placements share the pages, only the GART binding changes */
+	if ((old_mem->mem_type == TTM_PL_SYSTEM || old_mem->mem_type == TTM_PL_TT) &&
+	    new_mem->mem_type == TTM_PL_TT) {
+		ttm_bo_move_null(bo, new_mem);
+		return 0;
+	}
+	if (old_mem->mem_type == TTM_PL_TT && new_mem->mem_type == TTM_PL_SYSTEM) {
+		mga_agp_tt_release(bo->ttm);
+		ttm_bo_move_null(bo, new_mem);
+		return 0;
+	}
+	if (old_mem->mem_type == TTM_PL_TT) {
+		ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+		if (!ret)
+			mga_agp_tt_release(bo->ttm);
+		return ret;
+	}
+#endif
 	return ttm_bo_move_memcpy(bo, ctx, new_mem);
 }
 
@@ -85,6 +139,7 @@ static int mga_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)
 
 	switch (mem->mem_type) {
 	case TTM_PL_SYSTEM:
+	case TTM_PL_TT:		/* CPU access through the pages */
 		break;
 	case TTM_PL_VRAM:
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + mdev->fb_base;
@@ -119,17 +174,35 @@ int mga_ttm_init(struct mga_device *mdev)
 
 	ret = ttm_range_man_init(&mdev->bdev, TTM_PL_VRAM, false,
 				 mdev->vram_size >> PAGE_SHIFT);
-	if (ret) {
-		ttm_device_fini(&mdev->bdev);
-		return ret;
-	}
+	if (ret)
+		goto err_device;
+
+	ret = mga_agp_ttm_init(mdev);
+	if (ret)
+		goto err_vram;
 	return 0;
+
+err_vram:
+	ttm_range_man_fini(&mdev->bdev, TTM_PL_VRAM);
+err_device:
+	ttm_device_fini(&mdev->bdev);
+	return ret;
 }
 
 void mga_ttm_fini(struct mga_device *mdev)
 {
+	mga_agp_ttm_fini(mdev);
 	ttm_range_man_fini(&mdev->bdev, TTM_PL_VRAM);
 	ttm_device_fini(&mdev->bdev);
+}
+
+/* Byte swapping of CPU accesses through the frame buffer aperture, in bytes */
+u32 mga_aperture_swap(struct mga_device *mdev)
+{
+	u32 dirdatasiz = (MGA_READ(MGA_OPMODE) & MGA_OPMODE_DIRDATASIZ_MASK) >>
+			 MGA_OPMODE_DIRDATASIZ_SHIFT;
+
+	return dirdatasiz ? 1 << dirdatasiz : 0;
 }
 
 /* ================================================================
@@ -162,6 +235,20 @@ void mga_bo_placement(struct mga_bo *bo, u32 domain)
 		TTM_PL_VRAM : TTM_PL_SYSTEM;
 	bo->placement.num_placement = 1;
 	bo->placement.placement = bo->places;
+}
+
+/* Textures may also be fetched from AGP memory.  With aperture byte swapping
+ * the CPU view of VRAM and AGP would differ, so AGP is skipped then.
+ */
+void mga_bo_placement_texture(struct mga_bo *bo)
+{
+	struct mga_device *mdev = bdev_to_mga(bo->tbo.bdev);
+
+	mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+	if (mdev->agp_mem && !mga_aperture_swap(mdev)) {
+		bo->places[1].mem_type = TTM_PL_TT;
+		bo->placement.num_placement = 2;
+	}
 }
 
 int mga_bo_create(struct mga_device *mdev, u64 size, u32 domain,

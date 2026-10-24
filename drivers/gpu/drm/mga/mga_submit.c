@@ -48,7 +48,9 @@
 struct mga_submit_bo {
 	struct mga_bo *bo;
 	u32 flags;
-	u32 offset;		/* video memory address once validated */
+	u32 offset;		/* VRAM or AGP bus address once validated */
+	bool agp;		/* placed in AGP memory */
+	bool vram_only;		/* used other than as texture */
 };
 
 struct mga_tex_regs {
@@ -243,7 +245,7 @@ static void mga_g200_emit_pipe(struct mga_submit *s)
 		  MGA_DMAPAD, 0xffffffff,
 		  MGA_DMAPAD, 0xffffffff,
 		  MGA_WIADDR, (mdev->warp_pipe_phys[pipe] |
-			       MGA_WMODE_START));
+			       MGA_WMODE_START | mdev->wagp_enable));
 }
 
 static void mga_g400_emit_pipe(struct mga_submit *s)
@@ -315,7 +317,7 @@ static void mga_g400_emit_pipe(struct mga_submit *s)
 		  MGA_DMAPAD, 0xffffffff,
 		  MGA_DMAPAD, 0xffffffff,
 		  MGA_WIADDR2, (mdev->warp_pipe_phys[pipe] |
-				MGA_WMODE_START));
+				MGA_WMODE_START | mdev->wagp_enable));
 }
 
 /* Worst case number of DMA blocks emitted by mga_emit_state() */
@@ -368,8 +370,8 @@ static void mga_emit_dwgsync(struct mga_submit *s)
  * Packet validation
  */
 
-static int mga_lookup_bo(struct mga_submit *s, u32 index, u32 offset,
-			 u64 size, u32 flags, u32 *addr)
+static int mga_check_bo(struct mga_submit *s, u32 index, u32 offset,
+			u64 size, u32 flags, struct mga_submit_bo **psbo)
 {
 	struct mga_submit_bo *sbo;
 
@@ -382,7 +384,40 @@ static int mga_lookup_bo(struct mga_submit *s, u32 index, u32 offset,
 	if ((u64)offset + size > sbo->bo->tbo.base.size)
 		return -EINVAL;
 
+	*psbo = sbo;
+	return 0;
+}
+
+/* Render targets and blits only work in video memory */
+static int mga_lookup_bo(struct mga_submit *s, u32 index, u32 offset,
+			 u64 size, u32 flags, u32 *addr)
+{
+	struct mga_submit_bo *sbo;
+	int ret;
+
+	ret = mga_check_bo(s, index, offset, size, flags, &sbo);
+	if (ret)
+		return ret;
+
+	sbo->vram_only = true;
 	*addr = sbo->offset + offset;
+	return 0;
+}
+
+/* Textures are fetched from video or AGP memory, map bits included */
+static int mga_lookup_texture(struct mga_submit *s, u32 index, u32 offset,
+			      u64 size, u32 *texorg)
+{
+	struct mga_submit_bo *sbo;
+	int ret;
+
+	ret = mga_check_bo(s, index, offset, size, MGA_SUBMIT_BO_READ, &sbo);
+	if (ret)
+		return ret;
+
+	*texorg = sbo->offset + offset;
+	if (sbo->agp)
+		*texorg |= MGA_TEXORGMAP_SYSMEM | MGA_TEXORGACC_AGP;
 	return 0;
 }
 
@@ -534,8 +569,9 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 			return -EINVAL;
 		extent = max_t(u64, level0, pkt.texorg[1]);
 		extent += extent / 3 + 32;
-		ret = mga_lookup_bo(s, pkt.bo, pkt.texorg[0] & MGA_TEXORG_ADDR_MASK,
-				    extent, MGA_SUBMIT_BO_READ, &base);
+		ret = mga_lookup_texture(s, pkt.bo,
+					 pkt.texorg[0] & MGA_TEXORG_ADDR_MASK,
+					 extent, &base);
 		if (ret)
 			return ret;
 		tex->texorg[0] = base | MGA_TEXORGOFFSETSEL;
@@ -551,9 +587,9 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 				tex->texorg[i] = tex->texorg[0];
 				continue;
 			}
-			ret = mga_lookup_bo(s, pkt.bo,
-					    pkt.texorg[i] & MGA_TEXORG_ADDR_MASK,
-					    lsize, MGA_SUBMIT_BO_READ, &base);
+			ret = mga_lookup_texture(s, pkt.bo,
+						 pkt.texorg[i] & MGA_TEXORG_ADDR_MASK,
+						 lsize, &base);
 			if (ret)
 				return ret;
 			tex->texorg[i] = base;
@@ -609,7 +645,18 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	ret = mga_vtx_alloc(mdev, &chunk);
 	if (ret)
 		return ret;
+#ifdef __BIG_ENDIAN
+	{
+		/* Vertices are 32-bit floats and packed colors */
+		__le32 *dst = chunk->cpu;
+		u32 i;
+
+		for (i = 0; i < ndw; i++)
+			dst[i] = cpu_to_le32(data[i]);
+	}
+#else
 	memcpy(chunk->cpu, data, bytes);
+#endif
 
 	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
 	if (ret)
@@ -622,7 +669,7 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
 		  MGA_SECADDRESS, (chunk->bus | MGA_DMA_VERTEX),
-		  MGA_SECEND, chunk->bus + bytes);
+		  MGA_SECEND, (chunk->bus + bytes) | mdev->dma_access);
 	return 0;
 }
 
@@ -922,20 +969,43 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		}
 	}
 
-	for (i = 0; i < s.nr_bos; i++) {
-		struct mga_bo *bo = s.bos[i].bo;
-
-		mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
-		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-		if (ret)
-			goto out_unlock;
-		s.bos[i].offset = mga_bo_vram_offset(bo);
-	}
-
-	/* Validate the whole stream before anything reaches the engine */
+	/* Validate the whole stream before anything reaches the engine, this
+	 * also finds the buffers used only as textures
+	 */
 	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (ret)
 		goto out_unlock;
+
+	/* Any non texture use of a buffer listed twice keeps it in VRAM */
+	for (i = 0; i < s.nr_bos; i++) {
+		u32 j;
+
+		for (j = 0; j < s.nr_bos && !s.bos[i].vram_only; j++)
+			if (s.bos[j].bo == s.bos[i].bo && s.bos[j].vram_only)
+				s.bos[i].vram_only = true;
+	}
+
+	for (i = 0; i < s.nr_bos; i++) {
+		struct mga_bo *bo = s.bos[i].bo;
+
+		if (s.bos[i].vram_only)
+			mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+		else
+			mga_bo_placement_texture(bo);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret)
+			goto out_unlock;
+	}
+
+	/* Reserved buffers are not evicted by the validation of later ones */
+	for (i = 0; i < s.nr_bos; i++) {
+		struct mga_bo *bo = s.bos[i].bo;
+
+		s.bos[i].agp = mga_bo_in_agp(bo);
+		s.bos[i].offset = s.bos[i].agp ? mdev->agp_base +
+			(bo->tbo.resource->start << PAGE_SHIFT) :
+			mga_bo_vram_offset(bo);
+	}
 
 	seq_start = mdev->seq_emitted;
 	s.emit = true;
@@ -997,8 +1067,10 @@ int mga_engine_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 		} else {
 			ret = mga_wait_idle_locked(mdev);
-			if (!ret)
+			if (!ret) {
+				mga_dma_restore_swap(mdev);
 				mdev->engine_owner = file_priv;
+			}
 		}
 		mutex_unlock(&mdev->submit_lock);
 		return ret;
@@ -1016,6 +1088,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv)
 {
 	mutex_lock(&mdev->submit_lock);
 	if (mdev->engine_owner == file_priv) {
+		mga_dma_save_swap(mdev);
 		mdev->engine_owner = NULL;
 		/* The 2D driver may have clobbered any engine state */
 		mdev->warp_pipe = ~0;

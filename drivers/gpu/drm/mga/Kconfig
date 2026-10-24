@@ -2,6 +2,7 @@
 config DRM_MGA
 	tristate "Matrox G200/G400/G550 3D acceleration"
 	depends on DRM && PCI
+	depends on AGP || !AGP
 	select DRM_TTM
 	select DRM_TTM_HELPER
 	select DRM_EXEC
@@ -12,6 +13,10 @@ config DRM_MGA
 	  and G550 cards, used by the Mesa mga DRI2 driver. Display is left
 	  to the X driver or another display driver. The WARP microcode
 	  matrox/g200_warp.fw or matrox/g400_warp.fw is required.
+
+	  On AGP cards the GART is used for DMA and texturing when an AGP
+	  bridge driver is available (module parameter agpmode), otherwise
+	  PCI bus mastering is used.
 
 	  The desktop G200 PCI IDs are also claimed by mgag200, only one
 	  of the two drivers can bind to such a card.
