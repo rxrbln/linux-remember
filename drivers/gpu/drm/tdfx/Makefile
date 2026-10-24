@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Makefile for the drm device driver.  This driver provides support for the
-# Direct Rendering Infrastructure (DRI) in XFree86 4.1.0 and higher.
+# Makefile for the 3dfx Banshee/Voodoo3/Voodoo4/5 render driver.
 
-tdfx-y := tdfx_drv.o
+tdfx-y := tdfx_drv.o tdfx_fifo.o tdfx_submit.o tdfx_ttm.o
 
 obj-$(CONFIG_DRM_TDFX)	+= tdfx.o

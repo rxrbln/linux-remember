@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_TDFX
+	tristate "3dfx Banshee/Voodoo3/Voodoo4/5 3D acceleration"
+	depends on DRM && PCI
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated command FIFO submission for the 3D engine of 3dfx Voodoo
+	  Banshee, Voodoo3 and VSA-100 (Voodoo4/5) cards, used by the Mesa
+	  tdfx DRI2 driver. Display is left to the X driver.
+
+	  Only the first chip of multi chip boards (Voodoo5 5500) is used,
+	  like the former Glide based DRI driver did. The command FIFO lives
+	  in video memory, AGP memory can be selected with the agp_fifo
+	  module parameter.
+
+	  The tdfxfb frame buffer driver claims the same PCI IDs, only one
+	  of the two drivers can bind to a card.
+
+	  If M is selected, the module will be called tdfx.
