@@ -405,9 +405,16 @@ void mga_dma_fini(struct mga_device *mdev)
 static int mga_stats_show(struct seq_file *m, void *data)
 {
 	struct drm_debugfs_entry *entry = m->private;
-	struct mga_stats *st = &to_mga_device(entry->dev)->stats;
+	struct mga_device *mdev = to_mga_device(entry->dev);
+	struct mga_stats *st = &mdev->stats;
 	static const char * const pl[3] = { "system", "agp", "vram" };
 	int i, j;
+
+	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
+		   mdev->seq_queued, mdev->seq_emitted, mdev->seq_retired);
+	seq_printf(m, "status 0x%08x\ndwgsync 0x%08x\nprimaddress 0x%08x\nprimend 0x%08x\n",
+		   MGA_READ(MGA_STATUS), MGA_READ(MGA_DWGSYNC),
+		   MGA_READ(MGA_PRIMADDRESS), MGA_READ(MGA_PRIMEND));
 
 	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
