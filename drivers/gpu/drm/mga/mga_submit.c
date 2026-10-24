@@ -533,6 +533,15 @@ static u32 mga_texel_bytes(u32 texctl)
 	}
 }
 
+/* Mip levels in use, the G400 encodes levels - 1 in four split bits */
+static u32 mga_texture_levels(u32 texfilter)
+{
+	u32 n = (texfilter >> MGA_TF_MAPNB_SHIFT) |
+		((texfilter & MGA_TF_MAPNBHIGH) ? 8 : 0);
+
+	return min_t(u32, n + 1, 11);
+}
+
 static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 {
 	struct mga_device *mdev = s->mdev;
@@ -565,10 +574,14 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 		/* texorg[1] is the size of the base level, the hardware
 		 * derives all further levels from it
 		 */
+		u32 nlev = mga_texture_levels(pkt.texfilter);
+		u64 lsize;
+
 		if (pkt.reloc_mask != 1 || pkt.texorg[1] > mdev->vram_size)
 			return -EINVAL;
-		extent = max_t(u64, level0, pkt.texorg[1]);
-		extent += extent / 3 + 32;
+		lsize = max_t(u64, level0, pkt.texorg[1]);
+		for (extent = 0, i = 0; i < nlev; i++, lsize >>= 2)
+			extent += max_t(u64, lsize, 32);
 		ret = mga_lookup_texture(s, pkt.bo,
 					 pkt.texorg[0] & MGA_TEXORG_ADDR_MASK,
 					 extent, &base);

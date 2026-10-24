@@ -427,6 +427,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_G400_TC2_MAGIC		(1 << 15)
 #	define MGA_MAP1_ENABLE			(1u << 31)
 #define MGA_TEXFILTER			0x2c58
+#	define MGA_TF_MAPNBHIGH			(1 << 18)
+#	define MGA_TF_MAPNB_SHIFT		29
 #define MGA_TEXHEIGHT			0x2c2c
 #	define MGA_TH_THMASK_SHIFT		18
 #	define MGA_TH_THMASK_MASK		(0x7ff << 18)
