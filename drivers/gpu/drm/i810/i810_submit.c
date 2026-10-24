@@ -276,7 +276,7 @@ static int i810_pkt_dest(struct i810_submit *s, const u32 *data)
 #define PV_BITS			0x00000fff
 #define SDM_BITS		(0xf | (1 << 5) | (0xf << 6) | (7 << 11))
 #define ZA_BITS			0x007fffff
-#define ZA_ALPHAREF_RESERVED	0x7
+#define ZA_ALPHAREF_RESERVED	0x3	/* DRI1 Mesa sent ref & 0xfc */
 #define FOG_BITS		0x00ffffff
 #define FOG_RESERVED		((0x7 << 16) | (0x3 << 8) | 0x3)
 #define MT_BITS			0x0000c9c9
