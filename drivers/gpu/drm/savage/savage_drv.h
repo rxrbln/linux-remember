@@ -265,6 +265,12 @@ void savage_engine_release(struct savage_device *sdev,
 /*
  * access to MMIO
  */
+/* Plane masks and 2D setup registers programmed by the X driver */
+#define SAVAGE_PLANE_WRITE_MASK		0x8128
+#define SAVAGE_PLANE_READ_MASK		0x812c
+#define SAVAGE_MM8134			0x8134
+#define SAVAGE_MM8136			0x8136
+
 #define SAVAGE_READ(reg)	readl(sdev->mmio + (reg))
 #define SAVAGE_WRITE(reg, val)	writel(val, sdev->mmio + (reg))
 #define SAVAGE_READ8(reg)	readb(sdev->mmio + (reg))

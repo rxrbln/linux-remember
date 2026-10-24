@@ -159,6 +159,32 @@ static int savage_bci_write(struct savage_device *sdev, const __le32 *val,
 }
 
 /*
+ * 2D engine, enhanced mode and linear window setup of the X driver
+ * (SavageInitialize2DEngine, CR58, CR66), undone when it restores text mode
+ */
+static void savage_2d_setup(struct savage_device *sdev)
+{
+	u8 cr58 = savage_crtc_read(sdev, 0x58);
+	u8 cr66 = savage_crtc_read(sdev, 0x66);
+
+	if ((cr58 & 0x13) != 0x13)
+		savage_crtc_write(sdev, 0x58, (cr58 & 0x80) | 0x13);
+
+	/* Enhanced mode functions: the drawing engine runs only with it */
+	if (!(cr66 & 0x01))
+		savage_crtc_write(sdev, 0x66, cr66 | 0x01);
+
+	if (savage_crtc_read(sdev, 0x31) & 0x08)
+		return;
+	savage_crtc_write(sdev, 0x31, 0x0c);
+	SAVAGE_WRITE(SAVAGE_PLANE_WRITE_MASK, ~0);
+	SAVAGE_WRITE(SAVAGE_PLANE_READ_MASK, ~0);
+	writew(0x27, sdev->mmio + SAVAGE_MM8134);
+	writew(0x07, sdev->mmio + SAVAGE_MM8136);
+	drm_dbg_driver(&sdev->drm, "initialized the 2D engine\n");
+}
+
+/*
  * The BCI and its overflow buffer are set up by the X driver; without it
  * the BCI is enabled without overflow buffer.  The overflow buffer is only
  * used when it has the size the X driver configures.
@@ -167,6 +193,8 @@ void savage_bci_setup(struct savage_device *sdev)
 {
 	u32 ctl = SAVAGE_READ(SAVAGE_BCI_CONTROL);
 	u32 index = SAVAGE_READ(SAVAGE_COB_CONFIG) >> 29;
+
+	savage_2d_setup(sdev);
 
 	if (!(ctl & SAVAGE_BCI_CTL_ENABLE)) {
 		SAVAGE_WRITE(SAVAGE_BCI_CONTROL, (ctl & 0x3ff0) |
