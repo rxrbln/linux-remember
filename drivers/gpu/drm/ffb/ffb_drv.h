@@ -1,379 +1,241 @@
-/* $Id: ffb_drv.h,v 1.1 2000/06/01 04:24:39 davem Exp $
- * ffb_drv.h: Creator/Creator3D direct rendering driver.
+/* SPDX-License-Identifier: GPL-2.0 OR MIT */
+/* ffb_drv.h: Creator/Creator3D/Elite3D direct rendering driver.
  *
  * Copyright (C) 2000 David S. Miller (davem@redhat.com)
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
-/* Auxilliary clips. */
-typedef struct {
-	volatile unsigned int min;
-	volatile unsigned int max;
-} ffb_auxclip, *ffb_auxclipPtr;
+#ifndef __FFB_DRV_H__
+#define __FFB_DRV_H__
 
-/* FFB register set. */
-typedef struct _ffb_fbc {
-	/* Next vertex registers, on the right we list which drawops
-	 * use said register and the logical name the register has in
-	 * that context.
-	 *//* DESCRIPTION          DRAWOP(NAME)    */
-					/*0x00*/ unsigned int pad1[3];
-					/* Reserved                             */
-						/*0x0c*/ volatile unsigned int alpha;
-						/* ALPHA Transparency                   */
-						/*0x10*/ volatile unsigned int red;
-						/* RED                                  */
-						/*0x14*/ volatile unsigned int green;
-						/* GREEN                                */
-						/*0x18*/ volatile unsigned int blue;
-						/* BLUE                                 */
-						/*0x1c*/ volatile unsigned int z;
-						/* DEPTH                                */
-						/*0x20*/ volatile unsigned int y;
-						/* Y                    triangle(DOYF)  */
-	/*                      aadot(DYF)      */
-	/*                      ddline(DYF)     */
-	/*                      aaline(DYF)     */
-						/*0x24*/ volatile unsigned int x;
-						/* X                    triangle(DOXF)  */
-	/*                      aadot(DXF)      */
-	/*                      ddline(DXF)     */
-	/*                      aaline(DXF)     */
-					/*0x28*/ unsigned int pad2[2];
-					/* Reserved                             */
-						/*0x30*/ volatile unsigned int ryf;
-						/* Y (alias to DOYF)    ddline(RYF)     */
-	/*                      aaline(RYF)     */
-	/*                      triangle(RYF)   */
-						/*0x34*/ volatile unsigned int rxf;
-						/* X                    ddline(RXF)     */
-	/*                      aaline(RXF)     */
-	/*                      triangle(RXF)   */
-					/*0x38*/ unsigned int pad3[2];
-					/* Reserved                             */
-						/*0x40*/ volatile unsigned int dmyf;
-						/* Y (alias to DOYF)    triangle(DMYF)  */
-						/*0x44*/ volatile unsigned int dmxf;
-						/* X                    triangle(DMXF)  */
-					/*0x48*/ unsigned int pad4[2];
-					/* Reserved                             */
-						/*0x50*/ volatile unsigned int ebyi;
-						/* Y (alias to RYI)     polygon(EBYI)   */
-						/*0x54*/ volatile unsigned int ebxi;
-						/* X                    polygon(EBXI)   */
-					/*0x58*/ unsigned int pad5[2];
-					/* Reserved                             */
-						/*0x60*/ volatile unsigned int by;
-						/* Y                    brline(RYI)     */
-	/*                      fastfill(OP)    */
-	/*                      polygon(YI)     */
-	/*                      rectangle(YI)   */
-	/*                      bcopy(SRCY)     */
-	/*                      vscroll(SRCY)   */
-						/*0x64*/ volatile unsigned int bx;
-						/* X                    brline(RXI)     */
-	/*                      polygon(XI)     */
-	/*                      rectangle(XI)   */
-	/*                      bcopy(SRCX)     */
-	/*                      vscroll(SRCX)   */
-	/*                      fastfill(GO)    */
-						/*0x68*/ volatile unsigned int dy;
-						/* destination Y        fastfill(DSTY)  */
-	/*                      bcopy(DSRY)     */
-	/*                      vscroll(DSRY)   */
-						/*0x6c*/ volatile unsigned int dx;
-						/* destination X        fastfill(DSTX)  */
-	/*                      bcopy(DSTX)     */
-	/*                      vscroll(DSTX)   */
-						/*0x70*/ volatile unsigned int bh;
-						/* Y (alias to RYI)     brline(DYI)     */
-	/*                      dot(DYI)        */
-	/*                      polygon(ETYI)   */
-	/* Height               fastfill(H)     */
-	/*                      bcopy(H)        */
-	/*                      vscroll(H)      */
-	/* Y count              fastfill(NY)    */
-						/*0x74*/ volatile unsigned int bw;
-						/* X                    dot(DXI)        */
-	/*                      brline(DXI)     */
-	/*                      polygon(ETXI)   */
-	/*                      fastfill(W)     */
-	/*                      bcopy(W)        */
-	/*                      vscroll(W)      */
-	/*                      fastfill(NX)    */
-					/*0x78*/ unsigned int pad6[2];
-					/* Reserved                             */
-					/*0x80*/ unsigned int pad7[32];
-					/* Reserved                             */
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/wait.h>
+#include <linux/xarray.h>
 
-	/* Setup Unit's vertex state register */
-/*100*/ volatile unsigned int suvtx;
-					/*104*/ unsigned int pad8[63];
-					/* Reserved                             */
+#include <drm/drm_device.h>
+#include <drm/drm_gem.h>
+#include <drm/ffb_drm.h>
 
-	/* Frame Buffer Control Registers */
-						/*200*/ volatile unsigned int ppc;
-						/* Pixel Processor Control              */
-						/*204*/ volatile unsigned int wid;
-						/* Current WID                          */
-						/*208*/ volatile unsigned int fg;
-						/* FG data                              */
-						/*20c*/ volatile unsigned int bg;
-						/* BG data                              */
-						/*210*/ volatile unsigned int consty;
-						/* Constant Y                           */
-						/*214*/ volatile unsigned int constz;
-						/* Constant Z                           */
-						/*218*/ volatile unsigned int xclip;
-						/* X Clip                               */
-						/*21c*/ volatile unsigned int dcss;
-						/* Depth Cue Scale Slope                */
-						/*220*/ volatile unsigned int vclipmin;
-						/* Viewclip XY Min Bounds               */
-						/*224*/ volatile unsigned int vclipmax;
-						/* Viewclip XY Max Bounds               */
-							/*228*/ volatile unsigned int vclipzmin;
-							/* Viewclip Z Min Bounds                */
-							/*22c*/ volatile unsigned int vclipzmax;
-							/* Viewclip Z Max Bounds                */
-						/*230*/ volatile unsigned int dcsf;
-						/* Depth Cue Scale Front Bound          */
-						/*234*/ volatile unsigned int dcsb;
-						/* Depth Cue Scale Back Bound           */
-						/*238*/ volatile unsigned int dczf;
-						/* Depth Cue Z Front                    */
-						/*23c*/ volatile unsigned int dczb;
-						/* Depth Cue Z Back                     */
-					/*240*/ unsigned int pad9;
-					/* Reserved                             */
-						/*244*/ volatile unsigned int blendc;
-						/* Alpha Blend Control                  */
-						/*248*/ volatile unsigned int blendc1;
-						/* Alpha Blend Color 1                  */
-						/*24c*/ volatile unsigned int blendc2;
-						/* Alpha Blend Color 2                  */
-						/*250*/ volatile unsigned int fbramitc;
-						/* FB RAM Interleave Test Control       */
-						/*254*/ volatile unsigned int fbc;
-						/* Frame Buffer Control                 */
-						/*258*/ volatile unsigned int rop;
-						/* Raster OPeration                     */
-						/*25c*/ volatile unsigned int cmp;
-						/* Frame Buffer Compare                 */
-						/*260*/ volatile unsigned int matchab;
-						/* Buffer AB Match Mask                 */
-						/*264*/ volatile unsigned int matchc;
-						/* Buffer C(YZ) Match Mask              */
-						/*268*/ volatile unsigned int magnab;
-						/* Buffer AB Magnitude Mask             */
-						/*26c*/ volatile unsigned int magnc;
-						/* Buffer C(YZ) Magnitude Mask          */
-						/*270*/ volatile unsigned int fbcfg0;
-						/* Frame Buffer Config 0                */
-						/*274*/ volatile unsigned int fbcfg1;
-						/* Frame Buffer Config 1                */
-						/*278*/ volatile unsigned int fbcfg2;
-						/* Frame Buffer Config 2                */
-						/*27c*/ volatile unsigned int fbcfg3;
-						/* Frame Buffer Config 3                */
-						/*280*/ volatile unsigned int ppcfg;
-						/* Pixel Processor Config               */
-						/*284*/ volatile unsigned int pick;
-						/* Picking Control                      */
-						/*288*/ volatile unsigned int fillmode;
-						/* FillMode                             */
-						/*28c*/ volatile unsigned int fbramwac;
-						/* FB RAM Write Address Control         */
-						/*290*/ volatile unsigned int pmask;
-						/* RGB PlaneMask                        */
-						/*294*/ volatile unsigned int xpmask;
-						/* X PlaneMask                          */
-						/*298*/ volatile unsigned int ypmask;
-						/* Y PlaneMask                          */
-						/*29c*/ volatile unsigned int zpmask;
-						/* Z PlaneMask                          */
-					/*2a0*/ ffb_auxclip auxclip[4];
-					/* Auxilliary Viewport Clip             */
+#define DRIVER_AUTHOR		"David S. Miller, René Rebe"
 
-	/* New 3dRAM III support regs */
-/*2c0*/ volatile unsigned int rawblend2;
-/*2c4*/ volatile unsigned int rawpreblend;
-/*2c8*/ volatile unsigned int rawstencil;
-/*2cc*/ volatile unsigned int rawstencilctl;
-/*2d0*/ volatile unsigned int threedram1;
-/*2d4*/ volatile unsigned int threedram2;
-/*2d8*/ volatile unsigned int passin;
-/*2dc*/ volatile unsigned int rawclrdepth;
-/*2e0*/ volatile unsigned int rawpmask;
-/*2e4*/ volatile unsigned int rawcsrc;
-/*2e8*/ volatile unsigned int rawmatch;
-/*2ec*/ volatile unsigned int rawmagn;
-/*2f0*/ volatile unsigned int rawropblend;
-/*2f4*/ volatile unsigned int rawcmp;
-/*2f8*/ volatile unsigned int rawwac;
-/*2fc*/ volatile unsigned int fbramid;
+#define DRIVER_NAME		"ffb"
+#define DRIVER_DESC		"Creator/Creator3D/Elite3D"
 
-						/*300*/ volatile unsigned int drawop;
-						/* Draw OPeration                       */
-					/*304*/ unsigned int pad10[2];
-					/* Reserved                             */
-						/*30c*/ volatile unsigned int lpat;
-						/* Line Pattern control                 */
-					/*310*/ unsigned int pad11;
-					/* Reserved                             */
-						/*314*/ volatile unsigned int fontxy;
-						/* XY Font coordinate                   */
-						/*318*/ volatile unsigned int fontw;
-						/* Font Width                           */
-						/*31c*/ volatile unsigned int fontinc;
-						/* Font Increment                       */
-						/*320*/ volatile unsigned int font;
-						/* Font bits                            */
-					/*324*/ unsigned int pad12[3];
-					/* Reserved                             */
-/*330*/ volatile unsigned int blend2;
-/*334*/ volatile unsigned int preblend;
-/*338*/ volatile unsigned int stencil;
-/*33c*/ volatile unsigned int stencilctl;
+#define DRIVER_MAJOR		2
+#define DRIVER_MINOR		0
+#define DRIVER_PATCHLEVEL	0
 
-					/*340*/ unsigned int pad13[4];
-					/* Reserved                             */
-						/*350*/ volatile unsigned int dcss1;
-						/* Depth Cue Scale Slope 1              */
-						/*354*/ volatile unsigned int dcss2;
-						/* Depth Cue Scale Slope 2              */
-						/*358*/ volatile unsigned int dcss3;
-						/* Depth Cue Scale Slope 3              */
-/*35c*/ volatile unsigned int widpmask;
-/*360*/ volatile unsigned int dcs2;
-/*364*/ volatile unsigned int dcs3;
-/*368*/ volatile unsigned int dcs4;
-					/*36c*/ unsigned int pad14;
-					/* Reserved                             */
-/*370*/ volatile unsigned int dcd2;
-/*374*/ volatile unsigned int dcd3;
-/*378*/ volatile unsigned int dcd4;
-					/*37c*/ unsigned int pad15;
-					/* Reserved                             */
-							/*380*/ volatile unsigned int pattern[32];
-							/* area Pattern                         */
-					/*400*/ unsigned int pad16[8];
-					/* Reserved                             */
-						/*420*/ volatile unsigned int reset;
-						/* chip RESET                           */
-						/*424*/ unsigned int pad17[247];
-						/* Reserved                             */
-						/*800*/ volatile unsigned int devid;
-						/* Device ID                            */
-					/*804*/ unsigned int pad18[63];
-					/* Reserved                             */
-						/*900*/ volatile unsigned int ucsr;
-						/* User Control & Status Register       */
-					/*904*/ unsigned int pad19[31];
-					/* Reserved                             */
-						/*980*/ volatile unsigned int mer;
-						/* Mode Enable Register                 */
-						/*984*/ unsigned int pad20[1439];
-						/* Reserved                             */
-} ffb_fbc, *ffb_fbcPtr;
+/* Physical offsets from the board base (OF reg entry 0) */
+#define FFB_EXP_POFF		0x00200000UL	/* board strapping bits */
+#define FFB_SFB32_POFF		0x05000000UL	/* 32-bit smart frame buffer */
+#define FFB_SFB32_SIZE		0x01000000UL
+#define FFB_FBC_SIZE		0x00002000UL
 
-struct ffb_hw_context {
-	int is_2d_only;
+#define FFB_SFB_STRIDE_SHIFT	13		/* 2048 pixels of 4 bytes */
+#define FFB_MAX_DIM		2048
+#define FFB_MAX_COORD		32767	/* X window coordinate range */
 
-	unsigned int ppc;
-	unsigned int wid;
-	unsigned int fg;
-	unsigned int bg;
-	unsigned int consty;
-	unsigned int constz;
-	unsigned int xclip;
-	unsigned int dcss;
-	unsigned int vclipmin;
-	unsigned int vclipmax;
-	unsigned int vclipzmin;
-	unsigned int vclipzmax;
-	unsigned int dcsf;
-	unsigned int dcsb;
-	unsigned int dczf;
-	unsigned int dczb;
-	unsigned int blendc;
-	unsigned int blendc1;
-	unsigned int blendc2;
-	unsigned int fbc;
-	unsigned int rop;
-	unsigned int cmp;
-	unsigned int matchab;
-	unsigned int matchc;
-	unsigned int magnab;
-	unsigned int magnc;
-	unsigned int pmask;
-	unsigned int xpmask;
-	unsigned int ypmask;
-	unsigned int zpmask;
-	unsigned int auxclip0min;
-	unsigned int auxclip0max;
-	unsigned int auxclip1min;
-	unsigned int auxclip1max;
-	unsigned int auxclip2min;
-	unsigned int auxclip2max;
-	unsigned int auxclip3min;
-	unsigned int auxclip3max;
-	unsigned int drawop;
-	unsigned int lpat;
-	unsigned int fontxy;
-	unsigned int fontw;
-	unsigned int fontinc;
-	unsigned int area_pattern[32];
-	unsigned int ucsr;
-	unsigned int stencil;
-	unsigned int stencilctl;
-	unsigned int dcss1;
-	unsigned int dcss2;
-	unsigned int dcss3;
-	unsigned int dcs2;
-	unsigned int dcs3;
-	unsigned int dcs4;
-	unsigned int dcd2;
-	unsigned int dcd3;
-	unsigned int dcd4;
-	unsigned int mer;
+/* Kernel only registers */
+#define FFB_REG_SUVTX		0x100
+#define FFB_REG_FBCFG0		0x270
+#define FFB_REG_RAWSTENCILCTL	0x2cc
+#define FFB_REG_STENCIL		0x338
+#define FFB_REG_STENCILCTL	0x33c
+#define FFB_REG_UCSR		0x900
+#define FFB_REG_AFB_FEM		0x1540
+
+/* Pixel processor control, two bit fields of zero keep the old value */
+#define FFB_PPC_FW_DISABLE	0x800000
+#define FFB_PPC_FW_ENABLE	0xc00000
+#define FFB_PPC_FW_MASK		0xc00000
+#define FFB_PPC_ACE_DISABLE	0x040000
+#define FFB_PPC_ACE_AUX_SUB	0x080000
+#define FFB_PPC_ACE_AUX_ADD	0x0c0000
+#define FFB_PPC_ACE_MASK	0x0c0000
+#define FFB_PPC_DCE_DISABLE	0x020000
+#define FFB_PPC_DCE_MASK	0x030000
+#define FFB_PPC_ABE_DISABLE	0x008000
+#define FFB_PPC_ABE_MASK	0x00c000
+#define FFB_PPC_VCE_DISABLE	0x001000
+#define FFB_PPC_VCE_2D		0x002000
+#define FFB_PPC_VCE_3D		0x003000
+#define FFB_PPC_VCE_MASK	0x003000
+#define FFB_PPC_APE_DISABLE	0x000800
+#define FFB_PPC_APE_MASK	0x000c00
+#define FFB_PPC_TBE_OPAQUE	0x000200
+#define FFB_PPC_ZS_VAR		0x000080
+#define FFB_PPC_ZS_CONST	0x0000c0
+#define FFB_PPC_YS_CONST	0x000030
+#define FFB_PPC_XS_WID		0x000004
+#define FFB_PPC_XS_MASK		0x00000c
+#define FFB_PPC_CS_VAR		0x000002
+#define FFB_PPC_CS_CONST	0x000003
+
+#define FFB_XCLIP_TEST_ALWAYS	0x00000000
+
+/* Frame buffer control */
+#define FFB_FBC_WB_A		0x20000000
+#define FFB_FBC_WB_B		0x40000000
+#define FFB_FBC_WB_C		0x80000000
+#define FFB_FBC_WB_MASK		0xe0000000
+#define FFB_FBC_WB_SHIFT	29
+#define FFB_FBC_WE_FORCEOFF	0x00100000
+#define FFB_FBC_WE_FORCEON	0x00200000
+#define FFB_FBC_WE_MASK		0x00300000
+#define FFB_FBC_WM_COMBINED	0x00080000
+#define FFB_FBC_RB_A		0x00004000
+#define FFB_FBC_RB_MASK		0x0000c000
+#define FFB_FBC_RB_SHIFT	14
+#define FFB_FBC_SB_BOTH		0x00003000
+#define FFB_FBC_ZE_OFF		0x00000400
+#define FFB_FBC_ZE_ON		0x00000800
+#define FFB_FBC_ZE_MASK		0x00000c00
+#define FFB_FBC_YE_OFF		0x00000100
+#define FFB_FBC_YE_MASK		0x00000300
+#define FFB_FBC_XE_OFF		0x00000040
+#define FFB_FBC_XE_ON		0x00000080
+#define FFB_FBC_XE_MASK		0x000000c0
+#define FFB_FBC_RGBE_OFF	0x00000015
+#define FFB_FBC_RGBE_ON		0x0000002a
+#define FFB_FBC_RGBE_MASK	0x0000003f
+#define FFB_FBC_ENABLES_MASK	(FFB_FBC_WE_MASK | FFB_FBC_ZE_MASK | \
+				 FFB_FBC_YE_MASK | FFB_FBC_XE_MASK | \
+				 FFB_FBC_RGBE_MASK)
+#define FFB_FBC_DISABLED	(FFB_FBC_WE_FORCEOFF | FFB_FBC_ZE_OFF | \
+				 FFB_FBC_YE_OFF | FFB_FBC_XE_OFF | \
+				 FFB_FBC_RGBE_OFF)
+
+#define FFB_ROP_NEW		0x83
+
+/* Compare: the A/B match test against the WID planes is kernel owned */
+#define FFB_CMP_MATCHAB_SHIFT	8
+#define FFB_CMP_MATCH_ALWAYS	0x80
+#define FFB_CMP_MATCH_EQ	0x82
+#define FFB_CMP_MAGN_ALWAYS	0x80
+#define FFB_MATCHAB_WID		0xff000000
+
+#define FFB_UCSR_FIFO_MASK	0x00000fff
+#define FFB_UCSR_FB_BUSY	0x01000000
+#define FFB_UCSR_RP_BUSY	0x02000000
+#define FFB_UCSR_ALL_BUSY	(FFB_UCSR_RP_BUSY | FFB_UCSR_FB_BUSY)
+#define FFB_UCSR_READ_ERR	0x40000000
+#define FFB_UCSR_FIFO_OVFL	0x80000000
+#define FFB_UCSR_ALL_ERRORS	(FFB_UCSR_READ_ERR | FFB_UCSR_FIFO_OVFL)
+
+#define FFB_FBCFG0_RES_MASK	0x00000030
+#define FFB_FBCFG0_RES_HIGH	0x00000030
+
+/* Register file shadowed per context, user writable state below 0x400 */
+#define FFB_NREGS		(0x400 / 4)
+#define FFB_REG_IDX(off)	((off) >> 2)
+
+/* Largest command stream accepted by one submission */
+#define FFB_CMDS_MAX		(4 << 20)
+
+struct ffb_device {
+	struct drm_device drm;
+
+	void __iomem *fbc;
+	void __iomem *sfb32;
+	u32 board;			/* FFB_BOARD_* */
+	u32 caps;			/* FFB_CAP_* */
+	u32 width, height;		/* screen */
+	u32 of_node;			/* phandle */
+
+	/* Serializes all FBC access */
+	struct mutex hw_lock;
+	int fifo_cache;
+	struct ffb_ctx *hw_ctx;		/* context the registers belong to */
+
+	/* Command submission waits for the X server and the VT */
+	wait_queue_head_t engine_queue;
+	struct drm_file *engine_owner;
+	bool have_master;
+
+	u32 view_seq;
 };
 
-#define FFB_MAX_CTXS	32
+#define to_ffb_device(dev)	container_of(dev, struct ffb_device, drm)
 
-enum ffb_chip_type {
-	ffb1_prototype = 0,	/* Early pre-FCS FFB */
-	ffb1_standard,		/* First FCS FFB, 100Mhz UPA, 66MHz gclk */
-	ffb1_speedsort,		/* Second FCS FFB, 100Mhz UPA, 75MHz gclk */
-	ffb2_prototype,		/* Early pre-FCS vertical FFB2 */
-	ffb2_vertical,		/* First FCS FFB2/vertical, 100Mhz UPA, 100MHZ gclk,
-				   75(SingleBuffer)/83(DoubleBuffer) MHz fclk */
-	ffb2_vertical_plus,	/* Second FCS FFB2/vertical, same timings */
-	ffb2_horizontal,	/* First FCS FFB2/horizontal, same timings as FFB2/vert */
-	ffb2_horizontal_plus,	/* Second FCS FFB2/horizontal, same timings */
-	afb_m3,			/* FCS Elite3D, 3 float chips */
-	afb_m6			/* FCS Elite3D, 6 float chips */
+/* A window's part of a frame buffer plane, see ffb_drm.h */
+struct ffb_view {
+	struct drm_gem_object base;
+	u32 plane;
+	u32 wid;
+	s32 x, y;
+	u32 width, height;
+	u32 seq;
 };
 
-typedef struct ffb_dev_priv {
-	/* Misc software state. */
-	int prom_node;
-	enum ffb_chip_type ffb_type;
-	u64 card_phys_base;
-	struct miscdevice miscdev;
+#define to_ffb_view(obj)	container_of(obj, struct ffb_view, base)
 
-	/* Controller registers. */
-	ffb_fbcPtr regs;
+/*
+ * Current render target binding, resolved from the views at bind time.
+ * Slots: 0 and 1 color views, 2 depth view, selected by the FBC WB/RB
+ * fields A, B and C.
+ */
+#define FFB_BIND_SLOTS		3
 
-	/* Context table. */
-	struct ffb_hw_context *hw_state[FFB_MAX_CTXS];
-} ffb_dev_priv_t;
+struct ffb_binding {
+	u32 slots;		/* bound slots, as FBC WB bits */
+	u8 plane[FFB_BIND_SLOTS];
+	u32 wid;
+	s32 x1, y1, x2, y2;	/* clip, exclusive */
+};
 
-extern unsigned long ffb_get_unmapped_area(struct file *filp,
-					   unsigned long hint,
-					   unsigned long len,
-					   unsigned long pgoff,
-					   unsigned long flags);
-extern void ffb_set_context_ioctls(void);
-extern drm_ioctl_desc_t DRM(ioctls)[];
+struct ffb_ctx {
+	u32 regs[FFB_NREGS];	/* effective register values */
+	struct ffb_binding bind;
+};
 
-extern int ffb_driver_context_switch(drm_device_t * dev, int old, int new);
+struct ffb_file {
+	struct xarray ctxs;
+};
+
+/* ffb_hw.c */
+static inline u32 ffb_rreg(struct ffb_device *fdev, u32 off)
+{
+	return ioread32be(fdev->fbc + off);
+}
+
+int ffb_fifo_reserve(struct ffb_device *fdev, int n);
+
+static inline void ffb_wreg(struct ffb_device *fdev, u32 off, u32 val)
+{
+	iowrite32be(val, fdev->fbc + off);
+}
+
+int ffb_wait_idle(struct ffb_device *fdev);
+void ffb_ctx_init_regs(struct ffb_device *fdev, struct ffb_ctx *ctx);
+int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx);
+int ffb_apply_binding(struct ffb_device *fdev, struct ffb_ctx *ctx);
+u32 ffb_effective_fbc(const struct ffb_ctx *ctx);
+void ffb_clip_vclip(const struct ffb_ctx *ctx, u32 *vmin, u32 *vmax);
+int ffb_hw_copy(struct ffb_device *fdev, struct ffb_view *src,
+		struct ffb_view *dst, const struct drm_ffb_pkt_copy *copy);
+int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
+		  const struct drm_ffb_pixels *args);
+int ffb_hw_paint_wid(struct ffb_device *fdev, const struct drm_clip_rect *rects,
+		     u32 nr_rects, u32 wid, u32 planes);
+void ffb_hw_init(struct ffb_device *fdev);
+
+/* ffb_submit.c */
+int ffb_hw_begin(struct ffb_device *fdev, struct drm_file *file_priv);
+int ffb_submit_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+int ffb_wait_ioctl(struct drm_device *dev, void *data,
+		   struct drm_file *file_priv);
+int ffb_pixels_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+int ffb_paint_wid_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv);
+int ffb_engine_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+void ffb_engine_release(struct ffb_device *fdev, struct drm_file *file_priv);
+
+/* ffb_drv.c */
+struct ffb_view *ffb_view_lookup(struct drm_file *file_priv, u32 handle);
+bool ffb_view_valid(const struct ffb_view *view);
+
+#endif

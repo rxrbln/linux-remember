@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_FFB
+	tristate "Sun Creator/Creator3D/Elite3D 3D acceleration"
+	depends on DRM && OF && (SPARC64 || COMPILE_TEST)
+	help
+	  Render-only DRM driver for the raster pipeline of the Sun UPA
+	  Creator, Creator3D and Elite3D (FFB/AFB) frame buffers, used by
+	  the Mesa ffb DRI2 driver.  Rendering is done by validated FBC
+	  register writes limited to the window of the bound buffer.  The
+	  display stays with the ffb fbdev driver and the X server.
+
+	  If M is selected, the module will be called ffb.

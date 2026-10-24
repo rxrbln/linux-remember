@@ -1,350 +1,574 @@
-/* $Id: ffb_drv.c,v 1.16 2001/10/18 16:00:24 davem Exp $
- * ffb_drv.c: Creator/Creator3D direct rendering driver.
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/* ffb_drv.c: Creator/Creator3D/Elite3D direct rendering driver.
  *
  * Copyright (C) 2000 David S. Miller (davem@redhat.com)
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Render-only DRM driver for the 3D raster pipeline of the Sun UPA frame
+ * buffers.  The display stays with the ffb fbdev driver and the X server,
+ * which owns the RAMDAC and the window ID tables.
  */
 
-#include "ffb.h"
-#include "drmP.h"
+#include <linux/io.h>
+#include <linux/list.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
 
 #include "ffb_drv.h"
 
-#include <linux/smp_lock.h>
-#include <asm/shmparam.h>
-#include <asm/oplib.h>
-#include <asm/upa.h>
+/*
+ * Buffer objects: views of the frame buffer planes
+ */
 
-#define DRIVER_AUTHOR		"David S. Miller"
-
-#define DRIVER_NAME		"ffb"
-#define DRIVER_DESC		"Creator/Creator3D"
-#define DRIVER_DATE		"20000517"
-
-#define DRIVER_MAJOR		0
-#define DRIVER_MINOR		0
-#define DRIVER_PATCHLEVEL	1
-
-typedef struct _ffb_position_t {
-	int node;
-	int root;
-} ffb_position_t;
-
-static ffb_position_t *ffb_position;
-
-static void get_ffb_type(ffb_dev_priv_t * ffb_priv, int instance)
+static void ffb_view_free(struct drm_gem_object *obj)
 {
-	volatile unsigned char *strap_bits;
-	unsigned char val;
+	struct ffb_view *view = to_ffb_view(obj);
 
-	strap_bits = (volatile unsigned char *)
-	    (ffb_priv->card_phys_base + 0x00200000UL);
-
-	/* Don't ask, you have to read the value twice for whatever
-	 * reason to get correct contents.
-	 */
-	val = upa_readb(strap_bits);
-	val = upa_readb(strap_bits);
-	switch (val & 0x78) {
-	case (0x0 << 5) | (0x0 << 3):
-		ffb_priv->ffb_type = ffb1_prototype;
-		printk("ffb%d: Detected FFB1 pre-FCS prototype\n", instance);
-		break;
-	case (0x0 << 5) | (0x1 << 3):
-		ffb_priv->ffb_type = ffb1_standard;
-		printk("ffb%d: Detected FFB1\n", instance);
-		break;
-	case (0x0 << 5) | (0x3 << 3):
-		ffb_priv->ffb_type = ffb1_speedsort;
-		printk("ffb%d: Detected FFB1-SpeedSort\n", instance);
-		break;
-	case (0x1 << 5) | (0x0 << 3):
-		ffb_priv->ffb_type = ffb2_prototype;
-		printk("ffb%d: Detected FFB2/vertical pre-FCS prototype\n",
-		       instance);
-		break;
-	case (0x1 << 5) | (0x1 << 3):
-		ffb_priv->ffb_type = ffb2_vertical;
-		printk("ffb%d: Detected FFB2/vertical\n", instance);
-		break;
-	case (0x1 << 5) | (0x2 << 3):
-		ffb_priv->ffb_type = ffb2_vertical_plus;
-		printk("ffb%d: Detected FFB2+/vertical\n", instance);
-		break;
-	case (0x2 << 5) | (0x0 << 3):
-		ffb_priv->ffb_type = ffb2_horizontal;
-		printk("ffb%d: Detected FFB2/horizontal\n", instance);
-		break;
-	case (0x2 << 5) | (0x2 << 3):
-		ffb_priv->ffb_type = ffb2_horizontal;
-		printk("ffb%d: Detected FFB2+/horizontal\n", instance);
-		break;
-	default:
-		ffb_priv->ffb_type = ffb2_vertical;
-		printk("ffb%d: Unknown boardID[%08x], assuming FFB2\n",
-		       instance, val);
-		break;
-	};
+	drm_gem_object_release(obj);
+	kfree(view);
 }
 
-static void ffb_apply_upa_parent_ranges(int parent,
-					struct linux_prom64_registers *regs)
+static const struct drm_gem_object_funcs ffb_view_funcs = {
+	.free = ffb_view_free,
+};
+
+struct ffb_view *ffb_view_lookup(struct drm_file *file_priv, u32 handle)
 {
-	struct linux_prom64_ranges ranges[PROMREG_MAX];
-	char name[128];
-	int len, i;
+	struct drm_gem_object *obj = drm_gem_object_lookup(file_priv, handle);
 
-	prom_getproperty(parent, "name", name, sizeof(name));
-	if (strcmp(name, "upa") != 0)
-		return;
-
-	len =
-	    prom_getproperty(parent, "ranges", (void *)ranges, sizeof(ranges));
-	if (len <= 0)
-		return;
-
-	len /= sizeof(struct linux_prom64_ranges);
-	for (i = 0; i < len; i++) {
-		struct linux_prom64_ranges *rng = &ranges[i];
-		u64 phys_addr = regs->phys_addr;
-
-		if (phys_addr >= rng->ot_child_base &&
-		    phys_addr < (rng->ot_child_base + rng->or_size)) {
-			regs->phys_addr -= rng->ot_child_base;
-			regs->phys_addr += rng->ot_parent_base;
-			return;
-		}
-	}
-
-	return;
+	return obj ? to_ffb_view(obj) : NULL;
 }
 
-static int ffb_init_one(drm_device_t * dev, int prom_node, int parent_node,
-			int instance)
+/* Called with hw_lock held */
+bool ffb_view_valid(const struct ffb_view *view)
 {
-	struct linux_prom64_registers regs[2 * PROMREG_MAX];
-	ffb_dev_priv_t *ffb_priv = (ffb_dev_priv_t *) dev->dev_private;
-	int i;
+	return view->width && view->height;
+}
 
-	ffb_priv->prom_node = prom_node;
-	if (prom_getproperty(ffb_priv->prom_node, "reg",
-			     (void *)regs, sizeof(regs)) <= 0) {
+static int ffb_view_check(u32 wid, s32 x, s32 y, u32 width, u32 height)
+{
+	if (wid > 0xff || abs(x) > FFB_MAX_COORD || abs(y) > FFB_MAX_COORD ||
+	    width > FFB_MAX_COORD || height > FFB_MAX_COORD)
 		return -EINVAL;
-	}
-	ffb_apply_upa_parent_ranges(parent_node, &regs[0]);
-	ffb_priv->card_phys_base = regs[0].phys_addr;
-	ffb_priv->regs = (ffb_fbcPtr)
-	    (regs[0].phys_addr + 0x00600000UL);
-	get_ffb_type(ffb_priv, instance);
-	for (i = 0; i < FFB_MAX_CTXS; i++)
-		ffb_priv->hw_state[i] = NULL;
-
 	return 0;
 }
 
-static drm_map_t *ffb_find_map(struct file *filp, unsigned long off)
+static int ffb_view_create_ioctl(struct drm_device *dev, void *data,
+				 struct drm_file *file_priv)
 {
-	drm_file_t *priv = filp->private_data;
-	drm_device_t *dev;
-	drm_map_list_t *r_list;
-	struct list_head *list;
-	drm_map_t *map;
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct drm_ffb_view_create *args = data;
+	struct ffb_view *view;
+	int ret;
 
-	if (!priv || (dev = priv->dev) == NULL)
-		return NULL;
-
-	list_for_each(list, &dev->maplist->head) {
-		r_list = (drm_map_list_t *) list;
-		map = r_list->map;
-		if (!map)
-			continue;
-		if (r_list->user_token == off)
-			return map;
+	if (args->pad)
+		return -EINVAL;
+	switch (args->plane) {
+	case FFB_PLANE_A:
+		break;
+	case FFB_PLANE_B:
+		if (!(fdev->caps & FFB_CAP_DOUBLE_BUFFER))
+			return -ENODEV;
+		break;
+	case FFB_PLANE_C:
+		if (!(fdev->caps & FFB_CAP_Z_BUFFER))
+			return -ENODEV;
+		break;
+	default:
+		return -EINVAL;
 	}
+	ret = ffb_view_check(args->wid, args->x, args->y, args->width,
+			     args->height);
+	if (ret)
+		return ret;
 
-	return NULL;
-}
-
-unsigned long ffb_get_unmapped_area(struct file *filp,
-				    unsigned long hint,
-				    unsigned long len,
-				    unsigned long pgoff, unsigned long flags)
-{
-	drm_map_t *map = ffb_find_map(filp, pgoff << PAGE_SHIFT);
-	unsigned long addr = -ENOMEM;
-
-	if (!map)
-		return get_unmapped_area(NULL, hint, len, pgoff, flags);
-
-	if (map->type == _DRM_FRAME_BUFFER || map->type == _DRM_REGISTERS) {
-#ifdef HAVE_ARCH_FB_UNMAPPED_AREA
-		addr = get_fb_unmapped_area(filp, hint, len, pgoff, flags);
-#else
-		addr = get_unmapped_area(NULL, hint, len, pgoff, flags);
-#endif
-	} else if (map->type == _DRM_SHM && SHMLBA > PAGE_SIZE) {
-		unsigned long slack = SHMLBA - PAGE_SIZE;
-
-		addr = get_unmapped_area(NULL, hint, len + slack, pgoff, flags);
-		if (!(addr & ~PAGE_MASK)) {
-			unsigned long kvirt = (unsigned long)map->handle;
-
-			if ((kvirt & (SHMLBA - 1)) != (addr & (SHMLBA - 1))) {
-				unsigned long koff, aoff;
-
-				koff = kvirt & (SHMLBA - 1);
-				aoff = addr & (SHMLBA - 1);
-				if (koff < aoff)
-					koff += SHMLBA;
-
-				addr += (koff - aoff);
-			}
-		}
-	} else {
-		addr = get_unmapped_area(NULL, hint, len, pgoff, flags);
-	}
-
-	return addr;
-}
-
-static int ffb_presetup(drm_device_t * dev)
-{
-	ffb_dev_priv_t *ffb_priv;
-	int ret = 0;
-	int i = 0;
-
-	/* Check for the case where no device was found. */
-	if (ffb_position == NULL)
-		return -ENODEV;
-
-	/* code used to use numdevs no numdevs anymore */
-	ffb_priv = kmalloc(sizeof(ffb_dev_priv_t), GFP_KERNEL);
-	if (!ffb_priv)
+	view = kzalloc(sizeof(*view), GFP_KERNEL);
+	if (!view)
 		return -ENOMEM;
-	memset(ffb_priv, 0, sizeof(*ffb_priv));
-	dev->dev_private = ffb_priv;
 
-	ret = ffb_init_one(dev, ffb_position[i].node, ffb_position[i].root, i);
+	/* Views have no backing storage */
+	view->base.funcs = &ffb_view_funcs;
+	drm_gem_private_object_init(dev, &view->base, PAGE_SIZE);
+	view->plane = args->plane;
+	view->wid = args->wid;
+	view->x = args->x;
+	view->y = args->y;
+	view->width = args->width;
+	view->height = args->height;
+
+	mutex_lock(&fdev->hw_lock);
+	view->seq = ++fdev->view_seq;
+	mutex_unlock(&fdev->hw_lock);
+
+	ret = drm_gem_handle_create(file_priv, &view->base, &args->handle);
+	drm_gem_object_put(&view->base);
 	return ret;
 }
 
-static void ffb_driver_release(drm_device_t * dev, struct file *filp)
+static int ffb_view_update_ioctl(struct drm_device *dev, void *data,
+				 struct drm_file *file_priv)
 {
-	ffb_dev_priv_t *fpriv = (ffb_dev_priv_t *) dev->dev_private;
-	int context = _DRM_LOCKING_CONTEXT(dev->lock.hw_lock->lock);
-	int idx;
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct drm_ffb_view_update *args = data;
+	struct ffb_view *view;
+	int ret;
 
-	idx = context - 1;
-	if (fpriv &&
-	    context != DRM_KERNEL_CONTEXT && fpriv->hw_state[idx] != NULL) {
-		kfree(fpriv->hw_state[idx]);
-		fpriv->hw_state[idx] = NULL;
+	ret = ffb_view_check(args->wid, args->x, args->y, args->width,
+			     args->height);
+	if (ret)
+		return ret;
+
+	view = ffb_view_lookup(file_priv, args->handle);
+	if (!view)
+		return -ENOENT;
+
+	mutex_lock(&fdev->hw_lock);
+	view->wid = args->wid;
+	view->x = args->x;
+	view->y = args->y;
+	view->width = args->width;
+	view->height = args->height;
+	view->seq = ++fdev->view_seq;
+	mutex_unlock(&fdev->hw_lock);
+
+	drm_gem_object_put(&view->base);
+	return 0;
+}
+
+static int ffb_view_exchange_ioctl(struct drm_device *dev, void *data,
+				   struct drm_file *file_priv)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct drm_ffb_view_exchange *args = data;
+	struct ffb_view *a, *b;
+	u32 plane;
+	int ret;
+
+	a = ffb_view_lookup(file_priv, args->handle[0]);
+	if (!a)
+		return -ENOENT;
+	b = ffb_view_lookup(file_priv, args->handle[1]);
+	if (!b) {
+		drm_gem_object_put(&a->base);
+		return -ENOENT;
 	}
-}
 
-static void ffb_driver_pretakedown(drm_device_t * dev)
-{
-	kfree(dev->dev_private);
-}
+	ret = ffb_hw_begin(fdev, file_priv);
+	if (ret)
+		goto out;
 
-static int ffb_driver_postcleanup(drm_device_t * dev)
-{
-	kfree(ffb_position);
-	return 0;
-}
-
-static void ffb_driver_kernel_context_switch_unlock(struct drm_device *dev,
-						    drm_lock_t * lock)
-{
-	dev->lock.filp = 0;
-	{
-		__volatile__ unsigned int *plock = &dev->lock.hw_lock->lock;
-		unsigned int old, new, prev, ctx;
-
-		ctx = lock->context;
-		do {
-			old = *plock;
-			new = ctx;
-			prev = cmpxchg(plock, old, new);
-		} while (prev != old);
+	if (a == b || a->plane == FFB_PLANE_C || b->plane == FFB_PLANE_C) {
+		ret = -EINVAL;
+	} else {
+		/* Rendering to the old back buffer has to finish first */
+		ret = ffb_wait_idle(fdev);
+		if (!ret) {
+			plane = a->plane;
+			a->plane = b->plane;
+			b->plane = plane;
+			a->seq = ++fdev->view_seq;
+			b->seq = ++fdev->view_seq;
+		}
 	}
-	wake_up_interruptible(&dev->lock.lock_queue);
+	mutex_unlock(&fdev->hw_lock);
+out:
+	drm_gem_object_put(&b->base);
+	drm_gem_object_put(&a->base);
+	return ret;
 }
 
-static unsigned long ffb_driver_get_map_ofs(drm_map_t * map)
+static int ffb_view_info_ioctl(struct drm_device *dev, void *data,
+			       struct drm_file *file_priv)
 {
-	return (map->offset & 0xffffffff);
-}
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct drm_ffb_view_info *args = data;
+	struct ffb_view *view;
 
-static unsigned long ffb_driver_get_reg_ofs(drm_device_t * dev)
-{
-	ffb_dev_priv_t *ffb_priv = (ffb_dev_priv_t *) dev->dev_private;
+	view = ffb_view_lookup(file_priv, args->handle);
+	if (!view)
+		return -ENOENT;
 
-	if (ffb_priv)
-		return ffb_priv->card_phys_base;
+	mutex_lock(&fdev->hw_lock);
+	args->plane = view->plane;
+	args->x = view->x;
+	args->y = view->y;
+	args->width = view->width;
+	args->height = view->height;
+	args->wid = view->wid;
+	args->seq = view->seq;
+	mutex_unlock(&fdev->hw_lock);
 
+	drm_gem_object_put(&view->base);
 	return 0;
 }
 
-static int postinit(struct drm_device *dev, unsigned long flags)
+/*
+ * Rendering contexts, the DRI1 driver switched their state on lock changes
+ */
+
+static int ffb_ctx_create_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *file_priv)
 {
-	DRM_INFO("Initialized %s %d.%d.%d %s on minor %d\n",
-		 DRIVER_NAME,
-		 DRIVER_MAJOR,
-		 DRIVER_MINOR, DRIVER_PATCHLEVEL, DRIVER_DATE, dev->minor);
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct ffb_file *ffile = file_priv->driver_priv;
+	struct drm_ffb_ctx *args = data;
+	struct ffb_ctx *ctx;
+	int ret;
+
+	if (args->pad)
+		return -EINVAL;
+
+	ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ffb_ctx_init_regs(fdev, ctx);
+
+	ret = xa_alloc(&ffile->ctxs, &args->ctx_id, ctx, xa_limit_32b,
+		       GFP_KERNEL);
+	if (ret)
+		kfree(ctx);
+	return ret;
+}
+
+static void ffb_ctx_destroy(struct ffb_device *fdev, struct ffb_file *ffile,
+			    u32 id)
+{
+	struct ffb_ctx *ctx;
+
+	mutex_lock(&fdev->hw_lock);
+	ctx = xa_erase(&ffile->ctxs, id);
+	if (ctx && fdev->hw_ctx == ctx)
+		fdev->hw_ctx = NULL;
+	mutex_unlock(&fdev->hw_lock);
+	kfree(ctx);
+}
+
+static int ffb_ctx_destroy_ioctl(struct drm_device *dev, void *data,
+				 struct drm_file *file_priv)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct ffb_file *ffile = file_priv->driver_priv;
+	struct drm_ffb_ctx *args = data;
+
+	if (args->pad || !xa_load(&ffile->ctxs, args->ctx_id))
+		return -EINVAL;
+	ffb_ctx_destroy(fdev, ffile, args->ctx_id);
 	return 0;
 }
 
-static int version(drm_version_t * version)
+static int ffb_getparam_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file_priv)
 {
-	int len;
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct drm_ffb_getparam *args = data;
 
-	version->version_major = DRIVER_MAJOR;
-	version->version_minor = DRIVER_MINOR;
-	version->version_patchlevel = DRIVER_PATCHLEVEL;
-	DRM_COPY(version->name, DRIVER_NAME);
-	DRM_COPY(version->date, DRIVER_DATE);
-	DRM_COPY(version->desc, DRIVER_DESC);
+	if (args->pad)
+		return -EINVAL;
+
+	switch (args->param) {
+	case FFB_PARAM_BOARD:
+		args->value = fdev->board;
+		break;
+	case FFB_PARAM_CAPS:
+		args->value = fdev->caps;
+		break;
+	case FFB_PARAM_WIDTH:
+		args->value = fdev->width;
+		break;
+	case FFB_PARAM_HEIGHT:
+		args->value = fdev->height;
+		break;
+	case FFB_PARAM_OF_NODE:
+		args->value = fdev->of_node;
+		break;
+	case FFB_PARAM_CMDS_MAX:
+		args->value = FFB_CMDS_MAX;
+		break;
+	default:
+		return -EINVAL;
+	}
 	return 0;
 }
 
-static drm_ioctl_desc_t ioctls[] = {
-
+static const struct drm_ioctl_desc ffb_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(FFB_GETPARAM, ffb_getparam_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_CTX_CREATE, ffb_ctx_create_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_CTX_DESTROY, ffb_ctx_destroy_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_SUBMIT, ffb_submit_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_WAIT, ffb_wait_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_PIXELS, ffb_pixels_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_VIEW_INFO, ffb_view_info_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(FFB_VIEW_CREATE, ffb_view_create_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(FFB_VIEW_UPDATE, ffb_view_update_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(FFB_VIEW_EXCHANGE, ffb_view_exchange_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(FFB_PAINT_WID, ffb_paint_wid_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(FFB_ENGINE, ffb_engine_ioctl, DRM_MASTER),
 };
 
-static struct drm_driver driver = {
-	.driver_features = 0,
-	.dev_priv_size = sizeof(u32),
-	.release = ffb_driver_release,
-	.presetup = ffb_presetup,
-	.pretakedown = ffb_driver_pretakedown,
-	.postcleanup = ffb_driver_postcleanup,
-	.kernel_context_switch = ffb_driver_context_switch,
-	.kernel_context_switch_unlock = ffb_driver_kernel_context_switch_unlock,
-	.get_map_ofs = ffb_driver_get_map_ofs,
-	.get_reg_ofs = ffb_driver_get_reg_ofs,
-	.postinit = postinit,
-	.version = version,
-	.ioctls = ioctls,
-	.num_ioctls = DRM_ARRAY_SIZE(ioctls),
-	.fops = {
-		 .owner = THIS_MODULE,
-		 .open = drm_open,
-		 .release = drm_release,
-		 .ioctl = drm_ioctl,
-		 .mmap = drm_mmap,
-		 .poll = drm_poll,
-		 .fasync = drm_fasync,
-		 }
-	,
+static int ffb_open(struct drm_device *dev, struct drm_file *file_priv)
+{
+	struct ffb_file *ffile = kzalloc(sizeof(*ffile), GFP_KERNEL);
+
+	if (!ffile)
+		return -ENOMEM;
+	xa_init_flags(&ffile->ctxs, XA_FLAGS_ALLOC1);
+	file_priv->driver_priv = ffile;
+	return 0;
+}
+
+static void ffb_postclose(struct drm_device *dev, struct drm_file *file_priv)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct ffb_file *ffile = file_priv->driver_priv;
+	struct ffb_ctx *ctx;
+	unsigned long id;
+
+	ffb_engine_release(fdev, file_priv);
+
+	xa_for_each(&ffile->ctxs, id, ctx)
+		ffb_ctx_destroy(fdev, ffile, id);
+	xa_destroy(&ffile->ctxs);
+	kfree(ffile);
+}
+
+/* Only render while the X server owns the VT, the console uses the FBC */
+static void ffb_master_set(struct drm_device *dev, struct drm_file *file_priv,
+			   bool from_open)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+
+	mutex_lock(&fdev->hw_lock);
+	fdev->have_master = true;
+	fdev->hw_ctx = NULL;
+	fdev->fifo_cache = 0;
+	mutex_unlock(&fdev->hw_lock);
+	wake_up_all(&fdev->engine_queue);
+}
+
+static void ffb_master_drop(struct drm_device *dev, struct drm_file *file_priv)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+
+	mutex_lock(&fdev->hw_lock);
+	ffb_wait_idle(fdev);
+	fdev->have_master = false;
+	fdev->hw_ctx = NULL;
+	mutex_unlock(&fdev->hw_lock);
+}
+
+DEFINE_DRM_GEM_FOPS(ffb_driver_fops);
+
+static const struct drm_driver ffb_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.open = ffb_open,
+	.postclose = ffb_postclose,
+	.master_set = ffb_master_set,
+	.master_drop = ffb_master_drop,
+	.ioctls = ffb_ioctls,
+	.num_ioctls = ARRAY_SIZE(ffb_ioctls),
+	.fops = &ffb_driver_fops,
+	.name = DRIVER_NAME,
+	.desc = DRIVER_DESC,
+	.major = DRIVER_MAJOR,
+	.minor = DRIVER_MINOR,
+	.patchlevel = DRIVER_PATCHLEVEL,
 };
+
+/*
+ * Board detection, from the DRI1 driver and the X driver
+ */
+
+static const char *const ffb_board_names[] = {
+	[FFB_BOARD_FFB1] = "FFB1",
+	[FFB_BOARD_FFB2] = "FFB2",
+	[FFB_BOARD_FFB2PLUS] = "FFB2+",
+	[FFB_BOARD_AFB] = "Elite3D",
+};
+
+static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
+{
+	struct device_node *np = op->dev.of_node;
+	void __iomem *strap;
+	u8 sbits;
+
+	if (of_node_name_eq(np, "SUNW,afb")) {
+		fdev->board = FFB_BOARD_AFB;
+		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER;
+		return 0;
+	}
+
+	strap = ioremap(op->resource[0].start + FFB_EXP_POFF, PAGE_SIZE);
+	if (!strap)
+		return -ENOMEM;
+	/* The strapping bits have to be read twice to be correct */
+	sbits = ioread8(strap);
+	sbits = ioread8(strap);
+	iounmap(strap);
+
+	switch (sbits & 0x78) {
+	case (0x0 << 5) | (0x0 << 3):
+	case (0x0 << 5) | (0x1 << 3):
+	case (0x0 << 5) | (0x3 << 3):
+		fdev->board = FFB_BOARD_FFB1;
+		break;
+	case (0x1 << 5) | (0x2 << 3):
+		fdev->board = FFB_BOARD_FFB2PLUS;
+		break;
+	default:
+		/* FFB2+/horizontal is handled as FFB2 like the old drivers */
+		fdev->board = FFB_BOARD_FFB2;
+		break;
+	}
+
+	if (sbits & (1 << 1))
+		fdev->caps |= FFB_CAP_Z_BUFFER;
+	/* In high resolution the two buffers form one large frame buffer */
+	if ((sbits & (1 << 0)) &&
+	    (ffb_rreg(fdev, FFB_REG_FBCFG0) & FFB_FBCFG0_RES_MASK) !=
+	    FFB_FBCFG0_RES_HIGH)
+		fdev->caps |= FFB_CAP_DOUBLE_BUFFER;
+	return 0;
+}
+
+static int ffb_drm_probe(struct platform_device *pdev)
+{
+	struct platform_device *op = to_platform_device(pdev->dev.parent);
+	struct device_node *np = op->dev.of_node;
+	struct ffb_device *fdev;
+	u32 width, height;
+	int ret;
+
+	if (op->num_resources < 3)
+		return -ENODEV;
+	if (of_property_read_u32(np, "width", &width) ||
+	    of_property_read_u32(np, "height", &height) ||
+	    !width || !height || width > FFB_MAX_DIM || height > FFB_MAX_DIM)
+		return -ENODEV;
+
+	fdev = devm_drm_dev_alloc(&pdev->dev, &ffb_driver, struct ffb_device,
+				  drm);
+	if (IS_ERR(fdev))
+		return PTR_ERR(fdev);
+	platform_set_drvdata(pdev, fdev);
+
+	mutex_init(&fdev->hw_lock);
+	init_waitqueue_head(&fdev->engine_queue);
+	fdev->width = width;
+	fdev->height = height;
+	fdev->of_node = np->phandle;
+
+	fdev->fbc = devm_ioremap(&pdev->dev, op->resource[2].start,
+				 FFB_FBC_SIZE);
+	fdev->sfb32 = devm_ioremap(&pdev->dev,
+				   op->resource[0].start + FFB_SFB32_POFF,
+				   FFB_SFB32_SIZE);
+	if (!fdev->fbc || !fdev->sfb32)
+		return -ENOMEM;
+
+	ret = ffb_probe_board(fdev, op);
+	if (ret)
+		return ret;
+
+	ffb_hw_init(fdev);
+
+	ret = drm_dev_register(&fdev->drm, 0);
+	if (ret)
+		return ret;
+
+	drm_info(&fdev->drm, "%pOF: %s %ux%u%s%s\n", np,
+		 ffb_board_names[fdev->board], width, height,
+		 fdev->caps & FFB_CAP_DOUBLE_BUFFER ? ", double buffered" : "",
+		 fdev->caps & FFB_CAP_Z_BUFFER ? ", Z buffer" : "");
+	return 0;
+}
+
+static void ffb_drm_remove(struct platform_device *pdev)
+{
+	struct ffb_device *fdev = platform_get_drvdata(pdev);
+
+	drm_dev_unplug(&fdev->drm);
+}
+
+static struct platform_driver ffb_platform_driver = {
+	.driver = {
+		.name = "ffb-drm",
+	},
+	.probe = ffb_drm_probe,
+	.remove = ffb_drm_remove,
+};
+
+/*
+ * The OF device itself is bound by the ffb fbdev driver, which the X server
+ * uses to map the board.  The render device is a child of it.
+ */
+struct ffb_child {
+	struct list_head node;
+	struct platform_device *pdev;
+};
+
+static LIST_HEAD(ffb_children);
+
+static void ffb_add_child(struct device_node *np)
+{
+	struct platform_device *op = of_find_device_by_node(np);
+	struct ffb_child *child;
+
+	if (!op)
+		return;
+
+	child = kzalloc(sizeof(*child), GFP_KERNEL);
+	if (child) {
+		child->pdev = platform_device_register_data(&op->dev, "ffb-drm",
+							    PLATFORM_DEVID_AUTO,
+							    NULL, 0);
+		if (IS_ERR(child->pdev))
+			kfree(child);
+		else
+			list_add_tail(&child->node, &ffb_children);
+	}
+	put_device(&op->dev);
+}
+
+static void ffb_remove_children(void)
+{
+	struct ffb_child *child, *tmp;
+
+	list_for_each_entry_safe(child, tmp, &ffb_children, node) {
+		platform_device_unregister(child->pdev);
+		list_del(&child->node);
+		kfree(child);
+	}
+}
 
 static int __init ffb_init(void)
 {
-	return -ENODEV;
+	struct device_node *np;
+	int ret;
+
+	ret = platform_driver_register(&ffb_platform_driver);
+	if (ret)
+		return ret;
+
+	for_each_node_by_name(np, "SUNW,ffb")
+		ffb_add_child(np);
+	for_each_node_by_name(np, "SUNW,afb")
+		ffb_add_child(np);
+	return 0;
 }
 
 static void __exit ffb_exit(void)
 {
+	ffb_remove_children();
+	platform_driver_unregister(&ffb_platform_driver);
 }
 
 module_init(ffb_init);

@@ -178,6 +178,7 @@ obj-$(CONFIG_DRM_AMDGPU)+= amd/amdgpu/
 obj-$(CONFIG_DRM_AMDGPU)+= amd/amdxcp/
 obj-$(CONFIG_DRM_I915)	+= i915/
 obj-$(CONFIG_DRM_XE)	+= xe/
+obj-$(CONFIG_DRM_FFB)	+= ffb/
 obj-$(CONFIG_DRM_KMB_DISPLAY)  += kmb/
 obj-$(CONFIG_DRM_GLINT)	+= glint/
 obj-$(CONFIG_DRM_MACH64)	+= mach64/
