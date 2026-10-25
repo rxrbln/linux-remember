@@ -11,7 +11,9 @@
  */
 
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/pci.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -28,7 +30,12 @@ static int tdfx_agp_fifo;
 module_param_named(agp_fifo, tdfx_agp_fifo, int, 0444);
 MODULE_PARM_DESC(agp_fifo, "Command FIFO in AGP memory (0 = video memory (default), 1 = AGP at the highest rate, 2/4 = AGP 2x/4x)");
 
+static bool tdfx_use_irq = true;
+module_param_named(irq, tdfx_use_irq, bool, 0444);
+MODULE_PARM_DESC(irq, "Batch completion by user interrupt when it works (1 = default) or polling (0)");
+
 #define TDFX_POLL_NS		(25 * NSEC_PER_USEC)
+#define TDFX_POLL_IRQ_NS	(2 * NSEC_PER_MSEC)	/* backup with interrupts */
 #define TDFX_IDLE_USEC		100000
 #define TDFX_MAX_BATCH_DW	(64 * 1024 / 4)
 
@@ -157,6 +164,8 @@ void tdfx_engine_reset(struct tdfx_device *tdev)
 	if (tdfx_wait_hw_idle(tdev))
 		drm_err(&tdev->drm, "engine still busy after reset (status 0x%08x)\n",
 			TDFX_READ(TDFX_STATUS));
+	if (tdev->irq_fence)
+		TDFX_WRITE(TDFX_INTRCTRL, TDFX_INTR_USER_EN | TDFX_INTR_PCI_CLEAR);
 }
 
 /* ================================================================
@@ -262,20 +271,32 @@ static bool tdfx_fence_process(struct tdfx_device *tdev)
 	return busy;
 }
 
+/*
+ * With user interrupts the running batch reports its end, the poll is a
+ * backup; it is short only while the engine finishes after the interrupt.
+ */
+static u64 tdfx_poll_ns(struct tdfx_device *tdev)
+{
+	if (!tdev->irq_fence ||
+	    READ_ONCE(tdev->irq_tag) == (u8)READ_ONCE(tdev->seq_emitted))
+		return TDFX_POLL_NS;
+	return TDFX_POLL_IRQ_NS;
+}
+
 static void tdfx_poll_start(struct tdfx_device *tdev)
 {
 	if (!hrtimer_is_queued(&tdev->poll_timer))
-		hrtimer_start(&tdev->poll_timer, ns_to_ktime(TDFX_POLL_NS),
+		hrtimer_start(&tdev->poll_timer, ns_to_ktime(tdfx_poll_ns(tdev)),
 			      HRTIMER_MODE_REL_SOFT);
 }
 
-/* No completion interrupt is known, batches are polled for */
 static enum hrtimer_restart tdfx_poll_timer(struct hrtimer *t)
 {
 	struct tdfx_device *tdev = container_of(t, struct tdfx_device, poll_timer);
 
 	if (tdfx_fence_process(tdev))
-		hrtimer_start(t, ns_to_ktime(TDFX_POLL_NS), HRTIMER_MODE_REL_SOFT);
+		hrtimer_start(t, ns_to_ktime(tdfx_poll_ns(tdev)),
+			      HRTIMER_MODE_REL_SOFT);
 	return HRTIMER_NORESTART;
 }
 
@@ -470,6 +491,9 @@ int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw)
 {
 	int ret;
 
+	/* room for the end of batch marker stays reserved */
+	ndw += TDFX_MARKER_DW;
+
 	if (WARN_ON(ndw + TDFX_JMP_DW + 1 > tdev->ring_dw / 2))
 		return -EINVAL;
 
@@ -542,6 +566,17 @@ int tdfx_ring_kick(struct tdfx_device *tdev)
 		ret = tdfx_ring_wait(tdev, seq - tdev->nr_batches);
 		if (ret)
 			return ret;
+	}
+
+	/* The pipeline drains (nopCMD) before the interrupt reports the end */
+	if (tdev->irq_fence) {
+		const u32 marker[TDFX_MARKER_DW] = {
+			TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_NOPCMD << 3), 0,
+			TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_USERINTRCMD << 3),
+			(u32)(u8)seq << TDFX_USERINTR_TAG_SHIFT,
+		};
+
+		tdfx_ring_write(tdev, marker, TDFX_MARKER_DW);
 	}
 
 	b = &tdev->batch[seq % tdev->nr_batches];
@@ -791,10 +826,122 @@ static int tdfx_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "moves %lld\nmove_bytes %lld\nmove_ns %lld\nevictions %lld\n",
 		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
 		   atomic64_read(&st->move_ns), atomic64_read(&st->evictions));
+	seq_printf(m, "irqs %lld\nirq_fence %d\nintrctrl 0x%08x\n",
+		   atomic64_read(&st->irqs), tdev->irq_fence,
+		   TDFX_READ(TDFX_INTRCTRL));
 	return 0;
 }
 
 void tdfx_stats_init(struct tdfx_device *tdev)
 {
 	drm_debugfs_add_file(&tdev->drm, "tdfx_stats", tdfx_stats_show, NULL);
+}
+
+/* ================================================================
+ * User interrupts
+ */
+
+static irqreturn_t tdfx_irq_handler(int irq, void *arg)
+{
+	struct tdfx_device *tdev = arg;
+	u32 ctrl = TDFX_READ(TDFX_INTRCTRL);
+
+	if (!(ctrl & TDFX_INTR_USER))
+		return IRQ_NONE;
+
+	/* writing 0 to the generated bit and 1 to bit 31 clears it */
+	TDFX_WRITE(TDFX_INTRCTRL, (ctrl & TDFX_INTR_ENABLES) | TDFX_INTR_PCI_CLEAR);
+	WRITE_ONCE(tdev->irq_tag, (ctrl >> TDFX_INTR_TAG_SHIFT) & 0xff);
+	atomic64_inc(&tdev->stats.irqs);
+
+	/* a running poll callback reschedules itself */
+	if (tdfx_fence_process(tdev) &&
+	    hrtimer_try_to_cancel(&tdev->poll_timer) >= 0)
+		hrtimer_start(&tdev->poll_timer, ns_to_ktime(tdfx_poll_ns(tdev)),
+			      HRTIMER_MODE_REL_SOFT);
+	return IRQ_HANDLED;
+}
+
+/*
+ * The spec describes userIntrCMD bit 0 both ways (8.32 and 8.74.5); with 0
+ * a tagged interrupt is expected, 1 stalls the engine until the interrupt
+ * is cleared.  The Voodoo Banshee (rev 3) sets no interrupt, the other
+ * chips are probed.
+ */
+static bool tdfx_user_intr_probe(struct tdfx_device *tdev)
+{
+	const u8 tag = 0x5a;
+	const u32 cmd[TDFX_MARKER_DW] = {
+		TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_NOPCMD << 3), 0,
+		TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_USERINTRCMD << 3),
+		(u32)tag << TDFX_USERINTR_TAG_SHIFT,
+	};
+	u32 ctrl = 0;
+	int i, ret;
+
+	TDFX_WRITE(TDFX_INTRCTRL, TDFX_INTR_USER_EN | TDFX_INTR_PCI_CLEAR);
+	ret = tdfx_ring_begin(tdev, TDFX_MARKER_DW);
+	if (ret)
+		return false;
+	tdfx_ring_write(tdev, cmd, TDFX_MARKER_DW);
+	ret = tdfx_ring_kick(tdev);
+	for (i = 0; !ret && i < 50; i++) {
+		ctrl = TDFX_READ(TDFX_INTRCTRL);
+		if (ctrl & TDFX_INTR_USER)
+			break;
+		usleep_range(1000, 2000);
+	}
+	TDFX_WRITE(TDFX_INTRCTRL, TDFX_INTR_USER_EN | TDFX_INTR_PCI_CLEAR);
+	if (!ret)
+		ret = tdfx_wait_idle_locked(tdev);
+	drm_dbg_driver(&tdev->drm, "userIntrCMD 0x%x: intrCtrl 0x%08x\n",
+		       cmd[3], ctrl);
+	return !ret && (ctrl & TDFX_INTR_USER) &&
+	       ((ctrl >> TDFX_INTR_TAG_SHIFT) & 0xff) == tag;
+}
+
+void tdfx_irq_init(struct tdfx_device *tdev)
+{
+	struct pci_dev *pdev = to_pci_dev(tdev->drm.dev);
+	int ret;
+
+	if (!tdfx_use_irq || !pdev->irq)
+		return;
+
+	mutex_lock(&tdev->submit_lock);
+	if (!tdfx_user_intr_probe(tdev))
+		goto off;
+
+	ret = request_irq(pdev->irq, tdfx_irq_handler, IRQF_SHARED, "tdfx", tdev);
+	if (ret) {
+		drm_info(&tdev->drm, "interrupt %u unavailable (%d), polling\n",
+			 pdev->irq, ret);
+		goto off;
+	}
+	tdev->irq = pdev->irq;
+	tdev->irq_fence = true;
+	mutex_unlock(&tdev->submit_lock);
+	drm_info(&tdev->drm, "batch completion by user interrupt on irq %u\n",
+		 tdev->irq);
+	return;
+
+off:
+	TDFX_WRITE(TDFX_INTRCTRL, TDFX_INTR_PCI_CLEAR);
+	mutex_unlock(&tdev->submit_lock);
+	drm_info(&tdev->drm, "no user interrupt, batches are polled\n");
+}
+
+void tdfx_irq_fini(struct tdfx_device *tdev)
+{
+	if (!tdev->irq)
+		return;
+
+	mutex_lock(&tdev->submit_lock);
+	if (tdev->seq_queued != tdev->seq_retired)
+		tdfx_seq_wait(tdev, tdev->seq_queued);
+	tdev->irq_fence = false;
+	TDFX_WRITE(TDFX_INTRCTRL, TDFX_INTR_PCI_CLEAR);
+	mutex_unlock(&tdev->submit_lock);
+	free_irq(tdev->irq, tdev);
+	tdev->irq = 0;
 }

@@ -54,6 +54,7 @@
 
 /* Words of the jump at the end of the ring, AGP jumps take two */
 #define TDFX_JMP_DW		2
+#define TDFX_MARKER_DW		4	/* nopCMD and userIntrCMD ending a batch */
 
 struct tdfx_batch {
 	u32 start;		/* ring dword offset */
@@ -78,6 +79,7 @@ struct tdfx_stats {
 	atomic64_t moves;
 	atomic64_t move_bytes;
 	atomic64_t evictions;
+	atomic64_t irqs;
 };
 
 struct tdfx_device {
@@ -125,6 +127,11 @@ struct tdfx_device {
 	unsigned long last_progress;
 	u32 last_rdptr;
 	struct work_struct reset_work;
+
+	/* Batches end with a USERINTERRUPT tagged with their seqno */
+	int irq;		/* PCI interrupt, 0 when polling */
+	bool irq_fence;
+	u8 irq_tag;		/* tag of the last user interrupt */
 
 	struct mutex submit_lock;
 	struct tdfx_stats stats;
@@ -192,6 +199,8 @@ static inline bool tdfx_is_napalm(struct tdfx_device *tdev)
 				/* tdfx_fifo.c */
 int tdfx_fifo_init(struct tdfx_device *tdev);
 void tdfx_fifo_fini(struct tdfx_device *tdev);
+void tdfx_irq_init(struct tdfx_device *tdev);
+void tdfx_irq_fini(struct tdfx_device *tdev);
 void tdfx_fence_init(struct tdfx_device *tdev);
 void tdfx_fence_fini(struct tdfx_device *tdev);
 int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw);
@@ -268,6 +277,15 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #define TDFX_VIDSCREENSIZE	0x098
 #define TDFX_VIDDESKSTART	0x0e4
 #define TDFX_VIDDESKSTRIDE	0x0e8
+
+/* 3D registers (memBase0 + 0x200000), dword indices */
+#define TDFX_3D_REG(r)		(0x200000 + (r) * 4)
+#define TDFX_INTRCTRL		TDFX_3D_REG(0x001)
+#	define TDFX_INTR_USER_EN	(1 << 5)
+#	define TDFX_INTR_USER		(1 << 11)
+#	define TDFX_INTR_TAG_SHIFT	12
+#	define TDFX_INTR_ENABLES	(0x3f | (3 << 20))
+#	define TDFX_INTR_PCI_CLEAR	(1u << 31)
 
 /* ================================================================
  * Command FIFO registers (memBase0 + 0x80000)
@@ -372,6 +390,8 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #	define TDFX_SWAP_VSYNC		(1 << 0)
 #	define TDFX_SWAP_INTERVAL_SHIFT	1
 #define TDFX_REG_LEFTOVERLAYBUF	0x094
+#define TDFX_REG_USERINTRCMD	0x04f	/* spec 8.32 */
+#	define TDFX_USERINTR_TAG_SHIFT	2
 
 #define TDFX_FBZCP_TEXTUREMAP	(1 << 27)
 

@@ -240,6 +240,7 @@ static int tdfx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	tdfx_check_lfb_tiling(tdev);
 	tdfx_stats_init(tdev);
+	tdfx_irq_init(tdev);
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)
@@ -255,6 +256,7 @@ static int tdfx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	return 0;
 
 err_fifo:
+	tdfx_irq_fini(tdev);
 	tdfx_fifo_fini(tdev);
 err_reserve:
 	tdfx_bo_put(tdev->reserve_bo);
@@ -270,6 +272,7 @@ static void tdfx_pci_remove(struct pci_dev *pdev)
 	struct tdfx_device *tdev = to_tdfx_device(dev);
 
 	drm_dev_unplug(dev);
+	tdfx_irq_fini(tdev);
 	tdfx_fifo_fini(tdev);
 	if (tdev->reserve_bo) {
 		tdfx_bo_put(tdev->reserve_bo);
