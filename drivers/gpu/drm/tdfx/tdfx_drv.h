@@ -147,7 +147,7 @@ struct tdfx_bo {
 	struct ttm_buffer_object tbo;
 	struct ttm_placement placement;
 	struct ttm_place place;
-	u32 domain;
+	u32 domain;	u32 submit_flags;	/* scratch of the submission holding the lock */
 };
 
 struct tdfx_fence {
