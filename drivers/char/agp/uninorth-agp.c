@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/init.h>
 #include <linux/pagemap.h>
+#include <linux/highmem.h>
 #include <linux/agp_backend.h>
 #include <linux/delay.h>
 #include <linux/vmalloc.h>
@@ -150,7 +151,7 @@ static int uninorth_configure(void)
 static int uninorth_insert_memory(struct agp_memory *mem, off_t pg_start, int type)
 {
 	int i, num_entries;
-	void *temp;
+	void *temp, *va;
 	u32 *gp;
 	int mask_type;
 
@@ -188,8 +189,10 @@ static int uninorth_insert_memory(struct agp_memory *mem, off_t pg_start, int ty
 		else
 			gp[i] =	cpu_to_le32((page_to_phys(mem->pages[i]) & 0xFFFFF000UL) |
 					    0x1UL);
-		flush_dcache_range((unsigned long)__va(page_to_phys(mem->pages[i])),
-				   (unsigned long)__va(page_to_phys(mem->pages[i]))+0x1000);
+		/* Pages may be highmem without a linear mapping */
+		va = kmap_local_page(mem->pages[i]);
+		flush_dcache_range((unsigned long)va, (unsigned long)va + PAGE_SIZE);
+		kunmap_local(va);
 	}
 	mb();
 	uninorth_tlbflush(mem);
