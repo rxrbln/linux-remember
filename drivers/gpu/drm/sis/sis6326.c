@@ -42,6 +42,14 @@ resource_size_t sis6326_probe_vram(struct sis_device *sdev)
 				       ((cfg & 0x06) >> 1)] * SZ_1M;
 }
 
+static void sis6326_enable_3d(struct sis_device *sdev)
+{
+	u8 v = sis_sr_read(sdev, SIS_SR_6326_3D);
+
+	if (!(v & SIS_SR39_6326_3D))
+		sis_sr_write(sdev, SIS_SR_6326_3D, v | SIS_SR39_6326_3D);
+}
+
 /*
  * Enables MMIO at BAR 1, the linear aperture at BAR 0 (unless the X driver
  * already placed it there), engine programming and the 3D engine, which
@@ -73,11 +81,7 @@ int sis6326_hw_init(struct sis_device *sdev)
 	v = sis_sr_read(sdev, SIS_SR_6326_ENGINE);
 	if (!(v & SIS_SR27_6326_ENGINE))
 		sis_sr_write(sdev, SIS_SR_6326_ENGINE, v | SIS_SR27_6326_ENGINE);
-	v = sis_sr_read(sdev, SIS_SR_6326_3D);
-	if (!(v & SIS_SR39_6326_3D)) {
-		drm_info(&sdev->drm, "enabling the 3D engine\n");
-		sis_sr_write(sdev, SIS_SR_6326_3D, v | SIS_SR39_6326_3D);
-	}
+	sis6326_enable_3d(sdev);
 
 	sdev->vram_size = min3(sis6326_probe_vram(sdev),
 			       pci_resource_len(pdev, 0),
@@ -247,6 +251,15 @@ static int sis6326_emit_state(struct sis_submit *s)
 	struct sis_device *sdev = s->sdev;
 
 	if (s->dirty & SIS_DIRTY_CONTEXT) {
+		/* Mode sets through the VGA BIOS clear SR39, the 3D block then
+		 * reads all ones and ignores writes
+		 */
+		if (SIS_READ(SIS6326_3D_STATUS) == 0xffffffff) {
+			u8 lock = sis6326_unlock(sdev);
+
+			sis6326_enable_3d(sdev);
+			sis6326_relock(sdev, lock);
+		}
 		OUT(SIS6326_3D_TEnable, s->tenable);
 		OUT(SIS6326_3D_ZSet, s->zset);
 		OUT(SIS6326_3D_ZAddress, s->zaddr);
