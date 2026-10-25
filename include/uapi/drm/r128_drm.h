@@ -109,14 +109,16 @@ struct drm_r128_gem_wait {
 };
 
 /* Pixel formats (the datatypes of DP_GUI_MASTER_CNTL and PRIM_TEX_CNTL).
- * Render targets, clears and blits use RGB8 (RGB332), ARGB1555, RGB565 or
- * ARGB8888; depth buffers are cleared as RGB565 (16-bit) or ARGB8888 (24-bit
- * depth with stencil, 32-bit).
+ * Render targets, clears and blits use RGB8, ARGB1555, RGB565 or ARGB8888;
+ * depth buffers are cleared as RGB565 (16-bit) or ARGB8888 (24-bit depth
+ * with stencil, 32-bit).  Textures also take RGB332 (3:3:2), ARGB4444 and
+ * the YUV formats; RGB8 has 8 bits per pixel, its channel layout is unknown.
  */
 #define R128_DATATYPE_ARGB1555		3
 #define R128_DATATYPE_RGB565		4
 #define R128_DATATYPE_ARGB8888		6
-#define R128_DATATYPE_RGB8		9	/* RGB332 */
+#define R128_DATATYPE_RGB332		7
+#define R128_DATATYPE_RGB8		9
 #define R128_DATATYPE_YVYU422		11
 #define R128_DATATYPE_VYUY422		12
 #define R128_DATATYPE_ARGB4444		15

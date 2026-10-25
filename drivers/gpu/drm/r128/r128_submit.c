@@ -269,6 +269,7 @@ static u32 r128_cpp_2d(u32 format)
 static u32 r128_cpp_texture(u32 format)
 {
 	switch (format) {
+	case R128_DATATYPE_RGB332:
 	case R128_DATATYPE_RGB8:
 		return 1;
 	case R128_DATATYPE_ARGB1555:
