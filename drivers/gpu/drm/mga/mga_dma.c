@@ -124,7 +124,7 @@ static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 		  MGA_DMAPAD, 0x00000000,
 		  mga_is_storm(mdev) ? MGA_DMAPAD : MGA_DWGSYNC,
 		  MGA_SYNC_TAG(seq & MGA_SYNC_SEQ_MASK),
-		  mdev->pio ? MGA_DMAPAD : MGA_SOFTRAP, 0x00000000);
+		  mga_is_storm(mdev) ? MGA_DMAPAD : MGA_SOFTRAP, 0x00000000);
 
 	/* The engine reads ahead, see page 4-16 of the G400 manual */
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
@@ -222,6 +222,33 @@ void mga_dma_save_swap(struct mga_device *mdev)
 	mdev->ddx_dmadatasiz = MGA_READ(MGA_OPMODE) & mga_dma_opmode_mask(mdev);
 }
 
+/* Primary list of the 1064SG/2164W as traced from the Win9x HAL: the
+ * batch runs as secondary buffer (general purpose packets), the soft trap
+ * follows in the primary list, then a padding block for the read ahead
+ */
+static u32 mga_storm_list(struct mga_device *mdev, const struct mga_prim_slot *slot)
+{
+	static const u8 idx[3][4] = {
+		{ DMAREG(MGA_SECADDRESS), DMAREG(MGA_SECEND),
+		  DMAREG(MGA_DMAPAD), DMAREG(MGA_DMAPAD) },
+		{ DMAREG(MGA_SOFTRAP), DMAREG(MGA_DMAPAD),
+		  DMAREG(MGA_DMAPAD), DMAREG(MGA_DMAPAD) },
+		{ DMAREG(MGA_DMAPAD), DMAREG(MGA_DMAPAD),
+		  DMAREG(MGA_DMAPAD), DMAREG(MGA_DMAPAD) },
+	};
+	__le32 *p = mdev->storm_list;
+	int i;
+
+	memset(p, 0, 3 * DMA_BLOCK_SIZE);
+	for (i = 0; i < 3; i++)
+		p[5 * i] = cpu_to_le32(idx[i][0] | idx[i][1] << 8 |
+				       idx[i][2] << 16 | idx[i][3] << 24);
+	p[1] = cpu_to_le32(slot->bus | MGA_DMA_GENERAL);
+	p[2] = cpu_to_le32(slot->bus + slot->len);
+	wmb();
+	return 3 * DMA_BLOCK_SIZE;
+}
+
 /* Start the oldest queued batch once the started ones retired, fence_lock held */
 void mga_dma_start_pending(struct mga_device *mdev)
 {
@@ -240,8 +267,15 @@ void mga_dma_start_pending(struct mga_device *mdev)
 
 	spin_lock_irqsave(&mdev->hw_lock, flags);
 	mga_dma_noswap(mdev);
-	MGA_WRITE(MGA_PRIMADDRESS, slot->bus | MGA_DMA_GENERAL);
-	MGA_WRITE(MGA_PRIMEND, (slot->bus + slot->len) | mdev->dma_access);
+	if (mdev->storm_list) {
+		u32 len = mga_storm_list(mdev, slot);
+
+		MGA_WRITE(MGA_PRIMADDRESS, mdev->storm_list_bus | MGA_DMA_GENERAL);
+		MGA_WRITE(MGA_PRIMEND, mdev->storm_list_bus + len);
+	} else {
+		MGA_WRITE(MGA_PRIMADDRESS, slot->bus | MGA_DMA_GENERAL);
+		MGA_WRITE(MGA_PRIMEND, (slot->bus + slot->len) | mdev->dma_access);
+	}
 	spin_unlock_irqrestore(&mdev->hw_lock, flags);
 
 	if (mdev->starved_since) {
@@ -446,8 +480,18 @@ int mga_dma_init(struct mga_device *mdev)
 		}
 	}
 
-	if (mga_is_storm(mdev))
+	if (mga_is_storm(mdev)) {
+		if (!mdev->pio) {
+			dma_addr_t bus;
+
+			mdev->storm_list = dmam_alloc_coherent(dev, PAGE_SIZE,
+							       &bus, GFP_KERNEL);
+			if (!mdev->storm_list)
+				return -ENOMEM;
+			mdev->storm_list_bus = bus;
+		}
 		goto no_warp;
+	}
 
 	/* The WARP pipes need 256 byte alignment, both areas are page aligned */
 	if (mdev->agp_mem) {

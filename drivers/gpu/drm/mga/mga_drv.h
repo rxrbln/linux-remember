@@ -129,6 +129,8 @@ struct mga_device {
 	u32 prim_tail;		/* fill of the slot being built */
 	bool dma_started;	/* primary DMA ran since init or reset */
 	bool pio;		/* batches written to DMAWIN by the CPU */
+	__le32 *storm_list;	/* 1064SG/2164W primary list, batches run as */
+	u32 storm_list_bus;	/* secondary buffers like the Win9x HAL does */
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
