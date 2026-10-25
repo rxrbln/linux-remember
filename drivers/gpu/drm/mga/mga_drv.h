@@ -141,7 +141,9 @@ struct mga_device {
 	unsigned long agp_tt_pages;
 	u32 dma_access;		/* MGA_PAGPXFER for AGP DMA */
 
-	/* DMA byte swapping of the display driver, restored on engine handover */
+	/* DMA byte swapping (and mode) of the display driver, restored on
+	 * engine handover
+	 */
 	u32 ddx_dmadatasiz;
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are

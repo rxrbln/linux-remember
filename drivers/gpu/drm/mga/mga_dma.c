@@ -183,32 +183,36 @@ int mga_wait_idle_locked(struct mga_device *mdev)
 	return 0;
 }
 
-/* Our DMA data is little-endian, keep the engine from swapping it; the
- * 1064SG/2164W also take the pseudo-DMA mode from OPMODE, the X server may
- * leave it in BLIT mode
+/* OPMODE bits of the display driver: the 1064SG/2164W also take the
+ * pseudo-DMA mode from OPMODE, the X server keeps it in BLIT mode
  */
+static u32 mga_dma_opmode_mask(struct mga_device *mdev)
+{
+	return MGA_OPMODE_DMADATASIZ_MASK |
+	       (mga_is_storm(mdev) ? MGA_OPMODE_DMAMOD_MASK : 0);
+}
+
+/* Our DMA data is little-endian general purpose packets */
 static void mga_dma_noswap(struct mga_device *mdev)
 {
-	u32 mask = MGA_OPMODE_DMADATASIZ_MASK;
+	u32 mask = mga_dma_opmode_mask(mdev);
 	u32 opmode = MGA_READ(MGA_OPMODE);
 
-	if (mga_is_storm(mdev))
-		mask |= MGA_OPMODE_DMAMOD_MASK;
 	if (opmode & mask)
 		MGA_WRITE(MGA_OPMODE, opmode & ~mask);
 }
 
-/* Hand the DMA swapping of the display driver back for its own transfers */
+/* Hand the DMA mode of the display driver back for its own transfers */
 void mga_dma_restore_swap(struct mga_device *mdev)
 {
-	u32 opmode = MGA_READ(MGA_OPMODE) & ~MGA_OPMODE_DMADATASIZ_MASK;
+	u32 opmode = MGA_READ(MGA_OPMODE) & ~mga_dma_opmode_mask(mdev);
 
 	MGA_WRITE(MGA_OPMODE, opmode | mdev->ddx_dmadatasiz);
 }
 
 void mga_dma_save_swap(struct mga_device *mdev)
 {
-	mdev->ddx_dmadatasiz = MGA_READ(MGA_OPMODE) & MGA_OPMODE_DMADATASIZ_MASK;
+	mdev->ddx_dmadatasiz = MGA_READ(MGA_OPMODE) & mga_dma_opmode_mask(mdev);
 }
 
 /* Start the oldest queued batch once the started ones retired, fence_lock held */

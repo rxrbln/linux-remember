@@ -1,4 +1,4 @@
-/* mga_drm.h -- Public header for the Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drm.h -- Public header for the Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Tue Jan 25 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
