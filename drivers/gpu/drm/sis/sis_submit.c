@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_exec.h>
 
 #include "sis_drv.h"
@@ -29,6 +30,7 @@
 #define SIS_MAX_DIM		4096
 #define SIS_2D_MAX_PITCH	0xfffc
 #define SIS_2D_MAX_HEIGHT	2048
+#define SIS_TEX_MAX_LOG2	10	/* 1024 texels like the DRI1 driver */
 
 struct sis_submit_bo {
 	struct sis_bo *bo;
@@ -125,14 +127,17 @@ static int sis_emit_texture(struct sis_submit *s, unsigned int unit)
 	OUT(SIS_3D_TextureMip + base, tex->mip);
 	OUT(SIS_3D_TextureBorderColor + base, tex->border);
 
-	/* Even levels in the upper, odd levels in the lower half */
-	for (i = 0; i < tex->nlevels; i++) {
-		OUT(SIS_3D_TextureAddress0 + base + i * 4, tex->addr[i]);
+	/* Even levels in the upper, odd levels in the lower half, unused
+	 * levels repeat the last one so no stale address is ever fetched
+	 */
+	for (i = 0; i < SIS_TEX_LEVELS; i++) {
+		u32 l = min(i, tex->nlevels - 1);
+
+		OUT(SIS_3D_TextureAddress0 + base + i * 4, tex->addr[l]);
 		if (i & 1)
 			continue;
-		OUT(SIS_3D_TexturePitch0 + base + i * 2,
-		    (tex->pitch[i] << 16) |
-		    (i + 1 < tex->nlevels ? tex->pitch[i + 1] : 0));
+		OUT(SIS_3D_TexturePitch0 + base + i * 2, (tex->pitch[l] << 16) |
+		    tex->pitch[min(i + 1, tex->nlevels - 1)]);
 	}
 	return sis_queue_error(sdev);
 }
@@ -335,13 +340,13 @@ static int sis_pkt_context(struct sis_submit *s, const u32 *data)
 	s->dstset = (ctx.dstset & SIS_DST_ROP_MASK) | dstfmt |
 		    (ctx.color_pitch >> 2);
 	s->dstmask = ctx.dstmask;
-	s->fogset = ctx.fogset;
-	s->fogfar = ctx.fogfar;
-	s->foginv = ctx.foginv;
-	s->fogdensity = ctx.fogdensity;
+	s->fogset = ctx.fogset & SIS_FOG_KEEP_MASK;
+	s->fogfar = ctx.fogfar & SIS_FOG_DIST_MASK;
+	s->foginv = ctx.foginv & SIS_FOG_DIST_MASK;
+	s->fogdensity = ctx.fogdensity & SIS_FOG_DENSITY_MASK;
 	s->stencilset = (ctx.stencilset & SIS_STENCIL_KEEP_MASK) |
 			SIS_STENCIL_FORMAT_8;
-	s->stencilset2 = (ctx.stencilset2 & ~SIS_STENCIL2_PITCH_MASK) |
+	s->stencilset2 = (ctx.stencilset2 & SIS_STENCIL2_KEEP_MASK) |
 			 (zpitch >> 2);
 	s->blend = ctx.blend & 0xff;
 	s->texblend[0] = ctx.texblend_factor;
@@ -418,7 +423,8 @@ static int sis_pkt_texture(struct sis_submit *s, const u32 *data)
 	wlog2 = (pkt.set & SIS_TEXSET_WIDTH_MASK) >> 4;
 	hlog2 = pkt.set & SIS_TEXSET_HEIGHT_MASK;
 	last = (pkt.set & SIS_TEXSET_LEVEL_MASK) >> 8;
-	if (!bpp || wlog2 > 11 || hlog2 > 11 || last >= SIS_TEX_LEVELS ||
+	if (!bpp || wlog2 > SIS_TEX_MAX_LOG2 || hlog2 > SIS_TEX_MAX_LOG2 ||
+	    last >= SIS_TEX_LEVELS ||
 	    last > max(wlog2, hlog2))
 		return SIS_REJECT(s, "texture set 0x%x", pkt.set);
 
@@ -528,7 +534,7 @@ static int sis_emit_vertex_mmio(struct sis_submit *s, u32 prim, u32 flags,
 
 	OUT(SIS_3D_PrimitiveSet, primset);
 
-	for (i = 0; i < nvtx && !sdev->hung; i += nv, v += nv * vsize)
+	for (i = 0; i < nvtx && !READ_ONCE(sdev->hung); i += nv, v += nv * vsize)
 		sis_emit_prim_mmio(sdev, v, nv, vsize, flags);
 
 	sis_end_primitive(sdev);
@@ -842,6 +848,7 @@ int sis_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_sis_submit *args = data;
 	struct drm_sis_submit_bo *ubos = NULL;
 	struct sis_submit s = { .sdev = sdev };
+	struct sis_fence *sfence = NULL;
 	struct dma_fence *fence;
 	struct drm_exec exec;
 	u64 seq_start;
@@ -855,10 +862,11 @@ int sis_submit_ioctl(struct drm_device *dev, void *data,
 		return SIS_REJECT(&s, "flags 0x%x, %u bytes, %u bos", args->flags,
 				  args->cmds_size, args->nr_bos);
 
+	sfence = sis_fence_alloc();
 	cmds = kvmalloc(args->cmds_size, GFP_KERNEL);
 	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
 	s.bos = kvcalloc(args->nr_bos, sizeof(*s.bos), GFP_KERNEL);
-	if (!cmds || (args->nr_bos && (!ubos || !s.bos))) {
+	if (!sfence || !cmds || (args->nr_bos && (!ubos || !s.bos))) {
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -899,6 +907,12 @@ int sis_submit_ioctl(struct drm_device *dev, void *data,
 	/* The 2D driver holding the engine filled the queue meanwhile */
 	if (sdev->engine_owner == file_priv)
 		sdev->queue_free = 0;
+
+	if (sdev->reserve_lost || READ_ONCE(sdev->hung)) {
+		mutex_unlock(&sdev->submit_lock);
+		ret = -EIO;
+		goto out_put;
+	}
 
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
 		      DRM_EXEC_IGNORE_DUPLICATES, s.nr_bos);
@@ -966,18 +980,26 @@ int sis_submit_ioctl(struct drm_device *dev, void *data,
 	if (s.wrote)
 		sis_batch_emitted(sdev);
 	if (sdev->seq_emitted != seq_start) {
-		fence = sis_fence_create(sdev, sdev->seq_emitted);
-		if (!fence) {
-			sis_wait_idle_locked(sdev);
-		} else {
-			for (i = 0; i < s.nr_bos; i++)
-				dma_resv_add_fence(s.bos[i].bo->tbo.base.resv,
-						   fence,
-						   (s.bos[i].flags & SIS_SUBMIT_BO_WRITE) ?
-						   DMA_RESV_USAGE_WRITE :
-						   DMA_RESV_USAGE_READ);
-			dma_fence_put(fence);
+		fence = sis_fence_init_seq(sdev, sfence, sdev->seq_emitted);
+		sfence = NULL;
+
+		/* One fence per object, a buffer may be listed twice */
+		for (i = 0; i < s.nr_bos; i++)
+			s.bos[i].bo->submit_flags = 0;
+		for (i = 0; i < s.nr_bos; i++)
+			s.bos[i].bo->submit_flags |= s.bos[i].flags;
+		for (i = 0; i < s.nr_bos; i++) {
+			struct sis_bo *bo = s.bos[i].bo;
+
+			if (!bo->submit_flags)
+				continue;
+			dma_resv_add_fence(bo->tbo.base.resv, fence,
+					   (bo->submit_flags & SIS_SUBMIT_BO_WRITE) ?
+					   DMA_RESV_USAGE_WRITE :
+					   DMA_RESV_USAGE_READ);
+			bo->submit_flags = 0;
 		}
+		dma_fence_put(fence);
 	}
 
 out_unlock:
@@ -987,6 +1009,7 @@ out_put:
 	for (i = 0; i < s.nr_bos; i++)
 		drm_gem_object_put(&s.bos[i].bo->tbo.base);
 out_free:
+	kfree(sfence);
 	kvfree(s.bos);
 	kvfree(ubos);
 	kvfree(cmds);
@@ -1009,6 +1032,8 @@ int sis_engine_ioctl(struct drm_device *dev, void *data,
 
 	switch (args->op) {
 	case SIS_ENGINE_ACQUIRE:
+		if (!drm_is_current_master(file_priv))
+			return -EACCES;
 		mutex_lock(&sdev->submit_lock);
 		if (sdev->engine_owner && sdev->engine_owner != file_priv) {
 			ret = -EBUSY;
@@ -1036,7 +1061,6 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv)
 		sdev->engine_owner = NULL;
 		/* The 2D driver used the queue meanwhile */
 		sdev->queue_free = 0;
-		sdev->hung = false;
 	}
 	mutex_unlock(&sdev->submit_lock);
 	wake_up_all(&sdev->engine_queue);

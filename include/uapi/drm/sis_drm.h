@@ -183,7 +183,8 @@ struct drm_sis_pkt_context {
  * Texture unit state.  set is REG_3D_TextureSet (format, log2 size, index
  * of the last level, wrap modes), mip REG_3D_TextureMip (filters, LOD bias).
  * Level n starts at offset[n] in the buffer object with a pitch of pitch[n]
- * bytes, a power of two multiple of at most 511.  The kernel chooses video
+ * bytes, a power of two multiple of at most 511.  Images are up to 1024
+ * texels wide and high.  The kernel chooses video
  * or AGP memory for textures and sets the system memory bits.
  */
 struct drm_sis_pkt_texture {
@@ -278,7 +279,8 @@ struct drm_sis_submit {
  * the start (front buffer, offscreen memory) and top bytes at the end
  * (turbo queue, hardware cursor), replacing the console reservation made
  * at load.  The handle refers to the area at the start.  Released by a
- * request with both sizes 0 or when the file is closed.
+ * request with both sizes 0 or when the file is closed.  An enabled turbo
+ * queue always stays reserved.
  */
 struct drm_sis_fb_reserve {
 	__u64 size;
@@ -287,8 +289,9 @@ struct drm_sis_fb_reserve {
 	__u32 pad;
 };
 
-/* DRM master only: exclusive MMIO engine access for the 2D display driver,
- * command submission is stalled until released or the file is closed.
+/* Exclusive MMIO engine access for the 2D display driver, acquired by the
+ * DRM master; command submission is stalled until released (also after
+ * dropping master) or the file is closed.
  */
 #define SIS_ENGINE_ACQUIRE	1
 #define SIS_ENGINE_RELEASE	2

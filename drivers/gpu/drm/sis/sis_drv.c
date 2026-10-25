@@ -74,7 +74,7 @@ static const struct drm_ioctl_desc sis_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SIS_GEM_WAIT, sis_gem_wait_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIS_SUBMIT, sis_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIS_FB_RESERVE, sis_fb_reserve_ioctl, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(SIS_ENGINE, sis_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(SIS_ENGINE, sis_engine_ioctl, DRM_AUTH),
 };
 
 static void sis_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -175,6 +175,28 @@ static int sis_hw_init(struct sis_device *sdev, struct pci_dev *pdev)
 	sis_sr_write(sdev, SIS_SR_PASSWORD,
 		     lock == SIS_SR_UNLOCKED ? SIS_SR_UNLOCK : 0x00);
 	return 0;
+}
+
+/* Bytes from the turbo queue set up by the X driver or sisfb to the end of
+ * video memory, 0 while it is off
+ */
+u64 sis_tq_top(struct sis_device *sdev)
+{
+	u8 lock, addr, set;
+	u64 start;
+
+	lock = sis_sr_read(sdev, SIS_SR_PASSWORD);
+	if (lock != SIS_SR_UNLOCKED)
+		sis_sr_write(sdev, SIS_SR_PASSWORD, SIS_SR_UNLOCK);
+	addr = sis_sr_read(sdev, SIS_SR_TQ_ADDR);
+	set = sis_sr_read(sdev, SIS_SR_TQ_SET);
+	if (lock != SIS_SR_UNLOCKED)
+		sis_sr_write(sdev, SIS_SR_PASSWORD, 0x00);
+
+	if ((set & SIS_SR27_TQ_ENABLE) != SIS_SR27_TQ_ENABLE)
+		return 0;
+	start = (u64)(((set & 0x03) << 8) | addr) * SZ_64K;
+	return start < sdev->vram_size ? sdev->vram_size - start : 0;
 }
 
 static int sis_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)

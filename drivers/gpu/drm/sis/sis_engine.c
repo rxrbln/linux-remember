@@ -35,7 +35,7 @@ int sis_queue_wait(struct sis_device *sdev, int entries)
 		sdev->queue_free -= entries;
 		return 0;
 	}
-	if (sdev->hung)
+	if (READ_ONCE(sdev->hung))
 		return -EIO;
 
 	sdev->queue_free = sis_queue_len(sdev);
@@ -58,8 +58,9 @@ int sis_queue_wait(struct sis_device *sdev, int entries)
 		} else if (time_after(jiffies, timeout)) {
 			drm_err(&sdev->drm, "command queue stalled at 0x%08x\n",
 				SIS_READ(SIS_COMMAND_QUEUE));
-			sdev->hung = true;
+			WRITE_ONCE(sdev->hung, true);
 			sdev->queue_free = 0;
+			wake_up_all(&sdev->fence_queue);
 			return -EIO;
 		}
 		cond_resched();
@@ -114,7 +115,7 @@ static bool sis_seq_retired(struct sis_device *sdev, u64 seqno)
 	return seqno <= READ_ONCE(sdev->seq_retired);
 }
 
-#define SIS_IDLE_POLL_NS	(50 * NSEC_PER_USEC)
+#define SIS_IDLE_POLL_NS	(100 * NSEC_PER_USEC)
 
 /* Signals the retired fences, the caller drops them after unlocking */
 static void sis_fence_signal(struct sis_device *sdev, int error,
@@ -153,10 +154,12 @@ static bool __sis_fence_process(struct sis_device *sdev)
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	busy = sdev->seq_retired != sdev->seq_emitted;
-	if (busy && sis_engine_idle(sdev)) {
+	if ((busy || READ_ONCE(sdev->hung)) && sis_engine_idle(sdev)) {
 		WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
 		sdev->last_progress = jiffies;
 		sis_fence_signal(sdev, 0, &done);
+		/* A drained engine recovers from a stall or lockup */
+		WRITE_ONCE(sdev->hung, false);
 		busy = false;
 	}
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
@@ -167,11 +170,13 @@ static bool __sis_fence_process(struct sis_device *sdev)
 	return busy;
 }
 
+/* A locked up engine is only polled by the lockup timer */
 void sis_fence_process(struct sis_device *sdev)
 {
-	if (__sis_fence_process(sdev) && !hrtimer_is_queued(&sdev->idle_timer))
+	if (__sis_fence_process(sdev) && !READ_ONCE(sdev->hung) &&
+	    !hrtimer_is_queued(&sdev->idle_timer))
 		hrtimer_start(&sdev->idle_timer, ns_to_ktime(SIS_IDLE_POLL_NS),
-			      HRTIMER_MODE_REL);
+			      HRTIMER_MODE_REL_SOFT);
 }
 
 static enum hrtimer_restart sis_idle_timer(struct hrtimer *t)
@@ -179,8 +184,8 @@ static enum hrtimer_restart sis_idle_timer(struct hrtimer *t)
 	struct sis_device *sdev = container_of(t, struct sis_device, idle_timer);
 
 	/* Re-armed by hrtimer_start, a submission may have queued it meanwhile */
-	if (__sis_fence_process(sdev))
-		hrtimer_start(t, ns_to_ktime(SIS_IDLE_POLL_NS), HRTIMER_MODE_REL);
+	if (__sis_fence_process(sdev) && !READ_ONCE(sdev->hung))
+		hrtimer_start(t, ns_to_ktime(SIS_IDLE_POLL_NS), HRTIMER_MODE_REL_SOFT);
 	return HRTIMER_NORESTART;
 }
 
@@ -200,8 +205,12 @@ static void sis_fence_fail_all(struct sis_device *sdev)
 	wake_up_all(&sdev->fence_queue);
 }
 
-/* Detects lockups, the idle timer does the polling.  A draining command
+/*
+ * Detects lockups, the idle timer does the polling.  A draining command
  * queue counts as progress, batches only retire once the engine is idle.
+ * No reset sequence is known: a locked up engine refuses submissions and
+ * keeps its fences, so no buffer is reused while it may still access it,
+ * until it is found idle again.
  */
 static void sis_fence_timer(struct timer_list *t)
 {
@@ -218,14 +227,14 @@ static void sis_fence_timer(struct timer_list *t)
 		sdev->last_progress = jiffies;
 	}
 
-	if (time_after(jiffies, sdev->last_progress + SIS_LOCKUP_TIMEOUT)) {
-		drm_err(&sdev->drm, "engine lockup, status 0x%08x\n",
-			SIS_READ(SIS_COMMAND_QUEUE));
-		hrtimer_cancel(&sdev->idle_timer);
-		sis_fence_fail_all(sdev);
-		return;
+	if (!READ_ONCE(sdev->hung) &&
+	    time_after(jiffies, sdev->last_progress + SIS_LOCKUP_TIMEOUT)) {
+		drm_err(&sdev->drm, "engine lockup, status 0x%08x\n", status);
+		WRITE_ONCE(sdev->hung, true);
+		wake_up_all(&sdev->fence_queue);
 	}
-	mod_timer(&sdev->fence_timer, jiffies + msecs_to_jiffies(10));
+	mod_timer(&sdev->fence_timer, jiffies +
+		  msecs_to_jiffies(READ_ONCE(sdev->hung) ? 100 : 10));
 }
 
 /* Called with submit_lock held after the last register write of a batch */
@@ -247,14 +256,16 @@ void sis_batch_emitted(struct sis_device *sdev)
 		mod_timer(&sdev->fence_timer, jiffies + msecs_to_jiffies(10));
 }
 
-struct dma_fence *sis_fence_create(struct sis_device *sdev, u64 seqno)
+/* Allocated before the register writes, which can not be undone */
+struct sis_fence *sis_fence_alloc(void)
 {
-	struct sis_fence *f;
-	unsigned long flags;
+	return kzalloc_obj(struct sis_fence);
+}
 
-	f = kzalloc_obj(*f);
-	if (!f)
-		return NULL;
+struct dma_fence *sis_fence_init_seq(struct sis_device *sdev,
+				     struct sis_fence *f, u64 seqno)
+{
+	unsigned long flags;
 
 	dma_fence_init(&f->base, &sis_fence_ops, &sdev->fence_lock,
 		       sdev->fence_context, seqno);
@@ -272,18 +283,18 @@ struct dma_fence *sis_fence_create(struct sis_device *sdev, u64 seqno)
 	return &f->base;
 }
 
-/* Uninterruptible: a submission is not restartable once batches are emitted */
+/* Uninterruptible: a submission is not restartable once batches are
+ * emitted.  Waits as long as the engine makes progress.
+ */
 int sis_seq_wait(struct sis_device *sdev, u64 seqno)
 {
-	long ret;
-
 	sis_fence_process(sdev);
 	if (sis_seq_retired(sdev, seqno))
 		return 0;
 
-	ret = wait_event_timeout(sdev->fence_queue, sis_seq_retired(sdev, seqno),
-				 SIS_LOCKUP_TIMEOUT + HZ);
-	return ret ? 0 : -ETIMEDOUT;
+	wait_event(sdev->fence_queue, sis_seq_retired(sdev, seqno) ||
+				      READ_ONCE(sdev->hung));
+	return sis_seq_retired(sdev, seqno) ? 0 : -EIO;
 }
 
 int sis_engine_init(struct sis_device *sdev)
@@ -293,7 +304,7 @@ int sis_engine_init(struct sis_device *sdev)
 	init_waitqueue_head(&sdev->fence_queue);
 	timer_setup(&sdev->fence_timer, sis_fence_timer, 0);
 	hrtimer_setup(&sdev->idle_timer, sis_idle_timer, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_REL_SOFT);
 	sdev->fence_context = dma_fence_context_alloc(1);
 	sdev->seq_emitted = 0;
 	sdev->seq_retired = 0;

@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 
 #include <drm/drm_gem_ttm_helper.h>
+#include <drm/ttm/ttm_allocation.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
 
@@ -79,18 +80,6 @@ static int sis_bo_move(struct ttm_buffer_object *bo, bool evict,
 	struct ttm_resource *old_mem = bo->resource;
 	int ret;
 
-#if IS_ENABLED(CONFIG_AGP)
-	if (new_mem->mem_type == TTM_PL_TT) {
-		ret = ttm_bo_populate(bo, ctx);
-		if (ret)
-			return ret;
-		sis_agp_tt_release(bo->ttm);
-		ret = ttm_agp_bind(bo->ttm, new_mem);
-		if (ret)
-			return ret;
-	}
-#endif
-
 	if (!old_mem) {
 		if (new_mem->mem_type != TTM_PL_SYSTEM) {
 			hop->mem_type = TTM_PL_SYSTEM;
@@ -105,6 +94,19 @@ static int sis_bo_move(struct ttm_buffer_object *bo, bool evict,
 	ret = ttm_bo_wait_ctx(bo, ctx);
 	if (ret)
 		return ret;
+
+#if IS_ENABLED(CONFIG_AGP)
+	/* Bound only after the wait, a failed move must not keep the range */
+	if (new_mem->mem_type == TTM_PL_TT) {
+		ret = ttm_bo_populate(bo, ctx);
+		if (ret)
+			return ret;
+		sis_agp_tt_release(bo->ttm);
+		ret = ttm_agp_bind(bo->ttm, new_mem);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (old_mem->mem_type == TTM_PL_SYSTEM && !bo->ttm) {
 		ttm_bo_move_null(bo, new_mem);
@@ -129,8 +131,13 @@ static int sis_bo_move(struct ttm_buffer_object *bo, bool evict,
 			sis_agp_tt_release(bo->ttm);
 		return ret;
 	}
-#endif
+	ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+	if (ret && new_mem->mem_type == TTM_PL_TT)
+		sis_agp_tt_release(bo->ttm);
+	return ret;
+#else
 	return ttm_bo_move_memcpy(bo, ctx, new_mem);
+#endif
 }
 
 static int sis_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)
@@ -166,9 +173,11 @@ int sis_ttm_init(struct sis_device *sdev)
 	struct drm_device *dev = &sdev->drm;
 	int ret;
 
+	/* GATT entries hold 32 bit page addresses */
 	ret = ttm_device_init(&sdev->bdev, &sis_ttm_funcs, dev->dev,
 			      dev->anon_inode->i_mapping,
-			      dev->vma_offset_manager, 0);
+			      dev->vma_offset_manager,
+			      sdev->agp_tt_pages ? TTM_ALLOCATION_POOL_USE_DMA32 : 0);
 	if (ret)
 		return ret;
 
@@ -328,16 +337,25 @@ void sis_bo_put(struct sis_bo *bo)
  * Reserved display areas
  */
 
+/* Pins size bytes at the start and top bytes at the end, the turbo queue
+ * always stays reserved: its entries become register writes
+ */
 static int sis_reserve(struct sis_device *sdev, u64 size, u64 top)
 {
 	int ret;
+
+	size = PAGE_ALIGN(size);
+	if (size < sdev->vram_size)
+		top = max(top, sis_tq_top(sdev));
+	top = PAGE_ALIGN(top);
+	if (!size || size + top > sdev->vram_size)
+		return -EINVAL;
 
 	ret = sis_bo_create_pinned(sdev, 0, size, &sdev->reserve_bo);
 	if (ret)
 		return ret;
 
 	if (top) {
-		top = PAGE_ALIGN(top);
 		ret = sis_bo_create_pinned(sdev, sdev->vram_size - top, top,
 					   &sdev->reserve_top_bo);
 		if (ret) {
@@ -346,25 +364,9 @@ static int sis_reserve(struct sis_device *sdev, u64 size, u64 top)
 			return ret;
 		}
 	}
-	return 0;
-}
-
-/* The console mode is not decoded, half of video memory and the turbo
- * queue/cursor area of the X driver and sisfb stay reserved until the
- * display driver replaces the reservation
- */
-int sis_reserve_console(struct sis_device *sdev)
-{
-	u64 size = PAGE_ALIGN(sdev->vram_size / 2);
-	int ret;
-
-	ret = sis_reserve(sdev, size, SIS_TOP_RESERVE);
-	if (ret) {
-		drm_err(&sdev->drm, "failed to reserve console memory: %d\n",
-			ret);
-		return ret;
-	}
-	sdev->reserve_owner = NULL;
+	sdev->reserve_size = size;
+	sdev->reserve_top = top;
+	sdev->reserve_lost = false;
 	return 0;
 }
 
@@ -378,6 +380,51 @@ void sis_reserve_release(struct sis_device *sdev)
 	sdev->reserve_bo = NULL;
 	sdev->reserve_top_bo = NULL;
 	sdev->reserve_owner = NULL;
+}
+
+/* The console mode is not decoded, half of video memory and the turbo
+ * queue/cursor area of the X driver and sisfb stay reserved until the
+ * display driver replaces the reservation
+ */
+static int sis_reserve_console_sizes(struct sis_device *sdev)
+{
+	return sis_reserve(sdev, sdev->vram_size / 2, SIS_TOP_RESERVE);
+}
+
+int sis_reserve_console(struct sis_device *sdev)
+{
+	int ret;
+
+	ret = sis_reserve_console_sizes(sdev);
+	if (ret)
+		drm_err(&sdev->drm, "failed to reserve console memory: %d\n",
+			ret);
+	sdev->reserve_owner = NULL;
+	return ret;
+}
+
+/*
+ * Replaces the reservation.  The ranges may overlap the old ones, which
+ * are released first; on failure the old or the console reservation is
+ * restored, without any submissions are refused.
+ */
+static int sis_reserve_replace(struct sis_device *sdev, u64 size, u64 top)
+{
+	u64 old_size = sdev->reserve_size, old_top = sdev->reserve_top;
+	int ret;
+
+	sis_reserve_release(sdev);
+	ret = size ? sis_reserve(sdev, size, top) :
+		     sis_reserve_console_sizes(sdev);
+	if (!ret)
+		return 0;
+
+	if (sis_reserve(sdev, old_size, old_top) &&
+	    sis_reserve_console_sizes(sdev)) {
+		drm_err(&sdev->drm, "display memory unprotected, submissions refused\n");
+		sdev->reserve_lost = true;
+	}
+	return ret;
 }
 
 int sis_fb_reserve_ioctl(struct drm_device *dev, void *data,
@@ -401,25 +448,15 @@ int sis_fb_reserve_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 
-	sis_reserve_release(sdev);
-
-	if (!args->size) {
-		ret = sis_reserve_console(sdev);
-		args->handle = 0;
+	args->handle = 0;
+	ret = sis_reserve_replace(sdev, args->size, args->top);
+	if (ret || !args->size)
 		goto out;
-	}
-
-	ret = sis_reserve(sdev, args->size, args->top);
-	if (ret) {
-		sis_reserve_console(sdev);
-		goto out;
-	}
 
 	ret = drm_gem_handle_create(file_priv, &sdev->reserve_bo->tbo.base,
 				    &handle);
 	if (ret) {
-		sis_reserve_release(sdev);
-		sis_reserve_console(sdev);
+		sis_reserve_replace(sdev, 0, 0);
 		goto out;
 	}
 
@@ -433,10 +470,8 @@ out:
 void sis_reserve_file_close(struct sis_device *sdev, struct drm_file *file_priv)
 {
 	mutex_lock(&sdev->submit_lock);
-	if (sdev->reserve_owner == file_priv) {
-		sis_reserve_release(sdev);
-		sis_reserve_console(sdev);
-	}
+	if (sdev->reserve_owner == file_priv)
+		sis_reserve_replace(sdev, 0, 0);
 	mutex_unlock(&sdev->submit_lock);
 }
 

@@ -118,6 +118,9 @@ struct sis_device {
 	struct sis_bo *reserve_bo;
 	struct sis_bo *reserve_top_bo;
 	struct drm_file *reserve_owner;
+	u64 reserve_size;
+	u64 reserve_top;
+	bool reserve_lost;	/* neither reservation could be restored */
 };
 
 struct sis_bo {
@@ -125,7 +128,8 @@ struct sis_bo {
 	struct ttm_placement placement;
 	struct ttm_place places[2];
 	u32 domain;
-	bool submit_vram_only;	/* scratch of the submission holding the lock */
+	bool submit_vram_only;	/* scratches of the submission holding the lock */
+	u32 submit_flags;
 };
 
 struct sis_fence {
@@ -158,6 +162,9 @@ static inline bool sis_bo_in_agp(struct sis_bo *bo)
 	return bo->tbo.resource->mem_type == TTM_PL_TT;
 }
 
+				/* sis_drv.c */
+u64 sis_tq_top(struct sis_device *sdev);
+
 				/* sis_engine.c */
 int sis_engine_init(struct sis_device *sdev);
 void sis_engine_fini(struct sis_device *sdev);
@@ -165,7 +172,9 @@ int sis_queue_wait(struct sis_device *sdev, int entries);
 bool sis_engine_idle(struct sis_device *sdev);
 int sis_wait_idle_locked(struct sis_device *sdev);
 void sis_fence_process(struct sis_device *sdev);
-struct dma_fence *sis_fence_create(struct sis_device *sdev, u64 seqno);
+struct sis_fence *sis_fence_alloc(void);
+struct dma_fence *sis_fence_init_seq(struct sis_device *sdev,
+				     struct sis_fence *f, u64 seqno);
 int sis_seq_wait(struct sis_device *sdev, u64 seqno);
 void sis_batch_emitted(struct sis_device *sdev);
 
@@ -214,6 +223,9 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS_SR_PASSWORD		0x05
 #	define SIS_SR_UNLOCK		0x86
 #define SIS_SR_DRAM_SIZE	0x14
+#define SIS_SR_TQ_ADDR		0x26
+#define SIS_SR_TQ_SET		0x27
+#	define SIS_SR27_TQ_ENABLE	0xf0
 #define SIS_SR_PCI		0x20
 #	define SIS_SR20_LINEAR		0x80
 #	define SIS_SR20_PCI_IO		0x20
@@ -332,6 +344,9 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS_3D_DstAlphaWriteMask 0x8a24
 #define SIS_3D_DstAddress	0x8a28
 #define SIS_3D_FogSet		0x8a30
+#	define SIS_FOG_KEEP_MASK	0x0fffffff	/* color, mode, Z lookup */
+#	define SIS_FOG_DIST_MASK	0x0007ffff
+#	define SIS_FOG_DENSITY_MASK	0xff03ffff	/* factor, density */
 #define SIS_3D_FogFarDistance	0x8a34
 #define SIS_3D_FogInverseDistance 0x8a38
 #define SIS_3D_FogFactorDensity	0x8a3c
@@ -340,6 +355,7 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #	define SIS_STENCIL_FORMAT_8	0x30000000
 #define SIS_3D_StencilSet2	0x8a48
 #	define SIS_STENCIL2_PITCH_MASK	0x00000fff
+#	define SIS_STENCIL2_KEEP_MASK	0xff777000	/* write mask, ops */
 #define SIS_3D_BlendMode	0x8a50
 #define SIS_3D_ClipTopBottom	0x8a54
 #define SIS_3D_ClipLeftRight	0x8a58
@@ -401,7 +417,7 @@ static inline void sis_out8(struct sis_device *sdev, u32 reg, u8 val)
 
 static inline int sis_queue_error(struct sis_device *sdev)
 {
-	return sdev->hung ? -EIO : 0;
+	return READ_ONCE(sdev->hung) ? -EIO : 0;
 }
 
 static inline u8 sis_sr_read(struct sis_device *sdev, u8 index)
