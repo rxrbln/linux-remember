@@ -416,6 +416,8 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 #	define I128_TC_ZOP_SHIFT	5
 #	define I128_TC_ZOP_MASK		(7 << 5)
 #	define I128_CMP_EQUAL		4
+#	define I128_TC_CW		(1 << 22)	/* with BCE: cull counter-clockwise */
+#	define I128_TC_BCE		(1 << 23)	/* back face culling, clockwise */
 #	define I128_TC_SPE		(1 << 25)
 #	define I128_TC_FEN		(1 << 27)
 #	define I128_TC_ZS		(1 << 30)

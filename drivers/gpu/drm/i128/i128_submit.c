@@ -438,10 +438,10 @@ static bool i128_vertex_ok(const u32 *v, u32 fmt)
  * registers: MLP2 selects the other level, weighted by the composite mode,
  * and is added to the first; the depth test passes the first pass' pixels.
  */
-static void i128_trilinear_pass2(struct i128_submit *s)
+static void i128_trilinear_pass2(struct i128_submit *s, u32 c1)
 {
 	struct i128_device *idev = s->idev;
-	u32 c1 = s->ctrl_3d | I128_TC_FEN, c2 = c1 & ~I128_TC_SPE;
+	u32 c2 = c1 & ~I128_TC_SPE;
 
 	if ((c1 & I128_TC_ZE) && !(c1 & I128_TC_ZRO))
 		c2 = (c2 & ~I128_TC_ZOP_MASK) | I128_TC_ZRO |
@@ -460,10 +460,57 @@ static void i128_trilinear_pass2(struct i128_submit *s)
 	i128_ring_reg(idev, I128_TEX_CNTRL, s->tex_cntl);
 }
 
+/* Vertex orders onto the slots, the parity of each in [3] */
+static const u8 i128_perms[6][4] = {
+	{ 0, 1, 2, 0 }, { 1, 2, 0, 0 }, { 2, 0, 1, 0 },
+	{ 0, 2, 1, 1 }, { 2, 1, 0, 1 }, { 1, 0, 2, 1 },
+};
+
+/* Whether vertex q is what the registers of slot v hold */
+static bool i128_vtx_in_slot(struct i128_device *idev, const u32 *q, u32 v,
+			     const u8 *comp, u32 nc)
+{
+	u32 i;
+
+	for (i = 0; i < nc; i++) {
+		u32 r = I128_CP(I128_CP_VERTEX(v) + comp[i]) / 4;
+
+		if (!test_bit(r, idev->shadow_valid) || idev->shadow[r] != q[i])
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Assign the vertices of a triangle to the slots holding most of them
+ * already: the shared vertices of strips, fans and indexed meshes are not
+ * written again.  The engine takes the vertices in any order.
+ */
+static const u8 *i128_vtx_perm_nc(struct i128_device *idev, const u32 *p,
+				  u32 stride, const u8 *comp, u32 nc)
+{
+	bool in[3][3];
+	u32 v, sl, k, best = 0, score, best_score = 0;
+
+	for (v = 0; v < 3; v++)
+		for (sl = 0; sl < 3; sl++)
+			in[v][sl] = i128_vtx_in_slot(idev, p + v * stride, sl, comp, nc);
+	for (k = 0; k < ARRAY_SIZE(i128_perms); k++) {
+		for (score = 0, sl = 0; sl < 3; sl++)
+			score += in[i128_perms[k][sl]][sl];
+		if (score > best_score) {
+			best_score = score;
+			best = k;
+		}
+	}
+	return i128_perms[best];
+}
+
 static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 {
 	struct i128_device *idev = s->idev;
-	u32 fmt, stride, ntri, t, v, nw;
+	u32 fmt, stride, ntri, t, v, nw, nc = 0;
+	u8 comp[8];
 	const u32 *p;
 	int ret;
 
@@ -510,31 +557,43 @@ static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 	}
 	s->vtx_set |= fmt;
 
+	/* Vertex component registers in packet order */
+	comp[nc++] = I128_VC_X;
+	comp[nc++] = I128_VC_Y;
+	comp[nc++] = I128_VC_Z;
+	if (fmt & I128_TRI_W)
+		comp[nc++] = I128_VC_W;
+	comp[nc++] = I128_VC_C;
+	if (fmt & I128_TRI_S)
+		comp[nc++] = I128_VC_S;
+	if (fmt & I128_TRI_UV) {
+		comp[nc++] = I128_VC_U;
+		comp[nc++] = I128_VC_V;
+	}
+
 	/* Registers in ascending order, W before U and V of each vertex */
-	nw = 3 * stride + 1 + (s->trilinear ? 9 : 0);
-	for (p = data + 1, t = 0; t < ntri; t++) {
+	nw = 3 * stride + 2 + (s->trilinear ? 9 : 0);
+	for (p = data + 1, t = 0; t < ntri; t++, p += 3 * stride) {
+		const u8 *perm = i128_vtx_perm_nc(idev, p, stride, comp, nc);
+		u32 c = s->ctrl_3d | (s->trilinear ? I128_TC_FEN : 0);
+
 		ret = i128_ring_begin(idev, nw);
 		if (ret)
 			return ret;
-		for (v = 0; v < 3; v++, p += stride) {
-			u32 b = I128_CP_VERTEX(v), i = 0;
+		/* Slots reordered oddly flip the winding culling sees */
+		if ((perm[3] & 1) && (c & I128_TC_BCE))
+			c ^= I128_TC_CW;
+		i128_ring_reg(idev, I128_3D_CTRL, c);
+		for (v = 0; v < 3; v++) {
+			const u32 *q = p + perm[v] * stride;
+			u32 b = I128_CP_VERTEX(v), i;
 
-			i128_ring_reg(idev, I128_CP(b + I128_VC_X), p[i++]);
-			i128_ring_reg(idev, I128_CP(b + I128_VC_Y), p[i++]);
-			i128_ring_reg(idev, I128_CP(b + I128_VC_Z), p[i++]);
-			if (fmt & I128_TRI_W)
-				i128_ring_reg(idev, I128_CP(b + I128_VC_W), p[i++]);
-			i128_ring_reg(idev, I128_CP(b + I128_VC_C), p[i++]);
-			if (fmt & I128_TRI_S)
-				i128_ring_reg(idev, I128_CP(b + I128_VC_S), p[i++]);
-			if (fmt & I128_TRI_UV) {
-				i128_ring_reg(idev, I128_CP(b + I128_VC_U), p[i++]);
-				i128_ring_reg(idev, I128_CP(b + I128_VC_V), p[i++]);
-			}
+			for (i = 0; i < nc; i++)
+				i128_ring_reg(idev, I128_CP(b + comp[i]), q[i]);
 		}
 		i128_ring_trigger(idev, I128_3D_TRIG, 1);
 		if (s->trilinear)
-			i128_trilinear_pass2(s);
+			i128_trilinear_pass2(s, c);
 	}
 	s->triangles += ntri;
 	return 0;
