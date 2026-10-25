@@ -174,6 +174,7 @@ struct savage_device {
 	wait_queue_head_t fence_queue;
 	struct timer_list fence_timer;	/* lockup detection */
 	struct hrtimer poll_timer;	/* polls for batch completion */
+	u32 poll_ns;			/* current poll interval */
 	unsigned long last_progress;
 	struct work_struct reset_work;
 

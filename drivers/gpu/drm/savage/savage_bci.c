@@ -51,6 +51,7 @@ MODULE_PARM_DESC(vtxdma_in_batch, "Issue vertex buffer draws inside command DMA 
 /* Waiting for FIFO space when the queue is full can take a while */
 #define SAVAGE_DEFAULT_USEC_TIMEOUT	1000000	/* 1s */
 #define SAVAGE_POLL_NS			(50 * NSEC_PER_USEC)
+#define SAVAGE_POLL_MAX_NS		(500 * NSEC_PER_USEC)
 
 /* ================================================================
  * Engine access
@@ -397,20 +398,31 @@ static bool savage_fence_process(struct savage_device *sdev)
 
 static void savage_poll_start(struct savage_device *sdev)
 {
-	if (!hrtimer_is_queued(&sdev->poll_timer))
+	if (!hrtimer_is_queued(&sdev->poll_timer)) {
+		sdev->poll_ns = SAVAGE_POLL_NS;
 		hrtimer_start(&sdev->poll_timer, ns_to_ktime(SAVAGE_POLL_NS),
 			      HRTIMER_MODE_REL_SOFT);
+	}
 }
 
-/* No completion interrupt is used, batches are polled for */
+/*
+ * No completion interrupt is used, batches are polled for.  The interval
+ * doubles while a batch runs for long, later batches keep the engine busy
+ * meanwhile, and drops back after each retirement.
+ */
 static enum hrtimer_restart savage_poll_timer(struct hrtimer *t)
 {
 	struct savage_device *sdev = container_of(t, struct savage_device,
 						  poll_timer);
+	u64 retired = READ_ONCE(sdev->seq_retired);
 
-	if (savage_fence_process(sdev))
-		hrtimer_start(t, ns_to_ktime(SAVAGE_POLL_NS),
-			      HRTIMER_MODE_REL_SOFT);
+	if (!savage_fence_process(sdev))
+		return HRTIMER_NORESTART;
+	if (READ_ONCE(sdev->seq_retired) != retired)
+		sdev->poll_ns = SAVAGE_POLL_NS;
+	else
+		sdev->poll_ns = min(sdev->poll_ns * 2, SAVAGE_POLL_MAX_NS);
+	hrtimer_start(t, ns_to_ktime(sdev->poll_ns), HRTIMER_MODE_REL_SOFT);
 	return HRTIMER_NORESTART;
 }
 
