@@ -64,6 +64,7 @@ struct savage_tex_bind {
 
 struct savage_submit {
 	struct savage_device *sdev;
+	struct drm_file *file_priv;
 	struct savage_submit_bo *bos;
 	u32 nr_bos;
 	bool emit;
@@ -833,6 +834,46 @@ static int savage_pkt_vtx_idx(struct savage_submit *s, const u32 *data,
 	return 0;
 }
 
+/* Scanout switch inside the display driver's reservation, as the DRI1
+ * driver flipped from the BCI: primary stream address 0 and PageFlip.
+ */
+static int savage_pkt_flip(struct savage_submit *s, const u32 *data)
+{
+	const struct drm_savage_pkt_flip *f = (const void *)data;
+	struct savage_device *sdev = s->sdev;
+	struct savage_submit_bo *sbo;
+	__le32 buf[4];
+	int ret;
+
+	if (!sdev->can_flip || sdev->reserve_owner != s->file_priv ||
+	    !sdev->reserve_bo)
+		return SAVAGE_REJECT(s, "flip without the scanout reservation");
+	if (f->offset % SAVAGE_TILE_SIZE || !f->pitch ||
+	    f->pitch % SAVAGE_TILE_PITCH || !f->height ||
+	    f->height > SAVAGE_2D_MAX_COORD)
+		return SAVAGE_REJECT(s, "flip offset 0x%x pitch %u height %u",
+				     f->offset, f->pitch, f->height);
+	ret = savage_check_bo(s, f->bo, f->offset,
+			      savage_tiled_size(f->pitch, f->height),
+			      SAVAGE_SUBMIT_BO_READ, &sbo);
+	if (ret)
+		return ret;
+	if (sbo->bo != sdev->reserve_bo)
+		return SAVAGE_REJECT(s, "flip of bo %u, not the reservation",
+				     f->bo);
+	sbo->vram_only = true;
+	if (!s->emit)
+		return 0;
+
+	/* The image is complete before it is shown */
+	buf[0] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
+	buf[1] = cpu_to_le32(BCI_SET_REGISTERS(SAVAGE_PRI_STREAM_FBADDR0, 1));
+	buf[2] = cpu_to_le32((sbo->addr + f->offset) | SAVAGE_PSTREAM_VSYNC_OFF);
+	buf[3] = cpu_to_le32(BCI_CMD_PAGE_FLIP);
+	s->waited = true;
+	return savage_emit_direct(sdev, buf, 4);
+}
+
 /* A 2D surface rectangle, returns the engine address and descriptor */
 static int savage_check_surface(struct savage_submit *s, u32 index,
 				u32 offset, u32 pitch, u32 cpp, u32 tiled,
@@ -1001,6 +1042,7 @@ static const u32 savage_pkt_size[] = {
 	[SAVAGE_PKT_TEXTURE] = sizeof(struct drm_savage_pkt_texture) / 4,
 	[SAVAGE_PKT_FILL] = sizeof(struct drm_savage_pkt_fill) / 4,
 	[SAVAGE_PKT_BLIT] = sizeof(struct drm_savage_pkt_blit) / 4,
+	[SAVAGE_PKT_FLIP] = sizeof(struct drm_savage_pkt_flip) / 4,
 };
 
 static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw)
@@ -1046,6 +1088,9 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 			break;
 		case SAVAGE_PKT_VTX_IDX:
 			ret = savage_pkt_vtx_idx(s, data, len);
+			break;
+		case SAVAGE_PKT_FLIP:
+			ret = savage_pkt_flip(s, data);
 			break;
 		case SAVAGE_PKT_FILL:
 			ret = savage_pkt_fill(s, data);
@@ -1113,6 +1158,7 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 	if (!s)
 		return -ENOMEM;
 	s->sdev = sdev;
+	s->file_priv = file_priv;
 
 	if (args->flags || args->pad || !args->cmds_size ||
 	    args->cmds_size % 4 || args->cmds_size > SAVAGE_MAX_SUBMIT_SIZE ||

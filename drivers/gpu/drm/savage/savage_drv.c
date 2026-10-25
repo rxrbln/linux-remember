@@ -70,6 +70,9 @@ static int savage_getparam_ioctl(struct drm_device *dev, void *data,
 	case SAVAGE_PARAM_VERTEX_DMA:
 		args->value = sdev->use_vtx_dma;
 		break;
+	case SAVAGE_PARAM_PAGE_FLIP:
+		args->value = sdev->can_flip;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -236,6 +239,12 @@ static int savage_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 				     PAGE_MASK;
 	else
 		sdev->managed_size = SAVAGE_3D_ADDR_LIMIT;
+
+	/* The DRI1 driver flipped the Savage4 primary stream from the BCI,
+	 * the mobile chips have a second display controller
+	 */
+	sdev->can_flip = sdev->family >= S3_SAVAGE4 &&
+			 sdev->family <= S3_PROSAVAGEDDR;
 
 	savage_fence_init(sdev);
 

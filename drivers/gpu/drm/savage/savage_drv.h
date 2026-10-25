@@ -132,6 +132,7 @@ struct savage_device {
 	enum savage_family family;
 	bool use_dma;			/* command DMA, Savage4 family */
 	bool use_vtx_dma;		/* bus master vertex buffers */
+	bool can_flip;			/* primary stream address via the BCI */
 	u32 bci_limit;			/* FIFO and COB entries */
 
 	/* Batch being built and the slots of queued command DMA batches,
@@ -388,6 +389,8 @@ void savage_engine_release(struct savage_device *sdev,
 #define SAVAGE_PBD_1			0xe2
 #define SAVAGE_SBD_1			0xe4
 #define SAVAGE_DMABUFADDR		0x51
+#define SAVAGE_PRI_STREAM_FBADDR0	0xb0	/* MM81C0 */
+#	define SAVAGE_PSTREAM_VSYNC_OFF		(1 << 26)
 
 /* address bits of TexAddr, DMABufAddr */
 #define SAVAGE_TEXADDR_VRAM		0x2
@@ -462,6 +465,7 @@ void savage_engine_release(struct savage_device *sdev,
 #define BCI_CMD_DRAW_MAX		255
 
 #define BCI_CMD_DMA			0xa8000000
+#define BCI_CMD_PAGE_FLIP		0xa0000000
 
 #define BCI_W_H(w, h)                ((((h) << 16) | (w)) & 0x0FFF0FFF)
 #define BCI_X_Y(x, y)                ((((y) << 16) | (x)) & 0x0FFF0FFF)
