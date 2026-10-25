@@ -324,7 +324,8 @@ static u32 r128_pitch_offset(u32 pitch, u32 addr)
 static int r128_pkt_context(struct r128_submit *s, const u32 *data)
 {
 	struct drm_r128_pkt_context ctx;
-	u32 cpp, zcpp, color, depth;
+	u32 cpp, zcpp, color, depth, lines;
+	bool tiled;
 	int ret;
 
 	memcpy(&ctx, data, sizeof(ctx));
@@ -345,22 +346,28 @@ static int r128_pkt_context(struct r128_submit *s, const u32 *data)
 			     R128_SUBMIT_BO_WRITE, &color);
 	if (ret)
 		return ret;
+	if (s->bos[ctx.color_bo].bo->tiled)
+		return R128_REJECT(s, "context color bo %u is tiled", ctx.color_bo);
 
 	if (ctx.depth_bo != R128_NO_BO) {
 		zcpp = r128_cpp_depth(ctx.z_sten_cntl_c);
+		tiled = ctx.depth_bo < s->nr_bos && s->bos[ctx.depth_bo].bo->tiled;
 		if (!zcpp || !ctx.depth_pitch || ctx.depth_pitch % 8 ||
 		    ctx.depth_pitch > R128_MAX_PITCH ||
-		    ctx.width > ctx.depth_pitch || ctx.depth_offset % 32)
-			return R128_REJECT(s, "context depth 0x%x pitch %u offset 0x%x",
+		    ctx.width > ctx.depth_pitch || ctx.depth_offset % 32 ||
+		    (tiled && (ctx.depth_offset ||
+			       ctx.depth_pitch % R128_TILE_PITCH)))
+			return R128_REJECT(s, "context depth 0x%x pitch %u offset 0x%x tiled %d",
 					   ctx.z_sten_cntl_c, ctx.depth_pitch,
-					   ctx.depth_offset);
+					   ctx.depth_offset, tiled);
+		lines = tiled ? ALIGN(ctx.height, R128_TILE_LINES) : ctx.height;
 		ret = r128_lookup_bo(s, ctx.depth_bo, ctx.depth_offset,
-				     (u64)ctx.depth_pitch * ctx.height * zcpp,
+				     (u64)ctx.depth_pitch * lines * zcpp,
 				     R128_SUBMIT_BO_WRITE, &depth);
 		if (ret)
 			return ret;
 		s->z_offset = depth;
-		s->z_pitch = ctx.depth_pitch / 8;
+		s->z_pitch = ctx.depth_pitch / 8 | (tiled ? R128_Z_TILE : 0);
 	} else {
 		/* Depth accesses are disabled, keep the registers sane */
 		s->z_offset = color;
@@ -435,6 +442,8 @@ static int r128_pkt_texture(struct r128_submit *s, const u32 *data)
 				    R128_GEM_DOMAIN_VRAM, &sbo);
 		if (ret)
 			return ret;
+		if (sbo->bo->tiled)
+			return R128_REJECT(s, "texture bo %u is tiled", pkt.bo);
 		addr[k] = (sbo->addr + pkt.offset[k]) & R128_TEX_OFFSET_ADDR_MASK;
 	}
 
@@ -688,19 +697,24 @@ static int r128_pkt_indices(struct r128_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+/* A tiled buffer is accessed in whole tile rows */
 static int r128_check_rect(struct r128_submit *s, u32 index, u32 offset,
 			   u32 pitch, u32 cpp, u32 x, u32 y, u32 w, u32 h,
-			   u32 flags, u32 *addr)
+			   u32 flags, u32 *addr, bool *tiled)
 {
 	u64 extent;
 
+	*tiled = index < s->nr_bos && s->bos[index].bo->tiled;
 	if (!pitch || pitch % 8 || pitch > R128_MAX_PITCH || !w || !h ||
 	    (u64)x + w > pitch || (u64)y + h > R128_MAX_COORD ||
-	    offset % 32)
-		return R128_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
-				   x, y, w, h, pitch, offset);
+	    offset % 32 || (*tiled && (offset || pitch % R128_TILE_PITCH)))
+		return R128_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x tiled %d",
+				   x, y, w, h, pitch, offset, *tiled);
 
-	extent = ((u64)(y + h - 1) * pitch + x + w) * cpp;
+	if (*tiled)
+		extent = (u64)ALIGN(y + h, R128_TILE_LINES) * pitch * cpp;
+	else
+		extent = ((u64)(y + h - 1) * pitch + x + w) * cpp;
 	return r128_lookup_bo(s, index, offset, extent, flags, addr);
 }
 
@@ -728,6 +742,7 @@ static int r128_pkt_clear(struct r128_submit *s, const u32 *data)
 	struct r128_device *rdev = s->rdev;
 	struct drm_r128_pkt_clear pkt;
 	u32 cpp, dst, po;
+	bool tiled;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -737,7 +752,7 @@ static int r128_pkt_clear(struct r128_submit *s, const u32 *data)
 		return R128_REJECT(s, "clear format %u", pkt.format);
 	ret = r128_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, cpp,
 			      pkt.x, pkt.y, pkt.width, pkt.height,
-			      R128_SUBMIT_BO_WRITE, &dst);
+			      R128_SUBMIT_BO_WRITE, &dst, &tiled);
 	if (ret || !s->emit)
 		return ret;
 
@@ -745,7 +760,8 @@ static int r128_pkt_clear(struct r128_submit *s, const u32 *data)
 	if (ret)
 		return ret;
 
-	po = r128_pitch_offset(pkt.pitch, dst);
+	/* Tiled depth clears like the DRI1 r128_cce_dispatch_clear() */
+	po = r128_pitch_offset(pkt.pitch, dst) | (tiled ? R128_DST_TILE : 0);
 	r128_emit_2d_state(s, R128_GMC_DST_PITCH_OFFSET_CNTL |
 			   R128_GMC_BRUSH_SOLID_COLOR |
 			   (pkt.format << R128_GMC_DST_DATATYPE_SHIFT) |
@@ -772,7 +788,7 @@ static int r128_pkt_blit(struct r128_submit *s, const u32 *data)
 	struct r128_device *rdev = s->rdev;
 	struct drm_r128_pkt_blit pkt;
 	u32 cpp, src, dst, sx, sy, dx, dy, dp_cntl;
-	bool backwards = false;
+	bool backwards = false, stiled, dtiled;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -782,17 +798,22 @@ static int r128_pkt_blit(struct r128_submit *s, const u32 *data)
 		return R128_REJECT(s, "blit format %u", pkt.format);
 	ret = r128_check_rect(s, pkt.src_bo, pkt.src_offset, pkt.src_pitch,
 			      cpp, pkt.src_x, pkt.src_y, pkt.width,
-			      pkt.height, R128_SUBMIT_BO_READ, &src);
+			      pkt.height, R128_SUBMIT_BO_READ, &src, &stiled);
 	if (ret)
 		return ret;
 	ret = r128_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
 			      cpp, pkt.dst_x, pkt.dst_y, pkt.width,
-			      pkt.height, R128_SUBMIT_BO_WRITE, &dst);
-	if (ret || !s->emit)
+			      pkt.height, R128_SUBMIT_BO_WRITE, &dst, &dtiled);
+	if (ret)
 		return ret;
+	/* Tiled copies only run forward, between distinct buffers */
+	if ((stiled || dtiled) && s->bos[pkt.src_bo].bo == s->bos[pkt.dst_bo].bo)
+		return R128_REJECT(s, "blit within tiled bo %u", pkt.src_bo);
+	if (!s->emit)
+		return 0;
 
 	/* Overlapping copies with a common pitch run against the move */
-	if (pkt.src_pitch == pkt.dst_pitch) {
+	if (pkt.src_pitch == pkt.dst_pitch && !stiled && !dtiled) {
 		u64 sl = src + ((u64)pkt.src_y * pkt.src_pitch + pkt.src_x) * cpp;
 		u64 dl = dst + ((u64)pkt.dst_y * pkt.dst_pitch + pkt.dst_x) * cpp;
 
@@ -825,8 +846,10 @@ static int r128_pkt_blit(struct r128_submit *s, const u32 *data)
 			   R128_DP_SRC_SOURCE_MEMORY |
 			   R128_GMC_CLR_CMP_CNTL_DIS | R128_GMC_AUX_CLIP_DIS,
 			   pkt.write_mask, dp_cntl,
-			   r128_pitch_offset(pkt.dst_pitch, dst),
-			   r128_pitch_offset(pkt.src_pitch, src));
+			   r128_pitch_offset(pkt.dst_pitch, dst) |
+			   (dtiled ? R128_DST_TILE : 0),
+			   r128_pitch_offset(pkt.src_pitch, src) |
+			   (stiled ? R128_SRC_TILE : 0));
 	OUT_RING(CCE_PACKET0(R128_SRC_Y_X, 0));
 	OUT_RING((sy << 16) | sx);
 	OUT_RING(CCE_PACKET0(R128_DST_Y_X, 0));

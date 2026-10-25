@@ -219,6 +219,7 @@ struct r128_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	bool scanout;		/* pinned in VRAM, may be shown by R128_PKT_FLIP */
+	bool tiled;		/* R128_GEM_TILED depth buffer */
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
 	u32 submit_flags;	/* merged R128_SUBMIT_BO_*, same */
 };
@@ -396,6 +397,7 @@ void r128_flip_fini(struct r128_device *rdev);
 
 /* 2D engine */
 #define R128_SRC_PITCH_OFFSET		0x1428
+#	define R128_SRC_TILE			(1u << 31)	/* DRI1 depth reads */
 #define R128_DST_PITCH_OFFSET		0x142c
 #	define R128_PITCH_SHIFT			21
 #define R128_SRC_Y_X			0x1434

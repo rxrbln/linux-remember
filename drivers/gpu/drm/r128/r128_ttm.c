@@ -521,8 +521,12 @@ int r128_gem_create_ioctl(struct drm_device *dev, void *data,
 	int ret;
 
 	domain = args->flags & R128_GEM_DOMAIN_MASK;
-	if ((args->flags & ~(R128_GEM_DOMAIN_MASK | R128_GEM_SCANOUT)) ||
+	if ((args->flags & ~(R128_GEM_DOMAIN_MASK | R128_GEM_SCANOUT |
+			     R128_GEM_TILED)) ||
 	    domain > R128_GEM_DOMAIN_GART)
+		return -EINVAL;
+	if ((args->flags & R128_GEM_TILED) &&
+	    (domain != R128_GEM_DOMAIN_VRAM || (args->flags & R128_GEM_SCANOUT)))
 		return -EINVAL;
 
 	/* Images the display driver shows stay in video memory, top down
@@ -547,6 +551,7 @@ int r128_gem_create_ioctl(struct drm_device *dev, void *data,
 		ret = r128_bo_create(rdev, args->size, domain, &bo);
 		if (ret)
 			return ret;
+		bo->tiled = !!(args->flags & R128_GEM_TILED);
 	}
 
 	ret = drm_gem_handle_create(file_priv, &bo->tbo.base, &args->handle);

@@ -74,6 +74,7 @@ extern "C" {
 #define R128_PARAM_INDEXED		9	/* 1: vertex buffer and index packets */
 #define R128_PARAM_VERTEX_BO		10	/* bytes of GART memory for vertex buffer objects */
 #define R128_PARAM_PAGE_FLIP		11	/* 1 with R128_PKT_FLIP and R128_GEM_SCANOUT */
+#define R128_PARAM_DEPTH_TILE		12	/* 1 with R128_GEM_TILED depth buffers */
 #define R128_PARAM_FOG_TABLE		16	/* 1 with R128_PKT_FOG_TABLE */
 
 struct drm_r128_getparam {
@@ -88,10 +89,26 @@ struct drm_r128_getparam {
 #define R128_GEM_DOMAIN_GART	0x2	/* vertex buffers in AGP or PCI GART memory */
 #define R128_GEM_DOMAIN_MASK	0x3
 #define R128_GEM_SCANOUT	0x4	/* pinned in video memory for display, DRM master only */
+#define R128_GEM_TILED		0x8	/* tiled depth buffer in video memory, see below */
+
+/*
+ * A tiled buffer holds a depth buffer in the tiled layout of the 3D engine
+ * (Z_PITCH_C.Z_TILE, as the DRI1 driver used it).  The kernel tiles every
+ * engine access to it: as depth buffer of a context packet, as clear
+ * destination and as blit source or destination, the CPU accesses its
+ * contents through blits to and from a linear buffer.  The tile layout is
+ * not documented: tiled buffers are accessed at offset 0 with a pitch of a
+ * multiple of R128_TILE_PITCH pixels (the DRI1 driver used the screen
+ * pitch, a multiple of 64) and have to cover the accessed lines rounded up
+ * to R128_TILE_LINES, a conservative bound.  They are no render targets,
+ * textures, scanout buffers or blit source and destination at once.
+ */
+#define R128_TILE_PITCH		64	/* pixels */
+#define R128_TILE_LINES		64
 
 struct drm_r128_gem_create {
 	__u64 size;
-	__u32 flags;		/* R128_GEM_DOMAIN_* | R128_GEM_SCANOUT */
+	__u32 flags;		/* R128_GEM_DOMAIN_* | R128_GEM_SCANOUT | R128_GEM_TILED */
 	__u32 handle;		/* out */
 };
 
@@ -181,8 +198,8 @@ struct drm_r128_gem_wait {
  * objects (multiples of 32), pitches are in pixels (multiples of 8, at most
  * 8184), width and height at most 8191.  The color format is one of the
  * render target datatypes; the depth format follows Z_PIX_WIDTH of
- * z_sten_cntl_c.  Color and depth buffers are linear, tiling is not
- * supported.  DST_PITCH_OFFSET_C, Z_OFFSET_C, Z_PITCH_C, the scissor and
+ * z_sten_cntl_c.  Color buffers are linear, depth buffers linear or tiled
+ * (R128_GEM_TILED).  DST_PITCH_OFFSET_C, Z_OFFSET_C, Z_PITCH_C, the scissor and
  * WINDOW_XY_OFFSET are programmed by the kernel; the pitch/offset and
  * clipping controls and the destination datatype of dp_gui_master_cntl_c
  * are overridden.  Without depth buffer depth and stencil test and writes

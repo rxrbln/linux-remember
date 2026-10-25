@@ -87,6 +87,7 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = r128_vertex_bo_size(rdev);
 		break;
 	case R128_PARAM_PAGE_FLIP:
+	case R128_PARAM_DEPTH_TILE:
 		args->value = 1;
 		break;
 	default:
