@@ -190,6 +190,11 @@ struct savage_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct savage_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	/* Flips latched at the next vertical retrace, offsets in reserve_bo */
+	bool flip_pending;		/* the last flip may not be shown yet */
+	u64 flip_seq;			/* batch behind its address write */
+	u32 flip_cur;			/* image shown */
+	u32 flip_prev, flip_size;	/* image it replaces */
 };
 
 struct savage_bo {
@@ -270,6 +275,7 @@ void savage_engine_reset(struct savage_device *sdev);
 void savage_stats_init(struct savage_device *sdev);
 __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret);
 int savage_emit_direct(struct savage_device *sdev, const __le32 *val, u32 n);
+void savage_flip_wait(struct savage_device *sdev);
 void savage_emit_end(struct savage_device *sdev, __le32 *p);
 int savage_kick(struct savage_device *sdev, bool drain);
 int savage_wait_idle_locked(struct savage_device *sdev);
@@ -361,6 +367,8 @@ void savage_engine_release(struct savage_device *sdev,
  */
 #define SAVAGE_STATUS_WORD0		0x48C00
 #define SAVAGE_STATUS_WORD1		0x48C04
+#define SAVAGE_STATUS_WORD2		0x48C08
+#	define SAVAGE_RETRACE_COUNT(sw2)	(((sw2) >> 11) & 0xff)
 #define SAVAGE_SHADOW_STATUS_ADDR	0x48C0C
 #define SAVAGE_BCI_THRESHOLDS		0x48C10
 #define SAVAGE_COB_CONFIG		0x48C14

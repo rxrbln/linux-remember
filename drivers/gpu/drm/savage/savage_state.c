@@ -77,6 +77,7 @@ struct savage_submit {
 
 	bool target_valid;
 	bool have_depth;
+	bool flip_wait;		/* waits for the last flip to be shown */
 	u32 destctrl;
 	u32 zbufoff;
 	u32 width, height;
@@ -122,6 +123,19 @@ static int savage_check_bo(struct savage_submit *s, u32 index, u64 offset,
 	return 0;
 }
 
+/* The image a pending flip replaces may still be shown */
+static void savage_check_scanout_write(struct savage_submit *s,
+				       struct savage_submit_bo *sbo,
+				       u64 offset, u64 size)
+{
+	struct savage_device *sdev = s->sdev;
+
+	if (sdev->flip_pending && sbo->bo == sdev->reserve_bo &&
+	    offset < sdev->flip_prev + sdev->flip_size &&
+	    offset + size > sdev->flip_prev)
+		s->flip_wait = true;
+}
+
 /* Render targets and 2D surfaces only work in video memory */
 static int savage_lookup_bo(struct savage_submit *s, u32 index, u32 offset,
 			    u64 size, u32 flags, u32 *addr)
@@ -135,6 +149,8 @@ static int savage_lookup_bo(struct savage_submit *s, u32 index, u32 offset,
 
 	sbo->vram_only = true;
 	*addr = sbo->addr + offset;
+	if (flags & SAVAGE_SUBMIT_BO_WRITE)
+		savage_check_scanout_write(s, sbo, offset, size);
 	return 0;
 }
 
@@ -933,6 +949,7 @@ static int savage_pkt_flip(struct savage_submit *s, const u32 *data)
 	struct savage_device *sdev = s->sdev;
 	struct savage_submit_bo *sbo;
 	__le32 buf[4];
+	bool latch;
 	int ret;
 
 	if (!sdev->can_flip || sdev->reserve_owner != s->file_priv ||
@@ -952,8 +969,17 @@ static int savage_pkt_flip(struct savage_submit *s, const u32 *data)
 		return SAVAGE_REJECT(s, "flip of bo %u, not the reservation",
 				     f->bo);
 	sbo->vram_only = true;
+	/* One flip per vertical retrace */
+	s->flip_wait = true;
 	if (!s->emit)
 		return 0;
+
+	/*
+	 * With CR66_4 clear the CRTC loads the address at every retrace, the
+	 * PageFlip command is not needed and would hold the engine until the
+	 * retrace; writes into the replaced image wait for it instead.
+	 */
+	latch = !(savage_crtc_read(sdev, 0x66) & 0x10);
 
 	/* The image is complete before it is shown */
 	buf[0] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
@@ -961,8 +987,17 @@ static int savage_pkt_flip(struct savage_submit *s, const u32 *data)
 	buf[2] = cpu_to_le32((sbo->addr + f->offset) | SAVAGE_PSTREAM_VSYNC_OFF);
 	buf[3] = cpu_to_le32(BCI_CMD_PAGE_FLIP);
 	s->waited = true;
+	ret = savage_emit_direct(sdev, buf, latch ? 3 : 4);
+	if (ret)
+		return ret;
+
 	atomic64_inc(&sdev->stats.flips);
-	return savage_emit_direct(sdev, buf, 4);
+	sdev->flip_prev = sdev->flip_cur;
+	sdev->flip_cur = f->offset;
+	sdev->flip_size = savage_tiled_size(f->pitch, f->height);
+	sdev->flip_seq = sdev->seq_queued + 1;
+	sdev->flip_pending = latch;
+	return 0;
 }
 
 /* A 2D surface rectangle, returns the engine address and descriptor */
@@ -1372,6 +1407,9 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 		s->bos[i].agp = savage_bo_in_agp(s->bos[i].bo);
 		s->bos[i].addr = savage_bo_addr(sdev, s->bos[i].bo);
 	}
+
+	if (s->flip_wait)
+		savage_flip_wait(sdev);
 
 	seq_start = sdev->seq_queued;
 	s->emit = true;

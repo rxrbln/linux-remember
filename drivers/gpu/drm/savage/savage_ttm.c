@@ -436,6 +436,9 @@ int savage_fb_reserve_ioctl(struct drm_device *dev, void *data,
 
 	sdev->reserve_bo = bo;
 	sdev->reserve_owner = file_priv;
+	sdev->flip_pending = false;
+	sdev->flip_cur = 0;
+	sdev->flip_size = 0;
 	args->handle = handle;
 out:
 	mutex_unlock(&sdev->submit_lock);

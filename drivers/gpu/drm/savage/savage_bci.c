@@ -591,6 +591,30 @@ static int savage_wait_batch(struct savage_device *sdev, u64 seq)
 	return 0;
 }
 
+/*
+ * The CRTC loads the primary stream address at the next vertical retrace
+ * after a flip wrote it: shown once the batch behind the write retired and
+ * the retrace counter moved on.  It stops while the display is off, the
+ * wait ends after 100 ms then.
+ */
+void savage_flip_wait(struct savage_device *sdev)
+{
+	ktime_t end;
+	u8 count;
+
+	if (!sdev->flip_pending)
+		return;
+	sdev->flip_pending = false;
+	if (savage_seq_wait(sdev, sdev->flip_seq))
+		return;
+
+	count = SAVAGE_RETRACE_COUNT(SAVAGE_READ(SAVAGE_STATUS_WORD2));
+	end = ktime_add_ms(ktime_get(), 100);
+	while (SAVAGE_RETRACE_COUNT(SAVAGE_READ(SAVAGE_STATUS_WORD2)) == count &&
+	       ktime_before(ktime_get(), end))
+		usleep_range(500, 1000);
+}
+
 static struct savage_slot *savage_cur_slot(struct savage_device *sdev)
 {
 	return &sdev->slot[sdev->use_dma ?
