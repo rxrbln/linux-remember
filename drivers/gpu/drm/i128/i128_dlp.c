@@ -799,6 +799,10 @@ static int i128_stats_show(struct seq_file *m, void *data)
 		   atomic64_read(&st->polls), atomic64_read(&st->mmio_polls));
 	seq_printf(m, "flips %lld\nflip_waits %lld\n", atomic64_read(&st->flips),
 		   atomic64_read(&st->flip_waits));
+	seq_printf(m, "dma %s\ndma_moves %lld\ndma_bytes %lld\n",
+		   idev->dma == I128_DMA_ON ? "on" :
+		   idev->dma == I128_DMA_OFF ? "off" : "untested",
+		   atomic64_read(&st->dma_moves), atomic64_read(&st->dma_bytes));
 	seq_printf(m, "engine_acquires %lld\nengine_held_ns %lld\nlockups %lld\n",
 		   atomic64_read(&st->engine_acquires),
 		   atomic64_read(&st->engine_held_ns), atomic64_read(&st->lockups));

@@ -79,6 +79,8 @@ struct i128_stats {
 	atomic64_t mmio_polls;
 	atomic64_t flips;
 	atomic64_t flip_waits;
+	atomic64_t dma_moves;
+	atomic64_t dma_bytes;
 };
 
 struct i128_device {
@@ -136,6 +138,9 @@ struct i128_device {
 	u32 last_dl_adr;
 	struct work_struct lockup_work;
 	bool dead;		/* the engine did not recover from a lockup */
+
+	/* Host DMA, unknown until tested once video memory is usable */
+	enum { I128_DMA_UNTESTED, I128_DMA_OFF, I128_DMA_ON } dma;
 
 	/* Vertical blank counter, drm.event_lock */
 	int irq;
@@ -235,6 +240,9 @@ void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);
 void i128_stats_init(struct i128_device *idev);
 
+				/* i128_dma.c */
+int i128_dma_move(struct ttm_buffer_object *bo, struct ttm_resource *new_mem);
+
 				/* i128_vblank.c */
 int i128_irq_init(struct i128_device *idev);
 void i128_irq_fini(struct i128_device *idev);
@@ -332,6 +340,12 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 #	define I128_GINTM_VB		(1 << 0)
 #	define I128_GINTM_GM		(1 << 16)
 #define I128_INT_VCNT		(I128_RBASE_G + 0x20)	/* vblank every n+1 fields */
+#define I128_DMA_SRC		(I128_RBASE_I + 0xd0)	/* system address */
+#define I128_DMA_DST		(I128_RBASE_I + 0xd4)	/* local address */
+#define I128_DMA_CMD		(I128_RBASE_I + 0xd8)	/* qwords, starts */
+#	define I128_DMA_PRL_16QW	(2 << 24)
+#	define I128_DMA_PIPELINE	(1u << 28)
+#	define I128_DMA_IDLE		(1u << 29)
 
 #define I128_INTP		0x000	/* drawing done and clip pending */
 #define I128_INTM		0x004	/* and their masks */

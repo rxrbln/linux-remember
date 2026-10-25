@@ -19,12 +19,6 @@
 
 #include "i128_drv.h"
 
-#define I128_DMA_SRC		(I128_RBASE_I + 0xd0)
-#define I128_DMA_DST		(I128_RBASE_I + 0xd4)
-#define I128_DMA_CMD		(I128_RBASE_I + 0xd8)
-#	define I128_DMA_PRL_16QW	(2 << 24)
-#	define I128_DMA_PIPELINE	(1u << 28)
-#	define I128_DMA_IDLE		(1u << 29)
 
 #define I128_PCI_BMWA		(I128_RBASE_I + 0xe0)
 #define I128_PCI_BMTM		(I128_RBASE_I + 0xe4)

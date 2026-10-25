@@ -86,7 +86,9 @@ static int i128_bo_move(struct ttm_buffer_object *bo, bool evict,
 
 		mutex_lock(&idev->access_lock);
 		ret = i128_wait_running(idev);
-		if (!ret)
+		/* Uploads by host DMA where the board has it, else the CPU */
+		if (!ret && (old_mem->mem_type != TTM_PL_SYSTEM ||
+			     i128_dma_move(bo, new_mem)))
 			ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
 		mutex_unlock(&idev->access_lock);
 	} else {
