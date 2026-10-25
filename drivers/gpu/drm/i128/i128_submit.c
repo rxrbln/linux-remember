@@ -491,7 +491,7 @@ static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 
 	/* Omitted components back to the defaults the format implies */
 	if (s->vtx_set & ~fmt) {
-		ret = i128_ring_begin(idev, 12);
+		ret = i128_ring_begin(idev, 13);
 		if (ret)
 			return ret;
 		for (v = 0; v < 3; v++) {
@@ -548,6 +548,8 @@ static void i128_emit_2d(struct i128_device *idev, u32 format, u32 dst,
 	i128_ring_reg(idev, I128_DE_DORG, dst);
 	i128_ring_reg(idev, I128_DE_DPTCH, dpitch);
 	i128_ring_reg(idev, I128_MASK, 0xffffffff);
+	/* 2D commands blend with ACNTRL too (BE is sticky across 2D/3D) */
+	i128_ring_reg(idev, I128_ACNTRL, 0);
 	i128_ring_reg(idev, I128_CLPTL, (x << 16) | y);
 	i128_ring_reg(idev, I128_CLPBR, ((x + w - 1) << 16) | (y + h - 1));
 	i128_ring_reg(idev, I128_CMD, cmd);
@@ -582,7 +584,7 @@ static int i128_pkt_clear(struct i128_submit *s, const u32 *data)
 	if (ret || !s->emit)
 		return ret;
 
-	ret = i128_ring_begin(idev, 12);
+	ret = i128_ring_begin(idev, 13);
 	if (ret)
 		return ret;
 	i128_emit_2d(idev, pkt.format, dst, pkt.pitch, pkt.x, pkt.y, pkt.width,
@@ -647,7 +649,7 @@ static int i128_pkt_blit(struct i128_submit *s, const u32 *data)
 		}
 	}
 
-	ret = i128_ring_begin(idev, 14);
+	ret = i128_ring_begin(idev, 15);
 	if (ret)
 		return ret;
 	i128_emit_2d(idev, pkt.format, dst, pkt.dst_pitch, pkt.dst_x, pkt.dst_y,
