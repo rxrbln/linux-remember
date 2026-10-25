@@ -257,10 +257,13 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 #define GAMMA_GPAGETABLELENGTH		0x0c08
 #define GAMMA_GDELAYTIMER		0x0c38
 #define GAMMA_GCOMMANDMODE		0x0c40
-#	define GAMMA_COMMAND_MODE		0x4	/* DRI1 setup */
+#	define GAMMA_COMMAND_MODE		0x4	/* DMA by register, logical addresses */
+#	define GAMMA_ABORT_OUTPUT_DMA		(1 << 3)
+#	define GAMMA_ABORT_INPUT_DMA		(1 << 6)
 #define GAMMA_GCOMMANDINTENABLE		0x0c48
 #define GAMMA_GCOMMANDINTFLAGS		0x0c50
-#	define GAMMA_COMMAND_INT		0x8
+/* CommandInterrupt tag and delay timer (Gamma PRM table 5.3) */
+#	define GAMMA_COMMAND_INT		((1 << 2) | (1 << 3))
 #define GAMMA_GCOMMANDSTATUS		0x0c60
 #	define GAMMA_COMMAND_READY		0x4
 #define GAMMA_GMULTGLINTAPERTURE	0x0d08
