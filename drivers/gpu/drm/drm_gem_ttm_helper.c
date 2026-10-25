@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+/* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 
 #include <linux/export.h>
 #include <linux/module.h>
+#include <linux/vmalloc.h>
 
+#include <drm/drm_cache.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/drm_print.h>
 #include <drm/ttm/ttm_placement.h>
@@ -89,6 +92,55 @@ void drm_gem_ttm_vunmap(struct drm_gem_object *gem,
 	ttm_bo_vunmap(bo, map);
 }
 EXPORT_SYMBOL(drm_gem_ttm_vunmap);
+
+/**
+ * drm_ttm_dma_vmap() - kernel mapping of a buffer the device fetches
+ * @bo: reserved, pinned buffer object with populated TT pages.
+ * @map: [out] returns the mapping.
+ *
+ * Maps a command ring or vertex buffer the kernel writes for bus master
+ * reads.  Where drm_arch_dma_cached_writes() the pages are mapped cached
+ * and every write must be followed by drm_dma_writeback() before the
+ * device reads it, else this is ttm_bo_vmap().
+ *
+ * Returns:
+ * 0 on success, or a negative errno code otherwise.
+ */
+int drm_ttm_dma_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
+{
+	void *vaddr;
+
+	if (!drm_arch_dma_cached_writes())
+		return ttm_bo_vmap(bo, map);
+
+	if (!bo->ttm || !ttm_tt_is_populated(bo->ttm))
+		return -EINVAL;
+
+	/* The uncached kernel views of the pages are not used meanwhile */
+	vaddr = drm_dma_vmap_pages(bo->ttm->pages, bo->ttm->num_pages);
+	if (!vaddr)
+		return -ENOMEM;
+	iosys_map_set_vaddr(map, vaddr);
+	return 0;
+}
+EXPORT_SYMBOL(drm_ttm_dma_vmap);
+
+/**
+ * drm_ttm_dma_vunmap() - unmap a drm_ttm_dma_vmap() mapping
+ * @bo: buffer object.
+ * @map: the mapping.
+ */
+void drm_ttm_dma_vunmap(struct ttm_buffer_object *bo, struct iosys_map *map)
+{
+	if (iosys_map_is_null(map))
+		return;
+	if (drm_arch_dma_cached_writes())
+		vunmap(map->vaddr);
+	else
+		ttm_bo_vunmap(bo, map);
+	iosys_map_clear(map);
+}
+EXPORT_SYMBOL(drm_ttm_dma_vunmap);
 
 /**
  * drm_gem_ttm_mmap() - mmap &ttm_buffer_object

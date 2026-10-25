@@ -1,6 +1,7 @@
 /**************************************************************************
  *
  * Copyright 2009 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,7 +34,12 @@
 #ifndef _DRM_CACHE_H_
 #define _DRM_CACHE_H_
 
+#include <linux/pgtable.h>
 #include <linux/scatterlist.h>
+#include <linux/vmalloc.h>
+#if defined(CONFIG_PPC)
+#include <asm/cacheflush.h>
+#endif
 
 struct iosys_map;
 
@@ -78,6 +84,37 @@ static inline bool drm_arch_can_wc_memory(void)
 #else
 	return true;
 #endif
+}
+
+/*
+ * Buffers the CPU writes and the device fetches by bus master (command
+ * rings, vertices): the AGP bridges of powerpc Macs do not snoop, single
+ * uncached stores cost a bus cycle each.  Write through a cached mapping
+ * and write the lines back before the device reads them instead.
+ */
+static inline bool drm_arch_dma_cached_writes(void)
+{
+	return IS_ENABLED(CONFIG_PPC);
+}
+
+static inline void drm_dma_writeback(const void *addr, unsigned long length)
+{
+#if defined(CONFIG_PPC)
+	if (length)
+		clean_dcache_range((unsigned long)addr,
+				   (unsigned long)addr + length);
+#endif
+}
+
+/* Kernel view of such pages (AGP memory): cached where
+ * drm_arch_dma_cached_writes(), with drm_dma_writeback() after the writes,
+ * else uncached like the kernel view of the pages set by the AGP layer
+ */
+static inline void *drm_dma_vmap_pages(struct page **pages, unsigned int count)
+{
+	return vmap(pages, count, VM_MAP,
+		    drm_arch_dma_cached_writes() ? PAGE_KERNEL :
+		    pgprot_noncached(PAGE_KERNEL));
 }
 
 void drm_memcpy_init_early(void);
