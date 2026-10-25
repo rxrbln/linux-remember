@@ -59,6 +59,7 @@
 #define SIS_MAX_SUBMIT_BOS	65536
 #define SIS_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define SIS_LOCKUP_TIMEOUT	(2 * HZ)
+#define SIS_MAX_INFLIGHT	4	/* batches before waiting for idle */
 #define SIS_TOP_RESERVE		SZ_1M	/* turbo queue and cursor at load */
 
 /* AGP vertex buffer chunk, reused once its batch retired */
@@ -105,6 +106,7 @@ struct sis_device {
 	struct timer_list fence_timer;
 	struct hrtimer idle_timer;
 	unsigned long last_progress;
+	u32 last_status;	/* command queue status seen by the lockup check */
 
 	struct mutex submit_lock;
 

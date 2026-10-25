@@ -986,6 +986,13 @@ int sis_submit_ioctl(struct drm_device *dev, void *data,
 				(s.bos[i].agp ? sdev->agp_base : 0);
 	}
 
+	/* Retirement needs an idle engine, bound the batches in flight */
+	if (sdev->seq_emitted - READ_ONCE(sdev->seq_retired) >= SIS_MAX_INFLIGHT) {
+		ret = sis_seq_wait(sdev, sdev->seq_emitted);
+		if (ret)
+			goto out_unlock;
+	}
+
 	seq_start = sdev->seq_emitted;
 	s.emit = true;
 	ret = sis_submit_parse(&s, cmds, args->cmds_size / 4);

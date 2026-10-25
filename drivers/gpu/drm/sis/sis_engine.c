@@ -200,14 +200,23 @@ static void sis_fence_fail_all(struct sis_device *sdev)
 	wake_up_all(&sdev->fence_queue);
 }
 
-/* Detects lockups, the idle timer does the polling */
+/* Detects lockups, the idle timer does the polling.  A draining command
+ * queue counts as progress, batches only retire once the engine is idle.
+ */
 static void sis_fence_timer(struct timer_list *t)
 {
 	struct sis_device *sdev = timer_container_of(sdev, t, fence_timer);
+	u32 status;
 
 	sis_fence_process(sdev);
 	if (READ_ONCE(sdev->seq_retired) == READ_ONCE(sdev->seq_emitted))
 		return;
+
+	status = SIS_READ(SIS_COMMAND_QUEUE);
+	if (status != sdev->last_status) {
+		sdev->last_status = status;
+		sdev->last_progress = jiffies;
+	}
 
 	if (time_after(jiffies, sdev->last_progress + SIS_LOCKUP_TIMEOUT)) {
 		drm_err(&sdev->drm, "engine lockup, status 0x%08x\n",
