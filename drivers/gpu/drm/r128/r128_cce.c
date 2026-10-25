@@ -35,7 +35,6 @@
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
-#include <linux/vmalloc.h>
 
 #include <drm/drm_debugfs.h>
 #include <drm/ttm/ttm_tt.h>
@@ -344,13 +343,13 @@ int r128_cce_stop(struct r128_device *rdev)
 static void r128_ring_clean(struct r128_device *rdev, u32 start, u32 end)
 {
 	if (start < end) {
-		r128_dma_clean(rdev->ring + start, (end - start) * 4);
+		drm_dma_writeback(rdev->ring + start, (end - start) * 4);
 	} else {
-		r128_dma_clean(rdev->ring + start, (rdev->ring_dw - start) * 4);
-		r128_dma_clean(rdev->ring, end * 4);
+		drm_dma_writeback(rdev->ring + start, (rdev->ring_dw - start) * 4);
+		drm_dma_writeback(rdev->ring, end * 4);
 	}
 	if (start >= end || start < R128_RING_SHADOW)
-		r128_dma_clean(rdev->ring + rdev->ring_dw, R128_RING_SHADOW * 4);
+		drm_dma_writeback(rdev->ring + rdev->ring_dw, R128_RING_SHADOW * 4);
 }
 
 void r128_ring_commit(struct r128_device *rdev)
@@ -549,16 +548,7 @@ int r128_cce_init(struct r128_device *rdev)
 	ret = ttm_bo_reserve(&rdev->dma_bo->tbo, true, false, NULL);
 	if (ret)
 		goto err_bo;
-#ifdef CONFIG_PPC
-	/* Kernel only pages, the uncached views are never used */
-	iosys_map_set_vaddr(&rdev->dma_map,
-			    vmap(rdev->dma_bo->tbo.ttm->pages,
-				 rdev->dma_bo->tbo.ttm->num_pages, VM_MAP,
-				 PAGE_KERNEL));
-	ret = rdev->dma_map.vaddr ? 0 : -ENOMEM;
-#else
-	ret = ttm_bo_vmap(&rdev->dma_bo->tbo, &rdev->dma_map);
-#endif
+	ret = drm_ttm_dma_vmap(&rdev->dma_bo->tbo, &rdev->dma_map);
 	ttm_bo_unreserve(&rdev->dma_bo->tbo);
 	if (ret)
 		goto err_bo;
@@ -607,13 +597,9 @@ void r128_cce_fini(struct r128_device *rdev)
 	}
 	mutex_unlock(&rdev->submit_lock);
 
-#ifdef CONFIG_PPC
-	vunmap(rdev->dma_map.vaddr);
-#else
 	ttm_bo_reserve(&rdev->dma_bo->tbo, false, false, NULL);
-	ttm_bo_vunmap(&rdev->dma_bo->tbo, &rdev->dma_map);
+	drm_ttm_dma_vunmap(&rdev->dma_bo->tbo, &rdev->dma_map);
 	ttm_bo_unreserve(&rdev->dma_bo->tbo);
-#endif
 	r128_bo_put(rdev->dma_bo);
 	rdev->dma_bo = NULL;
 	kfree(rdev->ucode);

@@ -506,7 +506,7 @@ static int r128_vtx_upload(struct r128_device *rdev, const u32 *vtx,
 	dst = cpu;
 	for (i = 0; i < bytes / 4; i++)
 		dst[i] = cpu_to_le32(vtx[i]);
-	r128_dma_clean(dst, bytes);
+	drm_dma_writeback(dst, bytes);
 	atomic64_add(bytes, &rdev->stats.vtx_bytes);
 	return 0;
 }
@@ -668,7 +668,7 @@ static int r128_pkt_indices(struct r128_submit *s, const u32 *data, u32 ndw)
 		dst[5 + n / 2] = cpu_to_le32(idx[n / 2] & 0xffff);
 	if (len > 5 + words)
 		dst[len - 1] = cpu_to_le32(R128_CCE_PACKET2);
-	r128_dma_clean(dst, len * 4);
+	drm_dma_writeback(dst, len * 4);
 
 	ret = r128_ring_begin(rdev, R128_STATE_DW + 3);
 	if (ret)
