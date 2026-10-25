@@ -77,9 +77,17 @@ void s3v_crtc_write(struct s3v_device *sdev, u8 reg, u8 val)
  */
 void s3v_linear_setup(struct s3v_device *sdev)
 {
+	u32 bar = pci_resource_start(to_pci_dev(sdev->drm.dev), 0) >> 16;
 	u32 adv = S3V_READ(S3V_ADV_FUNC_CNTR);
 	u8 cr58 = s3v_crtc_read(sdev, 0x58);
 	u8 cr31 = s3v_crtc_read(sdev, 0x31);
+
+	/* Window position from BAR0, some DX do not follow it (X driver) */
+	if (s3v_crtc_read(sdev, 0x59) != ((bar >> 8) & 0xff) ||
+	    s3v_crtc_read(sdev, 0x5a) != (bar & 0xff)) {
+		s3v_crtc_write(sdev, 0x5a, bar & 0xff);
+		s3v_crtc_write(sdev, 0x59, (bar >> 8) & 0xff);
+	}
 
 	if ((cr58 & 0x13) != 0x13)
 		s3v_crtc_write(sdev, 0x58, cr58 | 0x13);
