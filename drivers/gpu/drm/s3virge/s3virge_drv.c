@@ -260,6 +260,10 @@ static int s3v_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_fence;
 
+	ret = s3v_scratch_init(sdev);
+	if (ret)
+		goto err_reserve;
+
 	s3v_debugfs_init(sdev);
 
 	ret = drm_dev_register(dev, 0);
@@ -273,6 +277,9 @@ static int s3v_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	return 0;
 
 err_reserve:
+	if (sdev->scratch_bo)
+		s3v_bo_put(sdev->scratch_bo);
+	sdev->scratch_bo = NULL;
 	s3v_bo_put(sdev->reserve_bo);
 	sdev->reserve_bo = NULL;
 err_fence:
@@ -290,6 +297,10 @@ static void s3v_pci_remove(struct pci_dev *pdev)
 	if (sdev->reserve_bo) {
 		s3v_bo_put(sdev->reserve_bo);
 		sdev->reserve_bo = NULL;
+	}
+	if (sdev->scratch_bo) {
+		s3v_bo_put(sdev->scratch_bo);
+		sdev->scratch_bo = NULL;
 	}
 	s3v_fence_fini(sdev);
 }

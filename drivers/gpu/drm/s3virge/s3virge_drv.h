@@ -110,6 +110,10 @@ struct s3v_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct s3v_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+
+	/* 3D work ran since the last 2D command, see s3v_flush_3d() */
+	struct s3v_bo *scratch_bo;
+	bool dirty_3d;
 };
 
 struct s3v_bo {
@@ -183,6 +187,8 @@ int s3v_gem_wait_ioctl(struct drm_device *dev, void *data,
 int s3v_fb_reserve_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv);
 int s3v_reserve_console(struct s3v_device *sdev);
+int s3v_scratch_init(struct s3v_device *sdev);
+int s3v_flush_3d(struct s3v_device *sdev);
 void s3v_reserve_file_close(struct s3v_device *sdev, struct drm_file *file_priv);
 
 				/* s3virge_submit.c */

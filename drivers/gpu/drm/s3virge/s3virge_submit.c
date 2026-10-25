@@ -260,6 +260,7 @@ static int s3v_emit_3d_state(struct s3v_submit *s, u32 reg, u32 drawing)
 	st[9] = 0;
 	st[10] = 0;
 	st[11] = s->cmd | (drawing << S3V_DO_SHIFT);
+	s->sdev->dirty_3d = true;
 	return s3v_emit(s->sdev, reg, st, S3V_3D_STATE_REGS);
 }
 
@@ -365,12 +366,43 @@ static int s3v_check_rect(struct s3v_submit *s, u32 index, u32 offset,
 }
 
 /* SRC_BASE to RDEST_XY, the destination write starts the operation */
+/*
+ * After 3D work the first 2D command of a ViRGE/DX wrote pixels of the last
+ * triangle into every second 8 byte word of its first scanline; a 1x1 fill
+ * into the scratch page takes them.  Called with submit_lock held.
+ */
+int s3v_flush_3d(struct s3v_device *sdev)
+{
+	u32 addr, b[S3V_BLT_REGS] = { 0 };
+
+	if (!sdev->dirty_3d)
+		return 0;
+
+	addr = s3v_bo_vram_offset(sdev->scratch_bo);
+	b[0] = addr;
+	b[1] = addr;
+	b[4] = (8 << 16) | 8;
+	b[5] = ~0;
+	b[6] = ~0;
+	b[11] = S3V_CMD_DRAW | S3V_CMD_DST_16BPP |
+		(S3V_ROP_PAT << S3V_CMD_ROP_SHIFT) | S3V_CMD_XP | S3V_CMD_YP |
+		S3V_CMD_AUTOEXEC | S3V_CMD_HWCLIP | S3V_CMD_BITBLT |
+		S3V_CMD_MIX_MONO_PATT;
+	b[12] = 1;		/* 1x1 */
+	sdev->dirty_3d = false;
+	return s3v_emit(sdev, S3V_BLT_SRC_BASE, b, S3V_BLT_REGS);
+}
+
 static int s3v_emit_blt(struct s3v_submit *s, u32 src, u32 dst, u32 src_pitch,
 			u32 dst_pitch, u32 x, u32 y, u32 w, u32 h, u32 color,
 			u32 cmd, u32 src_xy, u32 dst_xy)
 {
 	u32 b[S3V_BLT_REGS];
 	int ret;
+
+	ret = s3v_flush_3d(s->sdev);
+	if (ret)
+		return ret;
 
 	b[0] = src;
 	b[1] = dst;
@@ -720,7 +752,12 @@ int s3v_engine_ioctl(struct drm_device *dev, void *data,
 		if (sdev->engine_owner && sdev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			ret = s3v_wait_idle_locked(sdev);
+			/* the X driver draws 2D next */
+			ret = s3v_flush_3d(sdev);
+			if (!ret)
+				ret = s3v_kick(sdev);
+			if (!ret)
+				ret = s3v_wait_idle_locked(sdev);
 			if (!ret)
 				sdev->engine_owner = file_priv;
 		}

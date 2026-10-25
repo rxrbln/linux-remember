@@ -201,8 +201,8 @@ int s3v_bo_create(struct s3v_device *sdev, u64 size, u32 domain,
 	return 0;
 }
 
-/* Pinned at the start of video memory, used for scanout or console */
-static int s3v_bo_create_pinned(struct s3v_device *sdev, u64 size,
+/* Pinned at the start (scanout, console) or the top of video memory */
+static int s3v_bo_create_pinned(struct s3v_device *sdev, u64 size, bool top,
 				struct s3v_bo **pbo)
 {
 	struct ttm_operation_ctx ctx = { .interruptible = true };
@@ -218,8 +218,12 @@ static int s3v_bo_create_pinned(struct s3v_device *sdev, u64 size,
 		goto err_put;
 
 	s3v_bo_placement(bo, S3VIRGE_GEM_DOMAIN_VRAM);
-	bo->place.fpfn = 0;
-	bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+	if (top) {
+		bo->place.flags = TTM_PL_FLAG_TOPDOWN;
+	} else {
+		bo->place.fpfn = 0;
+		bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+	}
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret)
 		ttm_bo_pin(&bo->tbo);
@@ -277,7 +281,7 @@ int s3v_reserve_console(struct s3v_device *sdev)
 	u64 size = s3v_console_size(sdev);
 	int ret;
 
-	ret = s3v_bo_create_pinned(sdev, size, &sdev->reserve_bo);
+	ret = s3v_bo_create_pinned(sdev, size, false, &sdev->reserve_bo);
 	if (ret) {
 		drm_err(&sdev->drm, "failed to reserve console memory: %d\n",
 			ret);
@@ -287,6 +291,12 @@ int s3v_reserve_console(struct s3v_device *sdev)
 	drm_info(&sdev->drm, "reserved %llu KiB video memory for the display\n",
 		 size >> 10);
 	return 0;
+}
+
+/* Target of the fill that flushes the engine after 3D work */
+int s3v_scratch_init(struct s3v_device *sdev)
+{
+	return s3v_bo_create_pinned(sdev, PAGE_SIZE, true, &sdev->scratch_bo);
 }
 
 /* Called with submit_lock held */
@@ -326,7 +336,7 @@ int s3v_fb_reserve_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 
-	ret = s3v_bo_create_pinned(sdev, args->size, &bo);
+	ret = s3v_bo_create_pinned(sdev, args->size, false, &bo);
 	if (ret) {
 		s3v_reserve_console(sdev);
 		goto out;
