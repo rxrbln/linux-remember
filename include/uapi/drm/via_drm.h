@@ -56,6 +56,7 @@ extern "C" {
 #define VIA_PARAM_AGP_SIZE	4	/* bytes of AGP memory for textures, 0 without */
 #define VIA_PARAM_AGP_DMA	5	/* 1: commands fetched over AGP, 0: MMIO */
 #define VIA_PARAM_HC_MAX	6	/* max payload bytes of one VIA_PKT_HC */
+#define VIA_PARAM_VRAM_AVAIL	7	/* VRAM_SIZE minus the pinned scanout and fence page */
 
 struct drm_via_getparam {
 	__u32 param;

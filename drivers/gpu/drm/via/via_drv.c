@@ -81,6 +81,13 @@ static int via_getparam_ioctl(struct drm_device *dev, void *data,
 	case VIA_PARAM_HC_MAX:
 		args->value = VIA_HC_MAX_DW * 4;
 		break;
+	case VIA_PARAM_VRAM_AVAIL:
+		mutex_lock(&vdev->submit_lock);
+		args->value = vdev->vram_size -
+			(vdev->reserve_bo ? vdev->reserve_bo->tbo.base.size : 0) -
+			(vdev->fence_bo ? vdev->fence_bo->tbo.base.size : 0);
+		mutex_unlock(&vdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
