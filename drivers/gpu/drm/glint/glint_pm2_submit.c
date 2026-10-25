@@ -432,7 +432,7 @@ static int glint_pm2_pkt_texupload(struct glint_submit *s, const u32 *data,
 static int glint_pm2_pkt_blit(struct glint_submit *s, const u32 *data)
 {
 	struct drm_glint_pkt_blit pkt;
-	u32 src, dst, dir, x, w, rmode, limits = 0;
+	u32 src, dst, dir, x, w, words, rmode, limits = 0;
 	int pprod, ret;
 	s64 delta;
 
@@ -463,12 +463,16 @@ static int glint_pm2_pkt_blit(struct glint_submit *s, const u32 *data)
 	x = pkt.dst_x;
 	w = pkt.width;
 	rmode = pprod | GLINT_FBRM_SRCENABLE;
-	/* Words between the destination edges, the source words must lie in its row */
+	/*
+	 * Words between the destination edges, the source words must lie in its
+	 * row; a source shifted left takes one more word for the last pixels
+	 */
+	words = ((x + w + 1) >> 1) - (x >> 1) + ((pkt.src_x & 1) > (x & 1));
 	if (pkt.cpp == 2 && !((src | dst) & 1) &&
-	    (pkt.src_x & ~1u) + 2 * (((x + w + 1) >> 1) - (x >> 1)) <= pkt.pitch) {
+	    (pkt.src_x & ~1u) + 2 * words <= pkt.pitch) {
 		rmode |= PM2_FBRM_PACKED;
 		limits = (((x & 1) - (pkt.src_x & 1)) & 7) << 29 | x << 16 | (x + w);
-		w = ((x + w + 1) >> 1) - (x >> 1);
+		w = words;
 		x >>= 1;
 	}
 
