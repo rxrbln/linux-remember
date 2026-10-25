@@ -1047,6 +1047,7 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 
 	if (mga_is_storm(mdev)) {
 		u32 org = dst / pkt.cpp;
+		u32 cmd = mdev->clear_cmd;
 
 		ret = mga_ring_begin(mdev, 3);
 		if (ret)
@@ -1063,10 +1064,17 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 			  MGA_YBOT, (pkt.y + pkt.height - 1) * pkt.pitch + org,
 			  MGA_FCOL, pkt.value);
 
+		/* WRAM block mode fills write whole planes only (2164W
+		 * 4.5.5.2), the origin and pitch alignment hold for buffers
+		 * at 512 byte addresses with the linearized pitches
+		 */
+		if (pkt.mask == ~0u)
+			cmd = (cmd & ~MGA_ATYPE_MASK) | MGA_ATYPE_BLK;
+
 		DMA_BLOCK(MGA_YDSTLEN, (pkt.y << 16) | pkt.height,
 			  MGA_FXBNDRY, ((pkt.x + pkt.width) << 16) | pkt.x,
 			  MGA_DMAPAD, 0x00000000,
-			  MGA_DWGCTL + MGA_EXEC, mdev->clear_cmd);
+			  MGA_DWGCTL + MGA_EXEC, cmd);
 		s->dirty |= MGA_UPLOAD_CONTEXT;
 		return 0;
 	}
