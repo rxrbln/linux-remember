@@ -165,7 +165,8 @@ static u32 tdfx_cpp(struct tdfx_submit *s)
 
 /* The clip rectangle stays inside the buffer, which is linear */
 static int tdfx_check_buffer(struct tdfx_submit *s, const char *name,
-			     const struct tdfx_buf_state *buf, u32 stride)
+			     const struct tdfx_buf_state *buf, u32 stride,
+			     u32 cpp)
 {
 	u32 x1 = s->cliplr & 0xfff, y1 = s->clipbt & 0xfff;
 	u32 x0 = (s->cliplr >> 16) & 0xfff, y0 = (s->clipbt >> 16) & 0xfff;
@@ -174,12 +175,21 @@ static int tdfx_check_buffer(struct tdfx_submit *s, const char *name,
 	if (x0 >= x1 || y0 >= y1)
 		return 0;
 
-	end = (u64)buf->offset + (u64)(y1 - 1) * stride + (u64)x1 * tdfx_cpp(s);
+	end = (u64)buf->offset + (u64)(y1 - 1) * stride + (u64)x1 * cpp;
 	if (end > s->bos[buf->bo].size)
 		return TDFX_REJECT(s, "%s clip %u,%u-%u,%u stride %u offset 0x%x beyond 0x%llx",
 				   name, x0, y0, x1, y1, stride, buf->offset,
 				   s->bos[buf->bo].size);
 	return 0;
+}
+
+/* Banshee and Avenger alpha planes hold one byte per pixel */
+static u32 tdfx_aux_cpp(struct tdfx_submit *s)
+{
+	if (!tdfx_is_napalm(s->tdev) && (s->fbzmode & TDFX_FBZ_ALPHABUFFER) &&
+	    !(s->fbzmode & TDFX_FBZ_DEPTHBUFFER))
+		return 1;
+	return tdfx_cpp(s);
 }
 
 static bool tdfx_aux_used(struct tdfx_submit *s)
@@ -288,7 +298,8 @@ static int tdfx_check_draw(struct tdfx_submit *s, bool fastfill)
 				   s->set, need);
 
 	if (color) {
-		ret = tdfx_check_buffer(s, "color", &s->col, s->colstride);
+		ret = tdfx_check_buffer(s, "color", &s->col, s->colstride,
+					tdfx_cpp(s));
 		if (ret)
 			return ret;
 	}
@@ -296,7 +307,8 @@ static int tdfx_check_draw(struct tdfx_submit *s, bool fastfill)
 	if (tdfx_aux_used(s)) {
 		if ((s->set & S_AUX) != S_AUX)
 			return TDFX_REJECT(s, "aux buffer used without state");
-		ret = tdfx_check_buffer(s, "aux", &s->aux, s->auxstride);
+		ret = tdfx_check_buffer(s, "aux", &s->aux, s->auxstride,
+					tdfx_aux_cpp(s));
 		if (ret)
 			return ret;
 	}

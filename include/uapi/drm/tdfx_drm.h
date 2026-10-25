@@ -139,6 +139,9 @@ struct drm_tdfx_gem_wait {
  *   textureMode, tLOD and texBaseAddr of every TMU.  The clip rectangle
  *   must lie inside all buffers drawn to, the texture mip levels selected
  *   by tLOD inside the texture buffer.
+ * - With the alpha planes enabled (fbzMode bit 18) and no depth buffering
+ *   Banshee and Voodoo3 keep one byte of destination alpha per pixel in the
+ *   aux buffer.
  *
  * The kernel splits the stream into separately executed batches where the
  * 2D engine (TDFX_PKT_BLIT) and the 3D engine alternate.
