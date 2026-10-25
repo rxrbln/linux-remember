@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_SAVAGE
+	tristate "S3 Savage 3D acceleration"
+	depends on DRM && PCI
+	depends on AGP || !AGP
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	select DRM_GEM_DMA_HELPER
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated command submission for the 3D engine of S3 Savage3D,
+	  Savage/MX/IX, Savage4, ProSavage, Twister, ProSavageDDR and
+	  SuperSavage chips, used by the Mesa savage DRI2 driver. Display
+	  is left to the X driver.
+
+	  Commands go through the burst command interface, on the Savage4
+	  family by command DMA. On AGP cards textures may be placed in the
+	  GART (module parameter agpmode).
+
+	  The same PCI IDs are claimed by savagefb, only one of the two
+	  drivers can bind to a card.
+
+	  If M is selected, the module will be called savage.
