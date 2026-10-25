@@ -150,6 +150,7 @@ struct tdfx_bo {
 	u32 domain;
 	u32 submit_flags;	/* scratch of the submission holding the lock */
 	bool scanout;		/* pinned, may be shown by TDFX_PKT_FLIP */
+	bool topdown;		/* TDFX_GEM_TOPDOWN */
 };
 
 struct tdfx_fence {

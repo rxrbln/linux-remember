@@ -170,6 +170,8 @@ void tdfx_bo_placement(struct tdfx_bo *bo, u32 domain)
 	memset(&bo->place, 0, sizeof(bo->place));
 	bo->place.mem_type = domain == TDFX_GEM_DOMAIN_VRAM ?
 		TTM_PL_VRAM : TTM_PL_SYSTEM;
+	if (domain == TDFX_GEM_DOMAIN_VRAM && bo->topdown)
+		bo->place.flags = TTM_PL_FLAG_TOPDOWN;
 	bo->placement.num_placement = 1;
 	bo->placement.placement = &bo->place;
 }
@@ -388,7 +390,8 @@ int tdfx_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct tdfx_bo *bo;
 	int ret;
 
-	if (args->flags & ~(TDFX_GEM_DOMAIN_SYSTEM | TDFX_GEM_SCANOUT))
+	if (args->flags & ~(TDFX_GEM_DOMAIN_SYSTEM | TDFX_GEM_SCANOUT |
+			    TDFX_GEM_TOPDOWN))
 		return -EINVAL;
 
 	/* Images the display driver shows stay in video memory */
@@ -402,9 +405,11 @@ int tdfx_gem_create_ioctl(struct drm_device *dev, void *data,
 			return ret;
 		bo->scanout = true;
 	} else {
-		ret = tdfx_bo_create(tdev, args->size, args->flags, &bo);
+		ret = tdfx_bo_create(tdev, args->size,
+				     args->flags & TDFX_GEM_DOMAIN_SYSTEM, &bo);
 		if (ret)
 			return ret;
+		bo->topdown = !!(args->flags & TDFX_GEM_TOPDOWN);
 	}
 
 	ret = drm_gem_handle_create(file_priv, &bo->tbo.base, &args->handle);
