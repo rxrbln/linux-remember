@@ -61,6 +61,7 @@ extern "C" {
 #define TDFX_PARAM_NUM_CHIPS	6	/* chips on the board, only the first one is driven */
 #define TDFX_PARAM_FIFO_AGP	7	/* 1 if the command FIFO lives in AGP memory */
 #define TDFX_PARAM_MAX_SUBMIT	8	/* bytes of one command stream */
+#define TDFX_PARAM_FLIP		9	/* 1 with TDFX_PKT_FLIP and TDFX_GEM_SCANOUT */
 
 #define TDFX_CHIP_BANSHEE	1	/* Voodoo Banshee, one TMU, 16 bpp */
 #define TDFX_CHIP_VOODOO3	2	/* Avenger: Voodoo3, Velocity */
@@ -89,6 +90,7 @@ struct drm_tdfx_getparam {
 /* Placement domain of a buffer object */
 #define TDFX_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
 #define TDFX_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+#define TDFX_GEM_SCANOUT	0x2	/* pinned in video memory for display, DRM master only */
 
 struct drm_tdfx_gem_create {
 	__u64 size;
@@ -152,6 +154,7 @@ struct drm_tdfx_gem_wait {
 
 #define TDFX_PKT_HW		0x1	/* ndw dwords of command FIFO packets */
 #define TDFX_PKT_BLIT		0x2	/* struct drm_tdfx_pkt_blit */
+#define TDFX_PKT_FLIP		0x3	/* struct drm_tdfx_pkt_flip, DRM master only */
 
 #define TDFX_PKT1_MAX_WORDS	64
 
@@ -204,6 +207,23 @@ struct drm_tdfx_pkt_blit {
 	__u32 src_x, src_y;
 	__u32 dst_x, dst_y;
 	__u32 width, height;
+};
+
+/*
+ * Show a scanout buffer object (TDFX_GEM_SCANOUT or the FB_RESERVE area)
+ * through the video overlay: leftOverlayBuf and swapbufferCMD are queued
+ * behind the preceding rendering.  interval 0 swaps at once, n swaps at the
+ * n-th vertical retrace; without triple buffering (dramInit1) the 3D engine
+ * waits for the swap.  The X driver programs the overlay window, format
+ * and stride; pitch and height bound the displayed area.
+ */
+struct drm_tdfx_pkt_flip {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;
+	__u32 height;
+	__u32 interval;		/* 0 ... 256 */
+	__u32 pad;
 };
 
 #define TDFX_NO_BO		0xffffffff

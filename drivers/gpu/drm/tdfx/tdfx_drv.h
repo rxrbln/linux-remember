@@ -36,7 +36,7 @@
 #define DRIVER_DESC		"3dfx Banshee/Voodoo3/Voodoo4/5"
 
 #define DRIVER_MAJOR		2
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 /* PCI device ids, as used by the X driver */
@@ -149,6 +149,7 @@ struct tdfx_bo {
 	struct ttm_place place;
 	u32 domain;
 	u32 submit_flags;	/* scratch of the submission holding the lock */
+	bool scanout;		/* pinned, may be shown by TDFX_PKT_FLIP */
 };
 
 struct tdfx_fence {
@@ -364,6 +365,12 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
  * 3D register bits validated by the submission checker
  */
 #define TDFX_3D_NREGS		0x100
+
+/* Buffer swaps through the video overlay, kernel written only (spec 8.19) */
+#define TDFX_REG_SWAPBUFFERCMD	0x04a
+#	define TDFX_SWAP_VSYNC		(1 << 0)
+#	define TDFX_SWAP_INTERVAL_SHIFT	1
+#define TDFX_REG_LEFTOVERLAYBUF	0x094
 
 #define TDFX_FBZCP_TEXTUREMAP	(1 << 27)
 

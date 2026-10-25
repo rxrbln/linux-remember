@@ -74,6 +74,9 @@ static int tdfx_getparam_ioctl(struct drm_device *dev, void *data,
 	case TDFX_PARAM_FIFO_AGP:
 		args->value = tdev->ring_agp;
 		break;
+	case TDFX_PARAM_FLIP:
+		args->value = 1;
+		break;
 	case TDFX_PARAM_MAX_SUBMIT:
 		args->value = TDFX_MAX_SUBMIT_SIZE;
 		break;
@@ -121,7 +124,7 @@ static void tdfx_ttm_release(struct drm_device *dev, void *data)
 	tdfx_ttm_fini(data);
 }
 
-/* Memory size from the strapping, like tdfxfb and the X driver */
+/* Memory size from the strapping (spec 16.7, 16.8), like the X driver */
 static resource_size_t tdfx_probe_vram(struct tdfx_device *tdev)
 {
 	u32 draminit0 = TDFX_READ(TDFX_DRAMINIT0);

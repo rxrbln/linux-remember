@@ -15,6 +15,7 @@
 #include <linux/sort.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_exec.h>
 
 #include "tdfx_drv.h"
@@ -115,6 +116,7 @@ struct tdfx_tmu_state {
 
 struct tdfx_submit {
 	struct tdfx_device *tdev;
+	bool master;		/* may show buffers with TDFX_PKT_FLIP */
 	struct tdfx_submit_bo *bos;
 	u32 nr_bos;
 	u32 *cmds;
@@ -673,6 +675,30 @@ static int tdfx_check_blit(struct tdfx_submit *s, u32 pos)
 	return 0;
 }
 
+/* The shown area lies inside a scanout buffer, only the display driver flips */
+static int tdfx_check_flip(struct tdfx_submit *s, u32 pos, u32 *addr)
+{
+	const struct drm_tdfx_pkt_flip *pkt = (void *)&s->cmds[pos];
+	struct tdfx_submit_bo *sbo;
+
+	if (!s->master)
+		return TDFX_REJECT(s, "flip without DRM master");
+	if (pkt->bo >= s->nr_bos || pkt->pad || pkt->interval > 256)
+		return TDFX_REJECT(s, "flip bo %u interval %u", pkt->bo,
+				   pkt->interval);
+	sbo = &s->bos[pkt->bo];
+	if (!sbo->bo->scanout || !(sbo->flags & TDFX_SUBMIT_BO_READ))
+		return TDFX_REJECT(s, "flip of bo %u, no readable scanout buffer",
+				   pkt->bo);
+	if (!pkt->pitch || pkt->pitch % 16 || pkt->offset % 16 || !pkt->height ||
+	    (u64)pkt->offset + (u64)pkt->pitch * pkt->height > sbo->size)
+		return TDFX_REJECT(s, "flip offset 0x%x pitch %u height %u beyond 0x%llx",
+				   pkt->offset, pkt->pitch, pkt->height, sbo->size);
+
+	*addr = sbo->addr + pkt->offset;
+	return 0;
+}
+
 /* ================================================================
  * Emission
  */
@@ -860,6 +886,22 @@ static int tdfx_emit_blit(struct tdfx_submit *s, u32 pos, bool same_bo)
 	return ret;
 }
 
+static int tdfx_emit_flip(struct tdfx_submit *s, u32 pos)
+{
+	const struct drm_tdfx_pkt_flip *pkt = (void *)&s->cmds[pos];
+	u32 swap = 0, buf[4];
+
+	if (pkt->interval)
+		swap = TDFX_SWAP_VSYNC |
+		       ((pkt->interval - 1) << TDFX_SWAP_INTERVAL_SHIFT);
+
+	buf[0] = TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_LEFTOVERLAYBUF << 3);
+	buf[1] = pkt->offset;
+	buf[2] = TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_SWAPBUFFERCMD << 3);
+	buf[3] = swap;
+	return tdfx_emit(s->tdev, buf, ARRAY_SIZE(buf));
+}
+
 /* ================================================================
  * Parsing
  */
@@ -940,6 +982,21 @@ static int tdfx_submit_parse(struct tdfx_submit *s, bool emit)
 			ret = tdfx_check_blit(s, data);
 			break;
 
+		case TDFX_PKT_FLIP:
+			if (len != sizeof(struct drm_tdfx_pkt_flip) / 4)
+				return TDFX_REJECT(s, "flip packet of %u dwords", len);
+			if (emit) {
+				ret = tdfx_engine_mode(tdev, &mode, TDFX_MODE_3D);
+				if (!ret)
+					ret = tdfx_emit_flip(s, data);
+				break;
+			}
+			if (s->reloc_pos < s->nr_relocs &&
+			    s->relocs[s->reloc_pos].offset < data + len)
+				return TDFX_REJECT(s, "relocation in flip packet");
+			ret = tdfx_check_flip(s, data, &s->cmds[data + 1]);
+			break;
+
 		default:
 			return TDFX_REJECT(s, "packet 0x%x at %u", hdr, pos);
 		}
@@ -984,7 +1041,10 @@ int tdfx_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_tdfx_submit *args = data;
 	struct drm_tdfx_submit_bo *ubos = NULL;
 	struct drm_tdfx_reloc *relocs = NULL;
-	struct tdfx_submit s = { .tdev = tdev };
+	struct tdfx_submit s = {
+		.tdev = tdev,
+		.master = drm_is_current_master(file_priv),
+	};
 	struct dma_fence *fence;
 	struct drm_exec exec;
 	ktime_t t0 = ktime_get(), tv;

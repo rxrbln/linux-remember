@@ -8,6 +8,7 @@
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
@@ -355,6 +356,7 @@ int tdfx_fb_reserve_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 
+	bo->scanout = true;
 	tdev->reserve_bo = bo;
 	tdev->reserve_owner = file_priv;
 	args->handle = handle;
@@ -386,12 +388,24 @@ int tdfx_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct tdfx_bo *bo;
 	int ret;
 
-	if (args->flags & ~TDFX_GEM_DOMAIN_SYSTEM)
+	if (args->flags & ~(TDFX_GEM_DOMAIN_SYSTEM | TDFX_GEM_SCANOUT))
 		return -EINVAL;
 
-	ret = tdfx_bo_create(tdev, args->size, args->flags, &bo);
-	if (ret)
-		return ret;
+	/* Images the display driver shows stay in video memory */
+	if (args->flags & TDFX_GEM_SCANOUT) {
+		if (args->flags & TDFX_GEM_DOMAIN_SYSTEM)
+			return -EINVAL;
+		if (!drm_is_current_master(file_priv))
+			return -EACCES;
+		ret = tdfx_bo_create_pinned(tdev, args->size, true, &bo);
+		if (ret)
+			return ret;
+		bo->scanout = true;
+	} else {
+		ret = tdfx_bo_create(tdev, args->size, args->flags, &bo);
+		if (ret)
+			return ret;
+	}
 
 	ret = drm_gem_handle_create(file_priv, &bo->tbo.base, &args->handle);
 	drm_gem_object_put(&bo->tbo.base);
