@@ -270,6 +270,7 @@ static inline bool via_agp_dma(struct via_device *vdev)
 
 				/* via_drv.c */
 bool via_engine_idle(struct via_device *vdev);
+void via_disable_vq(struct via_device *vdev);
 int via_wait_engine_idle(struct via_device *vdev);
 
 				/* via_agp.c */

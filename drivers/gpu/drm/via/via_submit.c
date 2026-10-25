@@ -760,6 +760,10 @@ int via_submit_ioctl(struct drm_device *dev, void *data,
 			via_fence_emitted(vdev, vdev->seq_emitted + 1);
 	}
 
+	/* The engine owner continues with MMIO access afterwards */
+	if (vdev->engine_owner == file_priv && !via_wait_idle_locked(vdev))
+		via_ring_stop(vdev);
+
 	/* Batches emitted before a failure still reference the buffers */
 	if (vdev->seq_emitted != seq_start) {
 		fence = via_fence_create(vdev, vdev->seq_emitted);

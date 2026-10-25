@@ -178,6 +178,20 @@ static u8 via_chip_rev(struct pci_dev *pdev)
 	return rev;
 }
 
+/*
+ * Disable the virtual command queue, it lives in video memory of the X
+ * driver, which may not outlive it (sequence of the X driver)
+ */
+void via_disable_vq(struct via_device *vdev)
+{
+	VIA_WRITE(VIA_REG_TRANSET, 0x00fe0000);
+	VIA_WRITE(VIA_REG_TRANSPACE, 0x00000004);
+	VIA_WRITE(VIA_REG_TRANSPACE, 0x40008c0f);
+	VIA_WRITE(VIA_REG_TRANSPACE, 0x44000000);
+	VIA_WRITE(VIA_REG_TRANSPACE, 0x45080c04);
+	VIA_WRITE(VIA_REG_TRANSPACE, 0x46800408);
+}
+
 /* Reset the 3D engine attributes and arbitration like the X driver */
 static void via_engine_init(struct via_device *vdev)
 {
@@ -328,6 +342,7 @@ static int via_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_reserve;
 
 	via_wait_engine_idle(vdev);
+	via_disable_vq(vdev);
 	via_engine_init(vdev);
 	via_stats_init(vdev);
 

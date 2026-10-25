@@ -507,6 +507,8 @@ void via_reserve_file_close(struct via_device *vdev, struct drm_file *file_priv)
 {
 	mutex_lock(&vdev->submit_lock);
 	if (vdev->reserve_owner == file_priv) {
+		if (!via_wait_idle_locked(vdev))
+			via_disable_vq(vdev);
 		via_reserve_release(vdev);
 		via_reserve_console(vdev);
 	}
