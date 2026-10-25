@@ -459,7 +459,7 @@ void radeon_wb_fini(struct radeon_device *rdev)
  */
 int radeon_wb_init(struct radeon_device *rdev)
 {
-	int r;
+	int r, i;
 
 	if (rdev->wb.wb_obj == NULL) {
 		r = radeon_bo_create(rdev, RADEON_GPU_PAGE_SIZE, PAGE_SIZE, true,
@@ -491,8 +491,9 @@ int radeon_wb_init(struct radeon_device *rdev)
 		}
 	}
 
-	/* clear wb memory */
-	memset((char *)rdev->wb.wb, 0, RADEON_GPU_PAGE_SIZE);
+	/* clear wb memory, it may be uncached where memset() can fault (dcbz) */
+	for (i = 0; i < RADEON_GPU_PAGE_SIZE / 4; i++)
+		rdev->wb.wb[i] = 0;
 	/* disable event_write fences */
 	rdev->wb.use_event = false;
 	/* disabled via module param */
