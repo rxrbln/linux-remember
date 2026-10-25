@@ -552,7 +552,13 @@ static struct savage_slot *savage_cur_slot(struct savage_device *sdev)
 			   (sdev->seq_queued + 1) % SAVAGE_SLOTS : 0];
 }
 
-int savage_kick(struct savage_device *sdev)
+/*
+ * A batch ends with its event tag.  Only the last batch of a submission
+ * waits for the engine first, its fence covers the buffers; the tag of an
+ * intermediate one frees the slot once the batch was fetched.  Tags pass
+ * in command order, so a later tag still follows every earlier wait.
+ */
+int savage_kick(struct savage_device *sdev, bool drain)
 {
 	struct savage_slot *slot = savage_cur_slot(sdev);
 	unsigned long flags;
@@ -594,7 +600,9 @@ int savage_kick(struct savage_device *sdev)
 		if (ret)
 			goto err;
 	}
-	kick[n++] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
+	if (drain)
+		kick[n++] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D |
+					BCI_CMD_WAIT_3D);
 	kick[n++] = cpu_to_le32(BCI_CMD_UPDATE_EVENT_TAG | SAVAGE_TAG(seq));
 	ret = savage_bci_write(sdev, kick, n);
 	if (ret)
@@ -637,7 +645,7 @@ __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret)
 	}
 
 	if (sdev->tail + n * 4 > usable) {
-		*ret = savage_kick(sdev);
+		*ret = savage_kick(sdev, false);
 		if (*ret)
 			return NULL;
 	}

@@ -1082,7 +1082,7 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 	s->emit = true;
 	ret = savage_submit_parse(s, cmds, args->cmds_size / 4);
 	if (!ret)
-		ret = savage_kick(sdev);
+		ret = savage_kick(sdev, true);
 	if (ret)
 		sdev->tail = 0;
 

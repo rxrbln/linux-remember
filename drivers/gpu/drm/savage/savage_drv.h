@@ -231,7 +231,7 @@ void savage_engine_reset(struct savage_device *sdev);
 void savage_stats_init(struct savage_device *sdev);
 __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret);
 void savage_emit_end(struct savage_device *sdev, __le32 *p);
-int savage_kick(struct savage_device *sdev);
+int savage_kick(struct savage_device *sdev, bool drain);
 int savage_wait_idle_locked(struct savage_device *sdev);
 void savage_bci_setup(struct savage_device *sdev);
 void savage_fence_init(struct savage_device *sdev);
