@@ -46,6 +46,10 @@
 
 #define MGA_DEFAULT_USEC_TIMEOUT	10000
 
+static bool mga_storm_dma;
+module_param_named(storm_dma, mga_storm_dma, bool, 0444);
+MODULE_PARM_DESC(storm_dma, "Bus master DMA on the 1064SG/2164W instead of CPU writes to the pseudo-DMA window (experimental)");
+
 /* ================================================================
  * Engine control
  */
@@ -73,8 +77,9 @@ void mga_engine_reset(struct mga_device *mdev)
 {
 	unsigned long flags;
 
-	drm_err(&mdev->drm, "engine lockup, resetting (status 0x%08x)\n",
-		MGA_READ(MGA_STATUS));
+	drm_err(&mdev->drm, "engine lockup, resetting (status 0x%08x, primary 0x%08x..0x%08x)\n",
+		MGA_READ(MGA_STATUS), MGA_READ(MGA_PRIMADDRESS),
+		MGA_READ(MGA_PRIMEND));
 
 	spin_lock_irqsave(&mdev->hw_lock, flags);
 	MGA_WRITE(MGA_IEN, 0);
@@ -112,12 +117,14 @@ void mga_engine_reset(struct mga_device *mdev)
 
 static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 {
-	/* Without DWGSYNC the batch retires once the engine is idle */
+	/* Without DWGSYNC the batch retires once the engine is idle, CPU
+	 * written batches are polled without soft trap
+	 */
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
 		  mga_is_storm(mdev) ? MGA_DMAPAD : MGA_DWGSYNC,
 		  MGA_SYNC_TAG(seq & MGA_SYNC_SEQ_MASK),
-		  MGA_SOFTRAP, 0x00000000);
+		  mdev->pio ? MGA_DMAPAD : MGA_SOFTRAP, 0x00000000);
 
 	/* The engine reads ahead, see page 4-16 of the G400 manual */
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
@@ -224,7 +231,7 @@ void mga_dma_start_pending(struct mga_device *mdev)
 
 	lockdep_assert_held(&mdev->fence_lock);
 
-	if (mdev->seq_queued == mdev->seq_emitted ||
+	if (mdev->pio || mdev->seq_queued == mdev->seq_emitted ||
 	    mdev->seq_retired != mdev->seq_emitted)
 		return;
 
@@ -264,6 +271,59 @@ static int mga_ring_wait(struct mga_device *mdev, u64 seq)
 	return 0;
 }
 
+/* Feed a batch through the pseudo-DMA window (2164W manual 4.5.1) as the
+ * bus FIFO frees up, the window address wraps
+ */
+static int mga_pio_write(struct mga_device *mdev, const struct mga_prim_slot *slot)
+{
+	const __le32 *p = (const __le32 *)slot->cpu;
+	unsigned long timeout = jiffies + MGA_LOCKUP_TIMEOUT;
+	u32 n = slot->len / 4, i = 0, off = 0, free;
+
+	/* A write to OPMODE byte 0 also ends any partial packet */
+	MGA_WRITE(MGA_OPMODE, MGA_READ(MGA_OPMODE) & ~mga_dma_opmode_mask(mdev));
+
+	while (i < n) {
+		free = MGA_READ(MGA_FIFOSTATUS) & MGA_FIFOCOUNT_MASK;
+		if (!free) {
+			if (time_after(jiffies, timeout))
+				return -EIO;
+			cpu_relax();
+			continue;
+		}
+		for (; free && i < n; free--, i++) {
+			writel(le32_to_cpu(p[i]), mdev->mmio + off);
+			off = (off + 4) % MGA_DMAWIN_SIZE;
+		}
+	}
+	return 0;
+}
+
+static int mga_pio_kick(struct mga_device *mdev, u64 seq)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = mga_pio_write(mdev, &mdev->prim[seq % MGA_PRIM_SLOTS]);
+	mdev->prim_tail = 0;
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	mdev->seq_queued = seq;
+	mdev->seq_emitted = seq;
+	mdev->last_progress = jiffies;
+	mdev->starved_since = 0;
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+	atomic64_inc(&mdev->stats.batches);
+	mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+
+	if (ret) {
+		mga_engine_reset(mdev);
+		return ret;
+	}
+	mga_fence_process(mdev);
+	return 0;
+}
+
 int mga_ring_kick(struct mga_device *mdev)
 {
 	unsigned long flags;
@@ -275,6 +335,9 @@ int mga_ring_kick(struct mga_device *mdev)
 	seq = mdev->seq_queued + 1;
 	mga_ring_trailer(mdev, seq);
 	mdev->prim[seq % MGA_PRIM_SLOTS].len = mdev->prim_tail;
+
+	if (mdev->pio)
+		return mga_pio_kick(mdev, seq);
 
 	/* Make the batch visible before the engine fetches it */
 	wmb();
@@ -343,6 +406,8 @@ int mga_dma_init(struct mga_device *mdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+
+	mdev->pio = mga_is_storm(mdev) && !mga_storm_dma;
 
 	if (mdev->agp_mem) {
 		/* One contiguous area in the aperture, set up by mga_agp_init */

@@ -128,6 +128,7 @@ struct mga_device {
 	struct mga_prim_slot prim[MGA_PRIM_SLOTS];
 	u32 prim_tail;		/* fill of the slot being built */
 	bool dma_started;	/* primary DMA ran since init or reset */
+	bool pio;		/* batches written to DMAWIN by the CPU */
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
@@ -304,6 +305,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #define MGA_WRITE8(reg, val)	writeb(val, mdev->mmio + (reg))
 #define MGA_WRITE(reg, val)	writel(val, mdev->mmio + (reg))
 
+#define MGA_DMAWIN_SIZE	0x1c00	/* pseudo-DMA window at the start of MMIO */
+
 #define DWGREG0		0x1c00
 #define DWGREG0_END	0x1dff
 #define DWGREG1		0x2c00
@@ -397,6 +400,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 
 #define MGA_FCOL			0x1c24
 #define MGA_FIFOSTATUS			0x1e10
+#	define MGA_FIFOCOUNT_MASK		0x7f
+#	define MGA_BEMPTY			(1 << 9)
 #define MGA_FOGCOL			0x1cf4
 #define MGA_FXBNDRY			0x1c84
 #define MGA_FXLEFT			0x1ca8
@@ -603,7 +608,8 @@ static inline bool mga_is_idle(struct mga_device *mdev)
 	u32 status = MGA_READ(MGA_STATUS);
 
 	if (!mdev->dma_started)
-		return !(status & (MGA_SOFTRAPEN | MGA_DWGENGSTS));
+		return !(status & (MGA_SOFTRAPEN | MGA_DWGENGSTS)) &&
+		       (!mdev->pio || (MGA_READ(MGA_FIFOSTATUS) & MGA_BEMPTY));
 	return (status & MGA_ENGINE_IDLE_MASK) == MGA_ENDPRDMASTS;
 }
 

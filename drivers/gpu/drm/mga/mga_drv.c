@@ -42,6 +42,10 @@
 #define MGA_PCI_OPTION		0x40
 #	define MGA_OPTION_SGRAM		(1 << 14)
 
+static unsigned int mga_vram_kb;
+module_param_named(vram_kb, mga_vram_kb, uint, 0444);
+MODULE_PARM_DESC(vram_kb, "Video memory size in KiB, 0 probes it (default)");
+
 static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file_priv)
 {
@@ -145,6 +149,10 @@ static resource_size_t mga_probe_vram(struct mga_device *mdev,
 		iowrite16(0xaa55, mem + offset);
 		iowrite16(0xaa55, mem + offset + 0x100);
 
+		/* The X driver gives up on the 2164W, host reads may hit the
+		 * read cache instead of the memory just written
+		 */
+		mga_flush_host_read_cache(mdev);
 		test1 = ioread16(mem + offset);
 		test2 = ioread16(mem);
 
@@ -221,7 +229,9 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	fb = ioremap(mdev->fb_base, fb_len);
 	if (!fb)
 		return -ENOMEM;
-	mdev->vram_size = mga_probe_vram(mdev, fb, fb_len);
+	mdev->vram_size = mga_vram_kb ? min_t(resource_size_t, (resource_size_t)mga_vram_kb << 10,
+					      fb_len) :
+				      mga_probe_vram(mdev, fb, fb_len);
 	iounmap(fb);
 	if (mdev->vram_size < SZ_2M) {
 		drm_err(dev, "unusable video memory size %pa\n",
