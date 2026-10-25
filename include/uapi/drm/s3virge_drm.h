@@ -57,6 +57,7 @@ extern "C" {
 #define S3VIRGE_PARAM_APERTURE_SWAP	3	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define S3VIRGE_PARAM_CMD_DMA		4	/* 1 with command DMA, 0 with register writes */
 #define S3VIRGE_PARAM_TRI_AFFINE	5	/* 1: S3VIRGE_TRI_TEX_*_AFFINE accepted */
+#define S3VIRGE_PARAM_VRAM_AVAIL	6	/* VRAM_SIZE minus the pinned scanout and scratch */
 
 struct drm_s3virge_getparam {
 	__u32 param;

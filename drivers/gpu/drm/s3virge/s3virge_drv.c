@@ -45,6 +45,13 @@ static int s3v_getparam_ioctl(struct drm_device *dev, void *data,
 	case S3VIRGE_PARAM_TRI_AFFINE:
 		args->value = 1;
 		break;
+	case S3VIRGE_PARAM_VRAM_AVAIL:
+		mutex_lock(&sdev->submit_lock);
+		args->value = sdev->managed_size -
+			(sdev->reserve_bo ? sdev->reserve_bo->tbo.base.size : 0) -
+			(sdev->scratch_bo ? sdev->scratch_bo->tbo.base.size : 0);
+		mutex_unlock(&sdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
