@@ -13,6 +13,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -28,6 +29,17 @@ MODULE_PARM_DESC(ring_kb, "Display list ring size in KiB, 16 to 1024 (default 25
 #define I128_POLL_NS		(25 * NSEC_PER_USEC)
 #define I128_IDLE_USEC		100000
 #define I128_NR_STAGING		4
+
+/* Bus master status write of the engine state on each idle edge */
+#define I128_PCI_BMWA		(I128_RBASE_I + 0xe0)
+#define I128_PCI_BMTM		(I128_RBASE_I + 0xe4)
+#	define I128_BMTM_ALL		0x001fffff
+#	define I128_BMTM_IDLE_EDGES	((1 << 4) | (1 << 10) | (1 << 13) | \
+					 (1 << 15) | (1 << 19))
+#define I128_BMS_REPORTED	(1u << 31)
+#define I128_BMS_BUSY		0x5b	/* DLPB, RPB, PRV, MCB, DEB */
+/* Polls trusting the status dword before reading the registers anyway */
+#define I128_BM_MAX_SKIPS	40
 
 /* ================================================================
  * Engine state
@@ -192,10 +204,28 @@ static bool i128_fence_process(struct i128_device *idev)
 
 	spin_lock_irqsave(&idev->fence_lock, flags);
 
+	/*
+	 * The status dword saves the register reads while the engine still
+	 * reports busy; written edges can be dropped, so the registers are
+	 * read every few polls regardless and decide retirement.
+	 */
+	if (idev->seq_retired != idev->seq_emitted && idev->bm_status) {
+		u32 st = READ_ONCE(*idev->bm_status);
+
+		atomic64_inc(&idev->stats.polls);
+		if ((!(st & I128_BMS_REPORTED) || (st & I128_BMS_BUSY)) &&
+		    ++idev->bm_skips < I128_BM_MAX_SKIPS) {
+			spin_unlock_irqrestore(&idev->fence_lock, flags);
+			return true;
+		}
+		idev->bm_skips = 0;
+	} else if (idev->seq_retired != idev->seq_emitted) {
+		atomic64_inc(&idev->stats.polls);
+	}
 	if (idev->seq_retired != idev->seq_emitted) {
 		u32 adr = I128_READ(I128_D(I128_DL_ADR)) & I128_DL_ADDR_MASK;
 
-		atomic64_inc(&idev->stats.polls);
+		atomic64_inc(&idev->stats.mmio_polls);
 		if (adr != idev->last_dl_adr) {
 			idev->last_dl_adr = adr;
 			idev->last_progress = jiffies;
@@ -423,6 +453,12 @@ void i128_start_locked(struct i128_device *idev)
 	i128_mw_flush(idev);
 
 	spin_lock_irqsave(&idev->fence_lock, flags);
+	if (idev->bm_status) {
+		WRITE_ONCE(*idev->bm_status, 0);
+		idev->bm_skips = 0;
+		I128_WRITE(I128_PCI_BMWA, lower_32_bits(idev->bm_bus));
+		I128_WRITE(I128_PCI_BMTM, I128_BMTM_ALL & ~I128_BMTM_IDLE_EDGES);
+	}
 	I128_WRITE(I128_D(I128_DL_ADR), idev->ring_gpu);
 	I128_WRITE(I128_D(I128_DL_CNTRL), idev->ring_gpu + b->size);
 	idev->seq_emitted = seq;
@@ -650,6 +686,12 @@ int i128_dlp_init(struct i128_device *idev)
 	idev->wptr = 0;
 	idev->pend_n = 0;
 	idev->trig_3d = false;
+
+	/* The status write is a plain PCI master write, also on PCI boards */
+	pci_set_master(to_pci_dev(idev->drm.dev));
+	if (!dma_set_mask_and_coherent(idev->drm.dev, DMA_BIT_MASK(32)))
+		idev->bm_status = dma_alloc_coherent(idev->drm.dev, sizeof(u32),
+						     &idev->bm_bus, GFP_KERNEL);
 	return 0;
 
 err_bo:
@@ -670,6 +712,12 @@ void i128_dlp_fini(struct i128_device *idev)
 	}
 	mutex_unlock(&idev->submit_lock);
 
+	if (idev->bm_status) {
+		I128_WRITE(I128_PCI_BMTM, I128_BMTM_ALL);
+		dma_free_coherent(idev->drm.dev, sizeof(u32), idev->bm_status,
+				  idev->bm_bus);
+		idev->bm_status = NULL;
+	}
 	if (idev->ring_io)
 		iounmap(idev->ring_io);
 	idev->ring_io = NULL;
@@ -703,10 +751,10 @@ static int i128_stats_show(struct seq_file *m, void *data)
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
 		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->ring_bytes),
 		   atomic64_read(&st->triangles));
-	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nspace_wait_ns %lld\nidle_wait_ns %lld\npolls %lld\n",
+	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nspace_wait_ns %lld\nidle_wait_ns %lld\npolls %lld\nmmio_polls %lld\n",
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->space_wait_ns), atomic64_read(&st->idle_wait_ns),
-		   atomic64_read(&st->polls));
+		   atomic64_read(&st->polls), atomic64_read(&st->mmio_polls));
 	seq_printf(m, "engine_acquires %lld\nengine_held_ns %lld\nlockups %lld\n",
 		   atomic64_read(&st->engine_acquires),
 		   atomic64_read(&st->engine_held_ns), atomic64_read(&st->lockups));

@@ -74,6 +74,7 @@ struct i128_stats {
 	atomic64_t move_bytes;
 	atomic64_t evictions;
 	atomic64_t polls;
+	atomic64_t mmio_polls;
 };
 
 struct i128_device {
@@ -131,6 +132,11 @@ struct i128_device {
 	u32 last_dl_adr;
 	struct work_struct lockup_work;
 	bool dead;		/* the engine did not recover from a lockup */
+
+	/* Status dword the card writes on its idle edges, see i128_dlp.c */
+	u32 *bm_status;
+	dma_addr_t bm_bus;
+	u32 bm_skips;
 
 	struct mutex submit_lock;
 	struct i128_stats stats;
