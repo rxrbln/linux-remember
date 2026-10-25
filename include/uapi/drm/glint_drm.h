@@ -73,6 +73,7 @@ extern "C" {
 #define GLINT_PARAM_FB_PITCH	6	/* two rasterizers: engine bytes per scanline */
 #define GLINT_PARAM_MAX_CMD	7	/* max data dwords of one GLINT command */
 #define GLINT_PARAM_AGP		8	/* command DMA uses AGP */
+#define GLINT_PARAM_FB_AVAIL	11	/* FB_SIZE minus the scanout reservation */
 
 /* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
  * display driver programmed the interleaved aperture.

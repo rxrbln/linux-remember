@@ -71,6 +71,12 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 	case MGA_PARAM_APERTURE_SWAP:
 		args->value = mga_aperture_swap(mdev);
 		break;
+	case MGA_PARAM_VRAM_AVAIL:
+		mutex_lock(&mdev->submit_lock);
+		args->value = mdev->vram_size -
+			(mdev->reserve_bo ? mdev->reserve_bo->tbo.base.size : 0);
+		mutex_unlock(&mdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}

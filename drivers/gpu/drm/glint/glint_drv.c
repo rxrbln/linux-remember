@@ -83,6 +83,12 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 	case GLINT_PARAM_AGP:
 		args->value = gdev->agp_mem != NULL;
 		break;
+	case GLINT_PARAM_FB_AVAIL:
+		mutex_lock(&gdev->submit_lock);
+		args->value = gdev->fb_size -
+			(gdev->reserve_bo ? gdev->reserve_bo->tbo.base.size : 0);
+		mutex_unlock(&gdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
