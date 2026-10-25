@@ -79,16 +79,11 @@ struct sis_submit {
  * Register emission
  */
 
-#define OUT(reg, val)	SIS_WRITE(reg, val)
+#define OUT(reg, val)	sis_out(sdev, reg, val)
 
 static int sis_emit_context(struct sis_submit *s)
 {
 	struct sis_device *sdev = s->sdev;
-	int ret;
-
-	ret = sis_queue_wait(sdev, 23);
-	if (ret)
-		return ret;
 
 	/* Buffers may have moved or been written by the CPU */
 	OUT(SIS_3D_TEnable, s->tenable | SIS_TE_TEX_CACHE_CLEAR);
@@ -114,7 +109,7 @@ static int sis_emit_context(struct sis_submit *s)
 	OUT(SIS_3D_TextureColorBlendSet1, s->texblend[2]);
 	OUT(SIS_3D_TextureAlphaBlendSet0, s->texblend[3]);
 	OUT(SIS_3D_TextureAlphaBlendSet1, s->texblend[4]);
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_emit_texture(struct sis_submit *s, unsigned int unit)
@@ -123,11 +118,6 @@ static int sis_emit_texture(struct sis_submit *s, unsigned int unit)
 	struct sis_tex_regs *tex = &s->tex[unit];
 	u32 base = unit * SIS_3D_TEXTURE1_OFFSET;
 	u32 i;
-	int ret;
-
-	ret = sis_queue_wait(sdev, 5 + tex->nlevels + (tex->nlevels + 1) / 2);
-	if (ret)
-		return ret;
 
 	OUT(SIS_3D_TEnable, s->tenable | SIS_TE_TEX_CACHE_CLEAR);
 	OUT(SIS_3D_TEnable, s->tenable);
@@ -144,23 +134,18 @@ static int sis_emit_texture(struct sis_submit *s, unsigned int unit)
 		    (tex->pitch[i] << 16) |
 		    (i + 1 < tex->nlevels ? tex->pitch[i + 1] : 0));
 	}
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_emit_clip(struct sis_submit *s)
 {
 	struct sis_device *sdev = s->sdev;
 	struct drm_sis_pkt_clip *c = &s->clip;
-	int ret;
-
-	ret = sis_queue_wait(sdev, 2);
-	if (ret)
-		return ret;
 
 	/* Inclusive bounds */
 	OUT(SIS_3D_ClipTopBottom, (c->y1 << 13) | (c->y2 - 1));
 	OUT(SIS_3D_ClipLeftRight, (c->x1 << 13) | (c->x2 - 1));
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_emit_state(struct sis_submit *s)
@@ -197,8 +182,8 @@ static int sis_emit_state(struct sis_submit *s)
 /* Closes a primitive list like mEndPrimitive() of the DRI1 driver */
 static void sis_end_primitive(struct sis_device *sdev)
 {
-	SIS_WRITE8(SIS_3D_EndPrimitiveList, 0xff);
-	SIS_WRITE(SIS_3D_Stipple0, 0xffffffff);
+	sis_out8(sdev, SIS_3D_EndPrimitiveList, 0xff);
+	sis_out(sdev, SIS_3D_Stipple0, 0xffffffff);
 }
 
 /* ================================================================
@@ -496,15 +481,10 @@ static u32 sis_vertex_dwords(u32 flags)
 /* Writes one primitive to the vertex registers, the color of the last
  * vertex starts the engine
  */
-static int sis_emit_prim_mmio(struct sis_device *sdev, const u32 *v, u32 nv,
-			      u32 vsize, u32 flags)
+static void sis_emit_prim_mmio(struct sis_device *sdev, const u32 *v, u32 nv,
+			       u32 vsize, u32 flags)
 {
-	u32 k, n = 0;
-	int ret;
-
-	ret = sis_queue_wait(sdev, nv * 10);
-	if (ret)
-		return ret;
+	u32 k;
 
 	for (k = 0; k < nv; k++, v += vsize) {
 		u32 base = k * SIS_3D_VERTEX_STRIDE, i = 0, color;
@@ -512,34 +492,22 @@ static int sis_emit_prim_mmio(struct sis_device *sdev, const u32 *v, u32 nv,
 		OUT(SIS_3D_TSXa + base, v[i++]);
 		OUT(SIS_3D_TSYa + base, v[i++]);
 		OUT(SIS_3D_TSZa + base, v[i++]);
-		n += 3;
-		if (flags & SIS_VTX_W) {
+		if (flags & SIS_VTX_W)
 			OUT(SIS_3D_TSWGa + base, v[i++]);
-			n++;
-		}
 		color = v[i++];
-		if (flags & SIS_VTX_SPEC) {
+		if (flags & SIS_VTX_SPEC)
 			OUT(SIS_3D_TSFSa + base, v[i++]);
-			n++;
-		}
 		if (flags & SIS_VTX_UV0) {
 			OUT(SIS_3D_TSUAa + base, v[i++]);
 			OUT(SIS_3D_TSVAa + base, v[i++]);
-			n += 2;
 		}
 		if (flags & SIS_VTX_UV1) {
 			OUT(SIS_3D_TSUBa + base, v[i++]);
 			OUT(SIS_3D_TSVBa + base, v[i++]);
-			n += 2;
 		}
-		if (k == nv - 1 || !(flags & SIS_VTX_FLAT)) {
+		if (k == nv - 1 || !(flags & SIS_VTX_FLAT))
 			OUT(SIS_3D_TSARGBa + base, color);
-			n++;
-		}
 	}
-	/* Return the unused reservation */
-	sdev->queue_free += nv * 10 - n;
-	return 0;
 }
 
 static int sis_emit_vertex_mmio(struct sis_submit *s, u32 prim, u32 flags,
@@ -553,28 +521,18 @@ static int sis_emit_vertex_mmio(struct sis_submit *s, u32 prim, u32 flags,
 	};
 	struct sis_device *sdev = s->sdev;
 	u32 nv = prim + 1, primset, i;
-	int ret;
 
 	primset = prim | fire[prim] | SIS_OP_TEX1_FROM_B | SIS_OP_BUMP_FROM_C |
 		  ((flags & SIS_VTX_FLAT) ? flat[prim] : SIS_OP_SHADE_GOURAUD) |
 		  ((flags & SIS_VTX_CULL_CCW) ? SIS_OP_CULL_CCW : 0);
 
-	ret = sis_queue_wait(sdev, 1);
-	if (ret)
-		return ret;
 	OUT(SIS_3D_PrimitiveSet, primset);
 
-	for (i = 0; i < nvtx; i += nv, v += nv * vsize) {
-		ret = sis_emit_prim_mmio(sdev, v, nv, vsize, flags);
-		if (ret)
-			return ret;
-	}
+	for (i = 0; i < nvtx && !sdev->hung; i += nv, v += nv * vsize)
+		sis_emit_prim_mmio(sdev, v, nv, vsize, flags);
 
-	ret = sis_queue_wait(sdev, 2);
-	if (ret)
-		return ret;
 	sis_end_primitive(sdev);
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_emit_vertex_agp(struct sis_submit *s, u32 prim, u32 flags,
@@ -611,16 +569,13 @@ static int sis_emit_vertex_agp(struct sis_submit *s, u32 prim, u32 flags,
 		((flags & SIS_VTX_FLAT) ? flat[prim] : SIS_PS_SHADE_SMOOTH) |
 		SIS_PS_TEX1_FROM_B | SIS_PS_BUMP_FROM_C | type[prim];
 
-	ret = sis_queue_wait(sdev, 8);
-	if (ret)
-		return ret;
 	sis_end_primitive(sdev);
 	OUT(SIS_3D_AGPCmBase, chunk->bus);
 	OUT(SIS_3D_AGPTtDwNum, ndw | SIS_AGP_TT_DW_FLAGS);
 	OUT(SIS_3D_ParsingSet, parse);
 	OUT(SIS_3D_AGPCmFire, 0xffffffff);
 	sis_end_primitive(sdev);
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
@@ -727,10 +682,6 @@ static int sis_pkt_fill(struct sis_submit *s, const u32 *data)
 		return ret;
 
 	s->wrote = true;
-	ret = sis_queue_wait(sdev, 8);
-	if (ret)
-		return ret;
-
 	OUT(SIS_SRC_PITCH, sis_blit_depth(pkt.cpp));
 	OUT(SIS_DST_XY, (pkt.x << 16) | dy);
 	OUT(SIS_DST_ADDR, dst);
@@ -739,7 +690,7 @@ static int sis_pkt_fill(struct sis_submit *s, const u32 *data)
 	OUT(SIS_PATFG, pkt.value);
 	OUT(SIS_BLIT_CMD, SIS_CMD_X_INC | SIS_CMD_Y_INC | SIS_CMD_ROP_PAT);
 	OUT(SIS_COMMAND_QUEUE, 0);
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
@@ -783,10 +734,6 @@ static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
 		}
 	}
 
-	ret = sis_queue_wait(sdev, 9);
-	if (ret)
-		return ret;
-
 	OUT(SIS_SRC_ADDR, src);
 	OUT(SIS_SRC_PITCH, sis_blit_depth(pkt.cpp) | pkt.src_pitch);
 	OUT(SIS_SRC_XY, (sx << 16) | sy);
@@ -796,7 +743,7 @@ static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
 	OUT(SIS_WIDTH_HEIGHT, (pkt.height << 16) | pkt.width);
 	OUT(SIS_BLIT_CMD, cmd);
 	OUT(SIS_COMMAND_QUEUE, 0);
-	return 0;
+	return sis_queue_error(sdev);
 }
 
 static const u32 sis_pkt_size[] = {

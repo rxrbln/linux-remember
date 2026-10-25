@@ -378,6 +378,32 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS_TEXEL_YUV422	0x20
 #define SIS_TEXEL_VUY422	0x23
 
+/* Writes a register through the command queue, counting free entries like
+ * the X driver does; writes are dropped once the queue stalled
+ */
+static inline void sis_out(struct sis_device *sdev, u32 reg, u32 val)
+{
+	if (sdev->queue_free > 0)
+		sdev->queue_free--;
+	else if (sis_queue_wait(sdev, 1))
+		return;
+	SIS_WRITE(reg, val);
+}
+
+static inline void sis_out8(struct sis_device *sdev, u32 reg, u8 val)
+{
+	if (sdev->queue_free > 0)
+		sdev->queue_free--;
+	else if (sis_queue_wait(sdev, 1))
+		return;
+	SIS_WRITE8(reg, val);
+}
+
+static inline int sis_queue_error(struct sis_device *sdev)
+{
+	return sdev->hung ? -EIO : 0;
+}
+
 static inline u8 sis_sr_read(struct sis_device *sdev, u8 index)
 {
 	iowrite8(index, sdev->relio + SIS_RELIO_SR_INDEX);
