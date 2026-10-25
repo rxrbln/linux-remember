@@ -96,8 +96,9 @@ struct drm_r128_gem_mmap {
 #define R128_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
 #define R128_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
 
-/* A successful wait also flushes the pixel cache of the drawing engine, wait
- * before reading a buffer the GPU wrote.
+/* Batches retire with the pixel cache of the drawing engine flushed, wait
+ * before reading a buffer the GPU wrote.  A wait for rendering lost to an
+ * engine reset after a lockup fails with EIO.
  */
 struct drm_r128_gem_wait {
 	__u32 handle;

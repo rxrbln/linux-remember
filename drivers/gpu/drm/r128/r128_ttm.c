@@ -255,7 +255,7 @@ int r128_bo_create(struct r128_device *rdev, u64 size, u32 domain,
 	int ret;
 
 	size = PAGE_ALIGN(size);
-	if (!size || size > max_t(u64, rdev->vram_size, rdev->gart_size))
+	if (!size || size > max_t(u64, rdev->vram_size, R128_DMA_AREA_SIZE))
 		return -EINVAL;
 
 	bo = kzalloc_obj(*bo);
@@ -522,6 +522,18 @@ int r128_gem_wait_ioctl(struct drm_device *dev, void *data,
 			ret = -ETIME;
 		else if (ret > 0)
 			ret = 0;
+	}
+
+	/* Rendering lost to an engine reset is reported */
+	if (!ret) {
+		struct dma_resv_iter cursor;
+		struct dma_fence *fence;
+
+		dma_resv_iter_begin(&cursor, gem->resv, usage);
+		dma_resv_for_each_fence_unlocked(&cursor, fence)
+			if (fence->error)
+				ret = -EIO;
+		dma_resv_iter_end(&cursor);
 	}
 
 	drm_gem_object_put(gem);

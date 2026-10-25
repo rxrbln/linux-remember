@@ -519,7 +519,7 @@ static int r128_check_rect(struct r128_submit *s, u32 index, u32 offset,
 	u64 extent;
 
 	if (!pitch || pitch % 8 || pitch > R128_MAX_PITCH || !w || !h ||
-	    (u64)x + w > pitch || (u64)y + h > R128_MAX_COORD + 1 ||
+	    (u64)x + w > pitch || (u64)y + h > R128_MAX_COORD ||
 	    offset % 32)
 		return R128_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
 				   x, y, w, h, pitch, offset);
