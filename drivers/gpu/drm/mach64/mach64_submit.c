@@ -197,10 +197,10 @@ static void mach64_emit_clip(struct mach64_submit *s)
 
 static void mach64_emit_state(struct mach64_submit *s)
 {
-	if (s->dirty & MACH64_UPLOAD_CONTEXT)
-		mach64_emit_context(s);
 	if (s->dirty & (MACH64_UPLOAD_CONTEXT | MACH64_UPLOAD_TEXTURE))
 		mach64_emit_texture(s);
+	if (s->dirty & MACH64_UPLOAD_CONTEXT)
+		mach64_emit_context(s);
 	if (s->dirty & MACH64_UPLOAD_CLIP)
 		mach64_emit_clip(s);
 	s->dirty = 0;
