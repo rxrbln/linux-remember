@@ -54,6 +54,7 @@ struct savage_submit_bo {
 	u32 addr;		/* engine address once validated */
 	bool agp;		/* placed in AGP memory */
 	bool vram_only;		/* used other than as texture */
+	bool depth;		/* bound as depth buffer */
 };
 
 struct savage_tex_bind {
@@ -588,6 +589,7 @@ static int savage_pkt_target(struct savage_submit *s, const u32 *data)
 				       SAVAGE_SUBMIT_BO_WRITE, &depth);
 		if (ret)
 			return ret;
+		s->bos[t.depth_bo].depth = true;
 	} else {
 		/* Depth reads stay inside the color buffer, writes are off */
 		if (t.color_pitch / SAVAGE_TILE_PITCH > 63)
@@ -1347,6 +1349,10 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 			savage_bo_placement(bo, SAVAGE_GEM_DOMAIN_VRAM);
 		else
 			savage_bo_placement_texture(bo);
+		/* Depth at the other end of video memory than the color
+		 * buffers: fewer SDRAM page misses between Z and color */
+		if (s->bos[i].depth)
+			bo->places[0].flags |= TTM_PL_FLAG_TOPDOWN;
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 		if (ret) {
 			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
