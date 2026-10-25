@@ -73,6 +73,7 @@ extern "C" {
 #define R128_PARAM_VRAM_AVAIL		8	/* VRAM_SIZE minus the scanout reservation */
 #define R128_PARAM_INDEXED		9	/* 1: vertex buffer and index packets */
 #define R128_PARAM_VERTEX_BO		10	/* bytes of GART memory for vertex buffer objects */
+#define R128_PARAM_PAGE_FLIP		11	/* 1 with R128_PKT_FLIP and R128_GEM_SCANOUT */
 #define R128_PARAM_FOG_TABLE		16	/* 1 with R128_PKT_FOG_TABLE */
 
 struct drm_r128_getparam {
@@ -85,10 +86,12 @@ struct drm_r128_getparam {
 #define R128_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
 #define R128_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
 #define R128_GEM_DOMAIN_GART	0x2	/* vertex buffers in AGP or PCI GART memory */
+#define R128_GEM_DOMAIN_MASK	0x3
+#define R128_GEM_SCANOUT	0x4	/* pinned in video memory for display, DRM master only */
 
 struct drm_r128_gem_create {
 	__u64 size;
-	__u32 flags;		/* R128_GEM_DOMAIN_* */
+	__u32 flags;		/* R128_GEM_DOMAIN_* | R128_GEM_SCANOUT */
 	__u32 handle;		/* out */
 };
 
@@ -169,6 +172,7 @@ struct drm_r128_gem_wait {
 #define R128_PKT_VERTEX_BUFFER	0x8	/* struct drm_r128_pkt_vertex_buffer + vertex data */
 #define R128_PKT_INDICES	0x9	/* struct drm_r128_pkt_indices + indices */
 #define R128_PKT_VERTEX_BO	0xa	/* struct drm_r128_pkt_vertex_bo */
+#define R128_PKT_FLIP		0xb	/* struct drm_r128_pkt_flip, DRM master only */
 #define R128_PKT_FOG_TABLE	0xc	/* struct drm_r128_pkt_fog_table */
 
 #define R128_NO_BO		0xffffffff
@@ -340,6 +344,25 @@ struct drm_r128_pkt_fog_table {
 	__u8 factor[256];
 };
 
+/*
+ * Show a scanout buffer object (R128_GEM_SCANOUT or the FB_RESERVE area) on
+ * the primary CRTC.  CRTC_OFFSET is written by the CCE behind the preceding
+ * commands: interval 0 changes it at once, n at the n-th vertical blank
+ * from now, the CCE holding back all later commands until then.  The area
+ * the X driver's mode displays from offset (CRTC_PITCH times the displayed
+ * lines) must lie inside the buffer.  The shown buffer is kept until another
+ * one is shown; if the DRM master that flipped closes while not showing the
+ * FB_RESERVE area, the offset found at the first flip is restored.
+ */
+#define R128_FLIP_MAX_INTERVAL	8
+
+struct drm_r128_pkt_flip {
+	__u32 bo;
+	__u32 offset;		/* bytes, multiple of 32 */
+	__u32 interval;		/* 0 ... R128_FLIP_MAX_INTERVAL */
+	__u32 pad;
+};
+
 #define R128_SUBMIT_BO_READ	0x1
 #define R128_SUBMIT_BO_WRITE	0x2
 
@@ -359,7 +382,8 @@ struct drm_r128_submit {
 
 /* DRM master only: pin the scanout area at the start of video memory for
  * the display driver, replacing the console reservation made at load.
- * Released by a request with size 0 or when the file is closed.
+ * Released by a request with size 0 or when the file is closed.  The area
+ * is a scanout buffer for R128_PKT_FLIP.
  */
 struct drm_r128_fb_reserve {
 	__u64 size;

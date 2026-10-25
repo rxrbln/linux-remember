@@ -8,6 +8,7 @@
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_range_manager.h>
@@ -214,9 +215,20 @@ u64 r128_vertex_bo_size(struct r128_device *rdev)
  * Buffer objects
  */
 
+/* Scanout buffers of the display driver are pinned until freed, kernel
+ * owned pinned buffers are unpinned by r128_bo_put()
+ */
 static void r128_gem_free(struct drm_gem_object *gem)
 {
-	ttm_bo_fini(&to_r128_bo(gem)->tbo);
+	struct r128_bo *bo = to_r128_bo(gem);
+
+	if (bo->tbo.pin_count) {
+		ttm_bo_reserve(&bo->tbo, false, false, NULL);
+		ttm_bo_unpin(&bo->tbo);
+		ttm_bo_unreserve(&bo->tbo);
+		atomic64_sub(gem->size, &bdev_to_r128(bo->tbo.bdev)->scanout_size);
+	}
+	ttm_bo_fini(&bo->tbo);
 }
 
 static const struct drm_gem_object_funcs r128_gem_funcs = {
@@ -306,11 +318,9 @@ int r128_bo_create(struct r128_device *rdev, u64 size, u32 domain,
 	return 0;
 }
 
-/* Pinned at the start of video memory (scanout, console) or of the GART
- * (ring and vertex buffers)
- */
-int r128_bo_create_pinned(struct r128_device *rdev, u64 size, u32 mem_type,
-			  struct r128_bo **pbo)
+static int r128_bo_create_placed(struct r128_device *rdev, u64 size,
+				 const struct ttm_place *place,
+				 struct r128_bo **pbo)
 {
 	/* Also used from postclose with a fatal signal pending */
 	struct ttm_operation_ctx ctx = { .interruptible = false };
@@ -326,9 +336,7 @@ int r128_bo_create_pinned(struct r128_device *rdev, u64 size, u32 mem_type,
 		goto err_put;
 
 	r128_bo_placement(bo, R128_GEM_DOMAIN_VRAM);
-	bo->places[0].mem_type = mem_type;
-	bo->places[0].fpfn = 0;
-	bo->places[0].lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+	bo->places[0] = *place;
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret)
 		ttm_bo_pin(&bo->tbo);
@@ -345,6 +353,20 @@ err_put:
 	return ret;
 }
 
+/* Pinned at the start of video memory (scanout, console) or of the GART
+ * (ring and vertex buffers)
+ */
+int r128_bo_create_pinned(struct r128_device *rdev, u64 size, u32 mem_type,
+			  struct r128_bo **pbo)
+{
+	struct ttm_place place = {
+		.mem_type = mem_type,
+		.lpfn = PAGE_ALIGN(size) >> PAGE_SHIFT,
+	};
+
+	return r128_bo_create_placed(rdev, size, &place, pbo);
+}
+
 void r128_bo_put(struct r128_bo *bo)
 {
 	if (bo->tbo.pin_count) {
@@ -359,30 +381,30 @@ void r128_bo_put(struct r128_bo *bo)
  * Reserved scanout / console area
  */
 
-#define R128_CRTC_GEN_CNTL		0x0050
-#	define R128_CRTC_PIX_WIDTH_SHIFT	8
-#	define R128_CRTC_EXT_DISP_EN		(1 << 24)
-#define R128_CRTC_V_TOTAL_DISP		0x0208
-#	define R128_CRTC_V_DISP_SHIFT		16
-#define R128_CRTC_OFFSET		0x0224
-#define R128_CRTC_PITCH			0x022c
+/* Bytes the CRTC displays from CRTC_OFFSET in the extended display mode */
+u64 r128_scanout_extent(struct r128_device *rdev)
+{
+	static const u8 bits[8] = { 32, 4, 8, 16, 16, 24, 32, 32 };
+	u32 gen = R128_READ(R128_CRTC_GEN_CNTL);
+	u64 pitch, lines;
+
+	if (!(gen & R128_CRTC_EXT_DISP_EN))
+		return 0;
+	pitch = (u64)(R128_READ(R128_CRTC_PITCH) & 0x3ff) * 8 *
+		bits[(gen >> R128_CRTC_PIX_WIDTH_SHIFT) & 7] / 8;
+	lines = ((R128_READ(R128_CRTC_V_TOTAL_DISP) >>
+		  R128_CRTC_V_DISP_SHIFT) & 0x7ff) + 1;
+	return pitch * lines;
+}
 
 /* Video memory used by the current display mode, at least the VGA planes */
 static u64 r128_console_size(struct r128_device *rdev)
 {
-	static const u8 bits[8] = { 32, 4, 8, 16, 16, 24, 32, 32 };
-	u32 gen = R128_READ(R128_CRTC_GEN_CNTL);
+	u64 extent = r128_scanout_extent(rdev);
 	u64 size = SZ_256K;
-	u64 pitch, lines;
 
-	if (gen & R128_CRTC_EXT_DISP_EN) {
-		pitch = (u64)(R128_READ(R128_CRTC_PITCH) & 0x3ff) * 8 *
-			bits[(gen >> R128_CRTC_PIX_WIDTH_SHIFT) & 7] / 8;
-		lines = ((R128_READ(R128_CRTC_V_TOTAL_DISP) >>
-			  R128_CRTC_V_DISP_SHIFT) & 0x7ff) + 1;
-		size = max_t(u64, size, R128_READ(R128_CRTC_OFFSET) +
-			     pitch * lines);
-	}
+	if (extent)
+		size = max_t(u64, size, R128_READ(R128_CRTC_OFFSET) + extent);
 	return min_t(u64, PAGE_ALIGN(size), rdev->vram_size / 2);
 }
 
@@ -408,6 +430,12 @@ static void r128_reserve_release(struct r128_device *rdev)
 {
 	if (!rdev->reserve_bo)
 		return;
+	/* The display driver restores the console scanout itself */
+	if (rdev->flip_bo == rdev->reserve_bo) {
+		drm_gem_object_put(&rdev->flip_bo->tbo.base);
+		rdev->flip_bo = NULL;
+		rdev->flip_file = NULL;
+	}
 	r128_bo_put(rdev->reserve_bo);
 	rdev->reserve_bo = NULL;
 	rdev->reserve_owner = NULL;
@@ -453,6 +481,7 @@ int r128_fb_reserve_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 
+	bo->scanout = true;
 	rdev->reserve_bo = bo;
 	rdev->reserve_owner = file_priv;
 	args->handle = handle;
@@ -488,14 +517,37 @@ int r128_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct r128_device *rdev = to_r128_device(dev);
 	struct drm_r128_gem_create *args = data;
 	struct r128_bo *bo;
+	u32 domain;
 	int ret;
 
-	if (args->flags > R128_GEM_DOMAIN_GART)
+	domain = args->flags & R128_GEM_DOMAIN_MASK;
+	if ((args->flags & ~(R128_GEM_DOMAIN_MASK | R128_GEM_SCANOUT)) ||
+	    domain > R128_GEM_DOMAIN_GART)
 		return -EINVAL;
 
-	ret = r128_bo_create(rdev, args->size, args->flags, &bo);
-	if (ret)
-		return ret;
+	/* Images the display driver shows stay in video memory, top down
+	 * away from the reservation at the start
+	 */
+	if (args->flags & R128_GEM_SCANOUT) {
+		struct ttm_place place = {
+			.mem_type = TTM_PL_VRAM,
+			.flags = TTM_PL_FLAG_TOPDOWN,
+		};
+
+		if (domain != R128_GEM_DOMAIN_VRAM)
+			return -EINVAL;
+		if (!drm_is_current_master(file_priv))
+			return -EACCES;
+		ret = r128_bo_create_placed(rdev, args->size, &place, &bo);
+		if (ret)
+			return ret;
+		bo->scanout = true;
+		atomic64_add(bo->tbo.base.size, &rdev->scanout_size);
+	} else {
+		ret = r128_bo_create(rdev, args->size, domain, &bo);
+		if (ret)
+			return ret;
+	}
 
 	ret = drm_gem_handle_create(file_priv, &bo->tbo.base, &args->handle);
 	drm_gem_object_put(&bo->tbo.base);

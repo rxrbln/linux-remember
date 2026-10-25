@@ -36,6 +36,8 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_auth.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 
 #include "r128_drv.h"
@@ -72,6 +74,8 @@ struct r128_submit {
 	struct r128_submit_bo *bos;
 	u32 nr_bos;
 	bool emit;
+	bool master;		/* may show buffers with R128_PKT_FLIP */
+	struct r128_bo *flip_bo;	/* shown by the last emitted flip */
 
 	struct drm_r128_pkt_context ctx;
 	bool ctx_valid;
@@ -884,6 +888,93 @@ static int r128_pkt_fog_table(struct r128_submit *s, const u32 *data)
 	return 0;
 }
 
+/* Scanout through the CCE behind the preceding commands, like the DRI1
+ * r128_cce_dispatch_flip().  With CRTC_OFFSET_FLIP_CNTL the offset is
+ * latched at the vertical blank and WAIT_UNTIL holds the CCE until then, so
+ * no later command draws into the buffer still shown (both from the DRI1
+ * driver, not documented).  Waiting for a rewritten current offset first
+ * delays the flip by one more vertical blank each (inferred).
+ */
+static int r128_pkt_flip(struct r128_submit *s, const u32 *data)
+{
+	struct r128_device *rdev = s->rdev;
+	struct drm_r128_pkt_flip pkt;
+	struct r128_submit_bo *sbo;
+	u32 addr, cntl, interval, i;
+	u64 extent;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	if (!s->master)
+		return R128_REJECT(s, "flip without DRM master");
+	extent = r128_scanout_extent(rdev);
+	if (pkt.pad || pkt.interval > R128_FLIP_MAX_INTERVAL ||
+	    pkt.offset % 32 || !extent)
+		return R128_REJECT(s, "flip offset 0x%x interval %u, scanout of %llu bytes",
+				   pkt.offset, pkt.interval, extent);
+	ret = r128_check_bo(s, pkt.bo, pkt.offset, extent, R128_SUBMIT_BO_READ,
+			    R128_GEM_DOMAIN_VRAM, &sbo);
+	if (ret)
+		return ret;
+	/* A released reservation is no longer pinned */
+	if (!sbo->bo->scanout || !sbo->bo->tbo.pin_count)
+		return R128_REJECT(s, "flip of bo %u, not a pinned scanout buffer",
+				   pkt.bo);
+	sbo->vram_only = true;
+	if (!s->emit)
+		return 0;
+
+	/* A disabled CRTC or sync may not produce the vertical blank waited
+	 * for (inferred), switch at once then
+	 */
+	interval = pkt.interval;
+	if (!(R128_READ(R128_CRTC_GEN_CNTL) & R128_CRTC_EN) ||
+	    (R128_READ(R128_CRTC_EXT_CNTL) &
+	     (R128_CRTC_DISPLAY_DIS | R128_CRTC_VSYNC_DIS)))
+		interval = 0;
+
+	/* The X driver owns the other bits, it only changes them with the
+	 * engine acquired
+	 */
+	cntl = R128_READ(R128_CRTC_OFFSET_CNTL) & ~R128_CRTC_OFFSET_FLIP_CNTL;
+	if (interval)
+		cntl |= R128_CRTC_OFFSET_FLIP_CNTL;
+
+	if (!rdev->flip_bo && !s->flip_bo) {
+		rdev->flip_saved_offset = R128_READ(R128_CRTC_OFFSET);
+		rdev->flip_saved_offset_cntl = R128_READ(R128_CRTC_OFFSET_CNTL);
+		rdev->flip_addr = rdev->flip_saved_offset;
+	}
+
+	ret = r128_ring_begin(rdev, 8 + 4 * interval);
+	if (ret)
+		return ret;
+
+	/* The rendered image leaves the pixel cache before it is shown */
+	OUT_RING(CCE_PACKET0(R128_PC_GUI_CTLSTAT, 0));
+	OUT_RING(R128_PC_FLUSH_GUI);
+	OUT_RING(CCE_PACKET0(R128_CRTC_OFFSET_CNTL, 0));
+	OUT_RING(cntl);
+	for (i = 1; i < interval; i++) {
+		OUT_RING(CCE_PACKET0(R128_CRTC_OFFSET, 0));
+		OUT_RING(rdev->flip_addr);
+		OUT_RING(CCE_PACKET0(R128_WAIT_UNTIL, 0));
+		OUT_RING(R128_EVENT_CRTC_OFFSET);
+	}
+	addr = sbo->addr + pkt.offset;
+	OUT_RING(CCE_PACKET0(R128_CRTC_OFFSET, 0));
+	OUT_RING(addr);
+	if (interval) {
+		OUT_RING(CCE_PACKET0(R128_WAIT_UNTIL, 0));
+		OUT_RING(R128_EVENT_CRTC_OFFSET);
+	}
+
+	rdev->flip_addr = addr;
+	s->flip_bo = sbo->bo;
+	return 0;
+}
+
 static const u32 r128_pkt_size[] = {
 	[R128_PKT_CONTEXT] = sizeof(struct drm_r128_pkt_context) / 4,
 	[R128_PKT_TEXTURE] = sizeof(struct drm_r128_pkt_texture) / 4,
@@ -893,6 +984,7 @@ static const u32 r128_pkt_size[] = {
 	[R128_PKT_STIPPLE] = sizeof(struct drm_r128_pkt_stipple) / 4,
 	[R128_PKT_VERTEX_BO] = sizeof(struct drm_r128_pkt_vertex_bo) / 4,
 	[R128_PKT_FOG_TABLE] = sizeof(struct drm_r128_pkt_fog_table) / 4,
+	[R128_PKT_FLIP] = sizeof(struct drm_r128_pkt_flip) / 4,
 };
 
 static void r128_submit_reset_state(struct r128_submit *s)
@@ -968,6 +1060,9 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 		case R128_PKT_FOG_TABLE:
 			ret = r128_pkt_fog_table(s, data);
 			break;
+		case R128_PKT_FLIP:
+			ret = r128_pkt_flip(s, data);
+			break;
 		default:
 			ret = -EINVAL;
 		}
@@ -981,6 +1076,79 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 /* ================================================================
  * Submission
  */
+
+/* Keep the newly shown buffer, the one shown before stays in use by the
+ * display until the flip batch retired.  No reservation is held.
+ */
+static void r128_flip_shown(struct r128_device *rdev, struct r128_submit *s,
+			    struct drm_file *file_priv, struct dma_fence *fence)
+{
+	struct r128_bo *old = rdev->flip_bo;
+	bool listed = false;
+	u32 i;
+
+	rdev->flip_file = file_priv;
+	if (old == s->flip_bo)
+		return;
+
+	drm_gem_object_get(&s->flip_bo->tbo.base);
+	rdev->flip_bo = s->flip_bo;
+	if (!old)
+		return;
+
+	/* Listed buffers got the fence of the submission already */
+	for (i = 0; i < s->nr_bos; i++)
+		listed |= s->bos[i].bo == old;
+	if (fence && !listed) {
+		struct dma_resv *resv = old->tbo.base.resv;
+
+		dma_resv_lock(resv, NULL);
+		if (!dma_resv_reserve_fences(resv, 1))
+			dma_resv_add_fence(resv, fence, DMA_RESV_USAGE_READ);
+		else
+			r128_wait_idle_locked(rdev);
+		dma_resv_unlock(resv);
+	}
+	drm_gem_object_put(&old->tbo.base);
+}
+
+/* Restore the scanout of a DRM master that closes while showing a buffer
+ * of its own; with the reservation shown it restored the console itself.
+ */
+void r128_flip_file_close(struct r128_device *rdev, struct drm_file *file_priv)
+{
+	int idx;
+
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->flip_file != file_priv || !rdev->flip_bo) {
+		mutex_unlock(&rdev->submit_lock);
+		return;
+	}
+
+	if (rdev->flip_bo != rdev->reserve_bo &&
+	    drm_dev_enter(&rdev->drm, &idx)) {
+		/* Pending flips land first */
+		if (rdev->cce_running)
+			r128_wait_idle_locked(rdev);
+		R128_WRITE(R128_CRTC_OFFSET_CNTL, rdev->flip_saved_offset_cntl);
+		R128_WRITE(R128_CRTC_OFFSET, rdev->flip_saved_offset);
+		drm_dev_exit(idx);
+	}
+	drm_gem_object_put(&rdev->flip_bo->tbo.base);
+	rdev->flip_bo = NULL;
+	rdev->flip_file = NULL;
+	mutex_unlock(&rdev->submit_lock);
+}
+
+void r128_flip_fini(struct r128_device *rdev)
+{
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->flip_bo)
+		drm_gem_object_put(&rdev->flip_bo->tbo.base);
+	rdev->flip_bo = NULL;
+	rdev->flip_file = NULL;
+	mutex_unlock(&rdev->submit_lock);
+}
 
 static int r128_engine_wait(struct r128_device *rdev,
 			    struct drm_file *file_priv)
@@ -1009,10 +1177,10 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_r128_submit *args = data;
 	struct drm_r128_submit_bo *ubos = NULL;
 	struct r128_submit s = { .rdev = rdev };
-	struct dma_fence *fence;
+	struct dma_fence *fence = NULL;
 	struct drm_exec exec;
 	ktime_t t0 = ktime_get(), tv;
-	u64 seq_start;
+	u64 seq_start = 0;
 	u32 *cmds = NULL;
 	u32 i;
 	int ret;
@@ -1059,6 +1227,8 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 			goto out_put;
 		}
 	}
+
+	s.master = drm_is_current_master(file_priv);
 
 	ret = r128_engine_wait(rdev, file_priv);
 	if (ret)
@@ -1163,12 +1333,16 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 						   DMA_RESV_USAGE_READ);
 				bo->submit_flags = 0;
 			}
-			dma_fence_put(fence);
 		}
 	}
 
 out_unlock:
 	drm_exec_fini(&exec);
+	/* A flip dropped by an engine reset did not take place */
+	if (s.flip_bo && rdev->reset_seq <= seq_start)
+		r128_flip_shown(rdev, &s, file_priv, fence);
+	if (fence)
+		dma_fence_put(fence);
 	mutex_unlock(&rdev->submit_lock);
 	atomic64_inc(&rdev->stats.submits);
 	atomic64_add(args->cmds_size, &rdev->stats.cmd_bytes);

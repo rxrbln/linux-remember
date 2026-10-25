@@ -203,6 +203,14 @@ struct r128_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct r128_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	atomic64_t scanout_size;	/* of the R128_GEM_SCANOUT buffers */
+
+	/* Buffer of the last R128_PKT_FLIP, referenced while shown */
+	struct r128_bo *flip_bo;
+	struct drm_file *flip_file;
+	u32 flip_addr;
+	u32 flip_saved_offset;		/* CRTC state before the first flip */
+	u32 flip_saved_offset_cntl;
 };
 
 struct r128_bo {
@@ -210,6 +218,7 @@ struct r128_bo {
 	struct ttm_placement placement;
 	struct ttm_place places[2];
 	u32 domain;
+	bool scanout;		/* pinned in VRAM, may be shown by R128_PKT_FLIP */
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
 	u32 submit_flags;	/* merged R128_SUBMIT_BO_*, same */
 };
@@ -311,6 +320,7 @@ int r128_fb_reserve_ioctl(struct drm_device *dev, void *data,
 int r128_reserve_console(struct r128_device *rdev);
 void r128_reserve_file_close(struct r128_device *rdev,
 			     struct drm_file *file_priv);
+u64 r128_scanout_extent(struct r128_device *rdev);
 
 				/* r128_submit.c */
 int r128_submit_ioctl(struct drm_device *dev, void *data,
@@ -318,6 +328,8 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 int r128_engine_ioctl(struct drm_device *dev, void *data,
 		      struct drm_file *file_priv);
 void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
+void r128_flip_file_close(struct r128_device *rdev, struct drm_file *file_priv);
+void r128_flip_fini(struct r128_device *rdev);
 
 #define R128_READ(reg)		readl(rdev->mmio + (reg))
 #define R128_WRITE(reg, val)	writel(val, rdev->mmio + (reg))
@@ -362,6 +374,21 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #	define R128_BM_PTR_FORCE_TO_PCI		(1 << 21)
 #	define R128_BM_PM4_RD_FORCE_TO_PCI	(1 << 22)
 #	define R128_BM_GLOBAL_FORCE_TO_PCI	(1 << 23)
+
+/* Primary CRTC, from the X driver r128_reg.h */
+#define R128_CRTC_GEN_CNTL		0x0050
+#	define R128_CRTC_PIX_WIDTH_SHIFT	8
+#	define R128_CRTC_EXT_DISP_EN		(1 << 24)
+#	define R128_CRTC_EN			(1 << 25)
+#define R128_CRTC_EXT_CNTL		0x0054
+#	define R128_CRTC_VSYNC_DIS		(1 << 9)
+#	define R128_CRTC_DISPLAY_DIS		(1 << 10)
+#define R128_CRTC_V_TOTAL_DISP		0x0208
+#	define R128_CRTC_V_DISP_SHIFT		16
+#define R128_CRTC_OFFSET		0x0224
+#define R128_CRTC_OFFSET_CNTL		0x0228
+#	define R128_CRTC_OFFSET_FLIP_CNTL	(1 << 16)	/* DRI1 driver */
+#define R128_CRTC_PITCH			0x022c
 
 #define R128_MCLK_CNTL			0x000f	/* PLL */
 #	define R128_FORCE_GCP			(1 << 16)
@@ -414,6 +441,9 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #define R128_DEFAULT_SC_BOTTOM_RIGHT	0x16e8
 #	define R128_DEFAULT_SC_RIGHT_MAX	(0x1fff << 0)
 #	define R128_DEFAULT_SC_BOTTOM_MAX	(0x1fff << 16)
+/* DRI1 driver: the CCE waits for a written CRTC_OFFSET to be latched */
+#define R128_WAIT_UNTIL			0x1720
+#	define R128_EVENT_CRTC_OFFSET		(1 << 0)
 #define R128_GUI_STAT			0x1740
 #	define R128_GUI_FIFOCNT_MASK		0x0fff
 #	define R128_GUI_ACTIVE			(1u << 31)

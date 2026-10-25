@@ -76,7 +76,8 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 	case R128_PARAM_VRAM_AVAIL:
 		mutex_lock(&rdev->submit_lock);
 		args->value = rdev->vram_size -
-			(rdev->reserve_bo ? rdev->reserve_bo->tbo.base.size : 0);
+			(rdev->reserve_bo ? rdev->reserve_bo->tbo.base.size : 0) -
+			atomic64_read(&rdev->scanout_size);
 		mutex_unlock(&rdev->submit_lock);
 		break;
 	case R128_PARAM_INDEXED:
@@ -84,6 +85,9 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 		break;
 	case R128_PARAM_VERTEX_BO:
 		args->value = r128_vertex_bo_size(rdev);
+		break;
+	case R128_PARAM_PAGE_FLIP:
+		args->value = 1;
 		break;
 	default:
 		return -EINVAL;
@@ -106,6 +110,8 @@ static void r128_postclose(struct drm_device *dev, struct drm_file *file_priv)
 	struct r128_device *rdev = to_r128_device(dev);
 
 	r128_engine_release(rdev, file_priv);
+	/* Before the reservation, which may be the shown buffer, goes away */
+	r128_flip_file_close(rdev, file_priv);
 	r128_reserve_file_close(rdev, file_priv);
 }
 
@@ -260,6 +266,7 @@ static void r128_pci_remove(struct pci_dev *pdev)
 
 	drm_dev_unplug(dev);
 	r128_cce_fini(rdev);
+	r128_flip_fini(rdev);
 	if (rdev->reserve_bo) {
 		r128_bo_put(rdev->reserve_bo);
 		rdev->reserve_bo = NULL;
