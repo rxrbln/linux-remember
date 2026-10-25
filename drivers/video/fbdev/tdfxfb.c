@@ -6,6 +6,7 @@
  * Author: Hannu Mallat <hmallat@cc.hut.fi>
  *
  * Copyright © 1999 Hannu Mallat
+ * Copyright © 2026 René Rebe <rene@exactco.de>
  * All rights reserved
  *
  * Created      : Thu Sep 23 18:17:43 1999, hmallat
@@ -552,23 +553,27 @@ static unsigned long do_lfb_size(struct tdfx_par *par, unsigned short dev_id)
 	u32 miscinit1;
 	int num_chips = (draminit0 & DRAMINIT0_SGRAM_NUM) ? 8 : 4;
 	int chip_size; /* in MB */
-	int has_sgram = draminit1 & DRAMINIT1_MEM_SDRAM;
+	int blockwrite = 0;
 
 	if (dev_id < PCI_DEVICE_ID_3DFX_VOODOO5) {
-		/* Banshee/Voodoo3 */
-		chip_size = 2;
-		if (has_sgram && !(draminit0 & DRAMINIT0_SGRAM_TYPE))
-			chip_size = 1;
+		/* Banshee/Voodoo3: dramInit1 bit 30 selects SDRAM, which comes
+		 * as 16 Mbit parts only, the SGRAM straps are ignored then */
+		if (draminit1 & DRAMINIT1_MEM_SDRAM) {
+			num_chips = 8;
+			chip_size = 2;
+		} else {
+			chip_size = (draminit0 & DRAMINIT0_SGRAM_TYPE) ? 2 : 1;
+			blockwrite = 1;
+		}
 	} else {
 		/* Voodoo4/5 */
-		has_sgram = 0;
 		chip_size = draminit0 & DRAMINIT0_SGRAM_TYPE_MASK;
 		chip_size = 1 << (chip_size >> DRAMINIT0_SGRAM_TYPE_SHIFT);
 	}
 
-	/* disable block writes for SDRAM */
+	/* block writes need SGRAM */
 	miscinit1 = tdfx_inl(par, MISCINIT1);
-	miscinit1 |= has_sgram ? 0 : MISCINIT1_2DBLOCK_DIS;
+	miscinit1 |= blockwrite ? 0 : MISCINIT1_2DBLOCK_DIS;
 	miscinit1 |= MISCINIT1_CLUT_INV;
 
 	banshee_make_room(par, 1);
