@@ -134,7 +134,8 @@ static int s3v_wait_engine_idle(struct s3v_device *sdev)
 	int i;
 
 	for (i = 0; i < S3V_USEC_TIMEOUT; i++) {
-		if (s3v_engine_idle(sdev) && (!sdev->use_dma || s3v_dma_done(sdev)))
+		/* The read pointer passes a command before the engine ran it */
+		if ((!sdev->use_dma || s3v_dma_done(sdev)) && s3v_engine_idle(sdev))
 			return 0;
 		udelay(1);
 	}
@@ -296,8 +297,8 @@ static bool s3v_fence_process(struct s3v_device *sdev)
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 
-	if (sdev->seq_retired != sdev->seq_emitted && s3v_engine_idle(sdev) &&
-	    (!sdev->use_dma || s3v_dma_done(sdev))) {
+	if (sdev->seq_retired != sdev->seq_emitted &&
+	    (!sdev->use_dma || s3v_dma_done(sdev)) && s3v_engine_idle(sdev)) {
 		WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
 		sdev->last_progress = jiffies;
 	}
