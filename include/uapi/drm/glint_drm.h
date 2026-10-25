@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * glint_drm.h -- Public header for the 3Dlabs GLINT Gamma DRM driver
+ * glint_drm.h -- Public header for the 3Dlabs GLINT Gamma and Permedia 2
+ * DRM driver
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
@@ -45,6 +46,10 @@ extern "C" {
  * at a stride of GLINT_PARAM_FB_STRIDE bytes, while the engine addresses
  * GLINT_PARAM_FB_PITCH bytes per scanline.  All render targets share that
  * layout and LB buffers hold half of the scanlines of a surface.
+ *
+ * The same interface drives the TI TVP4020 / 3Dlabs Permedia 2
+ * (GLINT_PARAM_CHIP GLINT_CHIP_PERMEDIA2), with the differences described
+ * in the "Permedia 2" sections below.
  */
 
 #define DRM_GLINT_GETPARAM	0x00
@@ -54,6 +59,7 @@ extern "C" {
 #define DRM_GLINT_SUBMIT	0x04
 #define DRM_GLINT_FB_RESERVE	0x05
 #define DRM_GLINT_ENGINE	0x06
+#define DRM_GLINT_FLIP		0x07
 
 #define DRM_IOCTL_GLINT_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GETPARAM, struct drm_glint_getparam)
 #define DRM_IOCTL_GLINT_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GEM_CREATE, struct drm_glint_gem_create)
@@ -62,8 +68,10 @@ extern "C" {
 #define DRM_IOCTL_GLINT_SUBMIT	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_SUBMIT, struct drm_glint_submit)
 #define DRM_IOCTL_GLINT_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_FB_RESERVE, struct drm_glint_fb_reserve)
 #define DRM_IOCTL_GLINT_ENGINE	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_ENGINE, struct drm_glint_engine)
+#define DRM_IOCTL_GLINT_FLIP	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_FLIP, struct drm_glint_flip)
 
 #define GLINT_CHIP_GAMMA_MX	1
+#define GLINT_CHIP_PERMEDIA2	2	/* TI TVP4020, 3Dlabs Permedia 2 and 2v */
 
 #define GLINT_PARAM_CHIP	1	/* GLINT_CHIP_* */
 #define GLINT_PARAM_RASTERIZERS	2	/* number of MX rasterizers, 1 or 2 */
@@ -73,7 +81,11 @@ extern "C" {
 #define GLINT_PARAM_FB_PITCH	6	/* two rasterizers: engine bytes per scanline */
 #define GLINT_PARAM_MAX_CMD	7	/* max data dwords of one GLINT command */
 #define GLINT_PARAM_AGP		8	/* command DMA uses AGP */
+#define GLINT_PARAM_VRAM_SIZE	9	/* Permedia 2: bytes of unified memory, Gamma: FB_SIZE */
+#define GLINT_PARAM_DEVICE_ID	10	/* PCI vendor << 16 | device of the chip */
 #define GLINT_PARAM_FB_AVAIL	11	/* FB_SIZE minus the scanout reservation */
+#define GLINT_PARAM_PM2_SUBPATCH 12	/* 1: TextureMapFormat subpatch mode accepted */
+#define GLINT_PARAM_FLIP	13	/* 1: DRM_IOCTL_GLINT_FLIP available */
 
 /* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
  * display driver programmed the interleaved aperture.
@@ -88,6 +100,7 @@ struct drm_glint_getparam {
 /* Placement domain of a buffer object */
 #define GLINT_GEM_DOMAIN_FB	0x0	/* color buffers, evicted to system memory */
 #define GLINT_GEM_DOMAIN_LB	0x1	/* depth/stencil and textures, see below */
+#define GLINT_GEM_DOMAIN_VRAM	GLINT_GEM_DOMAIN_FB	/* Permedia 2 */
 
 /*
  * LB buffers are placed at creation and stay resident, creation fails with
@@ -100,6 +113,17 @@ struct drm_glint_getparam {
  * the aperture.
  */
 #define GLINT_LB_PIXEL_BYTES	8
+
+/*
+ * Permedia 2 memory: one unified video memory (2 to 8 MiB, the
+ * GLINT_PARAM_VRAM_SIZE) holds the screen, color, depth/stencil and texture
+ * buffers.  All buffers are GLINT_GEM_DOMAIN_VRAM, CPU visible through the
+ * first linear aperture without byte swapping (pixels little-endian) and
+ * evicted to system memory when space runs out; GLINT_GEM_DOMAIN_LB is
+ * rejected.  The depth/stencil buffer ("local buffer") holds 16 bits per
+ * pixel: 16 bit depth, or 15 bit depth with the stencil bit in bit 15.
+ */
+#define GLINT_PM2_LB_PIXEL_BYTES	2
 
 struct drm_glint_gem_create {
 	__u64 size;
@@ -149,6 +173,7 @@ struct drm_glint_gem_wait {
 #define GLINT_PKT_TEXTURE	0x3	/* struct drm_glint_pkt_texture */
 #define GLINT_PKT_TEXUPLOAD	0x4	/* struct drm_glint_pkt_texupload + texels */
 #define GLINT_PKT_BLIT		0x5	/* struct drm_glint_pkt_blit */
+#define GLINT_PKT_PM2_TEXTURE	0x6	/* struct drm_glint_pkt_pm2_texture */
 
 #define GLINT_NO_BO		0xffffffff
 
@@ -168,7 +193,7 @@ struct drm_glint_gem_wait {
 #define GLINT_CMD_COUNT(cmd)	((cmd) >> 16)
 
 /*
- * Tags accepted in REGS packets: the rasterizer, scissor, stipple, texture
+ * GLINT Gamma REGS packets: the rasterizer, scissor, stipple, texture
  * address and filter, color, fog, alpha, blend, dither, logic op, depth,
  * stencil and pattern units of the MX and the geometry, lighting and
  * material units of the Gamma.
@@ -196,6 +221,36 @@ struct drm_glint_gem_wait {
  */
 
 /*
+ * Permedia 2 REGS packets: the tags of the rasterizer, scissor, stipple,
+ * texture address, texture read (TextureDataFormat, Texel0, TexelLUTMode,
+ * TexelLUTIndex/Data, TexelLUT0-15), YUV, color DDA, texture color, fog,
+ * blend, dither, logic op, depth, stencil and Delta units.
+ *
+ * Owned by the kernel and rejected: PackedDataLimits, ScreenSize,
+ * WindowOrigin, TexelLUTAddress/Transfer,
+ * TextureBaseAddress, TextureMapFormat, TextureReadMode (PM2_TEXTURE
+ * packet), TextureID, TexelLUTID, LBSourceOffset, LBWindowBase, LBStencil,
+ * LBDepth, TextureData, TextureDownloadOffset (TEXUPLOAD packet),
+ * FBSourceOffset, FBPixelOffset, FBColor, FBWindowBase, FBReadPixel,
+ * FBSourceBase, FBSourceDelta, Config, FilterMode, StatisticMode, the
+ * picking tags, Sync and SuspendUntilFrameBlank.
+ *
+ * Accepted with kernel controlled bits:
+ *   Render, DrawTriangle, DrawLine01, DrawLine10
+ *                   SyncOnBitMask and SyncOnHostData are cleared
+ *   ScissorMode     the screen scissor is always enabled
+ *   FBReadMode      only ReadSource, ReadDestination and the data type pass,
+ *                   partial products and top left origin are set by the
+ *                   kernel; patched and packed addressing are not available
+ *   LBReadMode      as FBReadMode, the read enables and the data type pass
+ *                   only with a depth buffer
+ *   FBWriteMode     only the enable bit, and only with a render target
+ *   LBWriteMode     only the enable bit, and only with a depth buffer
+ *   Window          without depth buffer ForceLBUpdate is cleared and
+ *                   DisableLBUpdate set
+ */
+
+/*
  * Render target.  Color (FB) and depth (LB) buffer share the pitch, which
  * must be a width supported by the partial products (a multiple of 32 up
  * to 4096, not all of them) and with two rasterizers equal to
@@ -220,6 +275,21 @@ struct drm_glint_pkt_target {
 };
 
 /*
+ * Permedia 2 render target: both buffers are VRAM buffers, the pitch is
+ * one of the widths of the partial products (Appendix C of the TVP4020
+ * manual: 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 416, 448,
+ * 512, 544, 576, 640, 768, 800, 832, 896, 1024, 1056, 1088, 1152, 1280,
+ * 1536, 1568, 1600, 1664, 1792, 2048) and width and height are at most
+ * 2047 (the screen scissor size).  The color buffer holds height rows of
+ * pitch * cpp bytes from color_offset (a multiple of cpp), the depth buffer
+ * height rows of pitch * GLINT_PM2_LB_PIXEL_BYTES bytes from depth_offset
+ * (a multiple of GLINT_PM2_LB_PIXEL_BYTES).  The origin is the top left
+ * corner; FBWindowBase and LBWindowBase (in pixels of the buffer, 16 bit
+ * pixels for the depth buffer), FBReadPixel and the screen scissor are set
+ * by the kernel.
+ */
+
+/*
  * Texture map.  The width and height (log2) fields of read_mode bound the
  * levels; level i holds max(width >> i, 1) * max(height >> i, 1) texels
  * (plus the border with TRM_Border) at offset[i].  Unused levels repeat the
@@ -237,9 +307,43 @@ struct drm_glint_pkt_texture {
 };
 
 /*
+ * Permedia 2 texture map, one level (the chip has no mipmapping): the texel
+ * at (s, t) is at texel (offset / texel size) + t * pitch + s of the buffer.
+ * read_mode is TextureReadMode (enable, wrap modes, log2 width and height
+ * up to 11, bilinear filter, packed data); map_format is TextureMapFormat
+ * with only the texel size field (bits 19-21: 0 8 bit, 1 16 bit, 2 32 bit,
+ * 3 4 bit, 4 24 bit) and the subpatch bit 17 (16 and 32 bit texels,
+ * GLINT_PARAM_PM2_SUBPATCH), the partial products follow from pitch (one of
+ * the render target widths, in texels).  The map must lie in the buffer:
+ * ((1 << log2 height) - 1) * pitch + (1 << log2 width) texels from offset,
+ * which must be a multiple of the texel size (a byte for 4 bit texels).
+ * Subpatched maps consist of 32x32 texel patches stored row by row, patch
+ * (px, py) at texel (py * 32 * pitch + px * 1024), the texels of a patch in
+ * Morton order (s in the even, t in the odd bits of the index); the map
+ * covers ((rows - 1) * 32 * pitch + columns * 1024) texels for its patch
+ * rows and columns.
+ * bo GLINT_NO_BO disables texture reads.  TextureBaseAddress is set by the
+ * kernel, texels are never fetched from system memory.
+ */
+struct drm_glint_pkt_pm2_texture {
+	__u32 bo;		/* VRAM buffer or GLINT_NO_BO */
+	__u32 offset;		/* bytes */
+	__u32 read_mode;	/* TextureReadMode */
+	__u32 map_format;	/* TextureMapFormat texel size, subpatch */
+	__u32 pitch;		/* texels */
+	__u32 pad;
+};
+
+/*
  * Texel download into an LB buffer, one texel per data dword following the
  * structure (ndw - 4 of them), written to consecutive LB pixels from offset.
  * The texture cache is not invalidated.
+ *
+ * Permedia 2: into a VRAM buffer, the data dwords are written unchanged to
+ * consecutive 32 bit words of video memory from offset (a multiple of 4)
+ * through TextureDownloadOffset/TextureData, followed by a
+ * WaitForCompletion; texels are packed into the dwords with the first texel
+ * in the least significant bits.
  */
 struct drm_glint_pkt_texupload {
 	__u32 bo;		/* LB buffer */
@@ -251,6 +355,9 @@ struct drm_glint_pkt_texupload {
  * Copy between FB buffers of the same pitch (pixels, rules as for the render
  * target) and format; source and destination may overlap.  With two
  * rasterizers src_y and dst_y must have the same parity.
+ *
+ * Permedia 2: between VRAM buffers, dst_x + width and dst_y + height at
+ * most 2047.
  */
 struct drm_glint_pkt_blit {
 	__u32 src_bo;
@@ -283,7 +390,8 @@ struct drm_glint_submit {
 
 /* DRM master only: pin the scanout area at the start of the FB for the
  * display driver, replacing the reservation made at load.  Released by a
- * request with size 0 or when the file is closed.
+ * request with size 0 or when the file is closed.  On the Permedia 2 the
+ * area is at the start of the unified video memory.
  */
 struct drm_glint_fb_reserve {
 	__u64 size;
@@ -300,6 +408,18 @@ struct drm_glint_fb_reserve {
 struct drm_glint_engine {
 	__u32 op;
 	__u32 pad;
+};
+
+/* DRM master only, Permedia 2: display the frame at offset in the buffer
+ * object from the next vertical blank on, queued behind all submitted
+ * commands (SuspendUntilFrameBlank, PRM p.35, p.244); later frame buffer
+ * accesses wait for that blank.  The buffer stays pinned in video memory
+ * while it may be displayed.  The caller must not hold the engine.
+ */
+struct drm_glint_flip {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* bytes, multiple of 8 */
 };
 
 #if defined(__cplusplus)

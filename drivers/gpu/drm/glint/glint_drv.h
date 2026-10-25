@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 OR MIT */
 /*
- * Private header of the 3Dlabs GLINT Gamma DRM driver.
+ * Private header of the 3Dlabs GLINT Gamma and Permedia 2 DRM driver.
  *
  * Register usage follows the removed gamma DRM driver, the gamma DRI1 Mesa
- * driver and the xf86-video-glint X driver.
+ * driver, pm2fb, the xf86-video-glint X driver and, for the Permedia 2, the
+ * TVP4020 Programmer's Reference Manual ("PRM p." = PDF page).
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -32,10 +33,10 @@
 
 #define DRIVER_AUTHOR		"René Rebe"
 #define DRIVER_NAME		"glint"
-#define DRIVER_DESC		"3Dlabs GLINT Gamma"
+#define DRIVER_DESC		"3Dlabs GLINT Gamma and Permedia 2"
 
 #define DRIVER_MAJOR		1
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 #define GLINT_MAX_RASTERIZERS	2
@@ -46,6 +47,7 @@
 #define GLINT_MAX_SUBMIT_BOS	65536
 #define GLINT_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define GLINT_LOCKUP_TIMEOUT	(2 * HZ)
+#define GLINT_MAX_SYNC		GLINT_MAX_RASTERIZERS
 
 /* The Gamma translates DMA addresses through a table of 4 KiB pages */
 #define GLINT_GPAGE_SHIFT	12
@@ -56,13 +58,46 @@
 
 struct glint_dma_slot {
 	void *cpu;
-	u32 addr;		/* logical address through the page table */
+	u32 addr;		/* DMAAddress of the slot */
 	u32 len;		/* bytes of the batch queued in the slot */
+};
+
+struct glint_device;
+struct glint_submit;
+
+enum glint_family {
+	GLINT_FAMILY_GAMMA,
+	GLINT_FAMILY_PERMEDIA2,
+	GLINT_FAMILY_PERMEDIA2V,
+};
+
+/* Chip family specific parts, selected at probe */
+struct glint_chip_ops {
+	const char *name;
+	int (*probe)(struct glint_device *gdev, struct pci_dev *pdev);
+	void (*remove)(struct glint_device *gdev);
+	int (*dma_init)(struct glint_device *gdev);
+	void (*dma_hw_init)(struct glint_device *gdev);
+	void (*dma_start)(struct glint_device *gdev, struct glint_dma_slot *slot);
+	void (*emit_trailer)(struct glint_device *gdev, u64 seq);
+	int (*irq_init)(struct glint_device *gdev);
+	void (*irq_fini)(struct glint_device *gdev);
+	void (*late_init)(struct glint_device *gdev);	/* optional, engine ready */
+	/* Sync tags of the output FIFOs into sync_seq[], fence_lock and hw_lock held */
+	void (*read_output)(struct glint_device *gdev);
+	void (*drain_output)(struct glint_device *gdev);
+	void (*reset_hw)(struct glint_device *gdev);	/* hw_lock held */
+	int (*emit_reset)(struct glint_submit *s);
+	int (*submit_parse)(struct glint_submit *s, const u32 *cmds, u32 ndw);
+	u64 poll_min_ns;	/* fence poll interval, doubled while busy */
+	u64 poll_max_ns;
 };
 
 struct glint_device {
 	struct drm_device drm;
 	struct ttm_device bdev;
+	enum glint_family family;
+	const struct glint_chip_ops *ops;
 
 	void __iomem *mmio;	/* Gamma registers, MX register files behind */
 	resource_size_t fb_base;
@@ -93,12 +128,16 @@ struct glint_device {
 	u64 seq_queued;
 	u64 seq_emitted;
 	u64 seq_retired;
-	u64 sync_tags[GLINT_MAX_RASTERIZERS];	/* Sync tags read per MX */
+	u64 sync_seq[GLINT_MAX_SYNC];	/* batches reported per output FIFO */
+	unsigned int num_sync;
 	bool fifo_owned;	/* output FIFOs belong to the engine owner */
 	struct list_head fence_list;
 	wait_queue_head_t fence_queue;
 	struct timer_list fence_timer;
 	struct hrtimer idle_timer;
+	u64 poll_ns;		/* current fence poll interval */
+	u64 poll_min_ns;
+	u64 poll_max_ns;
 	unsigned long last_progress;
 	struct work_struct reset_work;
 	spinlock_t hw_lock;	/* DMA kick and FIFO access from irq */
@@ -114,8 +153,22 @@ struct glint_device {
 	struct glint_bo *reserve_bo;
 	struct drm_file *reserve_owner;
 
+	/* Pinned frame of the last flip, earlier ones released by flip_wq */
+	struct glint_bo *scanout_bo;
+	struct workqueue_struct *flip_wq;
+
 	/* Kernel owned LB pixels, target of unset LB addresses */
 	struct glint_bo *lb_dummy;
+	u64 reserve_size;	/* default scanout reservation */
+	u32 device_id;		/* PCI vendor << 16 | device */
+
+	/* Permedia 2: memory setup restored after a soft reset */
+	u32 pm2_mem_control;
+	u32 pm2_boot_address;
+	u32 pm2_mem_config;
+	u32 pm2_irq_mask;	/* IntFlags bit of the Sync interrupt, 0 polls */
+	bool pm2_sync_data;	/* the next output FIFO word is Sync data */
+	bool pm2_sync_intr;	/* Syncs of the trailer request the interrupt */
 };
 
 struct glint_bo {
@@ -163,13 +216,50 @@ struct glint_fb_layout {
 	u32 pitch;		/* engine bytes per scanline */
 };
 
+struct glint_submit_bo {
+	struct glint_bo *bo;
+	u32 flags;
+	u64 offset;		/* FB aperture or LB byte offset once placed */
+};
+
+struct glint_submit {
+	struct glint_device *gdev;
+	struct glint_submit_bo *bos;
+	u32 nr_bos;
+	bool emit;
+
+	struct glint_fb_layout layout;
+	bool layout_valid;
+	u32 lb_dummy;		/* LB pixel address owned by the kernel */
+
+	/* Current render target */
+	bool has_color;
+	bool has_depth;
+	u32 fb_pprod;		/* FBReadMode bits owned by the kernel */
+	u32 lb_pprod;		/* LBReadMode bits owned by the kernel */
+	u32 lb_base;		/* LBWindowBase */
+};
+
+/* Rejections name the failed check, enable with drm.debug=0x2 */
+#define GLINT_REJECT(s, fmt, ...) ({					\
+	drm_dbg_driver(&(s)->gdev->drm, "submit rejected: " fmt "\n",	\
+		       ##__VA_ARGS__);					\
+	-EINVAL;							\
+})
+
 				/* glint_drv.c */
 bool glint_fb_layout(struct glint_device *gdev, struct glint_fb_layout *l);
+extern const struct glint_chip_ops glint_gamma_ops;
 
 				/* glint_dma.c */
-int glint_dma_init(struct glint_device *gdev);
+int glint_dma_alloc_slots(struct glint_device *gdev, dma_addr_t *bus);
+int glint_gamma_dma_init(struct glint_device *gdev);
+void glint_gamma_dma_hw_init(struct glint_device *gdev);
+void glint_gamma_dma_start(struct glint_device *gdev, struct glint_dma_slot *slot);
+void glint_gamma_emit_trailer(struct glint_device *gdev, u64 seq);
+void glint_gamma_reset_hw(struct glint_device *gdev);
 void glint_dma_fini(struct glint_device *gdev);
-void glint_dma_hw_init(struct glint_device *gdev);
+bool glint_wait_fifo(struct glint_device *gdev, u32 n);
 int glint_ring_begin(struct glint_device *gdev, unsigned int ndw);
 void glint_ring_emit(struct glint_device *gdev, u32 dw);
 void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val);
@@ -184,8 +274,13 @@ int glint_agp_init(struct glint_device *gdev);
 void glint_agp_fini(struct glint_device *gdev);
 
 				/* glint_irq.c */
-int glint_irq_init(struct glint_device *gdev);
-void glint_irq_fini(struct glint_device *gdev);
+void glint_fence_init(struct glint_device *gdev);
+void glint_fence_fini(struct glint_device *gdev);
+int glint_gamma_irq_init(struct glint_device *gdev);
+void glint_gamma_irq_fini(struct glint_device *gdev);
+void glint_gamma_read_output(struct glint_device *gdev);
+void glint_gamma_drain_output(struct glint_device *gdev);
+void glint_sync_reset(struct glint_device *gdev);
 void glint_fence_process(struct glint_device *gdev);
 struct dma_fence *glint_fence_create(struct glint_device *gdev, u64 seqno);
 bool glint_seq_retired(struct glint_device *gdev, u64 seqno);
@@ -214,12 +309,30 @@ int glint_reserve_default(struct glint_device *gdev);
 void glint_reserve_file_close(struct glint_device *gdev,
 			      struct drm_file *file_priv);
 
+				/* glint_pm2.c */
+extern const struct glint_chip_ops glint_pm2_ops;
+
+				/* glint_pm2_submit.c */
+int glint_pm2_emit_reset(struct glint_submit *s);
+int glint_pm2_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw);
+
 				/* glint_submit.c */
+int glint_check_bo(struct glint_submit *s, u32 index, u32 domain,
+		   u32 offset, u64 size, u32 flags,
+		   struct glint_submit_bo **psbo);
+int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw,
+		   const u8 *tag_class, u32 num_tags,
+		   u32 (*fixup)(struct glint_submit *s, u8 cls, u32 val));
+int glint_gamma_emit_reset(struct glint_submit *s);
+int glint_gamma_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw);
 int glint_submit_ioctl(struct drm_device *dev, void *data,
 		       struct drm_file *file_priv);
 int glint_engine_ioctl(struct drm_device *dev, void *data,
 		       struct drm_file *file_priv);
 void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv);
+int glint_flip_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+void glint_flip_fini(struct glint_device *gdev);
 
 #define GLINT_READ(reg)		readl(gdev->mmio + (reg))
 #define GLINT_WRITE(reg, val)	writel(val, gdev->mmio + (reg))
@@ -354,5 +467,76 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 
 #define GLINT_NUM_TAGS			0x800
 #define GLINT_CMD_RESERVED		0x3800	/* bits between tag and mode */
+
+/* Permedia 2 control registers (pm2fb, X driver; PRM p.15-21) */
+#define PM2_RESETSTATUS			0x0000
+#	define PM2_BEING_RESET			(1u << 31)
+#define PM2_INTENABLE			0x0008	/* bit positions not documented */
+#define PM2_INTFLAGS			0x0010	/* write 1 to acknowledge (PRM p.26) */
+#define PM2_LINECOUNT			0x3070	/* reset at the vertical blank (PRM p.36) */
+#define PM2_ERRORFLAGS			0x0038
+#define PM2_APERTURE0			0x0050
+#define PM2_APERTURE1			0x0058
+#define PM2_FIFODISCON			0x0068
+#define PM2_CHIPCONFIG			0x0070
+#define PM2_MEMCONTROL			0x1040
+#define PM2_BOOTADDRESS			0x1080
+#define PM2_MEMCONFIG			0x10c0
+#	define PM2_MEMCONFIG_BANKS_SHIFT	29
+#	define PM2_MEMCONFIG_BANKS_MASK		(3u << 29)
+#define PM2_BYPASSWRITEMASK		0x1100
+#define PM2_FBWRITEMASK			0x1140
+#define PM2_SCREENBASE			0x3000	/* 64 bit words */
+#define PM2_SCREENSTRIDE		0x3008	/* 64 bit words */
+#define PM2_VTOTAL			0x3038
+#define PM2_VBEND			0x3040
+#define PM2_VIDEOCONTROL		0x3058
+#	define PM2_VIDEO_ENABLE			(1u << 0)
+#define PM2_FIFOCONTROL			0x3078
+#define PM2_VIDEO_REGS_START		0x3000	/* timing and video control */
+#define PM2_VIDEO_REGS_END		0x3078
+#define PM2V_RD_INDEX_HIGH		0x4028
+#define PM2_REGS_SIZE			0x10000	/* the byte swapped copy follows */
+
+/* Permedia 2 tags (PRM table E3, p.300-302) */
+#define PM2_TAG_RECTANGLEORIGIN		0x01a
+#define PM2_TAG_RECTANGLESIZE		0x01b
+#define PM2_TAG_PACKEDDATALIMITS	0x02a
+#	define PM2_RENDER_RECTANGLE		(3u << 6)
+#	define PM2_RENDER_SYNCONBITMASK		(1u << 11)
+#	define PM2_RENDER_SYNCONHOSTDATA	(1u << 12)
+#	define PM2_RENDER_INCREASEX		(1u << 21)
+#	define PM2_RENDER_INCREASEY		(1u << 22)
+#define PM2_TAG_TEXELLUTMODE		0x0cf
+#define PM2_TAG_TEXTUREBASEADDRESS	0x0b0
+#define PM2_TAG_TEXTUREMAPFORMAT	0x0b1
+#	define PM2_TMF_TEXEL_SIZE_SHIFT		19
+#	define PM2_TMF_TEXEL_SIZE_MASK		(7u << 19)
+#	define PM2_TMF_SUBPATCH		(1u << 17)
+#define PM2_TAG_TEXTUREREADMODE		0x0ce
+#	define PM2_TRM_USER			0x0103fe1f	/* enable, wrap, size, filter, packed */
+#	define PM2_TRM_ENABLE			(1u << 0)
+#	define PM2_TRM_WIDTH_SHIFT		9
+#	define PM2_TRM_HEIGHT_SHIFT		13
+#	define PM2_TRM_LOG2_MASK		0xf
+#	define PM2_TRM_MAX_LOG2			11
+#define PM2_TAG_FBREADPIXEL		0x15a
+#define PM2_TAG_SUSPENDUNTILFRAMEBLANK	0x18f
+#define PM2_TAG_FBSOURCEBASE		0x1b0
+#define PM2_TAG_YUVMODE			0x1e0
+#define PM2_TAG_DELTAMODE		0x260
+#define PM2_TAG_DRAWTRIANGLE		0x261
+#define PM2_TAG_DRAWLINE01		0x263
+#define PM2_TAG_DRAWLINE10		0x264
+#define PM2_NUM_TAGS			0x266
+#	define PM2_FBRM_USER			0x00008600	/* read enables, data type */
+#	define PM2_FBRM_PACKED			(1u << 19)
+#	define PM2_LBRM_USER			0x00030600	/* read enables, data type */
+#	define PM2_WINDOW_FORCELBUPDATE		(1u << 3)
+#	define PM2_WINDOW_DISABLELBUPDATE	(1u << 18)
+#	define PM2_FILTER_SYNC_TAG_DATA		0xc00	/* PRM p.219 */
+#	define PM2_SYNC_INTERRUPT		(1u << 31)	/* PRM p.254 */
+#define PM2_MAX_SCREEN			2047	/* 11 bit ScreenSize (PRM p.247) */
+#define PM2_MAX_PITCH			2048
 
 #endif

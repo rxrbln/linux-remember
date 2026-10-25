@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Memory management of the 3Dlabs GLINT Gamma driver.
+ * Memory management of the 3Dlabs GLINT driver.
  *
  * FB buffers live in the frame buffer aperture (TTM_PL_VRAM) and are
  * evicted to system memory by CPU copies.  LB buffers live in the local
- * buffer (TTM_PL_PRIV), which the CPU cannot access, and are never evicted.
+ * buffer (TTM_PL_PRIV) of the GLINT MX, which the CPU cannot access, and
+ * are never evicted.  The Permedia 2 has one unified video memory, all its
+ * buffers are FB buffers.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -112,7 +114,10 @@ static int glint_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *me
 	case TTM_PL_VRAM:
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + gdev->fb_base;
 		mem->bus.is_iomem = true;
-		mem->bus.caching = ttm_write_combined;
+		/* Permedia 2: write combined bursts locked the machine up
+		 * (VX900 PCIe-PCI bridge), uncached is as fast */
+		mem->bus.caching = gdev->family == GLINT_FAMILY_GAMMA ?
+				   ttm_write_combined : ttm_uncached;
 		break;
 	default:
 		return -EINVAL;
@@ -318,7 +323,7 @@ void glint_bo_put(struct glint_bo *bo)
 /* The display mode is unknown before the display driver starts */
 int glint_reserve_default(struct glint_device *gdev)
 {
-	u64 size = round_down(gdev->fb_size / 2, PAGE_SIZE);
+	u64 size = gdev->reserve_size;
 	int ret;
 
 	ret = glint_bo_create_pinned(gdev, size, &gdev->reserve_bo);
@@ -333,6 +338,11 @@ int glint_reserve_default(struct glint_device *gdev)
 /* Called with submit_lock held */
 static void glint_reserve_release(struct glint_device *gdev)
 {
+	/* The display returns to the console or a new display driver */
+	if (gdev->scanout_bo)
+		glint_bo_put(gdev->scanout_bo);
+	gdev->scanout_bo = NULL;
+
 	if (!gdev->reserve_bo)
 		return;
 	glint_bo_put(gdev->reserve_bo);

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Fences and interrupts of the 3Dlabs GLINT Gamma driver.
+ * Fences and interrupts of the 3Dlabs GLINT driver.
  *
- * Every batch ends with a Sync passed to the output FIFO of each MX, a
- * batch is retired once all rasterizers reported it.  The command interrupt
- * at the end of the batch, the delay timer interrupt of the DRI1 driver and
- * a fallback timer drive the processing.
+ * Every batch ends with a Sync passed to the output FIFOs, a batch is
+ * retired once all output FIFOs reported it.  Interrupts where available,
+ * a polling hrtimer and a fallback timer drive the processing.  On the
+ * Gamma each MX reports its Syncs, the command interrupt at the end of the
+ * batch and the delay timer interrupt of the DRI1 driver are used.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -15,7 +16,6 @@
 
 #include "glint_drv.h"
 
-#define GLINT_IDLE_POLL_NS	(20 * NSEC_PER_USEC)
 #define GLINT_DELAY_TIMER	0x39090		/* DRI1 setup */
 #define GLINT_DELAY_RELOAD	(0xc350 / 2)	/* DRI1 interrupt handler */
 #define GLINT_OUTPUT_MAX_READS	1024
@@ -41,8 +41,8 @@ bool glint_seq_retired(struct glint_device *gdev, u64 seqno)
 }
 
 /* Count the Sync tags in the output FIFO of one MX, fence_lock and hw_lock held */
-static void glint_read_output(struct glint_device *gdev, unsigned int n,
-			      bool count)
+static void glint_gamma_read_fifo(struct glint_device *gdev, unsigned int n,
+				  bool count)
 {
 	u32 base = GLINT_MX_OFFSET(n);
 	unsigned int reads = 0;
@@ -54,50 +54,76 @@ static void glint_read_output(struct glint_device *gdev, unsigned int n,
 		for (; words && reads < GLINT_OUTPUT_MAX_READS; words--, reads++) {
 			/* Tags without a started batch are stray */
 			if (GLINT_READ(base + GLINT_OUTPUTFIFO) == GLINT_TAG_SYNC &&
-			    count && gdev->sync_tags[n] < gdev->seq_emitted)
-				gdev->sync_tags[n]++;
+			    count && gdev->sync_seq[n] < gdev->seq_emitted)
+				gdev->sync_seq[n]++;
 		}
 	}
+}
+
+void glint_gamma_read_output(struct glint_device *gdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < gdev->num_rast; i++)
+		glint_gamma_read_fifo(gdev, i, true);
+}
+
+void glint_gamma_drain_output(struct glint_device *gdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < gdev->num_rast; i++)
+		glint_gamma_read_fifo(gdev, i, false);
 }
 
 /* Discard the output FIFO contents, e.g. left by the display driver */
 void glint_drain_output(struct glint_device *gdev)
 {
-	unsigned int i;
-
-	for (i = 0; i < gdev->num_rast; i++)
-		glint_read_output(gdev, i, false);
+	gdev->ops->drain_output(gdev);
 }
 
-/* Retire batches reported by all rasterizers, true while some still run */
-static bool __glint_fence_process(struct glint_device *gdev)
+/* Everything emitted counts as reported, fence_lock held */
+void glint_sync_reset(struct glint_device *gdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < gdev->num_sync; i++)
+		gdev->sync_seq[i] = gdev->seq_emitted;
+}
+
+/* Retire batches reported by all output FIFOs, the poll interval while some still run */
+static u64 __glint_fence_process(struct glint_device *gdev)
 {
 	struct glint_fence *f, *tmp;
 	unsigned long flags;
 	LIST_HEAD(done);
 	unsigned int i;
+	u64 seq, poll_ns;
 	bool poll;
-	u64 seq;
 
 	spin_lock_irqsave(&gdev->fence_lock, flags);
 
 	/* The display driver reads its own Sync while owning the engine */
 	spin_lock(&gdev->hw_lock);
-	seq = U64_MAX;
-	for (i = 0; i < gdev->num_rast; i++) {
-		if (!gdev->fifo_owned)
-			glint_read_output(gdev, i, true);
-		seq = min(seq, gdev->sync_tags[i]);
-	}
+	if (!gdev->fifo_owned)
+		gdev->ops->read_output(gdev);
 	spin_unlock(&gdev->hw_lock);
+	seq = gdev->seq_emitted;
+	for (i = 0; i < gdev->num_sync; i++)
+		seq = min(seq, gdev->sync_seq[i]);
 
-	seq = min(seq, gdev->seq_emitted);
+	/* Queued batches wait for the DMA engine, which has no interrupt */
+	if (seq > gdev->seq_retired || gdev->seq_queued != gdev->seq_emitted)
+		gdev->poll_ns = gdev->poll_min_ns;
+	else
+		gdev->poll_ns = min(gdev->poll_ns * 2, gdev->poll_max_ns);
 	if (seq > gdev->seq_retired) {
 		WRITE_ONCE(gdev->seq_retired, seq);
 		gdev->last_progress = jiffies;
 	}
 	glint_dma_start_pending(gdev);
 	poll = gdev->seq_retired != gdev->seq_emitted;
+	poll_ns = gdev->poll_ns;
 
 	list_for_each_entry_safe(f, tmp, &gdev->fence_list, node) {
 		if (f->base.seqno > gdev->seq_retired)
@@ -114,20 +140,23 @@ static bool __glint_fence_process(struct glint_device *gdev)
 	}
 
 	wake_up_all(&gdev->fence_queue);
-	return poll;
+	return poll ? poll_ns : 0;
 }
 
 void glint_fence_process(struct glint_device *gdev)
 {
-	if (__glint_fence_process(gdev) && !hrtimer_is_queued(&gdev->idle_timer))
-		hrtimer_start(&gdev->idle_timer, ns_to_ktime(GLINT_IDLE_POLL_NS),
-			      HRTIMER_MODE_REL_HARD);
+	u64 ns = __glint_fence_process(gdev);
+
+	if (ns && !hrtimer_is_queued(&gdev->idle_timer))
+		hrtimer_start(&gdev->idle_timer, ns_to_ktime(ns), HRTIMER_MODE_REL_HARD);
 }
 
 static enum hrtimer_restart glint_idle_timer(struct hrtimer *t)
 {
-	if (__glint_fence_process(container_of(t, struct glint_device, idle_timer)))
-		hrtimer_start(t, ns_to_ktime(GLINT_IDLE_POLL_NS), HRTIMER_MODE_REL_HARD);
+	u64 ns = __glint_fence_process(container_of(t, struct glint_device, idle_timer));
+
+	if (ns)
+		hrtimer_start(t, ns_to_ktime(ns), HRTIMER_MODE_REL_HARD);
 	return HRTIMER_NORESTART;
 }
 
@@ -245,11 +274,8 @@ static void glint_reset_work(struct work_struct *work)
 	mutex_unlock(&gdev->submit_lock);
 }
 
-int glint_irq_init(struct glint_device *gdev)
+void glint_fence_init(struct glint_device *gdev)
 {
-	struct pci_dev *pdev = to_pci_dev(gdev->drm.dev);
-	int ret;
-
 	spin_lock_init(&gdev->fence_lock);
 	spin_lock_init(&gdev->hw_lock);
 	INIT_LIST_HEAD(&gdev->fence_list);
@@ -259,6 +285,22 @@ int glint_irq_init(struct glint_device *gdev)
 		      HRTIMER_MODE_REL_HARD);
 	INIT_WORK(&gdev->reset_work, glint_reset_work);
 	gdev->fence_context = dma_fence_context_alloc(1);
+	gdev->poll_min_ns = gdev->ops->poll_min_ns;
+	gdev->poll_max_ns = gdev->ops->poll_max_ns;
+	gdev->poll_ns = gdev->poll_min_ns;
+}
+
+void glint_fence_fini(struct glint_device *gdev)
+{
+	timer_delete_sync(&gdev->fence_timer);
+	hrtimer_cancel(&gdev->idle_timer);
+	cancel_work_sync(&gdev->reset_work);
+}
+
+int glint_gamma_irq_init(struct glint_device *gdev)
+{
+	struct pci_dev *pdev = to_pci_dev(gdev->drm.dev);
+	int ret;
 
 	/* Stale output of earlier users would count as Sync tags */
 	glint_drain_output(gdev);
@@ -284,7 +326,7 @@ int glint_irq_init(struct glint_device *gdev)
 	return 0;
 }
 
-void glint_irq_fini(struct glint_device *gdev)
+void glint_gamma_irq_fini(struct glint_device *gdev)
 {
 	struct pci_dev *pdev = to_pci_dev(gdev->drm.dev);
 
@@ -294,7 +336,4 @@ void glint_irq_fini(struct glint_device *gdev)
 	if (gdev->irq_requested)
 		free_irq(pdev->irq, gdev);
 	gdev->irq_requested = false;
-	timer_delete_sync(&gdev->fence_timer);
-	hrtimer_cancel(&gdev->idle_timer);
-	cancel_work_sync(&gdev->reset_work);
 }

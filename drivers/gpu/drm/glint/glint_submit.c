@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Command submission of the 3Dlabs GLINT Gamma driver.
+ * Command submission of the 3Dlabs GLINT driver, GLINT Gamma stream.
  *
  * Clients send GLINT commands (tag/data writes) restricted to the tags of
  * the rendering units, the kernel owns all registers that address memory
@@ -12,6 +12,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/delay.h>
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -120,37 +121,6 @@ static const s16 glint_partprod[] = {
 
 #define GLINT_MAX_HEIGHT	4096
 
-struct glint_submit_bo {
-	struct glint_bo *bo;
-	u32 flags;
-	u64 offset;		/* FB aperture or LB byte offset once placed */
-};
-
-struct glint_submit {
-	struct glint_device *gdev;
-	struct glint_submit_bo *bos;
-	u32 nr_bos;
-	bool emit;
-
-	struct glint_fb_layout layout;
-	bool layout_valid;
-	u32 lb_dummy;		/* LB pixel address owned by the kernel */
-
-	/* Current render target */
-	bool has_color;
-	bool has_depth;
-	u32 fb_pprod;		/* FBReadMode bits owned by the kernel */
-	u32 lb_pprod;		/* LBReadMode bits owned by the kernel */
-	u32 lb_base;		/* LBWindowBase */
-};
-
-/* Rejections name the failed check, enable with drm.debug=0x2 */
-#define GLINT_REJECT(s, fmt, ...) ({					\
-	drm_dbg_driver(&(s)->gdev->drm, "submit rejected: " fmt "\n",	\
-		       ##__VA_ARGS__);					\
-	-EINVAL;							\
-})
-
 static bool glint_dual(struct glint_submit *s)
 {
 	return s->gdev->num_rast == 2;
@@ -165,7 +135,7 @@ static void glint_reg(struct glint_submit *s, u32 tag, u32 val)
  * Kernel owned state
  */
 
-/* Worst case dwords emitted by glint_emit_reset() */
+/* Worst case dwords emitted by glint_gamma_emit_reset() */
 #define GLINT_RESET_DWORDS	(2 * (10 + 34 + GLINT_TXBASEADDR_COUNT))
 
 static void glint_state_reset(struct glint_submit *s)
@@ -178,7 +148,7 @@ static void glint_state_reset(struct glint_submit *s)
 }
 
 /* Engine defaults of the X driver, no render target */
-static int glint_emit_reset(struct glint_submit *s)
+int glint_gamma_emit_reset(struct glint_submit *s)
 {
 	struct glint_device *gdev = s->gdev;
 	int ret, i;
@@ -243,7 +213,7 @@ static int glint_emit_reset(struct glint_submit *s)
 	return 0;
 }
 
-static u32 glint_fixup(struct glint_submit *s, u8 cls, u32 val)
+static u32 glint_gamma_fixup(struct glint_submit *s, u8 cls, u32 val)
 {
 	switch (cls) {
 	case GLINT_TAG_C_RASTERIZERMODE:
@@ -268,9 +238,9 @@ static u32 glint_fixup(struct glint_submit *s, u8 cls, u32 val)
  * Buffer validation
  */
 
-static int glint_check_bo(struct glint_submit *s, u32 index, u32 domain,
-			  u32 offset, u64 size, u32 flags,
-			  struct glint_submit_bo **psbo)
+int glint_check_bo(struct glint_submit *s, u32 index, u32 domain,
+		   u32 offset, u64 size, u32 flags,
+		   struct glint_submit_bo **psbo)
 {
 	struct glint_submit_bo *sbo;
 
@@ -361,7 +331,10 @@ static int glint_lb_address(struct glint_submit *s, u32 index, u32 offset,
  * Packets
  */
 
-static int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw)
+/* GLINT commands checked against a tag class table, 0 denies the tag */
+int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw,
+		   const u8 *tag_class, u32 num_tags,
+		   u32 (*fixup)(struct glint_submit *s, u8 cls, u32 val))
 {
 	struct glint_device *gdev = s->gdev;
 	u32 pos = 0;
@@ -379,24 +352,24 @@ static int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw)
 		switch (GLINT_CMD_MODE(cmd)) {
 		case 0:		/* hold */
 			n = count + 1;
-			if (!glint_tag_class[tag])
+			if (tag >= num_tags || !tag_class[tag])
 				return GLINT_REJECT(s, "tag 0x%03x", tag);
 			break;
 		case 1:		/* increment */
 			n = count + 1;
-			if (tag + n > GLINT_NUM_TAGS)
+			if (tag + n > num_tags)
 				return GLINT_REJECT(s, "command 0x%08x", cmd);
 			for (i = 0; i < n; i++)
-				if (!glint_tag_class[tag + i])
+				if (!tag_class[tag + i])
 					return GLINT_REJECT(s, "tag 0x%03x", tag + i);
 			break;
 		case 2:		/* indexed */
 			mask = count;
-			if ((tag & 0xf) || !mask)
+			if ((tag & 0xf) || !mask || (tag | __fls(mask)) >= num_tags)
 				return GLINT_REJECT(s, "command 0x%08x", cmd);
 			n = hweight16(mask);
 			for (i = 0; i < 16; i++)
-				if ((mask & BIT(i)) && !glint_tag_class[tag | i])
+				if ((mask & BIT(i)) && !tag_class[tag | i])
 					return GLINT_REJECT(s, "tag 0x%03x", tag | i);
 			break;
 		default:
@@ -419,8 +392,7 @@ static int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw)
 				} else if (GLINT_CMD_MODE(cmd) == 1) {
 					t = tag + i;
 				}
-				glint_ring_emit(gdev, glint_fixup(s, glint_tag_class[t],
-								  data[pos + i]));
+				glint_ring_emit(gdev, fixup(s, tag_class[t], data[pos + i]));
 			}
 		}
 		pos += n;
@@ -655,7 +627,7 @@ static int glint_pkt_blit(struct glint_submit *s, const u32 *data)
 		return 0;
 	}
 
-	ret = glint_emit_reset(s);
+	ret = glint_gamma_emit_reset(s);
 	if (ret)
 		return ret;
 
@@ -693,7 +665,7 @@ static int glint_pkt_blit(struct glint_submit *s, const u32 *data)
 	}
 
 	/* The engine is left without render target */
-	return glint_emit_reset(s);
+	return glint_gamma_emit_reset(s);
 }
 
 static const u32 glint_pkt_size[] = {
@@ -702,12 +674,12 @@ static const u32 glint_pkt_size[] = {
 	[GLINT_PKT_BLIT] = sizeof(struct drm_glint_pkt_blit) / 4,
 };
 
-static int glint_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
+int glint_gamma_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
 {
 	u32 pos = 0;
 	int ret;
 
-	/* The emit pass starts from the state set by glint_emit_reset() */
+	/* The emit pass starts from the state set by glint_gamma_emit_reset() */
 	glint_state_reset(s);
 
 	while (pos < ndw) {
@@ -726,7 +698,8 @@ static int glint_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
 
 		switch (type) {
 		case GLINT_PKT_REGS:
-			ret = glint_pkt_regs(s, data, len);
+			ret = glint_pkt_regs(s, data, len, glint_tag_class,
+					     GLINT_NUM_TAGS, glint_gamma_fixup);
 			break;
 		case GLINT_PKT_TARGET:
 			ret = glint_pkt_target(s, data);
@@ -867,15 +840,15 @@ int glint_submit_ioctl(struct drm_device *dev, void *data,
 		div_u64(glint_bo_offset(gdev->lb_dummy), GLINT_LB_PIXEL_BYTES) : 0;
 
 	/* Validate the whole stream before anything reaches the engine */
-	ret = glint_submit_parse(&s, cmds, args->cmds_size / 4);
+	ret = gdev->ops->submit_parse(&s, cmds, args->cmds_size / 4);
 	if (ret)
 		goto out_unlock;
 
 	seq_start = gdev->seq_queued;
 	s.emit = true;
-	ret = glint_emit_reset(&s);
+	ret = gdev->ops->emit_reset(&s);
 	if (!ret)
-		ret = glint_submit_parse(&s, cmds, args->cmds_size / 4);
+		ret = gdev->ops->submit_parse(&s, cmds, args->cmds_size / 4);
 	if (!ret)
 		ret = glint_ring_kick(gdev);
 	if (ret)
@@ -964,7 +937,6 @@ int glint_engine_ioctl(struct drm_device *dev, void *data,
 void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 {
 	unsigned long flags;
-	unsigned int i;
 
 	mutex_lock(&gdev->submit_lock);
 	if (gdev->engine_owner == file_priv) {
@@ -974,14 +946,171 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 		spin_lock_irqsave(&gdev->fence_lock, flags);
 		spin_lock(&gdev->hw_lock);
 		glint_drain_output(gdev);
-		glint_dma_hw_init(gdev);
+		gdev->ops->dma_hw_init(gdev);
 		spin_unlock(&gdev->hw_lock);
-		for (i = 0; i < gdev->num_rast; i++)
-			gdev->sync_tags[i] = gdev->seq_emitted;
+		glint_sync_reset(gdev);
 		gdev->fifo_owned = false;
 		spin_unlock_irqrestore(&gdev->fence_lock, flags);
 		gdev->engine_owner = NULL;
 	}
 	mutex_unlock(&gdev->submit_lock);
 	wake_up_all(&gdev->engine_queue);
+}
+
+/* ================================================================
+ * Page flips of the display driver, Permedia 2
+ */
+
+struct glint_flip_release {
+	struct work_struct work;
+	struct glint_device *gdev;
+	struct glint_bo *bo;
+	struct dma_fence *fence;
+};
+
+/* After the next flip ran, two frame starts latch it at a vertical blank */
+static void glint_flip_release_work(struct work_struct *work)
+{
+	struct glint_flip_release *r =
+		container_of(work, struct glint_flip_release, work);
+	struct glint_device *gdev = r->gdev;
+	u32 line, last, starts = 0;
+	int i;
+
+	if (r->fence) {
+		dma_fence_wait(r->fence, false);
+		dma_fence_put(r->fence);
+	}
+
+	/* Bounded for a stopped video timing generator */
+	last = GLINT_READ(PM2_LINECOUNT);
+	for (i = 0; i < 200 && starts < 2; i++) {
+		usleep_range(500, 1000);
+		line = GLINT_READ(PM2_LINECOUNT);
+		starts += line < last;
+		last = line;
+	}
+
+	glint_bo_put(r->bo);
+	kfree(r);
+}
+
+int glint_flip_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct glint_device *gdev = to_glint_device(dev);
+	struct drm_glint_flip *args = data;
+	struct glint_flip_release *r;
+	struct dma_fence *fence = NULL;
+	struct drm_gem_object *gem;
+	struct glint_bo *bo;
+	u64 seq_start, addr;
+	bool screen;
+	int ret;
+
+	if (!gdev->flip_wq)
+		return -EOPNOTSUPP;
+	if (args->pad || args->offset % 8)
+		return -EINVAL;
+
+	gem = drm_gem_object_lookup(file_priv, args->handle);
+	if (!gem)
+		return -ENOENT;
+	bo = to_glint_bo(gem);
+	r = kzalloc_obj(*r);
+	if (!r) {
+		ret = -ENOMEM;
+		goto out_put;
+	}
+	if (bo->domain != GLINT_GEM_DOMAIN_FB || args->offset >= gem->size) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	ret = glint_engine_wait(gdev, file_priv);
+	if (ret)
+		goto out_put;
+	if (gdev->engine_owner == file_priv) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	/*
+	 * One pin per flip, dropped by the release after the next flip; the
+	 * pinned display reservation needs none
+	 */
+	screen = bo == gdev->reserve_bo;
+	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	if (ret)
+		goto out_unlock;
+	if (!bo->tbo.pin_count) {
+		glint_bo_placement(bo, GLINT_GEM_DOMAIN_FB);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+	}
+	if (!ret && !screen)
+		ttm_bo_pin(&bo->tbo);
+	addr = glint_bo_offset(bo) + args->offset;
+	ttm_bo_unreserve(&bo->tbo);
+	if (ret)
+		goto out_unlock;
+
+	/* ScreenBase counts 64 bit words (X driver GLINTAdjustFrame) */
+	seq_start = gdev->seq_queued;
+	ret = glint_ring_begin(gdev, 2);
+	if (!ret) {
+		glint_ring_reg(gdev, PM2_TAG_SUSPENDUNTILFRAMEBLANK, addr >> 3);
+		ret = glint_ring_kick(gdev);
+	}
+	if (gdev->seq_queued != seq_start) {
+		fence = glint_fence_create(gdev, gdev->seq_queued);
+		if (!fence)
+			glint_wait_idle_locked(gdev);
+	}
+	if (ret) {
+		dma_fence_put(fence);
+		if (!screen) {
+			ttm_bo_reserve(&bo->tbo, false, false, NULL);
+			ttm_bo_unpin(&bo->tbo);
+			ttm_bo_unreserve(&bo->tbo);
+		}
+		goto out_unlock;
+	}
+
+	if (gdev->scanout_bo) {
+		INIT_WORK(&r->work, glint_flip_release_work);
+		r->gdev = gdev;
+		r->bo = gdev->scanout_bo;
+		r->fence = fence;
+		queue_work(gdev->flip_wq, &r->work);
+		r = NULL;
+	} else {
+		dma_fence_put(fence);
+	}
+	/* The lookup reference stays with the displayed frame */
+	if (!screen) {
+		gdev->scanout_bo = bo;
+		gem = NULL;
+	} else {
+		gdev->scanout_bo = NULL;
+	}
+
+out_unlock:
+	mutex_unlock(&gdev->submit_lock);
+out_put:
+	kfree(r);
+	if (gem)
+		drm_gem_object_put(gem);
+	return ret;
+}
+
+void glint_flip_fini(struct glint_device *gdev)
+{
+	if (!gdev->flip_wq)
+		return;
+	destroy_workqueue(gdev->flip_wq);
+	gdev->flip_wq = NULL;
+	if (gdev->scanout_bo)
+		glint_bo_put(gdev->scanout_bo);
+	gdev->scanout_bo = NULL;
 }
