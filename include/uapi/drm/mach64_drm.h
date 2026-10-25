@@ -66,6 +66,7 @@ extern "C" {
 #define MACH64_PARAM_AGP_SIZE		4	/* bytes of AGP memory for textures, 0 without */
 #define MACH64_PARAM_APERTURE_SWAP	5	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define MACH64_PARAM_TEX_LEVELS		6	/* levels of MACH64_PKT_TEXTURE_MIP */
+#define MACH64_PARAM_VRAM_AVAIL		7	/* VRAM_SIZE minus the scanout reservation */
 
 struct drm_mach64_getparam {
 	__u32 param;

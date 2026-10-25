@@ -71,6 +71,12 @@ static int mach64_getparam_ioctl(struct drm_device *dev, void *data,
 	case MACH64_PARAM_TEX_LEVELS:
 		args->value = MACH64_TEX_MAX_LEVELS;
 		break;
+	case MACH64_PARAM_VRAM_AVAIL:
+		mutex_lock(&mdev->submit_lock);
+		args->value = mdev->vram_size -
+			(mdev->reserve_bo ? mdev->reserve_bo->tbo.base.size : 0);
+		mutex_unlock(&mdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
