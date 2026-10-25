@@ -204,6 +204,12 @@ u64 r128_gart_texture_size(struct r128_device *rdev)
 	return rdev->gart_size - PAGE_ALIGN(R128_DMA_AREA_SIZE);
 }
 
+/* The GART beside the ring, shared with textures; the CPU view is unswapped */
+u64 r128_vertex_bo_size(struct r128_device *rdev)
+{
+	return rdev->gart_size - PAGE_ALIGN(R128_DMA_AREA_SIZE);
+}
+
 /* ================================================================
  * Buffer objects
  */
@@ -230,8 +236,17 @@ static void r128_bo_destroy(struct ttm_buffer_object *tbo)
 void r128_bo_placement(struct r128_bo *bo, u32 domain)
 {
 	memset(bo->places, 0, sizeof(bo->places));
-	bo->places[0].mem_type = domain == R128_GEM_DOMAIN_VRAM ?
-		TTM_PL_VRAM : TTM_PL_SYSTEM;
+	switch (domain) {
+	case R128_GEM_DOMAIN_VRAM:
+		bo->places[0].mem_type = TTM_PL_VRAM;
+		break;
+	case R128_GEM_DOMAIN_GART:
+		bo->places[0].mem_type = TTM_PL_TT;
+		break;
+	default:
+		bo->places[0].mem_type = TTM_PL_SYSTEM;
+		break;
+	}
 	bo->placement.num_placement = 1;
 	bo->placement.placement = bo->places;
 }
@@ -256,7 +271,8 @@ int r128_bo_create(struct r128_device *rdev, u64 size, u32 domain,
 	int ret;
 
 	size = PAGE_ALIGN(size);
-	if (!size || size > max_t(u64, rdev->vram_size, R128_DMA_AREA_SIZE))
+	if (!size || size > max_t(u64, rdev->vram_size, R128_DMA_AREA_SIZE) ||
+	    (domain == R128_GEM_DOMAIN_GART && size > r128_vertex_bo_size(rdev)))
 		return -EINVAL;
 
 	bo = kzalloc_obj(*bo);
@@ -471,7 +487,7 @@ int r128_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct r128_bo *bo;
 	int ret;
 
-	if (args->flags & ~R128_GEM_DOMAIN_SYSTEM)
+	if (args->flags > R128_GEM_DOMAIN_GART)
 		return -EINVAL;
 
 	ret = r128_bo_create(rdev, args->size, args->flags, &bo);

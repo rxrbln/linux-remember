@@ -220,7 +220,8 @@ static void r128_emit_state(struct r128_submit *s)
  */
 
 static int r128_check_bo(struct r128_submit *s, u32 index, u32 offset,
-			 u64 size, u32 flags, struct r128_submit_bo **psbo)
+			 u64 size, u32 flags, u32 domain,
+			 struct r128_submit_bo **psbo)
 {
 	struct r128_submit_bo *sbo;
 
@@ -231,6 +232,9 @@ static int r128_check_bo(struct r128_submit *s, u32 index, u32 offset,
 	if (!(sbo->flags & flags))
 		return R128_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
 				   sbo->flags, flags);
+	if (sbo->bo->domain != domain)
+		return R128_REJECT(s, "bo %u domain %u, need %u", index,
+				   sbo->bo->domain, domain);
 	if ((u64)offset + size > sbo->bo->tbo.base.size)
 		return R128_REJECT(s, "bo %u access 0x%x+0x%llx beyond 0x%zx",
 				   index, offset, size, sbo->bo->tbo.base.size);
@@ -246,7 +250,8 @@ static int r128_lookup_bo(struct r128_submit *s, u32 index, u32 offset,
 	struct r128_submit_bo *sbo;
 	int ret;
 
-	ret = r128_check_bo(s, index, offset, size, flags, &sbo);
+	ret = r128_check_bo(s, index, offset, size, flags,
+			    R128_GEM_DOMAIN_VRAM, &sbo);
 	if (ret)
 		return ret;
 
@@ -423,7 +428,7 @@ static int r128_pkt_texture(struct r128_submit *s, const u32 *data)
 		/* Levels are fetched in units of at least 32 bytes */
 		ret = r128_check_bo(s, pkt.bo, pkt.offset[k],
 				    max_t(u64, bytes, 32), R128_SUBMIT_BO_READ,
-				    &sbo);
+				    R128_GEM_DOMAIN_VRAM, &sbo);
 		if (ret)
 			return ret;
 		addr[k] = (sbo->addr + pkt.offset[k]) & R128_TEX_OFFSET_ADDR_MASK;
@@ -576,6 +581,38 @@ static int r128_pkt_vertex_buffer(struct r128_submit *s, const u32 *data,
 	if (ret)
 		return ret;
 	r128_vtx_hold(s->rdev, true);
+	return 0;
+}
+
+/* Read in place, no copy and no byte swapping */
+static int r128_pkt_vertex_bo(struct r128_submit *s, const u32 *data)
+{
+	struct drm_r128_pkt_vertex_bo pkt;
+	struct r128_submit_bo *sbo;
+	u32 vsize;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	vsize = r128_vertex_dwords(pkt.format);
+	if (!vsize || !pkt.count || pkt.count > 0xffff ||
+	    pkt.offset % R128_VTX_ALIGN)
+		return R128_REJECT(s, "vertex bo format 0x%x count %u offset 0x%x",
+				   pkt.format, pkt.count, pkt.offset);
+	ret = r128_check_bo(s, pkt.bo, pkt.offset, (u64)pkt.count * vsize * 4,
+			    R128_SUBMIT_BO_READ, R128_GEM_DOMAIN_GART, &sbo);
+	if (ret)
+		return ret;
+
+	s->vb_count = pkt.count;
+	s->vb_format = pkt.format;
+	if (!s->emit)
+		return 0;
+
+	/* Bus master address like the vertex chunks */
+	s->vb_addr = r128_bo_offset(sbo->bo) + pkt.offset;
+	r128_vtx_hold(s->rdev, false);
+	atomic64_add(pkt.count * vsize * 4, &s->rdev->stats.vtx_bo_bytes);
 	return 0;
 }
 
@@ -837,6 +874,7 @@ static const u32 r128_pkt_size[] = {
 	[R128_PKT_CLEAR] = sizeof(struct drm_r128_pkt_clear) / 4,
 	[R128_PKT_BLIT] = sizeof(struct drm_r128_pkt_blit) / 4,
 	[R128_PKT_STIPPLE] = sizeof(struct drm_r128_pkt_stipple) / 4,
+	[R128_PKT_VERTEX_BO] = sizeof(struct drm_r128_pkt_vertex_bo) / 4,
 	[R128_PKT_FOG_TABLE] = sizeof(struct drm_r128_pkt_fog_table) / 4,
 };
 
@@ -906,6 +944,9 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case R128_PKT_INDICES:
 			ret = r128_pkt_indices(s, data, len);
+			break;
+		case R128_PKT_VERTEX_BO:
+			ret = r128_pkt_vertex_bo(s, data);
 			break;
 		case R128_PKT_FOG_TABLE:
 			ret = r128_pkt_fog_table(s, data);
@@ -996,7 +1037,7 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 		s.bos[s.nr_bos].bo = to_r128_bo(gem);
 		s.bos[s.nr_bos].flags = ubos[i].flags;
 		s.nr_bos++;
-		if (to_r128_bo(gem)->domain != R128_GEM_DOMAIN_VRAM) {
+		if (to_r128_bo(gem)->domain == R128_GEM_DOMAIN_SYSTEM) {
 			ret = R128_REJECT(&s, "bo %u is a system memory bo", i);
 			goto out_put;
 		}
@@ -1033,18 +1074,23 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s.nr_bos; i++)
 		s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
 
+	/* Vertex buffer objects first, textures may still go to VRAM */
 	tv = ktime_get();
-	for (i = 0; i < s.nr_bos; i++) {
-		struct r128_bo *bo = s.bos[i].bo;
+	for (i = 0; i < 2 * s.nr_bos; i++) {
+		struct r128_bo *bo = s.bos[i % s.nr_bos].bo;
 
-		if (s.bos[i].vram_only)
+		if ((bo->domain == R128_GEM_DOMAIN_GART) != (i < s.nr_bos))
+			continue;
+		if (bo->domain == R128_GEM_DOMAIN_GART)
+			r128_bo_placement(bo, R128_GEM_DOMAIN_GART);
+		else if (s.bos[i % s.nr_bos].vram_only)
 			r128_bo_placement(bo, R128_GEM_DOMAIN_VRAM);
 		else
 			r128_bo_placement_texture(bo);
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 		if (ret) {
 			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
-				       i, bo->tbo.base.size, ret);
+				       i % s.nr_bos, bo->tbo.base.size, ret);
 			goto out_unlock;
 		}
 	}

@@ -72,6 +72,7 @@ extern "C" {
 #define R128_PARAM_IS_AGP		7	/* 1 for AGP, 0 for PCI GART bus mastering */
 #define R128_PARAM_VRAM_AVAIL		8	/* VRAM_SIZE minus the scanout reservation */
 #define R128_PARAM_INDEXED		9	/* 1: vertex buffer and index packets */
+#define R128_PARAM_VERTEX_BO		10	/* bytes of GART memory for vertex buffer objects */
 #define R128_PARAM_FOG_TABLE		16	/* 1 with R128_PKT_FOG_TABLE */
 
 struct drm_r128_getparam {
@@ -83,6 +84,7 @@ struct drm_r128_getparam {
 /* Placement domain of a buffer object */
 #define R128_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
 #define R128_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+#define R128_GEM_DOMAIN_GART	0x2	/* vertex buffers in AGP or PCI GART memory */
 
 struct drm_r128_gem_create {
 	__u64 size;
@@ -135,7 +137,9 @@ struct drm_r128_gem_wait {
  * it may be 0).  Buffers only used as textures may be placed in AGP or PCI
  * GART memory, which is not swapped; this is only done while no aperture
  * swapping is active, so the CPU view of a buffer does not depend on its
- * placement.
+ * placement.  Vertex buffer objects (R128_GEM_DOMAIN_GART) always live in
+ * the GART and are read by the engine as stored, their vertex data must be
+ * little-endian in memory.
  */
 
 /*
@@ -164,6 +168,7 @@ struct drm_r128_gem_wait {
 #define R128_PKT_STIPPLE	0x7	/* struct drm_r128_pkt_stipple */
 #define R128_PKT_VERTEX_BUFFER	0x8	/* struct drm_r128_pkt_vertex_buffer + vertex data */
 #define R128_PKT_INDICES	0x9	/* struct drm_r128_pkt_indices + indices */
+#define R128_PKT_VERTEX_BO	0xa	/* struct drm_r128_pkt_vertex_bo */
 #define R128_PKT_FOG_TABLE	0xc	/* struct drm_r128_pkt_fog_table */
 
 #define R128_NO_BO		0xffffffff
@@ -265,6 +270,18 @@ struct drm_r128_pkt_vertex {
  * next vertex buffer packet or the end of the submission.
  */
 struct drm_r128_pkt_vertex_buffer {
+	__u32 format;		/* R128_VC_FRMT_* */
+	__u32 count;		/* vertices, at most 65535 */
+};
+
+/* Vertex buffer of following index packets like R128_PKT_VERTEX_BUFFER,
+ * read in place from a R128_GEM_DOMAIN_GART buffer object listed with
+ * R128_SUBMIT_BO_READ: count little-endian vertices of the format at offset,
+ * a multiple of 32.  Such buffer objects can not be used otherwise.
+ */
+struct drm_r128_pkt_vertex_bo {
+	__u32 bo;
+	__u32 offset;		/* bytes */
 	__u32 format;		/* R128_VC_FRMT_* */
 	__u32 count;		/* vertices, at most 65535 */
 };

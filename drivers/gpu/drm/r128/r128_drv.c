@@ -82,6 +82,9 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 	case R128_PARAM_INDEXED:
 		args->value = 1;
 		break;
+	case R128_PARAM_VERTEX_BO:
+		args->value = r128_vertex_bo_size(rdev);
+		break;
 	default:
 		return -EINVAL;
 	}

@@ -643,10 +643,11 @@ static int r128_stats_show(struct seq_file *m, void *data)
 		   R128_READ(R128_PM4_BUFFER_DL_RPTR),
 		   R128_READ(R128_PM4_BUFFER_DL_WPTR),
 		   R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT));
-	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\nindices %lld\n",
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\nindices %lld\nvtx_bo_bytes %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
 		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->vtx_bytes),
-		   atomic64_read(&st->indices));
+		   atomic64_read(&st->indices),
+		   atomic64_read(&st->vtx_bo_bytes));
 	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nring_wait_ns %lld\nseq_wait_ns %lld\n",
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->ring_wait_ns),
