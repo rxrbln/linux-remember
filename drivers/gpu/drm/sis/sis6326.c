@@ -218,17 +218,40 @@ int sis6326_pkt_context(struct sis_submit *s, const u32 *data)
 		s->zaddr = s->dstaddr;
 	}
 
-	/* Triangle setup is always on, the engine draws nothing without it */
+	if (ctx.alpha_bo != SIS_NO_BO) {
+		if (cpp != 2 || !ctx.alpha_pitch || ctx.alpha_pitch < ctx.width ||
+		    ctx.alpha_pitch > SIS6326_ALPHA_MAX_PITCH)
+			return SIS_REJECT(s, "context alpha pitch %u", ctx.alpha_pitch);
+		ret = sis_lookup_bo(s, ctx.alpha_bo, ctx.alpha_offset,
+				    sis_rect_extent(ctx.alpha_pitch, 1,
+						    ctx.width, ctx.height),
+				    SIS_SUBMIT_BO_WRITE, &s->alphaaddr);
+		if (ret)
+			return ret;
+	} else {
+		s->alphaaddr = s->dstaddr;
+	}
+
+	/* Triangle setup is always on, the engine draws nothing without it;
+	 * texturing needs a texture packet after this context
+	 */
 	s->tenable = (ctx.tenable & (SIS6326_TE_DITHER | SIS6326_TE_TRANSPARENCY |
 				     SIS6326_TE_BLEND | SIS6326_TE_FOG |
-				     SIS6326_TE_SPECULAR |
+				     SIS6326_TE_SPECULAR | SIS6326_TE_LARGE_CACHE |
+				     SIS6326_TE_TEX_MASK |
 				     SIS6326_TE_ALPHA_TEST)) | SIS6326_TE_SETUP;
 	if (ctx.depth_bo != SIS_NO_BO)
 		s->tenable |= ctx.tenable & (SIS6326_TE_Z_TEST | SIS6326_TE_Z_WRITE);
+	if (ctx.alpha_bo != SIS_NO_BO)
+		s->tenable |= ctx.tenable & (SIS6326_TE_ALPHA_BUFFER |
+					     SIS6326_TE_ALPHA_WRITE);
+	s->tex6326.valid = false;
 
 	s->zset = (ctx.zset & SIS6326_ZSET_TEST_MASK) | SIS6326_ZFORMAT_Z16 |
 		  zpitch;
 	s->alphaset = ctx.alphaset & SIS6326_ALPHA_KEEP_MASK;
+	if (ctx.alpha_bo != SIS_NO_BO)
+		s->alphaset |= SIS6326_ALPHA_FORMAT_A8 | ctx.alpha_pitch;
 	s->dstset = (ctx.dstset & SIS6326_DST_ROP_MASK) | dstfmt |
 		    ctx.color_pitch;
 	s->fogset = ctx.fogset & SIS6326_FOG_KEEP_MASK;
@@ -264,11 +287,40 @@ static int sis6326_emit_state(struct sis_submit *s)
 		OUT(SIS6326_3D_ZSet, s->zset);
 		OUT(SIS6326_3D_ZAddress, s->zaddr);
 		OUT(SIS6326_3D_AlphaSet, s->alphaset);
+		OUT(SIS6326_3D_AlphaAddress, s->alphaaddr);
 		OUT(SIS6326_3D_DstSet, s->dstset);
 		OUT(SIS6326_3D_DstAddress, s->dstaddr);
 		OUT(SIS6326_3D_FogSet, s->fogset);
 		OUT(SIS6326_3D_TransLow, s->translow);
 		OUT(SIS6326_3D_Blend, s->blend);
+	}
+	if (s->dirty & SIS_DIRTY_TEX0) {
+		const struct sis6326_tex_regs *t = &s->tex6326;
+		u32 i;
+
+		/* Buffers may have moved or been written by the CPU */
+		OUT(SIS6326_3D_TextureSet, t->set | SIS6326_TEXSET_CLEAR_CACHE);
+		OUT(SIS6326_3D_TextureSet, t->set);
+		OUT(SIS6326_3D_TextureBlend, t->blend);
+		OUT(SIS6326_3D_TransHigh, t->trans_high);
+		OUT(SIS6326_3D_TextureSize, t->size);
+		OUT(SIS6326_3D_TextureColor0, t->color0);
+		OUT(SIS6326_3D_TextureColor1, t->color1);
+		OUT(SIS6326_3D_TextureLumColor, t->lum);
+		OUT(SIS6326_3D_TextureBorder, t->border);
+
+		/* Unused levels repeat the last one so no stale address is
+		 * ever fetched, even levels in the upper pitch halves
+		 */
+		for (i = 0; i < SIS_TEX_LEVELS_6326; i++) {
+			u32 l = min(i, t->nlevels - 1);
+
+			OUT(SIS6326_3D_TextureAddress0 + i * 4, t->addr[l]);
+			if (i & 1)
+				continue;
+			OUT(SIS6326_3D_TexturePitch01 + i * 2, (t->pitch[l] << 16) |
+			    t->pitch[min(i + 1, t->nlevels - 1)]);
+		}
 	}
 	if (s->dirty & SIS_DIRTY_CLIP) {
 		/* Inclusive bounds */
@@ -277,6 +329,92 @@ static int sis6326_emit_state(struct sis_submit *s)
 	}
 	s->dirty = 0;
 	return sis_queue_error(sdev);
+}
+
+/* Bytes per texel of the byte sized 6326 texel formats, 0 for others */
+static u32 sis6326_texel_bytes(u32 format)
+{
+	switch (format & 0x7f) {
+	case 0x33:			/* L8 */
+	case 0x38:			/* AL44 */
+	case 0x40: case 0x41: case 0x42: case 0x43:	/* 8 bpp RGB */
+		return 1;
+	case 0x3c:			/* AL88 */
+	case 0x50: case 0x51: case 0x52: case 0x53:	/* 16 bpp RGB */
+	case 0x57: case 0x5b: case 0x5f:
+		return 2;
+	case 0x63: case 0x67: case 0x68:		/* 24 bpp */
+		return 3;
+	case 0x73: case 0x74:				/* 32 bpp */
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+int sis6326_pkt_texture(struct sis_submit *s, const u32 *data)
+{
+	struct drm_sis_pkt_texture_6326 pkt;
+	struct sis6326_tex_regs *t = &s->tex6326;
+	struct sis_submit_bo *sbo;
+	u32 bpp, wlog2, hlog2, last, l;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+
+	if (!s->ctx_valid)
+		return SIS_REJECT(s, "texture without context");
+
+	bpp = sis6326_texel_bytes(pkt.set >> 24);
+	wlog2 = SIS6326_TEXSIZE_WLOG2(pkt.size);
+	hlog2 = SIS6326_TEXSIZE_HLOG2(pkt.size);
+	last = SIS6326_TEXSET_LEVEL(pkt.set);
+	if (pkt.pad || !bpp || wlog2 > 9 || hlog2 > 9 ||
+	    last > max(wlog2, hlog2) || last >= SIS_TEX_LEVELS_6326 ||
+	    (pkt.set & 0x7) > 5)
+		return SIS_REJECT(s, "6326 texture set 0x%08x size 0x%08x",
+				  pkt.set, pkt.size);
+
+	/* One buffer object for all levels */
+	ret = sis_check_bo(s, pkt.bo, 0, 1, SIS_SUBMIT_BO_READ, &sbo);
+	if (ret)
+		return ret;
+
+	for (l = 0; l <= last; l++) {
+		u32 w = max(1u << wlog2 >> l, 1u), h = max(1u << hlog2 >> l, 1u);
+		u32 pitch = pkt.pitch[l];
+		u32 exp;
+
+		/* Power of two pitches only: rows and columns are or'ed */
+		if (!is_power_of_2(pitch) || pitch < 4 || pitch < w * bpp)
+			return SIS_REJECT(s, "6326 texture level %u pitch %u", l,
+					  pitch);
+		exp = ilog2(pitch) - 2;
+		if (exp > 15 || pkt.offset[l] % 4)
+			return SIS_REJECT(s, "6326 texture level %u pitch %u offset 0x%x",
+					  l, pitch, pkt.offset[l]);
+		ret = sis_check_bo(s, pkt.bo, pkt.offset[l],
+				   sis_rect_extent(pitch, bpp, w, h),
+				   SIS_SUBMIT_BO_READ, &sbo);
+		if (ret)
+			return ret;
+		t->addr[l] = sbo->addr + pkt.offset[l];
+		t->pitch[l] = exp << SIS6326_TEX_PITCH_EXP_SHIFT;
+	}
+	sbo->vram_only = true;
+
+	t->set = pkt.set & SIS6326_TEXSET_KEEP_MASK;
+	t->blend = pkt.blend;
+	t->trans_high = pkt.trans_high & 0x00ffffff;
+	t->size = pkt.size;
+	t->color0 = pkt.color0 & 0x00ffffff;
+	t->color1 = pkt.color1 & 0x00ffffff;
+	t->lum = pkt.lum_color & 0x00ffffff;
+	t->border = pkt.border;
+	t->nlevels = last + 1;
+	t->valid = true;
+	s->dirty |= SIS_DIRTY_TEX0;
+	return 0;
 }
 
 static u32 sis6326_vertex_dwords(u32 flags)
@@ -346,6 +484,9 @@ int sis6326_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
 	if (!ndw || ndw % pdw || ndw * 4 > SIS_VTX_CHUNK_SIZE)
 		return SIS_REJECT(s, "vertex packet of %u dwords, %u per primitive",
 				  ndw, pdw);
+
+	if ((s->tenable & SIS6326_TE_TEXTURE) && !s->tex6326.valid)
+		return SIS_REJECT(s, "6326 texturing without texture state");
 
 	if (!s->emit)
 		return 0;

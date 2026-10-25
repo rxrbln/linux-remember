@@ -464,7 +464,9 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #	define SIS6326_TE_TEX_PERSP	0x00000200
 #	define SIS6326_TE_TEXTURE	0x00000400
 #	define SIS6326_TE_SETUP		0x00000800
+#	define SIS6326_TE_ALPHA_BUFFER	0x00010000
 #	define SIS6326_TE_ALPHA_TEST	0x00020000
+#	define SIS6326_TE_ALPHA_WRITE	0x00040000
 #	define SIS6326_TE_Z_TEST	0x00100000
 #	define SIS6326_TE_Z_WRITE	0x00200000
 #	define SIS6326_TE_TEX_MASK	0x00000780
@@ -474,6 +476,9 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS6326_3D_ZAddress	0x8a08
 #define SIS6326_3D_AlphaSet	0x8a0c
 #	define SIS6326_ALPHA_KEEP_MASK	0x07ff0000	/* test, reference */
+#	define SIS6326_ALPHA_FORMAT_A8	0x30000000
+#	define SIS6326_ALPHA_MAX_PITCH	0xfff		/* bytes */
+#define SIS6326_3D_AlphaAddress	0x8a10
 #define SIS6326_3D_DstSet	0x8a14
 #	define SIS6326_DST_ROP_MASK	0x0f000000
 #define SIS6326_3D_DstAddress	0x8a18
@@ -483,6 +488,22 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS6326_3D_Blend	0x8a28
 #define SIS6326_3D_ClipTopBottom 0x8a30
 #define SIS6326_3D_ClipLeftRight 0x8a34
+#define SIS6326_3D_TextureSet	0x8a38
+#	define SIS6326_TEXSET_CLEAR_CACHE 0x00000010
+#	define SIS6326_TEXSET_LEVEL(set) (((set) >> 8) & 0xf)
+#	define SIS6326_TEXSET_KEEP_MASK	0xffffff0f	/* not system memory, cache */
+#define SIS6326_3D_TextureBlend	0x8a3c
+#define SIS6326_3D_TransHigh	0x8a40
+#define SIS6326_3D_TextureAddress0 0x8a44
+#define SIS6326_3D_TexturePitch01 0x8a6c
+#	define SIS6326_TEX_PITCH_EXP_SHIFT 7	/* (2 M + 1) * 4 << E bytes */
+#define SIS6326_3D_TextureSize	0x8a80
+#	define SIS6326_TEXSIZE_WLOG2(sz) ((sz) >> 28)
+#	define SIS6326_TEXSIZE_HLOG2(sz) (((sz) >> 24) & 0xf)
+#define SIS6326_3D_TextureColor0 0x8a84
+#define SIS6326_3D_TextureColor1 0x8a88
+#define SIS6326_3D_TextureLumColor 0x8a8c
+#define SIS6326_3D_TextureBorder 0x8a90
 #define SIS6326_3D_EndPrimitiveList 0x8aff
 
 static inline bool sis_is_6326(struct sis_device *sdev)

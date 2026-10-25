@@ -60,7 +60,15 @@ struct sis_submit {
 
 	/* SiS 6326 3D state */
 	u32 translow;
+	u32 alphaaddr;
 	u32 primset;		/* last primitive setting written, 0 none */
+	struct sis6326_tex_regs {
+		bool valid;
+		u32 set, blend, trans_high, size, color0, color1, lum, border;
+		u32 nlevels;
+		u32 addr[SIS_TEX_LEVELS_6326];
+		u32 pitch[SIS_TEX_LEVELS_6326];	/* hardware encoding */
+	} tex6326;
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -78,6 +86,7 @@ u64 sis_rect_extent(u32 pitch, u32 cpp, u32 w, u32 h);
 
 				/* sis6326.c */
 int sis6326_pkt_context(struct sis_submit *s, const u32 *data);
+int sis6326_pkt_texture(struct sis_submit *s, const u32 *data);
 int sis6326_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw);
 int sis6326_pkt_fill(struct sis_submit *s, const u32 *data);
 int sis6326_pkt_blit(struct sis_submit *s, const u32 *data);

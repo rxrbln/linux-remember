@@ -125,6 +125,7 @@ struct drm_sis_gem_wait {
 #define SIS_PKT_FILL		0x5	/* struct drm_sis_pkt_fill */
 #define SIS_PKT_BLIT		0x6	/* struct drm_sis_pkt_blit */
 #define SIS_PKT_CONTEXT_6326	0x7	/* struct drm_sis_pkt_context_6326 */
+#define SIS_PKT_TEXTURE_6326	0x8	/* struct drm_sis_pkt_texture_6326 */
 
 #define SIS_NO_BO		0xffffffff
 
@@ -184,8 +185,9 @@ struct drm_sis_pkt_context {
  * SIS_CHIP_6326 render target and 3D state, replacing SIS_PKT_CONTEXT
  * (the 6326 rejects the 300 series context and texture packets).  The
  * values use the 6326 register layout; pitch, format and address fields
- * are owned by the kernel, alpha buffer, stipple and line pattern enables
- * are cleared.  Colour is RGB565 or ARGB8888, depth only SIS_DEPTH_Z16.
+ * are owned by the kernel, stipple and line pattern enables are cleared.
+ * Colour is RGB565 or ARGB8888, depth only SIS_DEPTH_Z16.  The optional
+ * alpha buffer holds 8 bit destination alpha next to an RGB565 target.
  */
 struct drm_sis_pkt_context_6326 {
 	__u32 color_bo;
@@ -205,7 +207,37 @@ struct drm_sis_pkt_context_6326 {
 	__u32 fogset;		/* 0x8a20, mode and colour */
 	__u32 trans_low;	/* 0x8a24, transparency colour low range */
 	__u32 blend;		/* 0x8a28, factors and transparency high range */
+	__u32 alpha_bo;		/* SIS_NO_BO without alpha buffer */
+	__u32 alpha_offset;
+	__u32 alpha_pitch;	/* bytes, one per pixel */
 	__u32 pad;
+};
+
+#define SIS_TEX_LEVELS_6326	10
+
+/*
+ * SIS_CHIP_6326 texture state.  set is 0x8a38 (format, mapping mode,
+ * index of the last level, filters), blend 0x8a3c (blend mode,
+ * transparency low range), size 0x8a80 (log2 width and height in bits
+ * 31:24, mix colour base).  Level n starts at offset[n] in the buffer
+ * object with a pitch of pitch[n] bytes, a power of two of at least 4
+ * covering the level row: the engine combines row and column offsets by
+ * a bitwise or.  Images are up to 512 texels wide and high, in video
+ * memory.
+ */
+struct drm_sis_pkt_texture_6326 {
+	__u32 bo;
+	__u32 set;
+	__u32 blend;
+	__u32 trans_high;	/* 0x8a40 */
+	__u32 size;
+	__u32 color0;		/* 0x8a84, mix mode colour 0 */
+	__u32 color1;		/* 0x8a88, mix mode colour 1 */
+	__u32 lum_color;	/* 0x8a8c, colour of luminance textures */
+	__u32 border;		/* 0x8a90 */
+	__u32 pad;
+	__u32 offset[SIS_TEX_LEVELS_6326];
+	__u32 pitch[SIS_TEX_LEVELS_6326];
 };
 
 #define SIS_TEX_LEVELS		12

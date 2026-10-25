@@ -704,6 +704,7 @@ static const u32 sis_pkt_size[] = {
 	[SIS_PKT_FILL] = sizeof(struct drm_sis_pkt_fill) / 4,
 	[SIS_PKT_BLIT] = sizeof(struct drm_sis_pkt_blit) / 4,
 	[SIS_PKT_CONTEXT_6326] = sizeof(struct drm_sis_pkt_context_6326) / 4,
+	[SIS_PKT_TEXTURE_6326] = sizeof(struct drm_sis_pkt_texture_6326) / 4,
 };
 
 /* Packets of the other chip generation are refused */
@@ -714,6 +715,8 @@ static int sis_parse_packet(struct sis_submit *s, u32 type, const u32 *data,
 		switch (type) {
 		case SIS_PKT_CONTEXT_6326:
 			return sis6326_pkt_context(s, data);
+		case SIS_PKT_TEXTURE_6326:
+			return sis6326_pkt_texture(s, data);
 		case SIS_PKT_CLIP:
 			return sis_pkt_clip(s, data);
 		case SIS_PKT_VERTEX:
@@ -750,6 +753,7 @@ static void sis_submit_reset_state(struct sis_submit *s)
 	s->tex[1].valid = false;
 	s->dirty = 0;
 	s->primset = 0;
+	s->tex6326.valid = false;
 }
 
 static int sis_submit_parse(struct sis_submit *s, const u32 *cmds, u32 ndw)
