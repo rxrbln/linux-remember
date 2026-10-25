@@ -16,9 +16,10 @@
 
 #include "s3virge_drv.h"
 
-static bool s3v_use_dma = true;
+/* Command DMA locked up a ViRGE/DX once the X driver had set up the chip */
+static bool s3v_use_dma;
 module_param_named(dma, s3v_use_dma, bool, 0444);
-MODULE_PARM_DESC(dma, "Use command DMA, otherwise program the registers by CPU (default: true)");
+MODULE_PARM_DESC(dma, "Use command DMA, otherwise program the registers by CPU (default: false)");
 
 #define S3V_USEC_TIMEOUT	100000
 #define S3V_POLL_NS		(50 * NSEC_PER_USEC)
