@@ -120,7 +120,7 @@ int radeon_no_wb;
 int radeon_modeset = -1;
 int radeon_dynclks = -1;
 int radeon_r4xx_atom;
-int radeon_agpmode = -1;
+int radeon_agpmode;
 int radeon_vram_limit;
 int radeon_gart_size = -1; /* auto */
 int radeon_benchmarking;
@@ -163,7 +163,7 @@ module_param_named(r4xx_atom, radeon_r4xx_atom, int, 0444);
 MODULE_PARM_DESC(vramlimit, "Restrict VRAM for testing, in megabytes");
 module_param_named(vramlimit, radeon_vram_limit, int, 0600);
 
-MODULE_PARM_DESC(agpmode, "AGP Mode (-1 == PCI)");
+MODULE_PARM_DESC(agpmode, "AGP Mode (-1 == PCI, default 0 == bridge mode)");
 module_param_named(agpmode, radeon_agpmode, int, 0444);
 
 MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");
