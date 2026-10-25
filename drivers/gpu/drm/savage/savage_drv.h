@@ -120,6 +120,8 @@ struct savage_stats {
 	atomic64_t engine_acquires, acquire_wait_ns;
 	atomic64_t resyncs, resync_ns;
 	atomic64_t slot_wait_ns;
+	/* no batch queued between a retirement seen and the next kick */
+	atomic64_t idle_ns, idles;
 	atomic64_t moves, move_bytes, move_ns;
 	/* WAIT_3D for global state, emissions and wait causes per register */
 	atomic64_t global_waits;
@@ -176,6 +178,7 @@ struct savage_device {
 	struct hrtimer poll_timer;	/* polls for batch completion */
 	u32 poll_ns;			/* current poll interval */
 	unsigned long last_progress;
+	ktime_t idle_since;		/* last batch seen retired, 0 while busy */
 	struct work_struct reset_work;
 
 	struct mutex submit_lock;

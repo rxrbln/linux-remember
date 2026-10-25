@@ -398,6 +398,8 @@ static bool savage_fence_process(struct savage_device *sdev)
 		sdev->last_progress = jiffies;
 	}
 	busy = sdev->seq_retired != sdev->seq_emitted;
+	if (!busy && !sdev->idle_since)
+		sdev->idle_since = ktime_get();
 
 	list_for_each_entry_safe(f, tmp, &sdev->fence_list, node) {
 		if (f->base.seqno > sdev->seq_retired)
@@ -654,6 +656,12 @@ int savage_kick(struct savage_device *sdev, bool drain)
 	atomic64_inc(&sdev->stats.batches);
 	atomic64_add(slot->len, &sdev->stats.batch_bytes);
 	spin_lock_irqsave(&sdev->fence_lock, flags);
+	if (sdev->idle_since) {
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), sdev->idle_since)),
+			     &sdev->stats.idle_ns);
+		atomic64_inc(&sdev->stats.idles);
+		sdev->idle_since = 0;
+	}
 	sdev->seq_queued = seq;
 	sdev->seq_emitted = seq;
 	sdev->last_progress = jiffies;
@@ -825,6 +833,8 @@ static int savage_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nbatch_bytes %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
 		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->batch_bytes));
+	seq_printf(m, "idle_ns %lld\nidles %lld\n", atomic64_read(&st->idle_ns),
+		   atomic64_read(&st->idles));
 	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nslot_wait_ns %lld\n",
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->slot_wait_ns));
