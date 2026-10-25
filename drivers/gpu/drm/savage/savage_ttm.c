@@ -456,6 +456,73 @@ void savage_reserve_file_close(struct savage_device *sdev, struct drm_file *file
  * GEM ioctls
  */
 
+/* ================================================================
+ * Bus master vertex buffers: contiguous DMA memory outside TTM
+ */
+
+static void savage_vbo_free(struct drm_gem_object *gem)
+{
+	drm_gem_dma_free(&to_savage_vbo(gem)->dma);
+}
+
+static int savage_vbo_mmap(struct drm_gem_object *gem,
+			   struct vm_area_struct *vma)
+{
+	return drm_gem_dma_mmap(&to_savage_vbo(gem)->dma, vma);
+}
+
+static void savage_vbo_print_info(struct drm_printer *p, unsigned int indent,
+				  const struct drm_gem_object *gem)
+{
+	drm_gem_dma_print_info(container_of(gem, struct drm_gem_dma_object,
+					    base), p, indent);
+}
+
+const struct drm_gem_object_funcs savage_vbo_funcs = {
+	.free = savage_vbo_free,
+	.print_info = savage_vbo_print_info,
+	.mmap = savage_vbo_mmap,
+	.vm_ops = &drm_gem_dma_vm_ops,
+};
+
+/* Called by drm_gem_dma_create(), only used for vertex buffers */
+struct drm_gem_object *savage_gem_create_object(struct drm_device *dev,
+						size_t size)
+{
+	struct savage_vbo *vbo = kzalloc_obj(*vbo);
+
+	if (!vbo)
+		return ERR_PTR(-ENOMEM);
+	vbo->dma.base.funcs = &savage_vbo_funcs;
+	return &vbo->dma.base;
+}
+
+static int savage_vbo_create_handle(struct savage_device *sdev,
+				    struct drm_file *file_priv,
+				    struct drm_savage_gem_create *args)
+{
+	struct drm_gem_dma_object *dma;
+	int ret;
+
+	if (!sdev->use_vtx_dma || !args->size ||
+	    args->size > SAVAGE_VERTEX_BO_MAX)
+		return -EINVAL;
+
+	dma = drm_gem_dma_create(&sdev->drm, PAGE_ALIGN(args->size));
+	if (IS_ERR(dma))
+		return PTR_ERR(dma);
+
+	/* The engine takes 32 bit bus addresses */
+	if (upper_32_bits(dma->dma_addr + dma->base.size - 1)) {
+		drm_gem_object_put(&dma->base);
+		return -ENOMEM;
+	}
+
+	ret = drm_gem_handle_create(file_priv, &dma->base, &args->handle);
+	drm_gem_object_put(&dma->base);
+	return ret;
+}
+
 int savage_gem_create_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv)
 {
@@ -464,6 +531,8 @@ int savage_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct savage_bo *bo;
 	int ret;
 
+	if (args->flags == SAVAGE_GEM_DOMAIN_VERTEX)
+		return savage_vbo_create_handle(sdev, file_priv, args);
 	if (args->flags & ~SAVAGE_GEM_DOMAIN_SYSTEM)
 		return -EINVAL;
 

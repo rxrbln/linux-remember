@@ -39,6 +39,10 @@ static bool savage_use_dma = true;
 module_param_named(dma, savage_use_dma, bool, 0444);
 MODULE_PARM_DESC(dma, "Use command DMA on the Savage4 family, otherwise BCI writes by CPU (default: true)");
 
+static bool savage_use_vtx_dma = true;
+module_param_named(vtxdma, savage_use_vtx_dma, bool, 0444);
+MODULE_PARM_DESC(vtxdma, "Fetch indexed vertices from bus master vertex buffers (default: true)");
+
 /* Waiting for FIFO space when the queue is full can take a while */
 #define SAVAGE_DEFAULT_USEC_TIMEOUT	1000000	/* 1s */
 #define SAVAGE_POLL_NS			(50 * NSEC_PER_USEC)
@@ -652,6 +656,41 @@ __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret)
 	return savage_cur_slot(sdev)->cpu + sdev->tail / 4;
 }
 
+/*
+ * Commands written to the BCI directly, behind the batches kicked so far:
+ * the DRI1 driver never fetched vertices by DMA from within command DMA.
+ * The batch that follows carries the event tag covering them.
+ */
+int savage_emit_direct(struct savage_device *sdev, const __le32 *val, u32 n)
+{
+	__le32 *p;
+	int ret;
+
+	if (!sdev->use_dma) {
+		p = savage_emit_begin(sdev, n, &ret);
+		if (!p)
+			return ret;
+		memcpy(p, val, n * 4);
+		savage_emit_end(sdev, p + n);
+		return 0;
+	}
+
+	ret = savage_kick(sdev, false);
+	if (!ret)
+		ret = savage_bci_write(sdev, val, n);
+	if (ret) {
+		savage_engine_reset(sdev);
+		return -EIO;
+	}
+
+	p = savage_emit_begin(sdev, 1, &ret);
+	if (!p)
+		return ret;
+	*p++ = cpu_to_le32(BCI_CMD_WAIT);
+	savage_emit_end(sdev, p);
+	return 0;
+}
+
 void savage_emit_end(struct savage_device *sdev, __le32 *p)
 {
 	sdev->tail = (p - savage_cur_slot(sdev)->cpu) * 4;
@@ -686,6 +725,9 @@ int savage_dma_init(struct savage_device *sdev)
 		return ret;
 
 	sdev->use_dma = savage_use_dma && !savage_is_s3d(sdev);
+	/* The DRI1 driver did not use vertex DMA on the SuperSavage */
+	sdev->use_vtx_dma = savage_use_vtx_dma &&
+			    sdev->family != S3_SUPERSAVAGE;
 
 	if (sdev->use_dma) {
 		for (i = 0; i < SAVAGE_SLOTS; i++) {

@@ -67,6 +67,9 @@ static int savage_getparam_ioctl(struct drm_device *dev, void *data,
 	case SAVAGE_PARAM_PRIM_MAX:
 		args->value = 0xffff;
 		break;
+	case SAVAGE_PARAM_VERTEX_DMA:
+		args->value = sdev->use_vtx_dma;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -96,6 +99,7 @@ DEFINE_DRM_GEM_FOPS(savage_driver_fops);
 static const struct drm_driver savage_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER,
 	.postclose = savage_postclose,
+	.gem_create_object = savage_gem_create_object,
 	.ioctls = savage_ioctls,
 	.num_ioctls = ARRAY_SIZE(savage_ioctls),
 	.fops = &savage_driver_fops,

@@ -48,7 +48,8 @@ enum savage_engine {
 };
 
 struct savage_submit_bo {
-	struct savage_bo *bo;
+	struct drm_gem_object *gem;
+	struct savage_bo *bo;	/* NULL for a vertex buffer */
 	u32 flags;
 	u32 addr;		/* engine address once validated */
 	bool agp;		/* placed in AGP memory */
@@ -82,6 +83,8 @@ struct savage_submit {
 	struct savage_tex_bind tex[2];
 	enum savage_engine last;
 	bool planemask_set;
+	u32 vertbufaddr;	/* VertBufAddr written in this submission */
+	bool waited;		/* a wait was emitted, see savage_pkt_vtx_idx */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -107,10 +110,11 @@ static int savage_check_bo(struct savage_submit *s, u32 index, u64 offset,
 	if (!(sbo->flags & flags))
 		return SAVAGE_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
 				     sbo->flags, flags);
-	if (offset + size > sbo->bo->tbo.base.size)
+	if (!sbo->bo)
+		return SAVAGE_REJECT(s, "bo %u is a vertex buffer", index);
+	if (offset + size > sbo->gem->size)
 		return SAVAGE_REJECT(s, "bo %u access 0x%llx+0x%llx beyond 0x%zx",
-				     index, offset, size,
-				     sbo->bo->tbo.base.size);
+				     index, offset, size, sbo->gem->size);
 
 	*psbo = sbo;
 	return 0;
@@ -180,6 +184,8 @@ static int savage_switch_engine(struct savage_submit *s, enum savage_engine e)
 		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
 	else if (s->last == SAVAGE_ENGINE_2D && e == SAVAGE_ENGINE_3D)
 		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_2D);
+	if (s->last != SAVAGE_ENGINE_NONE && s->last != e)
+		s->waited = true;
 	s->last = e;
 	return ret;
 }
@@ -229,6 +235,9 @@ static void savage_state_init(struct savage_submit *s)
 	memset(s->tex, 0, sizeof(s->tex));
 	s->last = SAVAGE_ENGINE_NONE;
 	s->planemask_set = false;
+	s->vertbufaddr = 0;
+	/* earlier submissions end with a wait for the engine */
+	s->waited = true;
 }
 
 /* Hardware values: client state with the kernel owned fields */
@@ -403,6 +412,7 @@ static int savage_flush_state(struct savage_submit *s)
 		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
 		if (ret)
 			return ret;
+		s->waited = true;
 	}
 
 	for (i = 0; i < SAVAGE_NR_REGS; ) {
@@ -554,7 +564,7 @@ static int savage_pkt_texture(struct savage_submit *s, const u32 *data)
 		return ret;
 
 	s->tex[t->unit].valid = true;
-	s->tex[t->unit].avail = sbo->bo->tbo.base.size - t->offset;
+	s->tex[t->unit].avail = sbo->gem->size - t->offset;
 	s->tex[t->unit].addr = (sbo->addr + t->offset) |
 			       (sbo->agp ? SAVAGE_TEXADDR_AGP : SAVAGE_TEXADDR_VRAM);
 	s->tex_checked = false;
@@ -705,6 +715,122 @@ static int savage_pkt_prim_idx(struct savage_submit *s, const u32 *data,
 	if (ret || !s->emit || savage_clip_empty(s))
 		return ret;
 	return savage_emit_vertices(s, prim, skip, vsize, &data[3], idx, ni);
+}
+
+/*
+ * Indexed primitives from a bus master vertex buffer, as the DRI1 driver
+ * drew from its DMA buffers: VertBufAddr and DRAW_INDEXED_PRIM commands of
+ * up to 255 indices.  On the Savage3D the first index goes into the
+ * command; it locks up when a wait preceded the draw unless 63 nops follow
+ * the wait.
+ */
+static int savage_pkt_vtx_idx(struct savage_submit *s, const u32 *data,
+			      u32 ndw)
+{
+	struct savage_device *sdev = s->sdev;
+	const bool s3d = savage_is_s3d(sdev);
+	u32 prim, skip, vsize, index, offset, nv, ni, i, cont = 0;
+	struct savage_submit_bo *sbo;
+	bool rotate;
+	const u16 *idx;
+	__le32 buf[2 + 1 + BCI_CMD_DRAW_MAX / 2 + 1];
+	u32 addr;
+	int ret;
+
+	if (!sdev->use_vtx_dma)
+		return SAVAGE_REJECT(s, "vertex DMA disabled");
+	if (ndw < 5)
+		return SAVAGE_REJECT(s, "vertex buffer packet of %u dwords", ndw);
+	index = data[1];
+	offset = data[2];
+	nv = data[3];
+	ni = data[4];
+	vsize = savage_check_prim(s, data[0], ni, &prim, &skip);
+	if (!vsize)
+		return -EINVAL;
+	if (vsize != SAVAGE_VERTEX_DMA_DWORDS || (s3d && skip))
+		return SAVAGE_REJECT(s, "vertex buffer skip flags 0x%x", skip);
+	if (DIV_ROUND_UP(ni, 2) != ndw - 5 || offset % 32 || !nv || nv > 0x10000)
+		return SAVAGE_REJECT(s, "vertex buffer offset 0x%x, %u vertices, %u indices in %u dwords",
+				     offset, nv, ni, ndw);
+	if (index >= s->nr_bos || s->bos[index].bo ||
+	    !(s->bos[index].flags & SAVAGE_SUBMIT_BO_READ))
+		return SAVAGE_REJECT(s, "bo %u is no readable vertex buffer", index);
+	sbo = &s->bos[index];
+	if ((u64)offset + (u64)nv * vsize * 4 > sbo->gem->size)
+		return SAVAGE_REJECT(s, "%u vertices at 0x%x beyond 0x%zx", nv,
+				     offset, sbo->gem->size);
+	if (!s->target_valid)
+		return SAVAGE_REJECT(s, "primitive without target");
+
+	idx = (const u16 *)&data[5];
+	for (i = 0; i < ni; i++) {
+		if (idx[i] >= nv)
+			return SAVAGE_REJECT(s, "index %u of %u", idx[i], nv);
+	}
+
+	ret = savage_flush_state(s);
+	if (ret || !s->emit || savage_clip_empty(s))
+		return ret;
+
+	addr = sbo->addr + offset;
+	if (addr != s->vertbufaddr) {
+		buf[0] = cpu_to_le32(BCI_SET_REGISTERS(SAVAGE_VERTBUFADDR, 1));
+		buf[1] = cpu_to_le32(addr | SAVAGE_DMA_PCI);
+		ret = savage_emit_direct(sdev, buf, 2);
+		if (ret)
+			return ret;
+		s->vertbufaddr = addr;
+	}
+
+	if (s3d && s->waited) {
+		for (i = 0; i < 63; i++) {
+			ret = savage_out1(s, BCI_CMD_WAIT);
+			if (ret)
+				return ret;
+		}
+	}
+	s->waited = false;
+
+	rotate = prim == SAVAGE_PRIM_TRILIST_201;
+	if (rotate)
+		prim = SAVAGE_PRIM_TRILIST;
+
+	for (i = 0; i < ni; ) {
+		u32 count = min_t(u32, ni - i, BCI_CMD_DRAW_MAX);
+		u32 n = 0, j, v[2], k = 0;
+		u32 cmd = BCI_CMD_DRAW_INDEXED_PRIM | cont | (count << 16) |
+			  (prim << BCI_CMD_DRAW_PRIM_SHIFT);
+
+		for (j = i; j < i + count; j++) {
+			u32 src = j;
+
+			/* TRILIST_201 rotates each triangle to (2, 0, 1) */
+			if (rotate)
+				src = j % 3 ? j - 1 : j + 2;
+			if (s3d && j == i) {
+				cmd |= idx[src];
+				buf[n++] = cpu_to_le32(cmd);
+				continue;
+			}
+			if (j == i)
+				buf[n++] = cpu_to_le32(cmd | skip);
+			v[k++] = idx[src];
+			if (k == 2) {
+				buf[n++] = cpu_to_le32(v[0] | (v[1] << 16));
+				k = 0;
+			}
+		}
+		if (k)
+			buf[n++] = cpu_to_le32(v[0]);
+
+		ret = savage_emit_direct(sdev, buf, n);
+		if (ret)
+			return ret;
+		i += count;
+		cont = BCI_CMD_DRAW_CONT;
+	}
+	return 0;
 }
 
 /* A 2D surface rectangle, returns the engine address and descriptor */
@@ -894,7 +1020,7 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 			return SAVAGE_REJECT(s, "packet 0x%x at %u overruns %u dwords",
 					     hdr, pos - 1, ndw);
 		if (type != SAVAGE_PKT_STATE && type != SAVAGE_PKT_PRIM &&
-		    type != SAVAGE_PKT_PRIM_IDX &&
+		    type != SAVAGE_PKT_PRIM_IDX && type != SAVAGE_PKT_VTX_IDX &&
 		    (type >= ARRAY_SIZE(savage_pkt_size) ||
 		     !savage_pkt_size[type] || len != savage_pkt_size[type]))
 			return SAVAGE_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -918,6 +1044,9 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 		case SAVAGE_PKT_PRIM_IDX:
 			ret = savage_pkt_prim_idx(s, data, len);
 			break;
+		case SAVAGE_PKT_VTX_IDX:
+			ret = savage_pkt_vtx_idx(s, data, len);
+			break;
 		case SAVAGE_PKT_FILL:
 			ret = savage_pkt_fill(s, data);
 			break;
@@ -937,6 +1066,13 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 /* ================================================================
  * Submission
  */
+
+/* Scratch flags of the object, combining the uses of listed duplicates */
+static u32 *savage_submit_flags(struct savage_submit_bo *sbo)
+{
+	return sbo->bo ? &sbo->bo->submit_flags :
+			 &to_savage_vbo(sbo->gem)->submit_flags;
+}
 
 static int savage_engine_wait(struct savage_device *sdev,
 			      struct drm_file *file_priv)
@@ -1014,10 +1150,18 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 			ret = -ENOENT;
 			goto out_put;
 		}
-		s->bos[s->nr_bos].bo = to_savage_bo(gem);
+		s->bos[s->nr_bos].gem = gem;
 		s->bos[s->nr_bos].flags = ubos[i].flags;
+		if (!savage_gem_is_vbo(gem))
+			s->bos[s->nr_bos].bo = to_savage_bo(gem);
 		s->nr_bos++;
-		if (to_savage_bo(gem)->domain != SAVAGE_GEM_DOMAIN_VRAM) {
+		if (savage_gem_is_vbo(gem)) {
+			/* The engine only reads vertex buffers */
+			if (ubos[i].flags & SAVAGE_SUBMIT_BO_WRITE) {
+				ret = SAVAGE_REJECT(s, "bo %u vertex buffer written", i);
+				goto out_put;
+			}
+		} else if (to_savage_bo(gem)->domain != SAVAGE_GEM_DOMAIN_VRAM) {
 			ret = SAVAGE_REJECT(s, "bo %u is a system memory bo", i);
 			goto out_put;
 		}
@@ -1031,8 +1175,7 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 		      DRM_EXEC_IGNORE_DUPLICATES, s->nr_bos);
 	drm_exec_until_all_locked(&exec) {
 		for (i = 0; i < s->nr_bos; i++) {
-			ret = drm_exec_prepare_obj(&exec,
-						   &s->bos[i].bo->tbo.base, 1);
+			ret = drm_exec_prepare_obj(&exec, s->bos[i].gem, 1);
 			drm_exec_retry_on_contention(&exec);
 			if (ret)
 				goto out_unlock;
@@ -1048,16 +1191,21 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 
 	/* Any non texture use of a buffer listed twice keeps it in VRAM */
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].bo->submit_vram_only = false;
+		if (s->bos[i].bo)
+			s->bos[i].bo->submit_vram_only = false;
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].bo->submit_vram_only |= s->bos[i].vram_only;
+		if (s->bos[i].bo)
+			s->bos[i].bo->submit_vram_only |= s->bos[i].vram_only;
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].vram_only = s->bos[i].bo->submit_vram_only;
+		if (s->bos[i].bo)
+			s->bos[i].vram_only = s->bos[i].bo->submit_vram_only;
 
 	tv = ktime_get();
 	for (i = 0; i < s->nr_bos; i++) {
 		struct savage_bo *bo = s->bos[i].bo;
 
+		if (!bo)
+			continue;
 		if (s->bos[i].vram_only)
 			savage_bo_placement(bo, SAVAGE_GEM_DOMAIN_VRAM);
 		else
@@ -1074,6 +1222,10 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 
 	/* Reserved buffers are not evicted by the validation of later ones */
 	for (i = 0; i < s->nr_bos; i++) {
+		if (!s->bos[i].bo) {
+			s->bos[i].addr = to_savage_vbo(s->bos[i].gem)->dma.dma_addr;
+			continue;
+		}
 		s->bos[i].agp = savage_bo_in_agp(s->bos[i].bo);
 		s->bos[i].addr = savage_bo_addr(sdev, s->bos[i].bo);
 	}
@@ -1096,19 +1248,19 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 			 * one reserved slot, its uses are combined
 			 */
 			for (i = 0; i < s->nr_bos; i++)
-				s->bos[i].bo->submit_flags = 0;
+				*savage_submit_flags(&s->bos[i]) = 0;
 			for (i = 0; i < s->nr_bos; i++)
-				s->bos[i].bo->submit_flags |= s->bos[i].flags;
+				*savage_submit_flags(&s->bos[i]) |= s->bos[i].flags;
 			for (i = 0; i < s->nr_bos; i++) {
-				struct savage_bo *bo = s->bos[i].bo;
+				u32 *flags = savage_submit_flags(&s->bos[i]);
 
-				if (!bo->submit_flags)
+				if (!*flags)
 					continue;
-				dma_resv_add_fence(bo->tbo.base.resv, fence,
-						   (bo->submit_flags & SAVAGE_SUBMIT_BO_WRITE) ?
+				dma_resv_add_fence(s->bos[i].gem->resv, fence,
+						   (*flags & SAVAGE_SUBMIT_BO_WRITE) ?
 						   DMA_RESV_USAGE_WRITE :
 						   DMA_RESV_USAGE_READ);
-				bo->submit_flags = 0;
+				*flags = 0;
 			}
 			dma_fence_put(fence);
 		}
@@ -1122,7 +1274,7 @@ out_unlock:
 	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &sdev->stats.submit_ns);
 out_put:
 	for (i = 0; i < s->nr_bos; i++)
-		drm_gem_object_put(&s->bos[i].bo->tbo.base);
+		drm_gem_object_put(s->bos[i].gem);
 out_free:
 	kvfree(s->bos);
 	kvfree(ubos);

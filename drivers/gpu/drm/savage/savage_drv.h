@@ -39,6 +39,7 @@
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_print.h>
 #include <drm/savage_drm.h>
@@ -130,6 +131,7 @@ struct savage_device {
 	u16 chip;			/* PCI device id */
 	enum savage_family family;
 	bool use_dma;			/* command DMA, Savage4 family */
+	bool use_vtx_dma;		/* bus master vertex buffers */
 	u32 bci_limit;			/* FIFO and COB entries */
 
 	/* Batch being built and the slots of queued command DMA batches,
@@ -180,6 +182,12 @@ struct savage_bo {
 	u32 submit_flags;	/* same, combined SAVAGE_SUBMIT_BO_* of duplicates */
 };
 
+/* Contiguous bus master vertex buffer, SAVAGE_GEM_DOMAIN_VERTEX */
+struct savage_vbo {
+	struct drm_gem_dma_object dma;
+	u32 submit_flags;	/* scratch of the submission holding the lock */
+};
+
 struct savage_fence {
 	struct dma_fence base;
 	struct list_head node;
@@ -203,6 +211,18 @@ static inline struct savage_bo *to_savage_bo(struct drm_gem_object *gem)
 static inline struct savage_bo *ttm_to_savage_bo(struct ttm_buffer_object *tbo)
 {
 	return container_of(tbo, struct savage_bo, tbo);
+}
+
+extern const struct drm_gem_object_funcs savage_vbo_funcs;
+
+static inline bool savage_gem_is_vbo(struct drm_gem_object *gem)
+{
+	return gem->funcs == &savage_vbo_funcs;
+}
+
+static inline struct savage_vbo *to_savage_vbo(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct savage_vbo, dma.base);
 }
 
 static inline bool savage_bo_in_agp(struct savage_bo *bo)
@@ -230,6 +250,7 @@ void savage_dma_fini(struct savage_device *sdev);
 void savage_engine_reset(struct savage_device *sdev);
 void savage_stats_init(struct savage_device *sdev);
 __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret);
+int savage_emit_direct(struct savage_device *sdev, const __le32 *val, u32 n);
 void savage_emit_end(struct savage_device *sdev, __le32 *p);
 int savage_kick(struct savage_device *sdev, bool drain);
 int savage_wait_idle_locked(struct savage_device *sdev);
@@ -255,6 +276,8 @@ int savage_bo_create(struct savage_device *sdev, u64 size, u32 domain,
 void savage_bo_put(struct savage_bo *bo);
 void savage_bo_placement(struct savage_bo *bo, u32 domain);
 void savage_bo_placement_texture(struct savage_bo *bo);
+struct drm_gem_object *savage_gem_create_object(struct drm_device *dev,
+						size_t size);
 int savage_gem_create_ioctl(struct drm_device *dev, void *data,
 			    struct drm_file *file_priv);
 int savage_gem_mmap_ioctl(struct drm_device *dev, void *data,
@@ -432,6 +455,7 @@ void savage_engine_release(struct savage_device *sdev,
 #define BCI_CMD_UPDATE_EVENT_TAG        0x98000000
 
 #define BCI_CMD_DRAW_PRIM               0x80000000
+#define BCI_CMD_DRAW_INDEXED_PRIM       0x88000000
 #define BCI_CMD_DRAW_CONT               0x01000000
 #define BCI_CMD_DRAW_PRIM_SHIFT		25
 #define BCI_CMD_DRAW_SKIPFLAGS          0x000000ff

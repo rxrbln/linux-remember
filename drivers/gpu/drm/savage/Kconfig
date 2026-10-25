@@ -6,6 +6,7 @@ config DRM_SAVAGE
 	select DRM_TTM
 	select DRM_TTM_HELPER
 	select DRM_EXEC
+	select DRM_GEM_DMA_HELPER
 	help
 	  Render-only DRM driver providing GEM/TTM managed video memory and
 	  validated command submission for the 3D engine of S3 Savage3D,
