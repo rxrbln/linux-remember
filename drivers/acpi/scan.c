@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * scan.c - support for transforming the ACPI namespace into individual objects
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #define pr_fmt(fmt) "ACPI: " fmt
@@ -2698,6 +2700,37 @@ static void acpi_scan_postponed(void)
 	mutex_unlock(&acpi_dep_list_lock);
 }
 
+/*
+ * Like the PNP system driver quirk: a resource overlapping part of a PCI BAR
+ * would keep the PCI device's driver from requesting the BAR.
+ */
+static bool acpi_scan_res_overlaps_bar(struct acpi_device *adev,
+				       struct resource *res)
+{
+	struct pci_dev *pdev = NULL;
+	struct resource *r;
+	int i;
+
+	for_each_pci_dev(pdev) {
+		pci_dev_for_each_resource(pdev, r, i) {
+			if (resource_type(r) != resource_type(res) ||
+			    !resource_size(r) || (r->flags & IORESOURCE_UNSET))
+				continue;
+
+			/* Enclosing the whole BAR is fine (a bridge window) */
+			if (!resource_overlaps(res, r) ||
+			    (res->start <= r->start && res->end >= r->end))
+				continue;
+
+			dev_warn(&adev->dev, "Skipped %pR, it overlaps %s BAR %d %pR\n",
+				 res, pci_name(pdev), i, r);
+			pci_dev_put(pdev);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void acpi_scan_claim_resources(struct acpi_device *adev)
 {
 	struct resource_entry *rentry;
@@ -2718,6 +2751,9 @@ static void acpi_scan_claim_resources(struct acpi_device *adev)
 
 		/* Skip disabled and invalid resources. */
 		if ((res->flags & IORESOURCE_DISABLED) || res->end < res->start)
+			continue;
+
+		if (acpi_scan_res_overlaps_bar(adev, res))
 			continue;
 
 		if (resource_type(res) == IORESOURCE_IO) {
