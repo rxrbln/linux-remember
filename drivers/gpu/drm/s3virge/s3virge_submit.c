@@ -28,8 +28,8 @@
 				 S3VIRGE_CMD_ZUPDATE | S3VIRGE_CMD_ZBUF_MASK | \
 				 S3VIRGE_CMD_TEX_WRAP)
 
-/* Texture size limit of the experimental driver, 1024x1024 */
-#define S3V_MAX_TEX_LEVEL	10
+/* Largest texture level, 512x512 (ViRGE databook 19-31, ViRGE/VX 19-32) */
+#define S3V_MAX_TEX_LEVEL	9
 
 struct s3v_submit_bo {
 	struct s3v_bo *bo;
@@ -144,11 +144,12 @@ static int s3v_pkt_context(struct s3v_submit *s, const u32 *data)
 	if (cmd & ~S3V_CMD_USER_MASK)
 		return S3V_REJECT(s, "context cmd 0x%x", cmd);
 
-	/* The mip map layout is not known, only the base level is used */
+	/* The mip map layout is not known: only flat levels, chosen by Mesa */
 	filter = cmd & S3VIRGE_CMD_FILTER_MASK;
 	if (filter != S3VIRGE_CMD_FILTER_NEAREST &&
-	    filter != S3VIRGE_CMD_FILTER_FAST_BILINEAR &&
-	    filter != S3VIRGE_CMD_FILTER_LINEAR)
+	    filter != S3VIRGE_CMD_FILTER_LINEAR &&
+	    !(filter == S3VIRGE_CMD_FILTER_FAST_BILINEAR &&
+	      (cmd & S3VIRGE_CMD_TEX_MASK) == S3VIRGE_CMD_TEX_YUV422))
 		return S3V_REJECT(s, "context filter 0x%x", filter);
 
 	cpp = s3v_dest_cpp(cmd);
@@ -259,6 +260,7 @@ static int s3v_emit_3d_state(struct s3v_submit *s, u32 reg, u32 drawing)
 	st[9] = 0;
 	st[10] = 0;
 	st[11] = s->cmd | (drawing << S3V_DO_SHIFT);
+	s->sdev->dirty_3d = true;
 	return s3v_emit(s->sdev, reg, st, S3V_3D_STATE_REGS);
 }
 
@@ -276,6 +278,8 @@ static int s3v_pkt_tri(struct s3v_submit *s, const u32 *data, u32 ndw)
 		block = S3VIRGE_TRI_GOURAUD_DWORDS;
 		reg = S3V_3DTRI_GOURAUD;
 		break;
+	case S3VIRGE_TRI_TEX_LIT_AFFINE:
+	case S3VIRGE_TRI_TEX_UNLIT_AFFINE:
 	case S3VIRGE_TRI_TEX_LIT:
 	case S3VIRGE_TRI_TEX_UNLIT:
 		if (!s->tex_valid)
@@ -364,12 +368,43 @@ static int s3v_check_rect(struct s3v_submit *s, u32 index, u32 offset,
 }
 
 /* SRC_BASE to RDEST_XY, the destination write starts the operation */
+/*
+ * After 3D work the first 2D command of a ViRGE/DX wrote pixels of the last
+ * triangle into every second 8 byte word of its first scanline; a 1x1 fill
+ * into the scratch page takes them.  Called with submit_lock held.
+ */
+int s3v_flush_3d(struct s3v_device *sdev)
+{
+	u32 addr, b[S3V_BLT_REGS] = { 0 };
+
+	if (!sdev->dirty_3d)
+		return 0;
+
+	addr = s3v_bo_vram_offset(sdev->scratch_bo);
+	b[0] = addr;
+	b[1] = addr;
+	b[4] = (8 << 16) | 8;
+	b[5] = ~0;
+	b[6] = ~0;
+	b[11] = S3V_CMD_DRAW | S3V_CMD_DST_16BPP |
+		(S3V_ROP_PAT << S3V_CMD_ROP_SHIFT) | S3V_CMD_XP | S3V_CMD_YP |
+		S3V_CMD_AUTOEXEC | S3V_CMD_HWCLIP | S3V_CMD_BITBLT |
+		S3V_CMD_MIX_MONO_PATT;
+	b[12] = 1;		/* 1x1 */
+	sdev->dirty_3d = false;
+	return s3v_emit(sdev, S3V_BLT_SRC_BASE, b, S3V_BLT_REGS);
+}
+
 static int s3v_emit_blt(struct s3v_submit *s, u32 src, u32 dst, u32 src_pitch,
 			u32 dst_pitch, u32 x, u32 y, u32 w, u32 h, u32 color,
 			u32 cmd, u32 src_xy, u32 dst_xy)
 {
 	u32 b[S3V_BLT_REGS];
 	int ret;
+
+	ret = s3v_flush_3d(s->sdev);
+	if (ret)
+		return ret;
 
 	b[0] = src;
 	b[1] = dst;
@@ -719,7 +754,12 @@ int s3v_engine_ioctl(struct drm_device *dev, void *data,
 		if (sdev->engine_owner && sdev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			ret = s3v_wait_idle_locked(sdev);
+			/* the X driver draws 2D next */
+			ret = s3v_flush_3d(sdev);
+			if (!ret)
+				ret = s3v_kick(sdev);
+			if (!ret)
+				ret = s3v_wait_idle_locked(sdev);
 			if (!ret)
 				sdev->engine_owner = file_priv;
 		}
@@ -738,8 +778,11 @@ int s3v_engine_ioctl(struct drm_device *dev, void *data,
 void s3v_engine_release(struct s3v_device *sdev, struct drm_file *file_priv)
 {
 	mutex_lock(&sdev->submit_lock);
-	if (sdev->engine_owner == file_priv)
+	if (sdev->engine_owner == file_priv) {
 		sdev->engine_owner = NULL;
+		/* The X driver restores text mode before it lets go */
+		s3v_linear_setup(sdev);
+	}
 	mutex_unlock(&sdev->submit_lock);
 	wake_up_all(&sdev->engine_queue);
 }

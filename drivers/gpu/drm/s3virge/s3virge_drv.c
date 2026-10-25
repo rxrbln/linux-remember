@@ -42,6 +42,16 @@ static int s3v_getparam_ioctl(struct drm_device *dev, void *data,
 	case S3VIRGE_PARAM_CMD_DMA:
 		args->value = sdev->use_dma;
 		break;
+	case S3VIRGE_PARAM_TRI_AFFINE:
+		args->value = 1;
+		break;
+	case S3VIRGE_PARAM_VRAM_AVAIL:
+		mutex_lock(&sdev->submit_lock);
+		args->value = sdev->managed_size -
+			(sdev->reserve_bo ? sdev->reserve_bo->tbo.base.size : 0) -
+			(sdev->scratch_bo ? sdev->scratch_bo->tbo.base.size : 0);
+		mutex_unlock(&sdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -260,6 +270,12 @@ static int s3v_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_fence;
 
+	ret = s3v_scratch_init(sdev);
+	if (ret)
+		goto err_reserve;
+
+	s3v_debugfs_init(sdev);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;
@@ -271,6 +287,9 @@ static int s3v_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	return 0;
 
 err_reserve:
+	if (sdev->scratch_bo)
+		s3v_bo_put(sdev->scratch_bo);
+	sdev->scratch_bo = NULL;
 	s3v_bo_put(sdev->reserve_bo);
 	sdev->reserve_bo = NULL;
 err_fence:
@@ -288,6 +307,10 @@ static void s3v_pci_remove(struct pci_dev *pdev)
 	if (sdev->reserve_bo) {
 		s3v_bo_put(sdev->reserve_bo);
 		sdev->reserve_bo = NULL;
+	}
+	if (sdev->scratch_bo) {
+		s3v_bo_put(sdev->scratch_bo);
+		sdev->scratch_bo = NULL;
 	}
 	s3v_fence_fini(sdev);
 }

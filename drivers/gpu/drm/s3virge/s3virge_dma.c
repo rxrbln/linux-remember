@@ -14,11 +14,14 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
+#include <drm/drm_debugfs.h>
+
 #include "s3virge_drv.h"
 
-static bool s3v_use_dma = true;
+/* Command DMA locked up a ViRGE/DX once the X driver had set up the chip */
+static bool s3v_use_dma;
 module_param_named(dma, s3v_use_dma, bool, 0444);
-MODULE_PARM_DESC(dma, "Use command DMA, otherwise program the registers by CPU (default: true)");
+MODULE_PARM_DESC(dma, "Use command DMA, otherwise program the registers by CPU (default: false)");
 
 #define S3V_USEC_TIMEOUT	100000
 #define S3V_POLL_NS		(50 * NSEC_PER_USEC)
@@ -70,6 +73,33 @@ void s3v_crtc_write(struct s3v_device *sdev, u8 reg, u8 val)
 	s3v_crtc_lock(sdev, cr38, cr39);
 }
 
+/*
+ * Linear window (CR58, largest size), enhanced functions (MM850C) and enhanced
+ * memory mapping (CR31), all off after a VGA text mode boot or when the X
+ * driver restored text mode; the engine must be idle (databook 15.2.1).
+ */
+void s3v_linear_setup(struct s3v_device *sdev)
+{
+	u32 bar = pci_resource_start(to_pci_dev(sdev->drm.dev), 0) >> 16;
+	u32 adv = S3V_READ(S3V_ADV_FUNC_CNTR);
+	u8 cr58 = s3v_crtc_read(sdev, 0x58);
+	u8 cr31 = s3v_crtc_read(sdev, 0x31);
+
+	/* Window position from BAR0, some DX do not follow it (X driver) */
+	if (s3v_crtc_read(sdev, 0x59) != ((bar >> 8) & 0xff) ||
+	    s3v_crtc_read(sdev, 0x5a) != (bar & 0xff)) {
+		s3v_crtc_write(sdev, 0x5a, bar & 0xff);
+		s3v_crtc_write(sdev, 0x59, (bar >> 8) & 0xff);
+	}
+
+	if ((cr58 & 0x13) != 0x13)
+		s3v_crtc_write(sdev, 0x58, cr58 | 0x13);
+	if (!(cr31 & 0x08))
+		s3v_crtc_write(sdev, 0x31, cr31 | 0x08);
+	if (!(adv & S3V_ADV_ENHANCED))
+		S3V_WRITE(S3V_ADV_FUNC_CNTR, adv | S3V_ADV_ENHANCED);
+}
+
 static bool s3v_gx2_series(struct s3v_device *sdev)
 {
 	return sdev->chip == S3_VIRGE_GX2 || sdev->chip == S3_TRIO3D_2X;
@@ -115,7 +145,8 @@ static int s3v_wait_engine_idle(struct s3v_device *sdev)
 	int i;
 
 	for (i = 0; i < S3V_USEC_TIMEOUT; i++) {
-		if (s3v_engine_idle(sdev) && (!sdev->use_dma || s3v_dma_done(sdev)))
+		/* The read pointer passes a command before the engine ran it */
+		if ((!sdev->use_dma || s3v_dma_done(sdev)) && s3v_engine_idle(sdev))
 			return 0;
 		udelay(1);
 	}
@@ -277,8 +308,8 @@ static bool s3v_fence_process(struct s3v_device *sdev)
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 
-	if (sdev->seq_retired != sdev->seq_emitted && s3v_engine_idle(sdev) &&
-	    (!sdev->use_dma || s3v_dma_done(sdev))) {
+	if (sdev->seq_retired != sdev->seq_emitted &&
+	    (!sdev->use_dma || s3v_dma_done(sdev)) && s3v_engine_idle(sdev)) {
 		WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
 		sdev->last_progress = jiffies;
 	}
@@ -582,12 +613,16 @@ int s3v_dma_init(struct s3v_device *sdev)
 			return ret;
 	}
 
-	sdev->use_dma = s3v_use_dma;
 	sdev->tail = 0;
 
+	/* Command DMA is not started yet, only the engine counts */
+	sdev->use_dma = false;
 	if (s3v_wait_engine_idle(sdev))
 		drm_warn(&sdev->drm, "engine busy at load (status 0x%08x)\n",
 			 S3V_READ(S3V_SUBSYS_STAT));
+	s3v_linear_setup(sdev);
+
+	sdev->use_dma = s3v_use_dma;
 	if (!sdev->use_dma)
 		s3v_dma_disable(sdev);
 	return 0;
@@ -600,4 +635,34 @@ void s3v_dma_fini(struct s3v_device *sdev)
 		s3v_engine_reset(sdev);
 	s3v_dma_disable(sdev);
 	mutex_unlock(&sdev->submit_lock);
+}
+
+/*
+ * Engine setup registers for debugging the hand over with the X driver.
+ * The CRTC index is shared with the X driver: read while it is idle.
+ */
+static int s3v_regs_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct s3v_device *sdev = to_s3v_device(entry->dev);
+	static const u8 cr[] = { 0x31, 0x3a, 0x40, 0x53, 0x54, 0x58, 0x59,
+				 0x5a, 0x63, 0x66, 0x86 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cr); i++)
+		seq_printf(m, "CR%02X 0x%02x\n", cr[i], s3v_crtc_read(sdev, cr[i]));
+	seq_printf(m, "SUBSYS_STAT 0x%08x\n", S3V_READ(S3V_SUBSYS_STAT));
+	seq_printf(m, "ADV_FUNC_CNTR 0x%08x\n", S3V_READ(S3V_ADV_FUNC_CNTR));
+	seq_printf(m, "CMD_DMA_BASE 0x%08x\n", S3V_READ(S3V_CMD_DMA_BASE));
+	seq_printf(m, "CMD_DMA_WRITEP 0x%08x\n", S3V_READ(S3V_CMD_DMA_WRITEP));
+	seq_printf(m, "CMD_DMA_READP 0x%08x\n", S3V_READ(S3V_CMD_DMA_READP));
+	seq_printf(m, "CMD_DMA_ENABLE 0x%08x\n", S3V_READ(S3V_CMD_DMA_ENABLE));
+	seq_printf(m, "use_dma %d engine_owner %d\n", sdev->use_dma,
+		   !!sdev->engine_owner);
+	return 0;
+}
+
+void s3v_debugfs_init(struct s3v_device *sdev)
+{
+	drm_debugfs_add_file(&sdev->drm, "s3virge_regs", s3v_regs_show, NULL);
 }

@@ -421,7 +421,8 @@ void mach64_dma_fini(struct mach64_device *mdev)
 static int mach64_stats_show(struct seq_file *m, void *data)
 {
 	struct drm_debugfs_entry *entry = m->private;
-	struct mach64_stats *st = &to_mach64_device(entry->dev)->stats;
+	struct mach64_device *mdev = to_mach64_device(entry->dev);
+	struct mach64_stats *st = &mdev->stats;
 	static const char * const pl[3] = { "system", "agp", "vram" };
 	int i, j;
 
@@ -434,6 +435,7 @@ static int mach64_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "eol_irqs %lld\npolls %lld\nresets %lld\n",
 		   atomic64_read(&st->eol_irqs), atomic64_read(&st->polls),
 		   atomic64_read(&st->resets));
+	seq_printf(m, "crtc_int_cntl 0x%08x\n", MACH64_READ(MACH64_CRTC_INT_CNTL));
 	seq_printf(m, "engine_acquires %lld\nengine_held_ns %lld\n",
 		   atomic64_read(&st->engine_acquires),
 		   atomic64_read(&st->engine_held_ns));

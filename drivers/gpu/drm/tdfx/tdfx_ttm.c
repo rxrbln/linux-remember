@@ -146,9 +146,22 @@ void tdfx_ttm_fini(struct tdfx_device *tdev)
  * Buffer objects
  */
 
+static void tdfx_bo_unpin(struct tdfx_bo *bo)
+{
+	ttm_bo_reserve(&bo->tbo, false, false, NULL);
+	ttm_bo_unpin(&bo->tbo);
+	ttm_bo_unreserve(&bo->tbo);
+	atomic64_sub(bo->tbo.base.size, &bdev_to_tdfx(bo->tbo.bdev)->pinned_size);
+}
+
+/* Scanout buffers of the display driver are pinned until freed */
 static void tdfx_gem_free(struct drm_gem_object *gem)
 {
-	ttm_bo_fini(&to_tdfx_bo(gem)->tbo);
+	struct tdfx_bo *bo = to_tdfx_bo(gem);
+
+	if (bo->tbo.pin_count)
+		tdfx_bo_unpin(bo);
+	ttm_bo_fini(&bo->tbo);
 }
 
 static const struct drm_gem_object_funcs tdfx_gem_funcs = {
@@ -239,8 +252,10 @@ int tdfx_bo_create_pinned(struct tdfx_device *tdev, u64 size, bool top,
 		bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
 	}
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-	if (!ret)
+	if (!ret) {
 		ttm_bo_pin(&bo->tbo);
+		atomic64_add(bo->tbo.base.size, &tdev->pinned_size);
+	}
 	tdfx_bo_placement(bo, TDFX_GEM_DOMAIN_VRAM);
 	ttm_bo_unreserve(&bo->tbo);
 	if (ret)
@@ -258,11 +273,8 @@ void tdfx_bo_put(struct tdfx_bo *bo)
 {
 	if (!bo)
 		return;
-	if (bo->tbo.pin_count) {
-		ttm_bo_reserve(&bo->tbo, false, false, NULL);
-		ttm_bo_unpin(&bo->tbo);
-		ttm_bo_unreserve(&bo->tbo);
-	}
+	if (bo->tbo.pin_count)
+		tdfx_bo_unpin(bo);
 	drm_gem_object_put(&bo->tbo.base);
 }
 

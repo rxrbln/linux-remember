@@ -56,6 +56,8 @@ extern "C" {
 #define S3VIRGE_PARAM_VRAM_SIZE		2	/* bytes of video memory for buffer objects */
 #define S3VIRGE_PARAM_APERTURE_SWAP	3	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define S3VIRGE_PARAM_CMD_DMA		4	/* 1 with command DMA, 0 with register writes */
+#define S3VIRGE_PARAM_TRI_AFFINE	5	/* 1: S3VIRGE_TRI_TEX_*_AFFINE accepted */
+#define S3VIRGE_PARAM_VRAM_AVAIL	6	/* VRAM_SIZE minus the pinned scanout and scratch */
 
 struct drm_s3virge_getparam {
 	__u32 param;
@@ -119,7 +121,7 @@ struct drm_s3virge_gem_wait {
 #define S3VIRGE_CMD_MIP_LEVEL_MASK	(0xf << 8)
 #define S3VIRGE_CMD_FILTER_MASK		(0x7 << 12)
 #define S3VIRGE_CMD_FILTER_NEAREST	(0x4 << 12)
-#define S3VIRGE_CMD_FILTER_FAST_BILINEAR (0x5 << 12)
+#define S3VIRGE_CMD_FILTER_FAST_BILINEAR (0x5 << 12)	/* V2TPP, YUV422 textures only */
 #define S3VIRGE_CMD_FILTER_LINEAR	(0x6 << 12)
 #define S3VIRGE_CMD_TEXBLEND_MASK	(0x3 << 15)
 #define S3VIRGE_CMD_TEXBLEND_REFLECT	(0x0 << 15)
@@ -183,7 +185,7 @@ struct drm_s3virge_pkt_context {
 	__u32 depth_pitch;
 	__u32 tex_bo;		/* S3VIRGE_NO_BO without textured primitives */
 	__u32 tex_offset;
-	__u32 tex_pitch;	/* covers 2^level texels of the base level */
+	__u32 tex_pitch;	/* covers 2^level texels of the bound level */
 	__u32 cmd;		/* S3VIRGE_CMD_* */
 	__u32 tex_border_color;
 	__u32 fog_color;
@@ -204,7 +206,9 @@ struct drm_s3virge_pkt_clip {
  * Lines: blocks of 15 dwords, 0xb144 (GBD) to 0xb17c (YCNT).
  */
 #define S3VIRGE_TRI_GOURAUD		0x0
-#define S3VIRGE_TRI_TEX_LIT		0x5
+#define S3VIRGE_TRI_TEX_LIT_AFFINE	0x1	/* U/V S12.8.11, W ignored */
+#define S3VIRGE_TRI_TEX_UNLIT_AFFINE	0x2
+#define S3VIRGE_TRI_TEX_LIT		0x5	/* perspective corrected */
 #define S3VIRGE_TRI_TEX_UNLIT		0x6
 
 #define S3VIRGE_TRI_GOURAUD_DWORDS	17

@@ -70,6 +70,7 @@ extern "C" {
 #define R128_PARAM_GART_SIZE		5	/* bytes of AGP/PCI GART memory for textures, 0 without */
 #define R128_PARAM_APERTURE_SWAP	6	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define R128_PARAM_IS_AGP		7	/* 1 for AGP, 0 for PCI GART bus mastering */
+#define R128_PARAM_VRAM_AVAIL		8	/* VRAM_SIZE minus the scanout reservation */
 
 struct drm_r128_getparam {
 	__u32 param;

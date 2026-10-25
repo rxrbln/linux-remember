@@ -99,6 +99,7 @@ extern "C" {
 #define MGA_PARAM_SGRAM		5	/* block mode fills available */
 #define MGA_PARAM_AGP_SIZE	6	/* bytes of AGP memory for textures, 0 without */
 #define MGA_PARAM_APERTURE_SWAP	7	/* aperture byte swap unit: 0, 2 or 4 bytes */
+#define MGA_PARAM_VRAM_AVAIL	8	/* VRAM_SIZE minus the scanout reservation */
 
 struct drm_mga_getparam {
 	__u32 param;

@@ -80,6 +80,9 @@ static int tdfx_getparam_ioctl(struct drm_device *dev, void *data,
 	case TDFX_PARAM_MAX_SUBMIT:
 		args->value = TDFX_MAX_SUBMIT_SIZE;
 		break;
+	case TDFX_PARAM_VRAM_AVAIL:
+		args->value = tdev->vram_size - atomic64_read(&tdev->pinned_size);
+		break;
 	default:
 		return -EINVAL;
 	}

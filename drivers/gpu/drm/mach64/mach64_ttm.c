@@ -553,6 +553,19 @@ int mach64_gem_wait_ioctl(struct drm_device *dev, void *data,
 			ret = 0;
 	}
 
+	/* CPU reads through the aperture may hit the engine's read-back cache
+	 * holding data from before the last drawing
+	 */
+	if (!ret) {
+		struct mach64_device *mdev = to_mach64_device(dev);
+		unsigned long flags;
+
+		spin_lock_irqsave(&mdev->hw_lock, flags);
+		MACH64_WRITE(MACH64_MEM_BUF_CNTL, MACH64_READ(MACH64_MEM_BUF_CNTL) |
+			     MACH64_INVALIDATE_RB_CACHE);
+		spin_unlock_irqrestore(&mdev->hw_lock, flags);
+	}
+
 	drm_gem_object_put(gem);
 	return ret;
 }

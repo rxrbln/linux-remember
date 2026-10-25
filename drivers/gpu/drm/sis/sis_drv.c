@@ -61,6 +61,14 @@ static int sis_getparam_ioctl(struct drm_device *dev, void *data,
 	case SIS_PARAM_AGP_VERTEX:
 		args->value = sdev->agp_vertex;
 		break;
+	case SIS_PARAM_VRAM_AVAIL:
+		mutex_lock(&sdev->submit_lock);
+		args->value = sdev->vram_size -
+			(sdev->reserve_bo ? sdev->reserve_bo->tbo.base.size : 0) -
+			(sdev->reserve_top_bo ?
+			 sdev->reserve_top_bo->tbo.base.size : 0);
+		mutex_unlock(&sdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}

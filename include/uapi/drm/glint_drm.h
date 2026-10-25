@@ -81,6 +81,7 @@ extern "C" {
 #define GLINT_PARAM_AGP		8	/* command DMA uses AGP */
 #define GLINT_PARAM_VRAM_SIZE	9	/* Permedia 2: bytes of unified memory, Gamma: FB_SIZE */
 #define GLINT_PARAM_DEVICE_ID	10	/* PCI vendor << 16 | device of the chip */
+#define GLINT_PARAM_FB_AVAIL	11	/* FB_SIZE minus the scanout reservation */
 
 /* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
  * display driver programmed the interleaved aperture.
