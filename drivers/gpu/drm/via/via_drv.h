@@ -175,6 +175,7 @@ struct via_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
+	u32 submit_flags;	/* scratch of the submission holding the lock */
 };
 
 struct via_fence {
