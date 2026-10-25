@@ -689,7 +689,10 @@ static int i128_pkt_blit(struct i128_submit *s, const u32 *data)
 	if (ret || !s->emit)
 		return ret;
 
-	/* Overlapping copies run backwards from the last pixel */
+	/*
+	 * Overlapping copies run backwards: right to left from one past the
+	 * last column, bottom to top from the last row (measured)
+	 */
 	sx = pkt.src_x;
 	sy = pkt.src_y;
 	dx = pkt.dst_x;
@@ -698,8 +701,8 @@ static int i128_pkt_blit(struct i128_submit *s, const u32 *data)
 		if (dy > sy || (dy == sy && dx > sx)) {
 			if (dy == sy) {
 				dir |= I128_DIR_RL;
-				sx += pkt.width - 1;
-				dx += pkt.width - 1;
+				sx += pkt.width;
+				dx += pkt.width;
 			} else {
 				dir |= I128_DIR_BT;
 				sy += pkt.height - 1;
