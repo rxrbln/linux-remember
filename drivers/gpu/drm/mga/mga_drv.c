@@ -207,6 +207,10 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	pci_set_drvdata(pdev, dev);
 
 	mdev->chipset = ent->driver_data;
+	/* The Win9x HAL pushes 8 MACCESS writes into the FIFO before every
+	 * engine idle wait on the PCI 1064SG/2164W, not on the AGP parts
+	 */
+	mdev->storm_flush = pdev->device == 0x051a || pdev->device == 0x051b;
 	mutex_init(&mdev->submit_lock);
 	init_waitqueue_head(&mdev->engine_queue);
 

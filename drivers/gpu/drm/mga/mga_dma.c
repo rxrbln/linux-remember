@@ -126,6 +126,13 @@ static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 		  MGA_SYNC_TAG(seq & MGA_SYNC_SEQ_MASK),
 		  mga_is_storm(mdev) ? MGA_DMAPAD : MGA_SOFTRAP, 0x00000000);
 
+	if (mdev->storm_flush) {
+		u32 m = mdev->storm_maccess;
+
+		DMA_BLOCK(MGA_MACCESS, m, MGA_MACCESS, m, MGA_MACCESS, m, MGA_MACCESS, m);
+		DMA_BLOCK(MGA_MACCESS, m, MGA_MACCESS, m, MGA_MACCESS, m, MGA_MACCESS, m);
+	}
+
 	/* The engine reads ahead, see page 4-16 of the G400 manual */
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
@@ -390,8 +397,8 @@ int mga_ring_kick(struct mga_device *mdev)
 
 int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks)
 {
-	/* Two blocks are always kept for the batch trailer */
-	u32 need = (nblocks + 2) * DMA_BLOCK_SIZE;
+	/* Four blocks are always kept for the batch trailer */
+	u32 need = (nblocks + 4) * DMA_BLOCK_SIZE;
 
 	if (WARN_ON(need > MGA_PRIM_SLOT_SIZE))
 		return -EINVAL;

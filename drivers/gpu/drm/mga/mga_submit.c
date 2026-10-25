@@ -131,6 +131,7 @@ static void mga_storm_emit_context(struct mga_submit *s)
 	DMA_BLOCK(MGA_MACCESS, ctx->maccess,
 		  MGA_PITCH, ctx->pitch,
 		  MGA_YDSTORG, s->dstorg, MGA_ZORG, s->zorg);
+	mdev->storm_maccess = ctx->maccess;
 
 	DMA_BLOCK(MGA_PLNWT, ctx->plnwt,
 		  MGA_DWGCTL, ctx->dwgctl,
@@ -1030,6 +1031,7 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 		DMA_BLOCK(MGA_MACCESS, maccess,
 			  MGA_PITCH, pkt.pitch,
 			  MGA_YDSTORG, org, MGA_PLNWT, pkt.mask);
+		mdev->storm_maccess = maccess;
 
 		DMA_BLOCK(MGA_CXBNDRY, ((pkt.x + pkt.width - 1) << 16) | pkt.x,
 			  MGA_YTOP, pkt.y * pkt.pitch + org,
@@ -1138,6 +1140,7 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 		DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY & ~MGA_CLIPDIS,
 			  MGA_PLNWT, pkt.planemask,
 			  MGA_MACCESS, maccess, MGA_PITCH, pkt.dst_pitch);
+		mdev->storm_maccess = maccess;
 
 		DMA_BLOCK(MGA_YDSTORG, org,
 			  MGA_SGN, sgn,
