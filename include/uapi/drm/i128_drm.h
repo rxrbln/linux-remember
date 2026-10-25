@@ -163,6 +163,14 @@ struct drm_i128_pkt_context {
  */
 #define I128_TEX_MAX_LEVELS	10
 
+/*
+ * Trilinear filtering (TEX_CNTRL MLM, more than one level) draws every
+ * triangle twice: the first pass with 3D_CTRL FEN as the composite mode bit,
+ * the second selecting the other level (MLP2) added with blending ONE, ONE
+ * and depth test EQUAL without depth writes (unless ZRO already) and without
+ * specular.  Context blending, fog and alpha test must be off.
+ */
+
 struct drm_i128_pkt_texture {
 	__u32 bo;
 	__u32 format;		/* I128_TEXFMT_* */
@@ -171,6 +179,7 @@ struct drm_i128_pkt_texture {
 	__u32 pitch;		/* bytes of level 0 */
 	__u32 levels;		/* 1 ... I128_TEX_MAX_LEVELS */
 	__u32 tex_cntl;		/* TEX_CNTRL filter, clamp and modulation bits */
+				/* MLM: trilinear, see below */
 	__u32 border;		/* TEX_BORDER */
 	__u32 level_offset[I128_TEX_MAX_LEVELS];
 };

@@ -66,6 +66,7 @@ struct i128_submit {
 	u32 clip_tl, clip_br;
 
 	bool tex_valid;
+	bool trilinear;		/* MLM: every triangle drawn in two passes */
 	u32 tex_cntl;
 	u32 tex_pitch;
 	u32 tex_border;
@@ -174,10 +175,13 @@ static int i128_emit_texture(struct i128_submit *s)
 	u32 i;
 	int ret;
 
-	ret = i128_ring_begin(idev, 6 + I128_TEX_MAX_LEVELS);
+	ret = i128_ring_begin(idev, 7 + I128_TEX_MAX_LEVELS);
 	if (ret)
 		return ret;
 
+	/* With MLM, FEN is the composite mode bit of both passes */
+	i128_ring_reg(idev, I128_3D_CTRL,
+		      s->ctrl_3d | (s->trilinear ? I128_TC_FEN : 0));
 	if (!s->tex_valid) {
 		i128_ring_reg(idev, I128_TEX_CNTRL, 0);
 		return 0;
@@ -311,6 +315,7 @@ static int i128_pkt_context(struct i128_submit *s, const u32 *data)
 	s->clip_tl = 0;
 	s->clip_br = ((ctx.width - 1) << 16) | (ctx.height - 1);
 	s->tex_valid = false;
+	s->trilinear = false;
 	s->ctx_valid = true;
 	s->dirty |= I128_UPLOAD_CONTEXT | I128_UPLOAD_CLIP | I128_UPLOAD_TEXTURE;
 	return 0;
@@ -331,6 +336,7 @@ static int i128_pkt_texture(struct i128_submit *s, const u32 *data)
 	s->dirty |= I128_UPLOAD_TEXTURE;
 	if (pkt.bo == I128_NO_BO) {
 		s->tex_valid = false;
+		s->trilinear = false;
 		return 0;
 	}
 
@@ -365,6 +371,9 @@ static int i128_pkt_texture(struct i128_submit *s, const u32 *data)
 		      ((pkt.levels - 1) << I128_TX_MMN_SHIFT) |
 		      (lw << I128_TX_MMSIZEX_SHIFT) | (lh << I128_TX_MMSIZEY_SHIFT) |
 		      (pkt.format << I128_TX_FMT_SHIFT);
+	if (pkt.levels == 1)
+		s->tex_cntl &= ~I128_TX_MLM;
+	s->trilinear = s->tex_cntl & I128_TX_MLM;
 	s->tex_pitch = pkt.pitch;
 	s->tex_border = pkt.border;
 	s->tex_levels = pkt.levels;
@@ -410,6 +419,33 @@ static bool i128_vertex_ok(const u32 *v, u32 fmt)
 		return (v[i] & 0x7fffffff) <= 0x47000000 &&	/* 32768 */
 		       (v[i + 1] & 0x7fffffff) <= 0x47000000;
 	return true;
+}
+
+/*
+ * Trilinear filtering needs a second pass of the triangle in the vertex
+ * registers: MLP2 selects the other level, weighted by the composite mode,
+ * and is added to the first; the depth test passes the first pass' pixels.
+ */
+static void i128_trilinear_pass2(struct i128_submit *s)
+{
+	struct i128_device *idev = s->idev;
+	u32 c1 = s->ctrl_3d | I128_TC_FEN, c2 = c1 & ~I128_TC_SPE;
+
+	if ((c1 & I128_TC_ZE) && !(c1 & I128_TC_ZRO))
+		c2 = (c2 & ~I128_TC_ZOP_MASK) | I128_TC_ZRO |
+		     (I128_CMP_EQUAL << I128_TC_ZOP_SHIFT);
+
+	i128_ring_reg(idev, I128_ALPHA, 0);
+	i128_ring_reg(idev, I128_ACNTRL, I128_AC_BE | I128_AC_ASL |
+		      (I128_BLEND_ONE << I128_AC_SRC_SHIFT) |
+		      (I128_BLEND_ONE << I128_AC_DST_SHIFT));
+	i128_ring_reg(idev, I128_3D_CTRL, c2);
+	i128_ring_reg(idev, I128_TEX_CNTRL, s->tex_cntl | I128_TX_MLP2);
+	i128_ring_trigger(idev, I128_3D_TRIG, 1);
+	i128_ring_reg(idev, I128_ALPHA, s->alpha);
+	i128_ring_reg(idev, I128_ACNTRL, s->acntrl);
+	i128_ring_reg(idev, I128_3D_CTRL, c1);
+	i128_ring_reg(idev, I128_TEX_CNTRL, s->tex_cntl);
 }
 
 static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
@@ -463,7 +499,7 @@ static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 	s->vtx_set |= fmt;
 
 	/* Registers in ascending order, W before U and V of each vertex */
-	nw = 3 * stride + 1;
+	nw = 3 * stride + 1 + (s->trilinear ? 9 : 0);
 	for (p = data + 1, t = 0; t < ntri; t++) {
 		ret = i128_ring_begin(idev, nw);
 		if (ret)
@@ -485,6 +521,8 @@ static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 			}
 		}
 		i128_ring_trigger(idev, I128_3D_TRIG, 1);
+		if (s->trilinear)
+			i128_trilinear_pass2(s);
 	}
 	s->triangles += ntri;
 	return 0;
@@ -630,6 +668,7 @@ static int i128_submit_parse(struct i128_submit *s, const u32 *cmds, u32 ndw)
 
 	s->ctx_valid = false;
 	s->tex_valid = false;
+	s->trilinear = false;
 	s->dirty = 0;
 
 	while (pos < ndw) {

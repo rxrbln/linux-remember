@@ -335,14 +335,25 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 #define I128_KEY_3D_LOW		0x160
 #define I128_KEY_3D_HI		0x164
 #define I128_ACNTRL		0x16c
+#	define I128_AC_SRC_SHIFT	0
+#	define I128_AC_DST_SHIFT	4
+#	define I128_BLEND_ONE		1
+#	define I128_AC_BE		(1 << 10)
+#	define I128_AC_ASL		(1 << 24)
 #define I128_3D_CTRL		0x170
 #	define I128_TC_ZE		(1 << 0)
 #	define I128_TC_ZRO		(1 << 1)
+#	define I128_TC_ZOP_SHIFT	5
 #	define I128_TC_ZOP_MASK		(7 << 5)
+#	define I128_CMP_EQUAL		4
+#	define I128_TC_SPE		(1 << 25)
+#	define I128_TC_FEN		(1 << 27)
 #	define I128_TC_ZS		(1 << 30)
 #define I128_TEX_CNTRL		0x174
 #	define I128_TX_TM		(1 << 0)
 #	define I128_TX_MM		(1 << 1)
+#	define I128_TX_MLM		(1 << 3)
+#	define I128_TX_MLP2		(1 << 10)
 #	define I128_TX_MMN_SHIFT	12
 #	define I128_TX_MMSIZEX_SHIFT	16
 #	define I128_TX_MMSIZEY_SHIFT	20
@@ -361,7 +372,7 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 
 /* User bits of the context and texture registers */
 #define I128_CTRL_3D_USER	0x7fffffff	/* all documented bits */
-#define I128_TEX_CNTRL_USER	0x800007fc	/* filters, PM, clamp, MLP2, UVS */
+#define I128_TEX_CNTRL_USER	0x800003fc	/* filters, MLM, PM, clamp, UVS */
 #define I128_ACNTRL_USER	0x070f07ff	/* blend, AOP, AEN, ASL, AMD, DAB */
 
 #endif

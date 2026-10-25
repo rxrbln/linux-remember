@@ -145,6 +145,11 @@ static void i128_lockup(struct i128_device *idev)
 	idev->pend_n = 0;
 	idev->trig_3d = false;
 
+	/* A FLOW PRV latched by the last 3D triangle clears with a command */
+	if (!i128_engine_idle(idev)) {
+		I128_WRITE(I128_D(I128_CMD), I128_OPC_TEX_INV);
+		I128_WRITE(I128_D(I128_XY1), 0);
+	}
 	if (i128_wait_engine_idle(idev)) {
 		drm_err(&idev->drm, "engine still busy (FLOW 0x%02x), rendering disabled\n",
 			I128_READ(I128_D(I128_FLOW)));
