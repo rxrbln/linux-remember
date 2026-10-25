@@ -227,7 +227,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 /* Register files of the MX rasterizers behind the Gamma */
 #define GLINT_MX_OFFSET(n)	((n) * 0x10000)
 
-/* MX control registers */
+/* FIFO and input DMA registers of the Gamma, the same offsets in each MX */
 #define GLINT_INFIFOSPACE		0x0018
 #define GLINT_OUTFIFOWORDS		0x0020
 #define GLINT_DMAADDRESS		0x0028

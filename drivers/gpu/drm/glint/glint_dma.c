@@ -21,7 +21,7 @@
 #define GLINT_TRAILER_DWORDS	6
 #define GLINT_KICK_USEC		100
 
-/* The FIFO space is reported in words */
+/* The FIFO space counts tag/data pairs (Gamma PRM p.13), n words is conservative */
 static bool glint_wait_fifo(struct glint_device *gdev, u32 n)
 {
 	int i;
