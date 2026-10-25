@@ -74,6 +74,7 @@ struct sis_device {
 	struct ttm_device bdev;
 
 	void __iomem *mmio;
+	bool mmio_wc;		/* registers mapped write combined */
 	void __iomem *relio;	/* relocated VGA I/O ports */
 	resource_size_t fb_base;
 	resource_size_t vram_size;
@@ -451,6 +452,8 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #	define SIS6326_PS_BOT_B		(1 << 12)
 #	define SIS6326_PS_BOT_C		(2 << 12)
 #	define SIS6326_PS_FIRE_ARGB(v)	((1 + 2 * (v)) << 8)
+#	define SIS6326_PS_FIRE_W(v)	((2 + 2 * (v)) << 8)
+#	define SIS6326_PS_FIRE_MASK	(0xf << 8)
 #	define SIS6326_PS_DIR		(1 << 7)
 #define SIS6326_3D_STATUS	0x89fc
 #	define SIS6326_3D_QUEUE(st)	(((st) >> 16) & 0xfff)
@@ -524,6 +527,8 @@ static inline void sis_out(struct sis_device *sdev, u32 reg, u32 val)
 	else if (sis_queue_wait(sdev, 1))
 		return;
 	SIS_WRITE(reg, val);
+	if (sdev->mmio_wc)
+		wmb();
 }
 
 static inline void sis_out8(struct sis_device *sdev, u32 reg, u8 val)
@@ -533,6 +538,8 @@ static inline void sis_out8(struct sis_device *sdev, u32 reg, u8 val)
 	else if (sis_queue_wait(sdev, 1))
 		return;
 	SIS_WRITE8(reg, val);
+	if (sdev->mmio_wc)
+		wmb();
 }
 
 static inline int sis_queue_error(struct sis_device *sdev)

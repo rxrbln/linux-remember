@@ -234,9 +234,22 @@ static int sis_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	pci_set_master(pdev);
 
 	/* BAR 0 frame buffer, BAR 1 registers, BAR 2 relocated VGA I/O */
-	sdev->mmio = pcim_iomap_region(pdev, 1, "sis-mmio");
-	if (IS_ERR(sdev->mmio))
-		return PTR_ERR(sdev->mmio);
+	/* The 6326 takes register bursts, single writes are slow on its bus */
+	if (sdev->chipset == SIS_CHIP_6326) {
+		ret = pcim_request_region(pdev, 1, "sis-mmio");
+		if (ret)
+			return ret;
+		sdev->mmio = devm_ioremap_wc(&pdev->dev,
+					     pci_resource_start(pdev, 1),
+					     pci_resource_len(pdev, 1));
+		if (!sdev->mmio)
+			return -ENOMEM;
+		sdev->mmio_wc = true;
+	} else {
+		sdev->mmio = pcim_iomap_region(pdev, 1, "sis-mmio");
+		if (IS_ERR(sdev->mmio))
+			return PTR_ERR(sdev->mmio);
+	}
 	sdev->relio = pcim_iomap(pdev, 2, 0);
 	if (!sdev->relio)
 		return -ENODEV;

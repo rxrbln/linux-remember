@@ -141,6 +141,8 @@ static inline void sis_out16(struct sis_device *sdev, u32 reg, u16 val)
 	else if (sis_queue_wait(sdev, 1))
 		return;
 	writew(val, sdev->mmio + reg);
+	if (sdev->mmio_wc)
+		wmb();
 }
 
 /* The 2D registers are not to be touched while an operation runs */
@@ -473,6 +475,47 @@ static void sis6326_emit_vertex(struct sis_device *sdev, unsigned int i,
 }
 
 /*
+ * Write combined, a triangle goes out as PCI bursts of whole vertices (the
+ * engine takes single writes at only ~0.65 us each); c fires on W, last
+ */
+static void sis6326_emit_tri_burst(struct sis_device *sdev, const u32 *v,
+				   u32 vsize, u32 flags)
+{
+	void __iomem *p = sdev->mmio + SIS6326_3D_VERTEX;
+	unsigned int i;
+
+	if (sis_queue_wait(sdev, 24))
+		return;
+	for (i = 0; i < 3; i++, v += vsize, p += SIS6326_3D_VERTEX_STRIDE) {
+		u32 n = 3, w = 0x3f800000, fs = 0xff000000, uv[2] = { 0, 0 };
+		u32 color;
+
+		if (flags & SIS_VTX_W)
+			w = v[n++];
+		color = v[n++];
+		if (flags & SIS_VTX_SPEC)
+			fs = v[n++];
+		if (flags & SIS_VTX_UV0) {
+			uv[0] = v[n];
+			uv[1] = v[n + 1];
+		}
+		if (i == 2)
+			wmb();
+		writel(fs, p + SIS6326_V_FS);
+		writel(v[2], p + SIS6326_V_Z);
+		writel(v[0], p + SIS6326_V_X);
+		writel(v[1], p + SIS6326_V_Y);
+		writel(color, p + SIS6326_V_ARGB);
+		writel(uv[0], p + SIS6326_V_U);
+		writel(uv[1], p + SIS6326_V_V);
+		if (i == 2)
+			wmb();
+		writel(w, p + SIS6326_V_W);
+	}
+	wmb();
+}
+
+/*
  * Vertex a is the top/start/point vertex, b the middle (triangles) or end
  * (lines), c the bottom; the direction dword selects right to left spans
  * for triangles and Y major lines.
@@ -491,6 +534,7 @@ int sis6326_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
 	const struct drm_sis_pkt_vertex *hdr = (const void *)data;
 	const u32 hdw = sizeof(*hdr) / 4;
 	struct sis_device *sdev = s->sdev;
+	bool burst;
 	u32 vsize, nv, pdw, i, j;
 	const u32 *v;
 	int ret;
@@ -523,20 +567,32 @@ int sis6326_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
 	if (ret)
 		return ret;
 
+	burst = sdev->mmio_wc && hdr->prim == SIS_PRIM_TRIANGLES;
 	v = data + hdw;
 	for (i = 0; i < ndw / pdw && !READ_ONCE(sdev->hung); i++) {
 		u32 ps = prim_bits[hdr->prim];
 
 		if ((hdr->flags & SIS_VTX_DIR) && (*v++ & 1))
 			ps |= SIS6326_PS_DIR;
+		if (burst)
+			ps = (ps & ~SIS6326_PS_FIRE_MASK) | SIS6326_PS_FIRE_W(2);
 		if (ps != s->primset) {
 			OUT(SIS6326_3D_PrimitiveSet, ps);
 			s->primset = ps;
 		}
-		for (j = 0; j < nv; j++, v += vsize)
-			sis6326_emit_vertex(sdev, j, v, hdr->flags);
-		sis_out8(sdev, SIS6326_3D_EndPrimitiveList, 0xff);
+		if (burst) {
+			sis6326_emit_tri_burst(sdev, v, vsize, hdr->flags);
+			v += 3 * vsize;
+		} else {
+			for (j = 0; j < nv; j++, v += vsize)
+				sis6326_emit_vertex(sdev, j, v, hdr->flags);
+		}
+		/* two lines in a row with depth test stop the engine without TEND */
+		if (hdr->prim != SIS_PRIM_TRIANGLES)
+			sis_out8(sdev, SIS6326_3D_EndPrimitiveList, 0xff);
 	}
+	if (hdr->prim == SIS_PRIM_TRIANGLES)
+		sis_out8(sdev, SIS6326_3D_EndPrimitiveList, 0xff);
 	return sis_queue_error(sdev);
 }
 
