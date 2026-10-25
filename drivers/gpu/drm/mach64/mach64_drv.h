@@ -169,6 +169,7 @@ struct mach64_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	u32 submit_first;	/* scratch of the submission holding the lock */
+	u32 submit_flags;	/* scratch of the submission holding the lock */
 };
 
 struct mach64_fence {
