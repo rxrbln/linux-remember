@@ -46,6 +46,10 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#ifdef CONFIG_PPC
+#include <asm/cacheflush.h>
+#endif
+
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
@@ -142,7 +146,7 @@ struct r128_device {
 	/* Ring and vertex chunks, a pinned buffer at the start of the GART */
 	struct r128_bo *dma_bo;
 	struct iosys_map dma_map;
-	u8 *dma_cpu;
+	u8 *dma_cpu;		/* cached on powerpc, see r128_dma_clean() */
 	u32 dma_gart;		/* GART offset of the area */
 
 	__le32 *ring;
@@ -525,6 +529,20 @@ static inline u32 r128_ring_space(struct r128_device *rdev)
 /* Early chips read 32 dwords past the end of the ring before wrapping,
  * the start of the ring is mirrored behind its end
  */
+/*
+ * On powerpc the CPU writes the ring and the vertices through a cached
+ * mapping, single word stores to uncached memory cost a bus cycle each;
+ * the bus master does not snoop (UniNorth AGP), write the lines back
+ * before the CCE fetches them.
+ */
+static inline void r128_dma_clean(const void *p, u32 bytes)
+{
+#ifdef CONFIG_PPC
+	if (bytes)
+		clean_dcache_range((unsigned long)p, (unsigned long)p + bytes);
+#endif
+}
+
 static inline void r128_ring_out(struct r128_device *rdev, u32 val)
 {
 	u32 i = rdev->ring_tail;

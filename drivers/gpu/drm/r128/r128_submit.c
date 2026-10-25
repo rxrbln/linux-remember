@@ -504,6 +504,7 @@ static int r128_pkt_vertex(struct r128_submit *s, const u32 *data, u32 ndw)
 	dst = cpu;
 	for (i = 0; i < bytes / 4; i++)
 		dst[i] = cpu_to_le32(vtx[i]);
+	r128_dma_clean(dst, bytes);
 	atomic64_add(bytes, &rdev->stats.vtx_bytes);
 
 	ret = r128_ring_begin(rdev, R128_STATE_DW + 5);
