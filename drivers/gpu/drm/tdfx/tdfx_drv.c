@@ -130,10 +130,10 @@ static resource_size_t tdfx_probe_vram(struct tdfx_device *tdev)
 	int chip_size;		/* MiB */
 
 	if (tdev->chip != TDFX_CHIP_VSA100) {
-		chip_size = 2;
-		if ((draminit1 & TDFX_DRAMINIT1_MEM_SDRAM) &&
-		    !(draminit0 & TDFX_DRAMINIT0_SGRAM_TYPE))
-			chip_size = 1;
+		/* SDRAM boards use 16 Mbit parts only, the SGRAM straps are ignored */
+		if (draminit1 & TDFX_DRAMINIT1_MEM_SDRAM)
+			return SZ_16M;
+		chip_size = (draminit0 & TDFX_DRAMINIT0_SGRAM_TYPE) ? 2 : 1;
 	} else {
 		chip_size = 1 << ((draminit0 & TDFX_DRAMINIT0_SGRAM_TYPE_MASK) >>
 				  TDFX_DRAMINIT0_SGRAM_TYPE_SHIFT);
