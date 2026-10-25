@@ -143,6 +143,7 @@ static void i128_lockup(struct i128_device *idev)
 
 	idev->wptr = 0;
 	idev->pend_n = 0;
+	idev->trig_3d = false;
 
 	if (i128_wait_engine_idle(idev)) {
 		drm_err(&idev->drm, "engine still busy (FLOW 0x%02x), rendering disabled\n",
@@ -474,6 +475,8 @@ static void i128_ring_flush_word(struct i128_device *idev)
 
 void i128_ring_reg(struct i128_device *idev, u32 reg, u32 val)
 {
+	if (reg == I128_CMD)
+		idev->last_cmd = val;
 	idev->pend_reg[idev->pend_n] = reg;
 	idev->pend_val[idev->pend_n] = val;
 	if (++idev->pend_n == 3)
@@ -485,12 +488,15 @@ void i128_ring_trigger(struct i128_device *idev, u32 reg, u32 val)
 {
 	i128_ring_reg(idev, reg, val);
 	i128_ring_flush_word(idev);
+	idev->trig_3d = reg == I128_3D_TRIG;
 }
 
-/* Make room for nwrites register writes in the batch being built */
+/* Make room for nwrites register writes in the batch being built, the
+ * partial word and the trailer of i128_ring_kick
+ */
 int i128_ring_begin(struct i128_device *idev, u32 nwrites)
 {
-	u32 bytes = (nwrites + 1) * I128_DL_WORD;
+	u32 bytes = (nwrites + 3) * I128_DL_WORD;
 	u64 prev;
 	int ret;
 
@@ -522,6 +528,17 @@ int i128_ring_kick(struct i128_device *idev)
 	unsigned long flags;
 	u64 seq;
 
+	/*
+	 * FLOW PRV can stay set after the last 3D triangle of a list until
+	 * the next command is dispatched: end with a texture cache invalidate.
+	 */
+	if (idev->trig_3d) {
+		u32 cmd = idev->last_cmd;
+
+		i128_ring_reg(idev, I128_CMD, I128_OPC_TEX_INV);
+		i128_ring_trigger(idev, I128_XY1, 0);
+		i128_ring_reg(idev, I128_CMD, cmd);
+	}
 	i128_ring_flush_word(idev);
 	if (!idev->wptr)
 		return 0;
@@ -627,6 +644,7 @@ int i128_dlp_init(struct i128_device *idev)
 
 	idev->wptr = 0;
 	idev->pend_n = 0;
+	idev->trig_3d = false;
 	return 0;
 
 err_bo:

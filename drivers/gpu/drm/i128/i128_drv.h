@@ -107,6 +107,8 @@ struct i128_device {
 	u32 pend_reg[3];
 	u32 pend_val[3];
 	u32 pend_n;
+	u32 last_cmd;		/* last CMD value of the batch being built */
+	bool trig_3d;		/* a 3D trigger since the last command trigger */
 
 	/* Staging, batch seq lives in batch[seq % nr_batches] until started */
 	struct i128_batch *batch;
