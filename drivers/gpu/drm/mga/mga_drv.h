@@ -131,6 +131,16 @@ struct mga_device {
 	bool pio;		/* batches written to DMAWIN by the CPU */
 	bool storm_flush;	/* 051a/051b: 8 MACCESS writes before idle waits */
 	u32 storm_maccess;	/* last MACCESS of the stream */
+
+	/* 1064SG/2164W batch completion without DWGSYNC: the last batch of a
+	 * submission fills one pixel of this private VRAM page with its seq
+	 */
+	u32 marker_offset;
+	u32 __iomem *marker;
+
+	/* CPU written batches are fed to DMAWIN by this worker */
+	struct workqueue_struct *pio_wq;
+	struct work_struct pio_work;
 	__le32 *storm_list;	/* 1064SG/2164W primary list, batches run as */
 	u32 storm_list_bus;	/* secondary buffers like the Win9x HAL does */
 
@@ -247,6 +257,7 @@ void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3);
 void mga_ring_raw(struct mga_device *mdev, const u32 *blocks, u32 nblocks);
 int mga_ring_kick(struct mga_device *mdev);
+int mga_ring_kick_final(struct mga_device *mdev);
 int mga_wait_idle_locked(struct mga_device *mdev);
 int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
 void mga_dma_save_swap(struct mga_device *mdev);
@@ -271,6 +282,7 @@ struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
 bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
 int mga_seq_wait(struct mga_device *mdev, u64 seqno);
 void mga_fence_fail_all(struct mga_device *mdev);
+bool mga_storm_marker_retire(struct mga_device *mdev, u64 *seq);
 bool mga_softrap_ack(struct mga_device *mdev);
 
 void mga_stats_init(struct mga_device *mdev);

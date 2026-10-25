@@ -62,6 +62,13 @@ bool mga_seq_retired(struct mga_device *mdev, u64 seqno)
 }
 
 #define MGA_IDLE_POLL_NS	(20 * NSEC_PER_USEC)
+/* the storm family polls the marker in video memory, an uncached read */
+#define MGA_STORM_POLL_NS	(250 * NSEC_PER_USEC)
+
+static ktime_t mga_idle_poll(struct mga_device *mdev)
+{
+	return ns_to_ktime(mga_is_storm(mdev) ? MGA_STORM_POLL_NS : MGA_IDLE_POLL_NS);
+}
 
 /* Retire batches up to the DWGSYNC tag, true while drawing still runs */
 static bool __mga_fence_process(struct mga_device *mdev)
@@ -77,11 +84,17 @@ static bool __mga_fence_process(struct mga_device *mdev)
 
 	outstanding = mdev->seq_emitted - mdev->seq_retired;
 	if (mga_is_storm(mdev)) {
-		/* One batch runs at a time, done when the engine went idle
-		 * behind its soft trap
+		u64 marked;
+
+		/* Batches are done up to the marker, all of them once the
+		 * engine went idle behind the last one written
 		 */
 		mga_softrap_ack(mdev);
-		delta = outstanding && mga_is_idle(mdev) ? outstanding : 0;
+		delta = 0;
+		if (outstanding && mga_is_idle(mdev))
+			delta = outstanding;
+		else if (outstanding && mga_storm_marker_retire(mdev, &marked))
+			delta = marked - mdev->seq_retired;
 	} else {
 		tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
 		delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
@@ -123,7 +136,7 @@ static bool __mga_fence_process(struct mga_device *mdev)
 void mga_fence_process(struct mga_device *mdev)
 {
 	if (__mga_fence_process(mdev) && !hrtimer_is_queued(&mdev->idle_timer))
-		hrtimer_start(&mdev->idle_timer, ns_to_ktime(MGA_IDLE_POLL_NS),
+		hrtimer_start(&mdev->idle_timer, mga_idle_poll(mdev),
 			      HRTIMER_MODE_REL_HARD);
 }
 
@@ -131,7 +144,8 @@ void mga_fence_process(struct mga_device *mdev)
 static enum hrtimer_restart mga_idle_timer(struct hrtimer *t)
 {
 	if (__mga_fence_process(container_of(t, struct mga_device, idle_timer)))
-		hrtimer_start(t, ns_to_ktime(MGA_IDLE_POLL_NS), HRTIMER_MODE_REL_HARD);
+		hrtimer_start(t, mga_idle_poll(container_of(t, struct mga_device, idle_timer)),
+			      HRTIMER_MODE_REL_HARD);
 	return HRTIMER_NORESTART;
 }
 

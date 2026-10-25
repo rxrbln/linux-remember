@@ -237,6 +237,17 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 					      fb_len) :
 				      mga_probe_vram(mdev, fb, fb_len);
 	iounmap(fb);
+	/* The storm family's batch completion marker, outside of TTM */
+	if (mga_is_storm(mdev) && mdev->vram_size >= SZ_2M) {
+		mdev->vram_size -= PAGE_SIZE;
+		mdev->marker_offset = mdev->vram_size;
+		mdev->marker = devm_ioremap(&pdev->dev, mdev->fb_base + mdev->marker_offset,
+					    PAGE_SIZE);
+		if (!mdev->marker)
+			return -ENOMEM;
+		iowrite32(0, mdev->marker);
+	}
+
 	if (mdev->vram_size < SZ_2M) {
 		drm_err(dev, "unusable video memory size %pa\n",
 			&mdev->vram_size);

@@ -77,6 +77,10 @@ void mga_engine_reset(struct mga_device *mdev)
 {
 	unsigned long flags;
 
+	/* The PIO worker gives up within the lockup timeout */
+	if (mdev->pio_wq && current_work() != &mdev->pio_work)
+		cancel_work_sync(&mdev->pio_work);
+
 	drm_err(&mdev->drm, "engine lockup, resetting (status 0x%08x, primary 0x%08x..0x%08x)\n",
 		MGA_READ(MGA_STATUS), MGA_READ(MGA_PRIMADDRESS),
 		MGA_READ(MGA_PRIMEND));
@@ -340,29 +344,112 @@ static int mga_pio_write(struct mga_device *mdev, const struct mga_prim_slot *sl
 	return 0;
 }
 
+/* Write the queued batches in order while the submitter builds the next */
+static void mga_pio_worker(struct work_struct *work)
+{
+	struct mga_device *mdev = container_of(work, struct mga_device, pio_work);
+	unsigned long flags;
+	u64 seq;
+
+	for (;;) {
+		spin_lock_irqsave(&mdev->fence_lock, flags);
+		if (mdev->seq_emitted == mdev->seq_queued) {
+			spin_unlock_irqrestore(&mdev->fence_lock, flags);
+			return;
+		}
+		seq = mdev->seq_emitted + 1;
+		if (mdev->seq_retired == mdev->seq_emitted && mdev->starved_since) {
+			atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), mdev->starved_since)),
+				     &mdev->stats.gpu_starved_ns);
+			mdev->starved_since = 0;
+		}
+		mdev->last_progress = jiffies;
+		spin_unlock_irqrestore(&mdev->fence_lock, flags);
+
+		mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+		if (mga_pio_write(mdev, &mdev->prim[seq % MGA_PRIM_SLOTS])) {
+			/* The fence timer resets the engine once it stalls */
+			drm_err(&mdev->drm, "bus FIFO stalled writing batch %llu\n", seq);
+			return;
+		}
+
+		spin_lock_irqsave(&mdev->fence_lock, flags);
+		mdev->seq_emitted = seq;
+		mdev->last_progress = jiffies;
+		spin_unlock_irqrestore(&mdev->fence_lock, flags);
+		atomic64_inc(&mdev->stats.batches);
+		mga_fence_process(mdev);
+	}
+}
+
 static int mga_pio_kick(struct mga_device *mdev, u64 seq)
 {
 	unsigned long flags;
-	int ret;
-
-	ret = mga_pio_write(mdev, &mdev->prim[seq % MGA_PRIM_SLOTS]);
-	mdev->prim_tail = 0;
+	long ret;
 
 	spin_lock_irqsave(&mdev->fence_lock, flags);
 	mdev->seq_queued = seq;
-	mdev->seq_emitted = seq;
-	mdev->last_progress = jiffies;
-	mdev->starved_since = 0;
 	spin_unlock_irqrestore(&mdev->fence_lock, flags);
-	atomic64_inc(&mdev->stats.batches);
-	mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+	mdev->prim_tail = 0;
+	queue_work(mdev->pio_wq, &mdev->pio_work);
 
-	if (ret) {
+	/* The slot filled next may still be waiting to be written */
+	seq++;
+	if (seq <= MGA_PRIM_SLOTS)
+		return 0;
+	ret = wait_event_timeout(mdev->fence_queue,
+				 READ_ONCE(mdev->seq_emitted) >= seq - MGA_PRIM_SLOTS,
+				 MGA_LOCKUP_TIMEOUT);
+	if (!ret) {
 		mga_engine_reset(mdev);
-		return ret;
+		return -EIO;
 	}
-	mga_fence_process(mdev);
 	return 0;
+}
+
+/* Batch completion of the storm family: the seq of the last batch the
+ * engine filled into the marker pixel, false without progress
+ */
+bool mga_storm_marker_retire(struct mga_device *mdev, u64 *seq)
+{
+	u32 m, delta;
+
+	if (!mdev->marker)
+		return false;
+	mga_flush_host_read_cache(mdev);
+	m = ioread32(mdev->marker);
+	delta = m - (u32)mdev->seq_retired;
+	if (!delta || delta > mdev->seq_emitted - mdev->seq_retired)
+		return false;
+	*seq = mdev->seq_retired + delta;
+	return true;
+}
+
+/* Last kick of a submission: the storm family marks the batch end */
+int mga_ring_kick_final(struct mga_device *mdev)
+{
+	u32 org, cmd;
+	int ret;
+
+	if (!mdev->marker || !mdev->prim_tail)
+		return mga_ring_kick(mdev);
+
+	/* A full slot was kicked unmarked, the marker then starts the next */
+	ret = mga_ring_begin(mdev, 3);
+	if (ret)
+		return ret;
+
+	/* One pixel at 32 bpp, a pitch of 512 pixels, clipped to it */
+	org = mdev->marker_offset / 4;
+	cmd = (MGA_DWGCTL_CLEAR & ~MGA_CLIPDIS) | MGA_ATYPE_RPL;
+	DMA_BLOCK(MGA_MACCESS, MGA_MA_PWIDTH_32 | MGA_MA_NODITHER,
+		  MGA_PITCH, 512, MGA_YDSTORG, org, MGA_PLNWT, 0xffffffff);
+	DMA_BLOCK(MGA_CXBNDRY, 0, MGA_YTOP, org, MGA_YBOT, org,
+		  MGA_FCOL, (u32)(mdev->seq_queued + 1));
+	DMA_BLOCK(MGA_YDSTLEN, 1, MGA_FXBNDRY, 1 << 16, MGA_DMAPAD, 0,
+		  MGA_DWGCTL + MGA_EXEC, cmd);
+	mdev->storm_maccess = MGA_MA_PWIDTH_32 | MGA_MA_NODITHER;
+	return mga_ring_kick(mdev);
 }
 
 int mga_ring_kick(struct mga_device *mdev)
@@ -449,6 +536,12 @@ int mga_dma_init(struct mga_device *mdev)
 		return ret;
 
 	mdev->pio = mga_is_storm(mdev) && !mga_storm_dma;
+	if (mdev->pio) {
+		mdev->pio_wq = alloc_ordered_workqueue("mga-pio", WQ_HIGHPRI);
+		if (!mdev->pio_wq)
+			return -ENOMEM;
+		INIT_WORK(&mdev->pio_work, mga_pio_worker);
+	}
 
 	if (mdev->agp_mem) {
 		/* One contiguous area in the aperture, set up by mga_agp_init */
@@ -551,6 +644,10 @@ void mga_dma_fini(struct mga_device *mdev)
 	if (mga_seq_wait(mdev, mdev->seq_queued))
 		mga_engine_reset(mdev);
 	mutex_unlock(&mdev->submit_lock);
+	if (mdev->pio_wq) {
+		destroy_workqueue(mdev->pio_wq);
+		mdev->pio_wq = NULL;
+	}
 }
 
 /* ================================================================

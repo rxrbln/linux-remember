@@ -1436,7 +1436,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	s.emit = true;
 	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (!ret)
-		ret = mga_ring_kick(mdev);
+		ret = mga_ring_kick_final(mdev);
 	if (ret) {
 		mdev->prim_tail = 0;
 		mdev->warp_pipe = ~0;
