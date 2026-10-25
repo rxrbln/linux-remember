@@ -64,6 +64,9 @@ void glint_engine_reset(struct glint_device *gdev)
 		GLINT_READ(GLINT_DMACOUNT));
 
 	spin_lock_irqsave(&gdev->hw_lock, flags);
+	/* Writing DMACount 0 does not stop a transfer, abort it (Gamma PRM table 5.1) */
+	GLINT_WRITE(GAMMA_GCOMMANDMODE, GAMMA_COMMAND_MODE |
+		    GAMMA_ABORT_INPUT_DMA | GAMMA_ABORT_OUTPUT_DMA);
 	glint_dma_hw_init(gdev);
 	glint_drain_output(gdev);
 	spin_unlock_irqrestore(&gdev->hw_lock, flags);
