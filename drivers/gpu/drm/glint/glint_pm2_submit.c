@@ -425,11 +425,14 @@ static int glint_pm2_pkt_texupload(struct glint_submit *s, const u32 *data,
 	return 0;
 }
 
-/* Rectangle copy through FBSourceOffset (PRM p.98-99, p.109), state reset after */
+/*
+ * Rectangle copy through FBSourceOffset (PRM p.98-99, p.109), state reset after.
+ * 16 bit copies run packed, two pixels per word (PRM p.92, p.144, p.211).
+ */
 static int glint_pm2_pkt_blit(struct glint_submit *s, const u32 *data)
 {
 	struct drm_glint_pkt_blit pkt;
-	u32 src, dst, dir;
+	u32 src, dst, dir, x, w, rmode, limits = 0;
 	int pprod, ret;
 	s64 delta;
 
@@ -457,9 +460,24 @@ static int glint_pm2_pkt_blit(struct glint_submit *s, const u32 *data)
 	if (ret)
 		return ret;
 
+	x = pkt.dst_x;
+	w = pkt.width;
+	rmode = pprod | GLINT_FBRM_SRCENABLE;
+	/* Words between the destination edges, the source words must lie in its row */
+	if (pkt.cpp == 2 && !((src | dst) & 1) &&
+	    (pkt.src_x & ~1u) + 2 * (((x + w + 1) >> 1) - (x >> 1)) <= pkt.pitch) {
+		rmode |= PM2_FBRM_PACKED;
+		limits = (((x & 1) - (pkt.src_x & 1)) & 7) << 29 | x << 16 | (x + w);
+		w = ((x + w + 1) >> 1) - (x >> 1);
+		x >>= 1;
+	}
+
 	/* Source minus destination pixel address, 24 bit signed (PRM p.210) */
-	delta = (s64)src - dst + ((s64)pkt.src_y - pkt.dst_y) * pkt.pitch +
-		(s64)pkt.src_x - pkt.dst_x;
+	delta = (s64)src - dst + ((s64)pkt.src_y - pkt.dst_y) * pkt.pitch;
+	if (rmode & PM2_FBRM_PACKED)
+		delta += (s64)(pkt.src_x & ~1u) - (pkt.dst_x & ~1u);
+	else
+		delta += (s64)pkt.src_x - pkt.dst_x;
 	if (delta < -(1 << 23) || delta >= (1 << 23))
 		return GLINT_REJECT(s, "blit source offset %lld", delta);
 
@@ -477,20 +495,21 @@ static int glint_pm2_pkt_blit(struct glint_submit *s, const u32 *data)
 	if (ret)
 		return ret;
 
-	ret = glint_ring_begin(s->gdev, 2 * 11);
+	ret = glint_ring_begin(s->gdev, 2 * 12);
 	if (ret)
 		return ret;
 	glint_pm2_reg(s, PM2_TAG_FBREADPIXEL, pkt.cpp == 4 ? 2 : 1);
 	glint_pm2_reg(s, GLINT_TAG_FBWINDOWBASE, dst);
 	glint_pm2_reg(s, GLINT_TAG_SCREENSIZE, ((pkt.dst_y + pkt.height) << 16) |
 		      (pkt.dst_x + pkt.width));
-	glint_pm2_reg(s, GLINT_TAG_FBREADMODE, pprod | GLINT_FBRM_SRCENABLE);
+	glint_pm2_reg(s, GLINT_TAG_FBREADMODE, rmode);
+	glint_pm2_reg(s, PM2_TAG_PACKEDDATALIMITS, limits);
 	glint_pm2_reg(s, GLINT_TAG_FBWRITEMODE, 1);
 	glint_pm2_reg(s, GLINT_TAG_LOGICALOPMODE, GLINT_LOGICOP_COPY);
 	glint_pm2_reg(s, GLINT_TAG_FBSOURCEOFFSET, (u32)delta & 0xffffff);
 	glint_pm2_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
-	glint_pm2_reg(s, PM2_TAG_RECTANGLEORIGIN, (pkt.dst_y << 16) | pkt.dst_x);
-	glint_pm2_reg(s, PM2_TAG_RECTANGLESIZE, (pkt.height << 16) | pkt.width);
+	glint_pm2_reg(s, PM2_TAG_RECTANGLEORIGIN, (pkt.dst_y << 16) | x);
+	glint_pm2_reg(s, PM2_TAG_RECTANGLESIZE, (pkt.height << 16) | w);
 	glint_pm2_reg(s, GLINT_TAG_RENDER, PM2_RENDER_RECTANGLE | dir);
 
 	/* The engine is left without render target */

@@ -493,6 +493,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 /* Permedia 2 tags (PRM table E3, p.300-302) */
 #define PM2_TAG_RECTANGLEORIGIN		0x01a
 #define PM2_TAG_RECTANGLESIZE		0x01b
+#define PM2_TAG_PACKEDDATALIMITS	0x02a
 #	define PM2_RENDER_RECTANGLE		(3u << 6)
 #	define PM2_RENDER_SYNCONBITMASK		(1u << 11)
 #	define PM2_RENDER_SYNCONHOSTDATA	(1u << 12)
@@ -520,6 +521,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 #define PM2_TAG_DRAWLINE10		0x264
 #define PM2_NUM_TAGS			0x266
 #	define PM2_FBRM_USER			0x00008600	/* read enables, data type */
+#	define PM2_FBRM_PACKED			(1u << 19)
 #	define PM2_LBRM_USER			0x00030600	/* read enables, data type */
 #	define PM2_WINDOW_FORCELBUPDATE		(1u << 3)
 #	define PM2_WINDOW_DISABLELBUPDATE	(1u << 18)
