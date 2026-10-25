@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * Copyright 2020 Advanced Micro Devices, Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -282,6 +283,13 @@ static int ttm_pool_apply_caching(struct ttm_pool_alloc_state *alloc)
 	case ttm_uncached:
 		return set_pages_array_uc(alloc->caching_divide, num_pages);
 	}
+#else
+	if (alloc->tt_caching != ttm_cached) {
+		struct page **p;
+
+		for (p = alloc->caching_divide; p < alloc->pages; p++)
+			ttm_pool_flush_alias(*p);
+	}
 #endif
 	alloc->caching_divide = alloc->pages;
 	return 0;
@@ -333,6 +341,8 @@ static void ttm_pool_type_give(struct ttm_pool_type *pt, struct page *p)
 			clear_highpage(p + i);
 		else
 			clear_page(page_address(p + i));
+		if (pt->caching != ttm_cached)
+			ttm_pool_flush_alias(p + i);
 	}
 
 	INIT_LIST_HEAD(&p->lru);

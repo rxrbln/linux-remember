@@ -2,6 +2,7 @@
 /**************************************************************************
  *
  * Copyright (c) 2006-2009 VMware, Inc., Palo Alto, CA., USA
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -252,6 +253,8 @@ int ttm_tt_swapin(struct ttm_tt *ttm)
 		}
 
 		copy_highpage(to_page, from_page);
+		if (ttm->caching != ttm_cached)
+			ttm_pool_flush_alias(to_page);
 		put_page(from_page);
 	}
 
