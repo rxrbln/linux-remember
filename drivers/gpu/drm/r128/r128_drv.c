@@ -70,6 +70,12 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 	case R128_PARAM_IS_AGP:
 		args->value = rdev->agp;
 		break;
+	case R128_PARAM_VRAM_AVAIL:
+		mutex_lock(&rdev->submit_lock);
+		args->value = rdev->vram_size -
+			(rdev->reserve_bo ? rdev->reserve_bo->tbo.base.size : 0);
+		mutex_unlock(&rdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}
