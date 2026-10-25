@@ -97,6 +97,9 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 	case GLINT_PARAM_PM2_SUBPATCH:
 		args->value = gdev->family != GLINT_FAMILY_GAMMA;
 		break;
+	case GLINT_PARAM_FLIP:
+		args->value = gdev->flip_wq != NULL;
+		break;
 	case GLINT_PARAM_FB_AVAIL:
 		mutex_lock(&gdev->submit_lock);
 		args->value = gdev->fb_size -
@@ -117,6 +120,7 @@ static const struct drm_ioctl_desc glint_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(GLINT_SUBMIT, glint_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GLINT_FB_RESERVE, glint_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(GLINT_ENGINE, glint_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(GLINT_FLIP, glint_flip_ioctl, DRM_MASTER),
 };
 
 static void glint_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -368,6 +372,10 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	if (gdev->ops->late_init)
 		gdev->ops->late_init(gdev);
 
+	/* Without the queue flips are refused */
+	if (gdev->family != GLINT_FAMILY_GAMMA)
+		gdev->flip_wq = alloc_ordered_workqueue("glint-flip", 0);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_dummy;
@@ -383,6 +391,7 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	return 0;
 
 err_dummy:
+	glint_flip_fini(gdev);
 	if (gdev->lb_dummy)
 		glint_bo_put(gdev->lb_dummy);
 	gdev->lb_dummy = NULL;
@@ -406,6 +415,7 @@ static void glint_pci_remove(struct pci_dev *pdev)
 	struct glint_device *gdev = to_glint_device(dev);
 
 	drm_dev_unplug(dev);
+	glint_flip_fini(gdev);
 	glint_dma_fini(gdev);
 	if (gdev->lb_dummy)
 		glint_bo_put(gdev->lb_dummy);

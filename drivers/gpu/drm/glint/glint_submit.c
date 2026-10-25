@@ -12,6 +12,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/delay.h>
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -954,4 +955,162 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 	}
 	mutex_unlock(&gdev->submit_lock);
 	wake_up_all(&gdev->engine_queue);
+}
+
+/* ================================================================
+ * Page flips of the display driver, Permedia 2
+ */
+
+struct glint_flip_release {
+	struct work_struct work;
+	struct glint_device *gdev;
+	struct glint_bo *bo;
+	struct dma_fence *fence;
+};
+
+/* After the next flip ran, two frame starts latch it at a vertical blank */
+static void glint_flip_release_work(struct work_struct *work)
+{
+	struct glint_flip_release *r =
+		container_of(work, struct glint_flip_release, work);
+	struct glint_device *gdev = r->gdev;
+	u32 line, last, starts = 0;
+	int i;
+
+	if (r->fence) {
+		dma_fence_wait(r->fence, false);
+		dma_fence_put(r->fence);
+	}
+
+	/* Bounded for a stopped video timing generator */
+	last = GLINT_READ(PM2_LINECOUNT);
+	for (i = 0; i < 200 && starts < 2; i++) {
+		usleep_range(500, 1000);
+		line = GLINT_READ(PM2_LINECOUNT);
+		starts += line < last;
+		last = line;
+	}
+
+	glint_bo_put(r->bo);
+	kfree(r);
+}
+
+int glint_flip_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct glint_device *gdev = to_glint_device(dev);
+	struct drm_glint_flip *args = data;
+	struct glint_flip_release *r;
+	struct dma_fence *fence = NULL;
+	struct drm_gem_object *gem;
+	struct glint_bo *bo;
+	u64 seq_start, addr;
+	bool screen;
+	int ret;
+
+	if (!gdev->flip_wq)
+		return -EOPNOTSUPP;
+	if (args->pad || args->offset % 8)
+		return -EINVAL;
+
+	gem = drm_gem_object_lookup(file_priv, args->handle);
+	if (!gem)
+		return -ENOENT;
+	bo = to_glint_bo(gem);
+	r = kzalloc_obj(*r);
+	if (!r) {
+		ret = -ENOMEM;
+		goto out_put;
+	}
+	if (bo->domain != GLINT_GEM_DOMAIN_FB || args->offset >= gem->size) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	ret = glint_engine_wait(gdev, file_priv);
+	if (ret)
+		goto out_put;
+	if (gdev->engine_owner == file_priv) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	/*
+	 * One pin per flip, dropped by the release after the next flip; the
+	 * pinned display reservation needs none
+	 */
+	screen = bo == gdev->reserve_bo;
+	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	if (ret)
+		goto out_unlock;
+	if (!bo->tbo.pin_count) {
+		glint_bo_placement(bo, GLINT_GEM_DOMAIN_FB);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+	}
+	if (!ret && !screen)
+		ttm_bo_pin(&bo->tbo);
+	addr = glint_bo_offset(bo) + args->offset;
+	ttm_bo_unreserve(&bo->tbo);
+	if (ret)
+		goto out_unlock;
+
+	/* ScreenBase counts 64 bit words (X driver GLINTAdjustFrame) */
+	seq_start = gdev->seq_queued;
+	ret = glint_ring_begin(gdev, 2);
+	if (!ret) {
+		glint_ring_reg(gdev, PM2_TAG_SUSPENDUNTILFRAMEBLANK, addr >> 3);
+		ret = glint_ring_kick(gdev);
+	}
+	if (gdev->seq_queued != seq_start) {
+		fence = glint_fence_create(gdev, gdev->seq_queued);
+		if (!fence)
+			glint_wait_idle_locked(gdev);
+	}
+	if (ret) {
+		dma_fence_put(fence);
+		if (!screen) {
+			ttm_bo_reserve(&bo->tbo, false, false, NULL);
+			ttm_bo_unpin(&bo->tbo);
+			ttm_bo_unreserve(&bo->tbo);
+		}
+		goto out_unlock;
+	}
+
+	if (gdev->scanout_bo) {
+		INIT_WORK(&r->work, glint_flip_release_work);
+		r->gdev = gdev;
+		r->bo = gdev->scanout_bo;
+		r->fence = fence;
+		queue_work(gdev->flip_wq, &r->work);
+		r = NULL;
+	} else {
+		dma_fence_put(fence);
+	}
+	/* The lookup reference stays with the displayed frame */
+	if (!screen) {
+		gdev->scanout_bo = bo;
+		gem = NULL;
+	} else {
+		gdev->scanout_bo = NULL;
+	}
+
+out_unlock:
+	mutex_unlock(&gdev->submit_lock);
+out_put:
+	kfree(r);
+	if (gem)
+		drm_gem_object_put(gem);
+	return ret;
+}
+
+void glint_flip_fini(struct glint_device *gdev)
+{
+	if (!gdev->flip_wq)
+		return;
+	destroy_workqueue(gdev->flip_wq);
+	gdev->flip_wq = NULL;
+	if (gdev->scanout_bo)
+		glint_bo_put(gdev->scanout_bo);
+	gdev->scanout_bo = NULL;
 }

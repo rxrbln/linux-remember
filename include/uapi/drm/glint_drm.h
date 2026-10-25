@@ -59,6 +59,7 @@ extern "C" {
 #define DRM_GLINT_SUBMIT	0x04
 #define DRM_GLINT_FB_RESERVE	0x05
 #define DRM_GLINT_ENGINE	0x06
+#define DRM_GLINT_FLIP		0x07
 
 #define DRM_IOCTL_GLINT_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GETPARAM, struct drm_glint_getparam)
 #define DRM_IOCTL_GLINT_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_GEM_CREATE, struct drm_glint_gem_create)
@@ -67,6 +68,7 @@ extern "C" {
 #define DRM_IOCTL_GLINT_SUBMIT	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_SUBMIT, struct drm_glint_submit)
 #define DRM_IOCTL_GLINT_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_GLINT_FB_RESERVE, struct drm_glint_fb_reserve)
 #define DRM_IOCTL_GLINT_ENGINE	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_ENGINE, struct drm_glint_engine)
+#define DRM_IOCTL_GLINT_FLIP	   DRM_IOW(DRM_COMMAND_BASE + DRM_GLINT_FLIP, struct drm_glint_flip)
 
 #define GLINT_CHIP_GAMMA_MX	1
 #define GLINT_CHIP_PERMEDIA2	2	/* TI TVP4020, 3Dlabs Permedia 2 and 2v */
@@ -83,6 +85,7 @@ extern "C" {
 #define GLINT_PARAM_DEVICE_ID	10	/* PCI vendor << 16 | device of the chip */
 #define GLINT_PARAM_FB_AVAIL	11	/* FB_SIZE minus the scanout reservation */
 #define GLINT_PARAM_PM2_SUBPATCH 12	/* 1: TextureMapFormat subpatch mode accepted */
+#define GLINT_PARAM_FLIP	13	/* 1: DRM_IOCTL_GLINT_FLIP available */
 
 /* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
  * display driver programmed the interleaved aperture.
@@ -405,6 +408,18 @@ struct drm_glint_fb_reserve {
 struct drm_glint_engine {
 	__u32 op;
 	__u32 pad;
+};
+
+/* DRM master only, Permedia 2: display the frame at offset in the buffer
+ * object from the next vertical blank on, queued behind all submitted
+ * commands (SuspendUntilFrameBlank, PRM p.35, p.244); later frame buffer
+ * accesses wait for that blank.  The buffer stays pinned in video memory
+ * while it may be displayed.  The caller must not hold the engine.
+ */
+struct drm_glint_flip {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* bytes, multiple of 8 */
 };
 
 #if defined(__cplusplus)

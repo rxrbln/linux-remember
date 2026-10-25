@@ -338,6 +338,11 @@ int glint_reserve_default(struct glint_device *gdev)
 /* Called with submit_lock held */
 static void glint_reserve_release(struct glint_device *gdev)
 {
+	/* The display returns to the console or a new display driver */
+	if (gdev->scanout_bo)
+		glint_bo_put(gdev->scanout_bo);
+	gdev->scanout_bo = NULL;
+
 	if (!gdev->reserve_bo)
 		return;
 	glint_bo_put(gdev->reserve_bo);

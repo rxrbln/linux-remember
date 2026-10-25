@@ -153,6 +153,10 @@ struct glint_device {
 	struct glint_bo *reserve_bo;
 	struct drm_file *reserve_owner;
 
+	/* Pinned frame of the last flip, earlier ones released by flip_wq */
+	struct glint_bo *scanout_bo;
+	struct workqueue_struct *flip_wq;
+
 	/* Kernel owned LB pixels, target of unset LB addresses */
 	struct glint_bo *lb_dummy;
 	u64 reserve_size;	/* default scanout reservation */
@@ -326,6 +330,9 @@ int glint_submit_ioctl(struct drm_device *dev, void *data,
 int glint_engine_ioctl(struct drm_device *dev, void *data,
 		       struct drm_file *file_priv);
 void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv);
+int glint_flip_ioctl(struct drm_device *dev, void *data,
+		     struct drm_file *file_priv);
+void glint_flip_fini(struct glint_device *gdev);
 
 #define GLINT_READ(reg)		readl(gdev->mmio + (reg))
 #define GLINT_WRITE(reg, val)	writel(val, gdev->mmio + (reg))
@@ -466,6 +473,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 #	define PM2_BEING_RESET			(1u << 31)
 #define PM2_INTENABLE			0x0008	/* bit positions not documented */
 #define PM2_INTFLAGS			0x0010	/* write 1 to acknowledge (PRM p.26) */
+#define PM2_LINECOUNT			0x3070	/* reset at the vertical blank (PRM p.36) */
 #define PM2_ERRORFLAGS			0x0038
 #define PM2_APERTURE0			0x0050
 #define PM2_APERTURE1			0x0058
@@ -513,6 +521,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 #	define PM2_TRM_LOG2_MASK		0xf
 #	define PM2_TRM_MAX_LOG2			11
 #define PM2_TAG_FBREADPIXEL		0x15a
+#define PM2_TAG_SUSPENDUNTILFRAMEBLANK	0x18f
 #define PM2_TAG_FBSOURCEBASE		0x1b0
 #define PM2_TAG_YUVMODE			0x1e0
 #define PM2_TAG_DELTAMODE		0x260
