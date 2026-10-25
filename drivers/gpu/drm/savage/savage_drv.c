@@ -76,6 +76,12 @@ static int savage_getparam_ioctl(struct drm_device *dev, void *data,
 	case SAVAGE_PARAM_PRIM_RUNS:
 		args->value = 1;
 		break;
+	case SAVAGE_PARAM_VRAM_AVAIL:
+		mutex_lock(&sdev->submit_lock);
+		args->value = sdev->managed_size -
+			(sdev->reserve_bo ? sdev->reserve_bo->tbo.base.size : 0);
+		mutex_unlock(&sdev->submit_lock);
+		break;
 	default:
 		return -EINVAL;
 	}

@@ -75,6 +75,7 @@ extern "C" {
 #define SAVAGE_PARAM_VERTEX_DMA		8	/* 1 with SAVAGE_PKT_VTX_IDX support */
 #define SAVAGE_PARAM_PAGE_FLIP		9	/* 1 with SAVAGE_PKT_FLIP support */
 #define SAVAGE_PARAM_PRIM_RUNS		10	/* 1 with SAVAGE_PKT_PRIM_RUNS support */
+#define SAVAGE_PARAM_VRAM_AVAIL		11	/* VRAM_SIZE minus the scanout reservation */
 
 struct drm_savage_getparam {
 	__u32 param;
