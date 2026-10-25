@@ -621,7 +621,9 @@ static int r128_pkt_indices(struct r128_submit *s, const u32 *data, u32 ndw)
 	struct r128_device *rdev = s->rdev;
 	const struct drm_r128_pkt_indices *pkt = (const void *)data;
 	const u32 *idx = data + sizeof(*pkt) / 4;
-	u32 n, words, i;
+	u32 n, words, i, len, gart;
+	__le32 *dst;
+	void *cpu;
 	int ret;
 
 	if (ndw < sizeof(*pkt) / 4)
@@ -646,23 +648,38 @@ static int r128_pkt_indices(struct r128_submit *s, const u32 *data, u32 ndw)
 		return 0;
 	}
 
-	ret = r128_ring_begin(rdev, R128_STATE_DW + 5 + words);
+	/* The engine locks up with index lists inline in the ring at times:
+	 * like DRI1 run the primitive as an indirect buffer of even length
+	 */
+	len = ALIGN(5 + words, 2);
+	ret = r128_vtx_alloc(rdev, len * 4, &gart, &cpu);
+	if (ret)
+		return ret;
+	dst = cpu;
+	dst[0] = cpu_to_le32(CCE_PACKET3(R128_3D_RNDR_GEN_INDX_PRIM, 3 + words));
+	dst[1] = cpu_to_le32(s->vb_addr);
+	dst[2] = cpu_to_le32(R128_MAX_VB_VERTS);
+	dst[3] = cpu_to_le32(s->vb_format);
+	dst[4] = cpu_to_le32(pkt->prim | R128_CCE_VC_CNTL_PRIM_WALK_IND |
+			     (n << R128_CCE_VC_CNTL_NUM_SHIFT));
+	for (i = 0; i < n / 2; i++)
+		dst[5 + i] = cpu_to_le32(idx[i]);
+	if (n & 1)
+		dst[5 + n / 2] = cpu_to_le32(idx[n / 2] & 0xffff);
+	if (len > 5 + words)
+		dst[len - 1] = cpu_to_le32(R128_CCE_PACKET2);
+	r128_dma_clean(dst, len * 4);
+
+	ret = r128_ring_begin(rdev, R128_STATE_DW + 3);
 	if (ret)
 		return ret;
 
 	r128_emit_state(s);
 	r128_vtx_touch(rdev);
 
-	OUT_RING(CCE_PACKET3(R128_3D_RNDR_GEN_INDX_PRIM, 3 + words));
-	OUT_RING(s->vb_addr);
-	OUT_RING(s->vb_count);
-	OUT_RING(s->vb_format);
-	OUT_RING(pkt->prim | R128_CCE_VC_CNTL_PRIM_WALK_IND |
-		 (n << R128_CCE_VC_CNTL_NUM_SHIFT));
-	for (i = 0; i < n / 2; i++)
-		OUT_RING(idx[i]);
-	if (n & 1)
-		OUT_RING(idx[n / 2] & 0xffff);
+	OUT_RING(CCE_PACKET0(R128_PM4_IW_INDOFF, 1));
+	OUT_RING(gart);
+	OUT_RING(len);
 	atomic64_add(n, &rdev->stats.indices);
 	return 0;
 }

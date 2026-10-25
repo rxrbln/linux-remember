@@ -471,6 +471,8 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 
 /* CCE */
 #define R128_PM4_BUFFER_OFFSET		0x0700
+#define R128_PM4_IW_INDOFF		0x0738	/* indirect buffer, with INDSIZE */
+#define R128_PM4_IW_INDSIZE		0x073c
 #define R128_PM4_BUFFER_CNTL		0x0704
 #	define R128_PM4_NONPM4			(0 << 28)
 #	define R128_PM4_192BM			(2 << 28)
@@ -508,6 +510,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #define R128_CCE_VC_CNTL_PRIM_WALK_IND	0x00000010
 #define R128_CCE_VC_CNTL_PRIM_WALK_LIST	0x00000020
 #define R128_CCE_VC_CNTL_NUM_SHIFT	16
+#define R128_MAX_VB_VERTS		0xffff
 
 #define CCE_PACKET0(reg, n)	(R128_CCE_PACKET0 | ((n) << 16) | ((reg) >> 2))
 #define R128_CCE_PACKET0_ONE_REG_WR	0x00008000	/* n+1 writes to reg */
