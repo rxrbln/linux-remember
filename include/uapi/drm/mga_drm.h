@@ -76,6 +76,8 @@ extern "C" {
 #define MGA_CARD_TYPE_G400	2
 #define MGA_CARD_TYPE_G450	3	/* not currently used */
 #define MGA_CARD_TYPE_G550	4
+#define MGA_CARD_TYPE_1064SG	5	/* Mystique: no WARP, drawn with MGA_PKT_DRAW */
+#define MGA_CARD_TYPE_2164W	6	/* Millennium II: likewise */
 
 #define DRM_MGA_GETPARAM	0x00
 #define DRM_MGA_GEM_CREATE	0x01
@@ -169,11 +171,14 @@ struct drm_mga_gem_wait {
 #define MGA_PKT_VERTEX		0x5	/* WARP vertex data, ndw dwords */
 #define MGA_PKT_CLEAR		0x6	/* struct drm_mga_pkt_clear */
 #define MGA_PKT_BLIT		0x7	/* struct drm_mga_pkt_blit */
+#define MGA_PKT_DRAW		0x8	/* 1064SG/2164W register blocks, see below */
 
 #define MGA_NO_BO		0xffffffff
 
 /* Render target and 3D state.  Pitch is in pixels and shared by color and
- * depth buffer; offsets are byte offsets inside the buffer objects.
+ * depth buffer; offsets are byte offsets inside the buffer objects.  The
+ * 1064SG/2164W use maccess, plnwt, dwgctl and fcol only and need color and
+ * depth buffers at 512 byte aligned video memory addresses.
  */
 struct drm_mga_pkt_context {
 	__u32 color_bo;
@@ -199,6 +204,9 @@ struct drm_mga_pkt_context {
 /* Texture unit state.  texorg[n] with bit n set in reloc_mask is a byte
  * offset into the buffer object, otherwise it is passed through (G400
  * offset selection mode, texorg[1] holding the size of the base level).
+ * The 1064SG/2164W have one level (reloc_mask 1) with a power of two pitch
+ * in texctl bits 18:16 (8 << n texels) and ignore texctl2, texfilter and
+ * texbordercol.
  */
 struct drm_mga_pkt_texture {
 	__u32 unit;
@@ -249,6 +257,21 @@ struct drm_mga_pkt_blit {
 	__u32 width, height;
 	__u32 planemask;
 };
+
+/*
+ * Drawing engine register blocks (MGA_PKT_DRAW, 1064SG/2164W only).  The
+ * payload is a multiple of five dwords, each block a header of four register
+ * indices (bits 7:0 the first) followed by the four values, the general
+ * purpose pseudo-DMA format: an index below 0x80 is register 0x1c00 + 4 *
+ * index, others 0x2c00 + 4 * (index & 0x7f).  Allowed are DWGCTL (TRAP or
+ * TEXTURE_TRAP), FCOL, BCOL, DMAPAD, SGN, LEN, AR0-AR6, FXBNDRY, YDSTLEN,
+ * YDST, FXLEFT, FXRIGHT, XDST, DR0-DR15, their engine starting aliases at
+ * 0x1d00 + 4 * n, TMR0-TMR8 and TEXWIDTH/TEXHEIGHT, whose mask fields must
+ * match the last texture packet.  Origins, pitch, clipping and the texture
+ * origin come from the context, clip and texture packets.
+ */
+#define MGA_DRAW_INDEX(reg)	((reg) >= 0x2c00 ? (((reg) - 0x2c00) >> 2) | 0x80 : \
+				 ((reg) - 0x1c00) >> 2)
 
 #define MGA_SUBMIT_BO_READ	0x1
 #define MGA_SUBMIT_BO_WRITE	0x2

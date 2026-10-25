@@ -75,9 +75,17 @@ static bool __mga_fence_process(struct mga_device *mdev)
 
 	spin_lock_irqsave(&mdev->fence_lock, flags);
 
-	tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
 	outstanding = mdev->seq_emitted - mdev->seq_retired;
-	delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
+	if (mga_is_storm(mdev)) {
+		/* One batch runs at a time, done when the engine went idle
+		 * behind its soft trap
+		 */
+		mga_softrap_ack(mdev);
+		delta = outstanding && mga_is_idle(mdev) ? outstanding : 0;
+	} else {
+		tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
+		delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
+	}
 	if (delta && delta <= outstanding) {
 		/* The tag passes with the DMA, drawing may still be running */
 		if (mdev->seq_retired + delta == mdev->seq_emitted &&
@@ -198,7 +206,7 @@ int mga_seq_wait(struct mga_device *mdev, u64 seqno)
  */
 
 /* Acknowledge a soft trap and continue the primary DMA behind it */
-static bool mga_softrap_ack(struct mga_device *mdev)
+bool mga_softrap_ack(struct mga_device *mdev)
 {
 	unsigned long flags;
 	bool pending;

@@ -1,4 +1,4 @@
-/* mga_submit.c -- Command submission for MGA G200/G400 -*- linux-c -*-
+/* mga_submit.c -- Command submission for MGA 1064SG/2164W/G200/G400 -*- linux-c -*-
  * Created: Thu Jan 27 02:53:43 2000 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -71,7 +71,7 @@ struct mga_submit {
 
 	struct drm_mga_pkt_context ctx;
 	bool ctx_valid;
-	u32 dstorg;
+	u32 dstorg;		/* 1064SG/2164W: YDSTORG in pixels */
 	u32 zorg;
 	struct mga_tex_regs tex[2];
 	u32 pipe;
@@ -101,6 +101,15 @@ static void mga_emit_clip_rect(struct mga_submit *s)
 	struct drm_mga_pkt_clip *box = &s->clip;
 	unsigned int pitch = s->ctx.pitch;
 
+	/* The clipper compares linear addresses including the origin */
+	if (mga_is_storm(mdev)) {
+		DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+			  MGA_CXBNDRY, ((box->x2 - 1) << 16) | box->x1,
+			  MGA_YTOP, box->y1 * pitch + s->dstorg,
+			  MGA_YBOT, (box->y2 - 1) * pitch + s->dstorg);
+		return;
+	}
+
 	/* Force reset of DWGCTL on G400 (eliminates clip disable bit).
 	 */
 	if (mga_is_g400(mdev)) {
@@ -114,10 +123,31 @@ static void mga_emit_clip_rect(struct mga_submit *s)
 		  MGA_YTOP, box->y1 * pitch, MGA_YBOT, (box->y2 - 1) * pitch);
 }
 
+static void mga_storm_emit_context(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct drm_mga_pkt_context *ctx = &s->ctx;
+
+	DMA_BLOCK(MGA_MACCESS, ctx->maccess,
+		  MGA_PITCH, ctx->pitch,
+		  MGA_YDSTORG, s->dstorg, MGA_ZORG, s->zorg);
+
+	DMA_BLOCK(MGA_PLNWT, ctx->plnwt,
+		  MGA_DWGCTL, ctx->dwgctl,
+		  MGA_FCOL, ctx->fcol, MGA_DMAPAD, 0x00000000);
+
+	mga_emit_clip_rect(s);
+}
+
 static void mga_emit_context(struct mga_submit *s)
 {
 	struct mga_device *mdev = s->mdev;
 	struct drm_mga_pkt_context *ctx = &s->ctx;
+
+	if (mga_is_storm(mdev)) {
+		mga_storm_emit_context(s);
+		return;
+	}
 
 	DMA_BLOCK(MGA_DSTORG, s->dstorg,
 		  MGA_MACCESS, ctx->maccess,
@@ -145,6 +175,20 @@ static void mga_emit_context(struct mga_submit *s)
 			  MGA_DMAPAD, 0x00000000,
 			  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
 	}
+}
+
+static void mga_storm_emit_tex0(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	struct mga_tex_regs *tex = &s->tex[0];
+
+	DMA_BLOCK(MGA_TEXORG, tex->texorg[0],
+		  MGA_TEXCTL, tex->texctl,
+		  MGA_TEXWIDTH, tex->texwidth, MGA_TEXHEIGHT, tex->texheight);
+
+	DMA_BLOCK(MGA_TEXTRANS, 0x0000ffff,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000, MGA_DMAPAD, 0x00000000);
 }
 
 static void mga_g200_emit_tex0(struct mga_submit *s)
@@ -335,6 +379,15 @@ static void mga_emit_state(struct mga_submit *s)
 	struct mga_device *mdev = s->mdev;
 	bool multitex = s->pipe & MGA_T2;
 
+	if (mga_is_storm(mdev)) {
+		if (s->dirty & MGA_UPLOAD_CONTEXT)
+			mga_storm_emit_context(s);
+		if (s->dirty & MGA_UPLOAD_TEX0)
+			mga_storm_emit_tex0(s);
+		s->dirty &= ~(MGA_UPLOAD_CONTEXT | MGA_UPLOAD_TEX0);
+		return;
+	}
+
 	if (s->pipe != mdev->warp_pipe) {
 		if (mga_is_g400(mdev))
 			mga_g400_emit_pipe(s);
@@ -367,6 +420,10 @@ static void mga_emit_dwgsync(struct mga_submit *s)
 {
 	struct mga_device *mdev = s->mdev;
 	u32 tag = MGA_SYNC_TAG(mdev->seq_queued & MGA_SYNC_SEQ_MASK);
+
+	/* The 1064SG/2164W draw in order without a separate setup engine */
+	if (mga_is_storm(mdev))
+		return;
 
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
@@ -467,6 +524,61 @@ static int mga_maccess_for_cpp(u32 cpp)
 	}
 }
 
+/* The 1064SG/2164W linearize y addresses for these pitches only */
+static bool mga_storm_pitch_ok(u32 pitch)
+{
+	static const u16 pitches[] = {
+		512, 640, 768, 800, 832, 960, 1024, 1152, 1280, 1600, 1664,
+		1920, 2048
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(pitches); i++)
+		if (pitch == pitches[i])
+			return true;
+	return false;
+}
+
+static bool mga_storm_dwgctl_ok(u32 dwgctl)
+{
+	u32 opcod = dwgctl & MGA_OPCOD_MASK;
+
+	switch (dwgctl & MGA_ATYPE_MASK) {
+	case MGA_ATYPE_RPL:
+	case MGA_ATYPE_RSTR:
+	case MGA_ATYPE_ZI:
+	case MGA_ATYPE_BLK:
+	case MGA_ATYPE_I:
+		break;
+	default:
+		return false;
+	}
+	return (opcod == MGA_OPCOD_TRAP || opcod == MGA_OPCOD_TEXTURE_TRAP) &&
+	       !(dwgctl & (MGA_LINEAR | MGA_CLIPDIS));
+}
+
+/* YDSTORG is a pixel offset, ZORG a byte offset from it scaled by the Z size:
+ * Z of pixel p is at zorg + p * zcpp.  A depth buffer below the color buffer
+ * relies on the 24 bit address arithmetic wrapping around.
+ */
+static int mga_storm_context(struct mga_submit *s, struct drm_mga_pkt_context *ctx,
+			     u32 cpp, u32 zcpp)
+{
+	u64 zbase;
+
+	if (!mga_storm_pitch_ok(ctx->pitch) || ctx->color_offset % 512 ||
+	    (cpp == 4 && zcpp == 2 && ctx->color_offset % 1024))
+		return MGA_REJECT(s, "context pitch %u color offset 0x%x",
+				  ctx->pitch, ctx->color_offset);
+	if (!mga_storm_dwgctl_ok(ctx->dwgctl))
+		return MGA_REJECT(s, "context dwgctl 0x%x", ctx->dwgctl);
+
+	zbase = (u64)(s->dstorg / cpp) * zcpp;
+	s->dstorg /= cpp;
+	s->zorg = (s->zorg - zbase) & 0xffffff;
+	return 0;
+}
+
 static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 {
 	struct drm_mga_pkt_context ctx;
@@ -477,8 +589,12 @@ static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 	memcpy(&ctx, data, sizeof(ctx));
 
 	/* Memory reset and palette load are left to the display driver */
-	ctx.maccess &= MGA_MA_PWIDTH_MASK | MGA_MA_ZWIDTH_MASK | MGA_MA_FOGEN |
-		       MGA_MA_NODITHER | MGA_MA_DIT555;
+	if (mga_is_storm(s->mdev))
+		ctx.maccess &= MGA_MA_PWIDTH_MASK | MGA_MA_ZWIDTH_32 |
+			       MGA_MA_NODITHER | MGA_MA_DIT555;
+	else
+		ctx.maccess &= MGA_MA_PWIDTH_MASK | MGA_MA_ZWIDTH_MASK | MGA_MA_FOGEN |
+			       MGA_MA_NODITHER | MGA_MA_DIT555;
 	cpp = mga_cpp_of_maccess(ctx.maccess);
 	zcpp = mga_zcpp_of_maccess(ctx.maccess);
 	if (!cpp)
@@ -519,6 +635,12 @@ static int mga_pkt_context(struct mga_submit *s, const u32 *data)
 		s->zorg = s->dstorg;
 	}
 
+	if (mga_is_storm(s->mdev)) {
+		ret = mga_storm_context(s, &ctx, cpp, zcpp);
+		if (ret)
+			return ret;
+	}
+
 	s->ctx = ctx;
 	s->ctx_valid = true;
 	s->dirty |= MGA_UPLOAD_CONTEXT;
@@ -554,6 +676,52 @@ static u32 mga_texture_levels(u32 texfilter)
 	return min_t(u32, n + 1, 11);
 }
 
+static int mga_storm_pkt_texture(struct mga_submit *s,
+				 const struct drm_mga_pkt_texture *pkt)
+{
+	struct mga_tex_regs *tex = &s->tex[0];
+	u32 pitch, width, height, bpt, base;
+	u64 extent;
+	int ret;
+
+	if (pkt->unit || pkt->reloc_mask != 1 || pkt->texctl & MGA_TMC_TPITCHLIN)
+		return MGA_REJECT(s, "texture unit %u reloc mask 0x%x texctl 0x%x",
+				  pkt->unit, pkt->reloc_mask, pkt->texctl);
+
+	switch (pkt->texctl & MGA_TMC_TFORMAT_MASK) {
+	case 0x1: /* tw8, palettized */
+		bpt = 1;
+		break;
+	case 0x2: /* tw15 */
+	case 0x3: /* tw16 */
+	case 0x4: /* tw12 */
+		bpt = 2;
+		break;
+	case 0x6: /* tw32 */
+		bpt = 4;
+		break;
+	default:
+		return MGA_REJECT(s, "texture texctl 0x%x", pkt->texctl);
+	}
+
+	/* Masked coordinates reach (height - 1) lines plus one width */
+	pitch = 8 << ((pkt->texctl & MGA_TMC_TPITCH_MASK) >> MGA_TMC_TPITCH_SHIFT);
+	width = ((pkt->texwidth & MGA_TW_TWMASK_MASK) >> MGA_TW_TWMASK_SHIFT) + 1;
+	height = ((pkt->texheight & MGA_TH_THMASK_MASK) >> MGA_TH_THMASK_SHIFT) + 1;
+	extent = ((u64)(height - 1) * pitch + max(width, pitch)) * bpt;
+	ret = mga_lookup_texture(s, pkt->bo, pkt->texorg[0] & MGA_TEXORG_ADDR_MASK,
+				 extent, &base);
+	if (ret)
+		return ret;
+
+	tex->texorg[0] = base;
+	tex->texctl = pkt->texctl;
+	tex->texwidth = pkt->texwidth;
+	tex->texheight = pkt->texheight;
+	s->dirty |= MGA_UPLOAD_TEX0;
+	return 0;
+}
+
 static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 {
 	struct mga_device *mdev = s->mdev;
@@ -565,6 +733,9 @@ static int mga_pkt_texture(struct mga_submit *s, const u32 *data)
 	int i, ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
+
+	if (mga_is_storm(mdev))
+		return mga_storm_pkt_texture(s, &pkt);
 
 	if (pkt.unit > 1 || (pkt.unit == 1 && !mga_is_g400(mdev)))
 		return MGA_REJECT(s, "texture unit %u", pkt.unit);
@@ -637,7 +808,7 @@ static int mga_pkt_pipe(struct mga_submit *s, const u32 *data)
 	const struct drm_mga_pkt_pipe *pkt = (const void *)data;
 	u32 max = mga_is_g400(s->mdev) ? MGA_MAX_G400_PIPES : MGA_MAX_G200_PIPES;
 
-	if (pkt->pipe >= max)
+	if (pkt->pipe >= max || mga_is_storm(s->mdev))
 		return MGA_REJECT(s, "pipe %u", pkt->pipe);
 	s->pipe = pkt->pipe;
 	return 0;
@@ -666,7 +837,8 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	ktime_t tc;
 	int ret;
 
-	if (!s->ctx_valid || !bytes || bytes > MGA_VTX_CHUNK_SIZE)
+	if (!s->ctx_valid || !bytes || bytes > MGA_VTX_CHUNK_SIZE ||
+	    mga_is_storm(mdev))
 		return MGA_REJECT(s, "vertex packet of %u bytes, context %d",
 				  bytes, s->ctx_valid);
 	if (!s->emit)
@@ -706,6 +878,107 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+/* Registers of MGA_PKT_DRAW, origins, pitch and clipping stay kernel owned */
+static bool mga_storm_draw_reg(u32 reg)
+{
+	if ((reg >= MGA_TMR0 && reg <= MGA_TMR8) ||
+	    reg == MGA_TEXWIDTH || reg == MGA_TEXHEIGHT)
+		return true;
+	if (reg > DWGREG0_END)
+		return false;
+
+	/* The 1dxx aliases start the drawing engine */
+	reg &= ~MGA_EXEC;
+	if ((reg >= MGA_AR0 && reg <= MGA_AR6) ||
+	    (reg >= MGA_DR0 && reg <= MGA_DR15))
+		return true;
+	switch (reg) {
+	case MGA_DWGCTL:
+	case MGA_FCOL:
+	case MGA_BCOL:
+	case MGA_DMAPAD:
+	case MGA_SGN:
+	case MGA_LEN:
+	case MGA_FXBNDRY:
+	case MGA_YDSTLEN:
+	case MGA_YDST:
+	case MGA_FXLEFT:
+	case MGA_FXRIGHT:
+	case MGA_XDST:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int mga_storm_check_draw(struct mga_submit *s, u32 reg, u32 val)
+{
+	struct mga_tex_regs *tex = &s->tex[0];
+
+	if (!mga_storm_draw_reg(reg))
+		return MGA_REJECT(s, "draw register 0x%x", reg);
+
+	switch (reg & ~MGA_EXEC) {
+	case MGA_DWGCTL:
+		if (!mga_storm_dwgctl_ok(val))
+			return MGA_REJECT(s, "draw dwgctl 0x%x", val);
+		break;
+	case MGA_TEXWIDTH:
+		if ((val ^ tex->texwidth) & MGA_TW_TWMASK_MASK)
+			return MGA_REJECT(s, "draw texwidth 0x%x for 0x%x", val,
+					  tex->texwidth);
+		break;
+	case MGA_TEXHEIGHT:
+		if ((val ^ tex->texheight) & MGA_TH_THMASK_MASK)
+			return MGA_REJECT(s, "draw texheight 0x%x for 0x%x", val,
+					  tex->texheight);
+		break;
+	}
+	return 0;
+}
+
+/* Blocks per primary DMA chunk, a slot holds 3276 */
+#define MGA_DRAW_CHUNK_BLOCKS	1024
+
+static int mga_pkt_draw(struct mga_submit *s, const u32 *data, u32 ndw)
+{
+	struct mga_device *mdev = s->mdev;
+	u32 nblocks = ndw / 5, i, j, n;
+	int ret;
+
+	if (!mga_is_storm(mdev) || !s->ctx_valid || !ndw || ndw % 5)
+		return MGA_REJECT(s, "draw packet of %u dwords, context %d",
+				  ndw, s->ctx_valid);
+
+	for (i = 0; i < ndw; i += 5) {
+		for (j = 0; j < 4; j++) {
+			u32 idx = (data[i] >> (8 * j)) & 0xff;
+			u32 reg = (idx & 0x80) ? DWGREG1 + 4 * (idx & 0x7f) :
+						  DWGREG0 + 4 * idx;
+
+			ret = mga_storm_check_draw(s, reg, data[i + 1 + j]);
+			if (ret)
+				return ret;
+		}
+	}
+	if (!s->emit)
+		return 0;
+
+	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS);
+	if (ret)
+		return ret;
+	mga_emit_state(s);
+
+	for (i = 0; i < nblocks; i += n) {
+		n = min_t(u32, nblocks - i, MGA_DRAW_CHUNK_BLOCKS);
+		ret = mga_ring_begin(mdev, n);
+		if (ret)
+			return ret;
+		mga_ring_raw(mdev, data + 5 * i, n);
+	}
+	return 0;
+}
+
 static int mga_check_rect(struct mga_submit *s, u32 index, u32 offset,
 			  u32 pitch, u32 cpp, u32 x, u32 y, u32 w, u32 h,
 			  u32 flags, u32 *addr)
@@ -733,11 +1006,40 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 	maccess = mga_maccess_for_cpp(pkt.cpp);
 	if (maccess < 0)
 		return MGA_REJECT(s, "cpp %u", pkt.cpp);
+	if (mga_is_storm(mdev) &&
+	    (!mga_storm_pitch_ok(pkt.pitch) || pkt.offset % 512))
+		return MGA_REJECT(s, "clear pitch %u offset 0x%x", pkt.pitch,
+				  pkt.offset);
 	ret = mga_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, pkt.cpp,
 			     pkt.x, pkt.y, pkt.width, pkt.height,
 			     MGA_SUBMIT_BO_WRITE, &dst);
 	if (ret || !s->emit)
 		return ret;
+
+	if (mga_is_storm(mdev)) {
+		u32 org = dst / pkt.cpp;
+
+		ret = mga_ring_begin(mdev, 3);
+		if (ret)
+			return ret;
+
+		/* No clipper disable: clip to the rectangle itself */
+		DMA_BLOCK(MGA_MACCESS, maccess,
+			  MGA_PITCH, pkt.pitch,
+			  MGA_YDSTORG, org, MGA_PLNWT, pkt.mask);
+
+		DMA_BLOCK(MGA_CXBNDRY, ((pkt.x + pkt.width - 1) << 16) | pkt.x,
+			  MGA_YTOP, pkt.y * pkt.pitch + org,
+			  MGA_YBOT, (pkt.y + pkt.height - 1) * pkt.pitch + org,
+			  MGA_FCOL, pkt.value);
+
+		DMA_BLOCK(MGA_YDSTLEN, (pkt.y << 16) | pkt.height,
+			  MGA_FXBNDRY, ((pkt.x + pkt.width) << 16) | pkt.x,
+			  MGA_DMAPAD, 0x00000000,
+			  MGA_DWGCTL + MGA_EXEC, mdev->clear_cmd);
+		s->dirty |= MGA_UPLOAD_CONTEXT;
+		return 0;
+	}
 
 	ret = mga_ring_begin(mdev, 4);
 	if (ret)
@@ -786,6 +1088,10 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 			     pkt.height, MGA_SUBMIT_BO_READ, &src);
 	if (ret)
 		return ret;
+	if (mga_is_storm(mdev) &&
+	    (!mga_storm_pitch_ok(pkt.dst_pitch) || pkt.dst_offset % 512))
+		return MGA_REJECT(s, "blit pitch %u offset 0x%x", pkt.dst_pitch,
+				  pkt.dst_offset);
 	ret = mga_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
 			     pkt.cpp, pkt.dst_x, pkt.dst_y, pkt.width,
 			     pkt.height, MGA_SUBMIT_BO_WRITE, &dst);
@@ -816,6 +1122,36 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 		start += w;
 	else
 		end += w;
+
+	/* Source addresses are absolute pixel addresses, the destination is
+	 * relative to YDSTORG
+	 */
+	if (mga_is_storm(mdev)) {
+		u32 org = dst / pkt.cpp;
+
+		start += src / pkt.cpp;
+		end += src / pkt.cpp;
+
+		DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY & ~MGA_CLIPDIS,
+			  MGA_PLNWT, pkt.planemask,
+			  MGA_MACCESS, maccess, MGA_PITCH, pkt.dst_pitch);
+
+		DMA_BLOCK(MGA_YDSTORG, org,
+			  MGA_SGN, sgn,
+			  MGA_AR5, (sgn & BLIT_UP) ? -pkt.src_pitch : pkt.src_pitch,
+			  MGA_CXBNDRY, ((pkt.dst_x + w) << 16) | pkt.dst_x);
+
+		DMA_BLOCK(MGA_YTOP, pkt.dst_y * pkt.dst_pitch + org,
+			  MGA_YBOT, (pkt.dst_y + pkt.height - 1) * pkt.dst_pitch + org,
+			  MGA_AR0, end, MGA_AR3, start);
+
+		DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+			  MGA_DMAPAD, 0x00000000,
+			  MGA_FXBNDRY, ((pkt.dst_x + w) << 16) | pkt.dst_x,
+			  MGA_YDSTLEN + MGA_EXEC, (dsty << 16) | pkt.height);
+		s->dirty |= MGA_UPLOAD_CONTEXT;
+		return 0;
+	}
 
 	mga_emit_dwgsync(s);
 
@@ -872,7 +1208,7 @@ static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
 		if (len > ndw - pos)
 			return MGA_REJECT(s, "packet 0x%x at %u overruns %u dwords",
 					  hdr, pos - 1, ndw);
-		if (type != MGA_PKT_VERTEX &&
+		if (type != MGA_PKT_VERTEX && type != MGA_PKT_DRAW &&
 		    (type >= ARRAY_SIZE(mga_pkt_size) || !mga_pkt_size[type] ||
 		     len != mga_pkt_size[type]))
 			return MGA_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -898,6 +1234,9 @@ static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case MGA_PKT_BLIT:
 			ret = mga_pkt_blit(s, data);
+			break;
+		case MGA_PKT_DRAW:
+			ret = mga_pkt_draw(s, data, len);
 			break;
 		default:
 			ret = -EINVAL;

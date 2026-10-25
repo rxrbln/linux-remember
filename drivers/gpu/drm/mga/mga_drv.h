@@ -1,4 +1,4 @@
-/* mga_drv.h -- Private header for the Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drv.h -- Private header for the Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Mon Dec 13 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -55,7 +55,7 @@
 #define DRIVER_AUTHOR		"Gareth Hughes, VA Linux Systems Inc."
 
 #define DRIVER_NAME		"mga"
-#define DRIVER_DESC		"Matrox G200/G400"
+#define DRIVER_DESC		"Matrox Mystique/Millennium II/G200/G400"
 
 #define DRIVER_MAJOR		4
 #define DRIVER_MINOR		0
@@ -216,6 +216,15 @@ static inline u32 mga_bo_vram_offset(struct mga_bo *bo)
 	return bo->tbo.resource->start << PAGE_SHIFT;
 }
 
+/* MGA-1064SG (Mystique) and MGA-2164W (Millennium II): no WARP setup engine,
+ * no AGP texturing, no DWGSYNC and no source/destination origin registers
+ */
+static inline bool mga_is_storm(struct mga_device *mdev)
+{
+	return mdev->chipset == MGA_CARD_TYPE_1064SG ||
+	       mdev->chipset == MGA_CARD_TYPE_2164W;
+}
+
 static inline bool mga_bo_in_agp(struct mga_bo *bo)
 {
 	return bo->tbo.resource->mem_type == TTM_PL_TT;
@@ -229,6 +238,7 @@ void mga_engine_reset(struct mga_device *mdev);
 int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks);
 void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3);
+void mga_ring_raw(struct mga_device *mdev, const u32 *blocks, u32 nblocks);
 int mga_ring_kick(struct mga_device *mdev);
 int mga_wait_idle_locked(struct mga_device *mdev);
 int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
@@ -254,6 +264,7 @@ struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
 bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
 int mga_seq_wait(struct mga_device *mdev, u64 seqno);
 void mga_fence_fail_all(struct mga_device *mdev);
+bool mga_softrap_ack(struct mga_device *mdev);
 
 void mga_stats_init(struct mga_device *mdev);
 
@@ -326,12 +337,15 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #define MGA_AR4				0x1c70
 #define MGA_AR5				0x1c74
 #define MGA_AR6				0x1c78
+#define MGA_BCOL			0x1c20
 
 #define MGA_CXBNDRY			0x1c80
 #define MGA_CXLEFT			0x1ca0
 #define MGA_CXRIGHT			0x1ca4
 
 #define MGA_DMAPAD			0x1c54
+#define MGA_DR0				0x1cc0
+#define MGA_DR15			0x1cfc
 #define MGA_DSTORG			0x2cb8
 #define MGA_DWGCTL			0x1c00
 #	define MGA_OPCOD_MASK			(15 << 0)
@@ -410,6 +424,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_MA_DIT555			(1u << 31)
 
 #define MGA_OPMODE			0x1e54
+#	define MGA_OPMODE_DMAMOD_MASK		(3 << 2)
 #	define MGA_OPMODE_DMADATASIZ_MASK	(3 << 8)
 #	define MGA_OPMODE_DIRDATASIZ_MASK	(3 << 16)
 #	define MGA_OPMODE_DIRDATASIZ_SHIFT	16
@@ -462,6 +477,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_TMC_TPITCHLIN		(1 << 8)
 #	define MGA_TMC_TPITCHEXT_SHIFT		9
 #	define MGA_TMC_TPITCHEXT_MASK		(0x7ff << 9)
+#	define MGA_TMC_TPITCH_SHIFT		16	/* 1064SG/2164W: 8 << n texels */
+#	define MGA_TMC_TPITCH_MASK		(7 << 16)
 #define MGA_TEXCTL2			0x2c3c
 #	define MGA_DUALTEX			(1 << 7)
 #	define MGA_G400_TC2_MAGIC		(1 << 15)
@@ -481,6 +498,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_TEXORGACC_AGP		(1 << 1)
 #	define MGA_TEXORGOFFSETSEL		(1 << 2)
 #	define MGA_TEXORG_ADDR_MASK		(~0x1fu)
+#define MGA_TMR0			0x2c00
+#define MGA_TMR8			0x2c20
 #define MGA_TEXORG1			0x2ca4
 #define MGA_TEXORG2			0x2ca8
 #define MGA_TEXORG3			0x2cac
@@ -511,6 +530,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_WCACHEFLUSH_ENABLE		(1 << 3)
 #define MGA_WVRTXSZ			0x1dcc
 
+#define MGA_XDST			0x1cb0
 #define MGA_YBOT			0x1c9c
 #define MGA_YDST			0x1c90
 #define MGA_YDSTLEN			0x1c88

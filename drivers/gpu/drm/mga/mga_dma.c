@@ -1,4 +1,4 @@
-/* mga_dma.c -- DMA support for mga g200/g400 -*- linux-c -*-
+/* mga_dma.c -- DMA support for mga 1064sg/2164w/g200/g400 -*- linux-c -*-
  * Created: Mon Dec 13 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -86,7 +86,8 @@ void mga_engine_reset(struct mga_device *mdev)
 	MGA_WRITE(MGA_IEN, MGA_SOFTRAPIEN);
 	spin_unlock_irqrestore(&mdev->hw_lock, flags);
 
-	mga_warp_init(mdev);
+	if (!mga_is_storm(mdev))
+		mga_warp_init(mdev);
 	mdev->warp_pipe = ~0;
 	mdev->prim_tail = 0;
 	mdev->dma_started = false;
@@ -111,9 +112,11 @@ void mga_engine_reset(struct mga_device *mdev)
 
 static void mga_ring_trailer(struct mga_device *mdev, u64 seq)
 {
+	/* Without DWGSYNC the batch retires once the engine is idle */
 	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
 		  MGA_DMAPAD, 0x00000000,
-		  MGA_DWGSYNC, MGA_SYNC_TAG(seq & MGA_SYNC_SEQ_MASK),
+		  mga_is_storm(mdev) ? MGA_DMAPAD : MGA_DWGSYNC,
+		  MGA_SYNC_TAG(seq & MGA_SYNC_SEQ_MASK),
 		  MGA_SOFTRAP, 0x00000000);
 
 	/* The engine reads ahead, see page 4-16 of the G400 manual */
@@ -139,6 +142,25 @@ void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 	mdev->prim_tail += DMA_BLOCK_SIZE;
 }
 
+/* Blocks already in the pseudo-DMA format, header indices included */
+void mga_ring_raw(struct mga_device *mdev, const u32 *blocks, u32 nblocks)
+{
+	struct mga_prim_slot *slot =
+		&mdev->prim[(mdev->seq_queued + 1) % MGA_PRIM_SLOTS];
+	u32 ndw = nblocks * DMA_BLOCK_SIZE / sizeof(u32);
+
+#ifdef __BIG_ENDIAN
+	__le32 *p = (__le32 *)(slot->cpu + mdev->prim_tail);
+	u32 i;
+
+	for (i = 0; i < ndw; i++)
+		p[i] = cpu_to_le32(blocks[i]);
+#else
+	memcpy(slot->cpu + mdev->prim_tail, blocks, ndw * sizeof(u32));
+#endif
+	mdev->prim_tail += nblocks * DMA_BLOCK_SIZE;
+}
+
 int mga_wait_idle_locked(struct mga_device *mdev)
 {
 	ktime_t t0 = ktime_get();
@@ -161,13 +183,19 @@ int mga_wait_idle_locked(struct mga_device *mdev)
 	return 0;
 }
 
-/* Our DMA data is little-endian, keep the engine from swapping it */
+/* Our DMA data is little-endian, keep the engine from swapping it; the
+ * 1064SG/2164W also take the pseudo-DMA mode from OPMODE, the X server may
+ * leave it in BLIT mode
+ */
 static void mga_dma_noswap(struct mga_device *mdev)
 {
+	u32 mask = MGA_OPMODE_DMADATASIZ_MASK;
 	u32 opmode = MGA_READ(MGA_OPMODE);
 
-	if (opmode & MGA_OPMODE_DMADATASIZ_MASK)
-		MGA_WRITE(MGA_OPMODE, opmode & ~MGA_OPMODE_DMADATASIZ_MASK);
+	if (mga_is_storm(mdev))
+		mask |= MGA_OPMODE_DMAMOD_MASK;
+	if (opmode & mask)
+		MGA_WRITE(MGA_OPMODE, opmode & ~mask);
 }
 
 /* Hand the DMA swapping of the display driver back for its own transfers */
@@ -338,7 +366,7 @@ int mga_dma_init(struct mga_device *mdev)
 			mdev->prim[i].bus = bus;
 		}
 
-		for (i = 0; i < MGA_VTX_CHUNKS; i++) {
+		for (i = 0; i < MGA_VTX_CHUNKS && !mga_is_storm(mdev); i++) {
 			mdev->vtx[i].cpu = dmam_alloc_coherent(dev,
 							       MGA_VTX_CHUNK_SIZE,
 							       &bus, GFP_KERNEL);
@@ -348,6 +376,9 @@ int mga_dma_init(struct mga_device *mdev)
 			mdev->vtx[i].seqno = 0;
 		}
 	}
+
+	if (mga_is_storm(mdev))
+		goto no_warp;
 
 	/* The WARP pipes need 256 byte alignment, both areas are page aligned */
 	if (mdev->agp_mem) {
@@ -375,10 +406,14 @@ int mga_dma_init(struct mga_device *mdev)
 		return ret;
 	}
 
+no_warp:
 	if (mdev->sgram)
 		mdev->clear_cmd = MGA_DWGCTL_CLEAR | MGA_ATYPE_BLK;
 	else
 		mdev->clear_cmd = MGA_DWGCTL_CLEAR | MGA_ATYPE_RSTR;
+	/* The 1064SG/2164W cannot disable the clipper, bit 31 is reserved */
+	if (mga_is_storm(mdev))
+		mdev->clear_cmd &= ~MGA_CLIPDIS;
 
 	mdev->warp_pipe = ~0;
 	mdev->prim_tail = 0;

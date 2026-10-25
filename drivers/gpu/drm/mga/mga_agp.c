@@ -44,8 +44,9 @@ int mga_agp_init(struct mga_device *mdev)
 	u32 rates, mode;
 	int ret;
 
+	/* The 1064SG/2164W AGP boards only texture from video memory */
 	if (!mga_agpmode || !pci_find_capability(pdev, PCI_CAP_ID_AGP) ||
-	    mga_agp_blocked(pdev))
+	    mga_agp_blocked(pdev) || mga_is_storm(mdev))
 		return 0;
 
 	mdev->agp_bridge = agp_backend_acquire(pdev);

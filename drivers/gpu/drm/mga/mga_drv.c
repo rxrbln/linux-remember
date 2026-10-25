@@ -1,4 +1,4 @@
-/* mga_drv.c -- Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drv.c -- Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Mon Dec 13 01:56:22 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -59,7 +59,7 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = mdev->vram_size;
 		break;
 	case MGA_PARAM_VERTEX_MAX:
-		args->value = MGA_VTX_CHUNK_SIZE;
+		args->value = mga_is_storm(mdev) ? 0 : MGA_VTX_CHUNK_SIZE;
 		break;
 	case MGA_PARAM_SGRAM:
 		args->value = mdev->sgram;
@@ -163,12 +163,27 @@ static resource_size_t mga_probe_vram(struct mga_device *mdev,
 	return offset;
 }
 
+static const char *mga_chip_name(struct mga_device *mdev)
+{
+	switch (mdev->chipset) {
+	case MGA_CARD_TYPE_1064SG:
+		return "1064SG";
+	case MGA_CARD_TYPE_2164W:
+		return "2164W";
+	case MGA_CARD_TYPE_G200:
+		return "G200";
+	default:
+		return "G400";
+	}
+}
+
 static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	struct mga_device *mdev;
 	struct drm_device *dev;
 	resource_size_t fb_len;
 	void __iomem *fb;
+	int mmio_bar = 1, fb_bar = 0;
 	u32 option;
 	int ret;
 
@@ -189,13 +204,19 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	pci_set_master(pdev);
 
-	/* BAR 1 contains registers, BAR 0 the frame buffer aperture */
-	mdev->mmio = pcim_iomap_region(pdev, 1, "mga-mmio");
+	/* BAR 1 contains registers, BAR 0 the frame buffer aperture, swapped on
+	 * 1064SG before revision 3 like the X driver does
+	 */
+	if (mdev->chipset == MGA_CARD_TYPE_1064SG && pdev->revision < 3) {
+		mmio_bar = 0;
+		fb_bar = 1;
+	}
+	mdev->mmio = pcim_iomap_region(pdev, mmio_bar, "mga-mmio");
 	if (IS_ERR(mdev->mmio))
 		return PTR_ERR(mdev->mmio);
 
-	mdev->fb_base = pci_resource_start(pdev, 0);
-	fb_len = min_t(resource_size_t, pci_resource_len(pdev, 0), SZ_32M);
+	mdev->fb_base = pci_resource_start(pdev, fb_bar);
+	fb_len = min_t(resource_size_t, pci_resource_len(pdev, fb_bar), SZ_32M);
 
 	fb = ioremap(mdev->fb_base, fb_len);
 	if (!fb)
@@ -209,7 +230,8 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 
 	pci_read_config_dword(pdev, MGA_PCI_OPTION, &option);
-	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 &&
+	/* OPTION bit 14 is reserved on the 1064SG/2164W */
+	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 && !mga_is_storm(mdev) &&
 		      (option & MGA_OPTION_SGRAM);
 
 	ret = mga_irq_init(mdev);
@@ -243,9 +265,10 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_reserve;
 
-	drm_info(dev, "%s, %llu KiB %s, %s DMA\n",
-		 mdev->chipset >= MGA_CARD_TYPE_G400 ? "G400" : "G200",
-		 (u64)mdev->vram_size >> 10, mdev->sgram ? "SGRAM" : "SDRAM",
+	drm_info(dev, "%s, %llu KiB %s, %s DMA\n", mga_chip_name(mdev),
+		 (u64)mdev->vram_size >> 10,
+		 mdev->chipset == MGA_CARD_TYPE_2164W ? "WRAM" :
+		 mdev->chipset == MGA_CARD_TYPE_1064SG || mdev->sgram ? "SGRAM" : "SDRAM",
 		 mdev->agp_mem ? "AGP" : "PCI");
 	return 0;
 
@@ -275,6 +298,10 @@ static void mga_pci_remove(struct pci_dev *pdev)
 }
 
 static const struct pci_device_id mga_pciidlist[] = {
+	{ PCI_VDEVICE(MATROX, 0x051a), MGA_CARD_TYPE_1064SG },
+	{ PCI_VDEVICE(MATROX, 0x051e), MGA_CARD_TYPE_1064SG },
+	{ PCI_VDEVICE(MATROX, 0x051b), MGA_CARD_TYPE_2164W },
+	{ PCI_VDEVICE(MATROX, 0x051f), MGA_CARD_TYPE_2164W },
 	{ PCI_VDEVICE(MATROX, 0x0520), MGA_CARD_TYPE_G200 },
 	{ PCI_VDEVICE(MATROX, 0x0521), MGA_CARD_TYPE_G200 },
 	{ PCI_VDEVICE(MATROX, 0x0525), MGA_CARD_TYPE_G400 },
