@@ -93,7 +93,11 @@ enum savage_family {
 #define SAVAGE_SLOTS		8	/* queued command DMA batches */
 #define SAVAGE_MAX_SUBMIT_BOS	65536
 #define SAVAGE_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
-#define SAVAGE_LOCKUP_TIMEOUT	(2 * HZ)
+/* A batch without its event tag after this is a lockup.  The status words
+ * show no progress inside a batch, and one batch of large blended
+ * textured primitives legitimately runs for seconds.
+ */
+#define SAVAGE_LOCKUP_TIMEOUT	(10 * HZ)
 
 /* The 3D engine addresses 32 MiB (14 bit offsets of 2 KiB) */
 #define SAVAGE_3D_ADDR_LIMIT	SZ_32M
