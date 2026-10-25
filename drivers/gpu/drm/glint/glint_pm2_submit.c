@@ -330,12 +330,20 @@ static int glint_pm2_pkt_texture(struct glint_submit *s, const u32 *data)
 		pprod = glint_pm2_pprod(pkt.pitch);
 		if (pkt.pad || (rm & ~PM2_TRM_USER) || wl > PM2_TRM_MAX_LOG2 ||
 		    hl > PM2_TRM_MAX_LOG2 || !bits || pprod < 0 ||
-		    (pkt.map_format & ~PM2_TMF_TEXEL_SIZE_MASK))
+		    (pkt.map_format & ~(PM2_TMF_TEXEL_SIZE_MASK | PM2_TMF_SUBPATCH)) ||
+		    ((pkt.map_format & PM2_TMF_SUBPATCH) && bits != 16 && bits != 32))
 			return GLINT_REJECT(s, "texture read mode 0x%x format 0x%x pitch %u",
 					    rm, pkt.map_format, pkt.pitch);
 
-		/* Wrapping stays inside the map (PRM p.97-98) */
-		texels = (u64)(BIT(hl) - 1) * pkt.pitch + BIT(wl);
+		/* Wrapping stays inside the map (PRM p.97-98).  Subpatched maps
+		 * consist of 32x32 texel patches, row by row (measured): the
+		 * last patch row and column are addressed in full.
+		 */
+		if (pkt.map_format & PM2_TMF_SUBPATCH)
+			texels = (u64)(DIV_ROUND_UP(BIT(hl), 32) - 1) * 32 * pkt.pitch +
+				 DIV_ROUND_UP(BIT(wl), 32) * 1024;
+		else
+			texels = (u64)(BIT(hl) - 1) * pkt.pitch + BIT(wl);
 		if (bits == 4)
 			ret = glint_pm2_address(s, pkt.bo, pkt.offset,
 						DIV_ROUND_UP(texels, 2), 1,

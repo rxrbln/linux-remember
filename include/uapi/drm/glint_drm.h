@@ -82,6 +82,7 @@ extern "C" {
 #define GLINT_PARAM_VRAM_SIZE	9	/* Permedia 2: bytes of unified memory, Gamma: FB_SIZE */
 #define GLINT_PARAM_DEVICE_ID	10	/* PCI vendor << 16 | device of the chip */
 #define GLINT_PARAM_FB_AVAIL	11	/* FB_SIZE minus the scanout reservation */
+#define GLINT_PARAM_PM2_SUBPATCH 12	/* 1: TextureMapFormat subpatch mode accepted */
 
 /* The FB_STRIDE and FB_PITCH values are 0 with one rasterizer or until the
  * display driver programmed the interleaved aperture.
@@ -308,10 +309,16 @@ struct drm_glint_pkt_texture {
  * read_mode is TextureReadMode (enable, wrap modes, log2 width and height
  * up to 11, bilinear filter, packed data); map_format is TextureMapFormat
  * with only the texel size field (bits 19-21: 0 8 bit, 1 16 bit, 2 32 bit,
- * 3 4 bit, 4 24 bit), the partial products follow from pitch (one of the
- * render target widths, in texels).  The map must lie in the buffer:
+ * 3 4 bit, 4 24 bit) and the subpatch bit 17 (16 and 32 bit texels,
+ * GLINT_PARAM_PM2_SUBPATCH), the partial products follow from pitch (one of
+ * the render target widths, in texels).  The map must lie in the buffer:
  * ((1 << log2 height) - 1) * pitch + (1 << log2 width) texels from offset,
  * which must be a multiple of the texel size (a byte for 4 bit texels).
+ * Subpatched maps consist of 32x32 texel patches stored row by row, patch
+ * (px, py) at texel (py * 32 * pitch + px * 1024), the texels of a patch in
+ * Morton order (s in the even, t in the odd bits of the index); the map
+ * covers ((rows - 1) * 32 * pitch + columns * 1024) texels for its patch
+ * rows and columns.
  * bo GLINT_NO_BO disables texture reads.  TextureBaseAddress is set by the
  * kernel, texels are never fetched from system memory.
  */
@@ -319,7 +326,7 @@ struct drm_glint_pkt_pm2_texture {
 	__u32 bo;		/* VRAM buffer or GLINT_NO_BO */
 	__u32 offset;		/* bytes */
 	__u32 read_mode;	/* TextureReadMode */
-	__u32 map_format;	/* TextureMapFormat texel size */
+	__u32 map_format;	/* TextureMapFormat texel size, subpatch */
 	__u32 pitch;		/* texels */
 	__u32 pad;
 };

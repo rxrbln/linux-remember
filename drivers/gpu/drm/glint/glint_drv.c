@@ -94,6 +94,9 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 	case GLINT_PARAM_DEVICE_ID:
 		args->value = gdev->device_id;
 		break;
+	case GLINT_PARAM_PM2_SUBPATCH:
+		args->value = gdev->family != GLINT_FAMILY_GAMMA;
+		break;
 	case GLINT_PARAM_FB_AVAIL:
 		mutex_lock(&gdev->submit_lock);
 		args->value = gdev->fb_size -

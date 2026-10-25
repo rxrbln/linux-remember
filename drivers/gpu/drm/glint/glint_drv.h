@@ -503,6 +503,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 #define PM2_TAG_TEXTUREMAPFORMAT	0x0b1
 #	define PM2_TMF_TEXEL_SIZE_SHIFT		19
 #	define PM2_TMF_TEXEL_SIZE_MASK		(7u << 19)
+#	define PM2_TMF_SUBPATCH		(1u << 17)
 #define PM2_TAG_TEXTUREREADMODE		0x0ce
 #	define PM2_TRM_USER			0x0103fe1f	/* enable, wrap, size, filter, packed */
 #	define PM2_TRM_ENABLE			(1u << 0)
