@@ -248,6 +248,20 @@ static int savage_tag_resync(struct savage_device *sdev)
 	return ret;
 }
 
+/*
+ * CR66 resets only the 2D engine.  The Savage4 resets the 3D engine, the
+ * master engine (command DMA, vertex fetch) and the bus masters through
+ * CR3F, writable while CR6F bit 0 is set, which is cleared right after.
+ */
+static void savage_crtc_reset_units(struct savage_device *sdev, u8 units)
+{
+	u8 cr6f = savage_crtc_read(sdev, 0x6f);
+
+	savage_crtc_write(sdev, 0x6f, cr6f | 0x01);
+	savage_crtc_write(sdev, 0x3f, units);
+	savage_crtc_write(sdev, 0x6f, cr6f & ~0x01);
+}
+
 void savage_engine_reset(struct savage_device *sdev)
 {
 	u32 fifo = 0, miu = 0, streams = 0, misc = 0;
@@ -277,6 +291,13 @@ void savage_engine_reset(struct savage_device *sdev)
 	shadow = SAVAGE_READ(SAVAGE_SHADOW_STATUS_ADDR);
 	gbd_lo = SAVAGE_READ(SAVAGE_BCI_GLB_BD_LOW);
 	gbd_hi = SAVAGE_READ(SAVAGE_BCI_GLB_BD_HIGH);
+
+	if (sdev->family == S3_SAVAGE4) {
+		/* ME, 3D and PCI master, AGP master when used */
+		savage_crtc_reset_units(sdev, sdev->agp_ready ? 0x1e : 0x1a);
+		usleep_range(10000, 11000);
+		savage_crtc_reset_units(sdev, 0);
+	}
 
 	cr66 = savage_crtc_read(sdev, 0x66);
 	usleep_range(10000, 11000);
