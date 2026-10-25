@@ -256,6 +256,8 @@ static int savage_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (ret)
 		goto err_agp;
 
+	savage_stats_init(sdev);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;

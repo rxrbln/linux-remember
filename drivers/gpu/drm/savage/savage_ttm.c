@@ -71,10 +71,10 @@ static void savage_agp_tt_release(struct ttm_tt *tt)
 }
 #endif
 
-static int savage_bo_move(struct ttm_buffer_object *bo, bool evict,
-			  struct ttm_operation_ctx *ctx,
-			  struct ttm_resource *new_mem,
-			  struct ttm_place *hop)
+static int savage_bo_move_mem(struct ttm_buffer_object *bo, bool evict,
+			      struct ttm_operation_ctx *ctx,
+			      struct ttm_resource *new_mem,
+			      struct ttm_place *hop)
 {
 	struct ttm_resource *old_mem = bo->resource;
 	int ret;
@@ -131,6 +131,23 @@ static int savage_bo_move(struct ttm_buffer_object *bo, bool evict,
 	}
 #endif
 	return ttm_bo_move_memcpy(bo, ctx, new_mem);
+}
+
+static int savage_bo_move(struct ttm_buffer_object *bo, bool evict,
+			  struct ttm_operation_ctx *ctx,
+			  struct ttm_resource *new_mem,
+			  struct ttm_place *hop)
+{
+	struct savage_stats *st = &bdev_to_savage(bo->bdev)->stats;
+	ktime_t t0 = ktime_get();
+	int ret = savage_bo_move_mem(bo, evict, ctx, new_mem, hop);
+
+	if (!ret) {
+		atomic64_inc(&st->moves);
+		atomic64_add(new_mem->size, &st->move_bytes);
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &st->move_ns);
+	}
+	return ret;
 }
 
 static int savage_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)

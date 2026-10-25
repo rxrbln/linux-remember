@@ -967,6 +967,7 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 	struct savage_submit *s;
 	struct dma_fence *fence;
 	struct drm_exec exec;
+	ktime_t t0 = ktime_get(), tv;
 	u64 seq_start;
 	u32 *cmds = NULL;
 	u32 i;
@@ -1053,6 +1054,7 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s->nr_bos; i++)
 		s->bos[i].vram_only = s->bos[i].bo->submit_vram_only;
 
+	tv = ktime_get();
 	for (i = 0; i < s->nr_bos; i++) {
 		struct savage_bo *bo = s->bos[i].bo;
 
@@ -1067,6 +1069,8 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 			goto out_unlock;
 		}
 	}
+
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)), &sdev->stats.validate_ns);
 
 	/* Reserved buffers are not evicted by the validation of later ones */
 	for (i = 0; i < s->nr_bos; i++) {
@@ -1101,6 +1105,9 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 out_unlock:
 	drm_exec_fini(&exec);
 	mutex_unlock(&sdev->submit_lock);
+	atomic64_inc(&sdev->stats.submits);
+	atomic64_add(args->cmds_size, &sdev->stats.cmd_bytes);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &sdev->stats.submit_ns);
 out_put:
 	for (i = 0; i < s->nr_bos; i++)
 		drm_gem_object_put(&s->bos[i].bo->tbo.base);
@@ -1132,9 +1139,14 @@ int savage_engine_ioctl(struct drm_device *dev, void *data,
 		if (sdev->engine_owner && sdev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
+			ktime_t t0 = ktime_get();
+
 			ret = savage_wait_idle_locked(sdev);
 			if (!ret)
 				sdev->engine_owner = file_priv;
+			atomic64_inc(&sdev->stats.engine_acquires);
+			atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+				     &sdev->stats.acquire_wait_ns);
 		}
 		mutex_unlock(&sdev->submit_lock);
 		return ret;

@@ -107,8 +107,19 @@ struct savage_slot {
 	u32 len;		/* bytes of the batch queued in the slot */
 };
 
+/* Counters and wall time in ns, shown in debugfs savage_stats */
+struct savage_stats {
+	atomic64_t submits, batches, cmd_bytes;
+	atomic64_t submit_ns, validate_ns;
+	atomic64_t engine_acquires, acquire_wait_ns;
+	atomic64_t resyncs, resync_ns;
+	atomic64_t slot_wait_ns;
+	atomic64_t moves, move_bytes, move_ns;
+};
+
 struct savage_device {
 	struct drm_device drm;
+	struct savage_stats stats;
 	struct ttm_device bdev;
 
 	void __iomem *mmio;
@@ -216,6 +227,7 @@ static inline bool savage_is_s3d(struct savage_device *sdev)
 int savage_dma_init(struct savage_device *sdev);
 void savage_dma_fini(struct savage_device *sdev);
 void savage_engine_reset(struct savage_device *sdev);
+void savage_stats_init(struct savage_device *sdev);
 __le32 *savage_emit_begin(struct savage_device *sdev, u32 n, int *ret);
 void savage_emit_end(struct savage_device *sdev, __le32 *p);
 int savage_kick(struct savage_device *sdev);

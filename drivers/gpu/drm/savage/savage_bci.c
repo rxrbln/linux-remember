@@ -27,8 +27,11 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+
+#include <drm/drm_debugfs.h>
 
 #include "savage_drv.h"
 
@@ -220,6 +223,8 @@ static int savage_tag_resync(struct savage_device *sdev)
 	__le32 cmd[2];
 	int ret;
 
+	ktime_t t0 = ktime_get();
+
 	cmd[0] = cpu_to_le32(BCI_CMD_WAIT | BCI_CMD_WAIT_2D | BCI_CMD_WAIT_3D);
 	cmd[1] = cpu_to_le32(BCI_CMD_UPDATE_EVENT_TAG |
 			     SAVAGE_TAG(sdev->seq_emitted));
@@ -228,6 +233,8 @@ static int savage_tag_resync(struct savage_device *sdev)
 		ret = savage_wait_idle_empty(sdev);
 	if (!ret)
 		sdev->tag_resync = false;
+	atomic64_inc(&sdev->stats.resyncs);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &sdev->stats.resync_ns);
 	return ret;
 }
 
@@ -528,7 +535,11 @@ void savage_fence_fini(struct savage_device *sdev)
 
 static int savage_wait_batch(struct savage_device *sdev, u64 seq)
 {
-	if (savage_seq_wait(sdev, seq)) {
+	ktime_t t0 = ktime_get();
+	int ret = savage_seq_wait(sdev, seq);
+
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &sdev->stats.slot_wait_ns);
+	if (ret) {
 		savage_engine_reset(sdev);
 		return -EIO;
 	}
@@ -589,6 +600,7 @@ int savage_kick(struct savage_device *sdev)
 	if (ret)
 		goto err;
 
+	atomic64_inc(&sdev->stats.batches);
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	sdev->seq_queued = seq;
 	sdev->seq_emitted = seq;
@@ -700,4 +712,37 @@ void savage_dma_fini(struct savage_device *sdev)
 	if (savage_seq_wait(sdev, sdev->seq_queued))
 		savage_engine_reset(sdev);
 	mutex_unlock(&sdev->submit_lock);
+}
+
+/* ================================================================
+ * Statistics
+ */
+
+static int savage_stats_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct savage_device *sdev = to_savage_device(entry->dev);
+	struct savage_stats *st = &sdev->stats;
+
+	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
+		   sdev->seq_queued, sdev->seq_emitted, sdev->seq_retired);
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\n",
+		   atomic64_read(&st->submits), atomic64_read(&st->batches),
+		   atomic64_read(&st->cmd_bytes));
+	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nslot_wait_ns %lld\n",
+		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
+		   atomic64_read(&st->slot_wait_ns));
+	seq_printf(m, "engine_acquires %lld\nacquire_wait_ns %lld\nresyncs %lld\nresync_ns %lld\n",
+		   atomic64_read(&st->engine_acquires),
+		   atomic64_read(&st->acquire_wait_ns),
+		   atomic64_read(&st->resyncs), atomic64_read(&st->resync_ns));
+	seq_printf(m, "moves %lld\nmove_bytes %lld\nmove_ns %lld\n",
+		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
+		   atomic64_read(&st->move_ns));
+	return 0;
+}
+
+void savage_stats_init(struct savage_device *sdev)
+{
+	drm_debugfs_add_file(&sdev->drm, "savage_stats", savage_stats_show, NULL);
 }
