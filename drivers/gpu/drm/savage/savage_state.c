@@ -207,26 +207,93 @@ static bool savage_reg_allowed(struct savage_device *sdev, u32 reg)
 }
 
 /* Texture registers and DrawLocalCtrl (S4), fog control (S3D) are local */
-static bool savage_reg_global(struct savage_submit *s, u32 reg, u32 val)
+/*
+ * Bits of a register that affect rendering with the state in out: fields
+ * of a disabled function (alpha test, fog, stencil, depth test) are don't
+ * care, a change limited to them is not emitted.
+ */
+static u32 savage_reg_live(struct savage_submit *s, u32 reg, const u32 *out)
+{
+	if (savage_is_s3d(s->sdev)) {
+		u32 draw = out[R(SAVAGE_REG_DRAWCTRL_S3D)];
+		u32 zbuf = out[R(SAVAGE_REG_ZBUFCTRL_S3D)];
+		u32 fog = out[R(SAVAGE_REG_FOGCTRL_S3D)];
+
+		switch (reg) {
+		case SAVAGE_REG_DRAWCTRL_S3D:
+			return (draw & SAVAGE_DRAWCTRL_ALPHATEST_S3D) ? ~0u :
+				~SAVAGE_DRAWCTRL_ALPHAFUNC_S3D;
+		case SAVAGE_REG_ZBUFCTRL_S3D:
+			return (zbuf & SAVAGE_ZBUFCTRL_ZBUFEN) ? ~0u :
+				~SAVAGE_ZBUFCTRL_ZCMP;
+		case SAVAGE_REG_FOGCTRL_S3D:
+			return (fog & SAVAGE_FOGCTRL_FOGEN) ? ~0u :
+				SAVAGE_FOGCTRL_FOGEN;
+		default:
+			if (reg >= SAVAGE_REG_FOGTABLE_S3D &&
+			    reg < SAVAGE_REG_FOGCTRL_S3D)
+				return (fog & SAVAGE_FOGCTRL_FOGEN) &&
+				       !(fog & SAVAGE_FOGCTRL_VERTEX) ? ~0u : 0;
+			return ~0u;
+		}
+	} else {
+		u32 draw1 = out[R(SAVAGE_REG_DRAWCTRL1_S4)];
+		u32 zbuf = out[R(SAVAGE_REG_ZBUFCTRL_S4)];
+		u32 fog = out[R(SAVAGE_REG_FOGCTRL_S4)];
+		u32 stencil = out[R(SAVAGE_REG_STENCILCTRL_S4)];
+		u32 live;
+
+		switch (reg) {
+		case SAVAGE_REG_DRAWCTRL0_S4:
+			return (draw1 & SAVAGE_DRAWCTRL1_ALPHATEST_S4) ? ~0u :
+				~SAVAGE_DRAWCTRL0_ALPHAREF_S4;
+		case SAVAGE_REG_DRAWCTRL1_S4:
+			return (draw1 & SAVAGE_DRAWCTRL1_ALPHATEST_S4) ? ~0u :
+				~SAVAGE_DRAWCTRL1_ALPHAFUNC_S4;
+		case SAVAGE_REG_ZBUFCTRL_S4:
+			live = ~0u;
+			if (!(zbuf & SAVAGE_ZBUFCTRL_ZBUFEN))
+				live &= ~SAVAGE_ZBUFCTRL_ZCMP;
+			if (!(stencil & SAVAGE_STENCILCTRL_EN_S4))
+				live &= ~SAVAGE_ZBUFCTRL_STENCILREF_S4;
+			return live;
+		case SAVAGE_REG_STENCILCTRL_S4:
+			return (stencil & SAVAGE_STENCILCTRL_EN_S4) ? ~0u :
+				SAVAGE_STENCILCTRL_EN_S4;
+		case SAVAGE_REG_FOGCTRL_S4:
+			return (fog & SAVAGE_FOGCTRL_FOGEN) ? ~0u :
+				SAVAGE_FOGCTRL_FOGEN;
+		default:
+			if (reg >= SAVAGE_REG_FOGTABLE_S4 &&
+			    reg < SAVAGE_REG_FOGCTRL_S4)
+				return (fog & SAVAGE_FOGCTRL_FOGEN) &&
+				       !(fog & SAVAGE_FOGCTRL_VERTEX) ? ~0u : 0;
+			return ~0u;
+		}
+	}
+}
+
+/* Bits that need an idle 3D engine when changed, the others are local */
+static u32 savage_reg_global(struct savage_submit *s, u32 reg)
 {
 	if (!savage_is_s3d(s->sdev))
-		return reg > SAVAGE_REG_TEXDESCR_S4;
+		return reg > SAVAGE_REG_TEXDESCR_S4 ? ~0u : 0;
 
 	if (reg <= SAVAGE_REG_TEXCTRL_S3D || reg == SAVAGE_REG_FOGCTRL_S3D)
-		return false;
-	if (!test_bit(R(reg), s->hw_valid))
-		return true;
+		return 0;
 	if (reg == SAVAGE_REG_DRAWCTRL_S3D)
-		return (val ^ s->hw[R(reg)]) & SAVAGE_DRAWCTRL_S3D_GLOBAL;
+		return SAVAGE_DRAWCTRL_S3D_GLOBAL;
 	if (reg == SAVAGE_REG_ZBUFCTRL_S3D)
-		return (val ^ s->hw[R(reg)]) & SAVAGE_ZBUFCTRL_S3D_GLOBAL;
-	return true;
+		return SAVAGE_ZBUFCTRL_S3D_GLOBAL;
+	return ~0u;
 }
 
 static void savage_state_init(struct savage_submit *s)
 {
 	memset(s->regs, 0, sizeof(s->regs));
-	bitmap_zero(s->hw_valid, SAVAGE_NR_REGS);
+	/* The registers keep their values between submissions */
+	memcpy(s->hw, s->sdev->hw_regs, sizeof(s->hw));
+	bitmap_copy(s->hw_valid, s->sdev->hw_regs_valid, SAVAGE_NR_REGS);
 	s->regs[R(SAVAGE_REG_DESTTEXRWWATERMARK_S4)] =
 		SAVAGE_DESTTEXWATERMARK_DEFAULT;
 	s->regs[R(SAVAGE_REG_ZWATERMARK_S4)] = savage_is_s3d(s->sdev) ?
@@ -369,6 +436,7 @@ static int savage_check_texture(struct savage_submit *s, const u32 *out,
 static int savage_flush_state(struct savage_submit *s)
 {
 	DECLARE_BITMAP(todo, SAVAGE_NR_REGS);
+	DECLARE_BITMAP(cause, SAVAGE_NR_REGS);
 	u32 out[SAVAGE_NR_REGS];
 	bool wait = false;
 	u32 i, u;
@@ -386,15 +454,22 @@ static int savage_flush_state(struct savage_submit *s)
 	}
 
 	bitmap_zero(todo, SAVAGE_NR_REGS);
+	bitmap_zero(cause, SAVAGE_NR_REGS);
 	for (i = 0; i < SAVAGE_NR_REGS; i++) {
 		u32 reg = SAVAGE_REG_FIRST + i;
+		u32 diff;
 
 		if (!savage_reg_allowed(s->sdev, reg))
 			continue;
-		if (test_bit(i, s->hw_valid) && s->hw[i] == out[i])
+		diff = test_bit(i, s->hw_valid) ? out[i] ^ s->hw[i] : ~0u;
+		diff &= savage_reg_live(s, reg, out);
+		if (!diff)
 			continue;
 		__set_bit(i, todo);
-		wait |= savage_reg_global(s, reg, out[i]);
+		if (diff & savage_reg_global(s, reg)) {
+			__set_bit(i, cause);
+			wait = true;
+		}
 	}
 
 	/* Savage3D texture registers need to be emitted in one chunk */
@@ -414,7 +489,12 @@ static int savage_flush_state(struct savage_submit *s)
 		if (ret)
 			return ret;
 		s->waited = true;
+		atomic64_inc(&s->sdev->stats.global_waits);
+		for_each_set_bit(i, cause, SAVAGE_NR_REGS)
+			atomic64_inc(&s->sdev->stats.wait_cause[i]);
 	}
+	for_each_set_bit(i, todo, SAVAGE_NR_REGS)
+		atomic64_inc(&s->sdev->stats.reg_emits[i]);
 
 	for (i = 0; i < SAVAGE_NR_REGS; ) {
 		u32 start, n, buf[SAVAGE_NR_REGS + 1];
@@ -1279,6 +1359,12 @@ int savage_submit_ioctl(struct drm_device *dev, void *data,
 	seq_start = sdev->seq_queued;
 	s->emit = true;
 	ret = savage_submit_parse(s, cmds, args->cmds_size / 4);
+	if (!ret) {
+		memcpy(sdev->hw_regs, s->hw, sizeof(s->hw));
+		bitmap_copy(sdev->hw_regs_valid, s->hw_valid, SAVAGE_NR_REGS);
+	} else {
+		bitmap_zero(sdev->hw_regs_valid, SAVAGE_NR_REGS);
+	}
 	if (!ret)
 		ret = savage_kick(sdev, true);
 	if (ret)
@@ -1376,6 +1462,9 @@ void savage_engine_release(struct savage_device *sdev,
 	mutex_lock(&sdev->submit_lock);
 	if (sdev->engine_owner == file_priv) {
 		sdev->engine_owner = NULL;
+		/* The display driver may have reset the engine */
+		bitmap_zero(sdev->hw_regs_valid,
+			    SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1);
 		/* The display driver may have set up the BCI and used tags */
 		savage_bci_setup(sdev);
 		sdev->tag_resync = true;

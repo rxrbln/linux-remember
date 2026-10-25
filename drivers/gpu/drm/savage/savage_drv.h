@@ -28,6 +28,7 @@
 #define __SAVAGE_DRV_H__
 
 #include <linux/agp_backend.h>
+#include <linux/bitmap.h>
 #include <linux/dma-fence.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
@@ -116,6 +117,10 @@ struct savage_stats {
 	atomic64_t resyncs, resync_ns;
 	atomic64_t slot_wait_ns;
 	atomic64_t moves, move_bytes, move_ns;
+	/* WAIT_3D for global state, emissions and wait causes per register */
+	atomic64_t global_waits;
+	atomic64_t reg_emits[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
+	atomic64_t wait_cause[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
 };
 
 struct savage_device {
@@ -133,6 +138,10 @@ struct savage_device {
 	bool use_dma;			/* command DMA, Savage4 family */
 	bool use_vtx_dma;		/* bus master vertex buffers */
 	bool can_flip;			/* primary stream address via the BCI */
+
+	/* 3D state registers as last emitted, kept across submissions */
+	u32 hw_regs[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
+	DECLARE_BITMAP(hw_regs_valid, SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1);
 	u32 bci_limit;			/* FIFO and COB entries */
 
 	/* Batch being built and the slots of queued command DMA batches,
@@ -424,6 +433,16 @@ void savage_engine_release(struct savage_device *sdev,
 
 /* Fields the kernel overrides */
 #define SAVAGE_DRAWCTRL_XYOFFSET_S3D	0x00000002
+#define SAVAGE_DRAWCTRL_ALPHATEST_S3D	0x00020000
+#define SAVAGE_DRAWCTRL_ALPHAFUNC_S3D	0x03fdc000	/* func, ref */
+#define SAVAGE_DRAWCTRL1_ALPHATEST_S4	0x80000000
+#define SAVAGE_DRAWCTRL1_ALPHAFUNC_S4	0x70000000
+#define SAVAGE_DRAWCTRL0_ALPHAREF_S4	0xff000000
+#define SAVAGE_ZBUFCTRL_ZBUFEN		0x00000020	/* both families */
+#define SAVAGE_ZBUFCTRL_ZCMP		0x00000007
+#define SAVAGE_ZBUFCTRL_STENCILREF_S4	0x00ff0000
+#define SAVAGE_FOGCTRL_FOGEN		0x10000000	/* both families */
+#define SAVAGE_FOGCTRL_VERTEX		0x20000000
 #define SAVAGE_DRAWCTRL1_XYOFFSET_S4	0x00000800
 #define SAVAGE_ZBUFCTRL_ZUPDATE_S3D	0x00000010
 #define SAVAGE_DRAWLOCAL_ZUPDATE_S4	0x08000000

@@ -306,6 +306,7 @@ void savage_engine_reset(struct savage_device *sdev)
 
 	savage_fence_fail_all(sdev);
 	sdev->tag_resync = true;
+	bitmap_zero(sdev->hw_regs_valid, SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1);
 }
 
 /* ================================================================
@@ -773,6 +774,7 @@ static int savage_stats_show(struct seq_file *m, void *data)
 	struct drm_debugfs_entry *entry = m->private;
 	struct savage_device *sdev = to_savage_device(entry->dev);
 	struct savage_stats *st = &sdev->stats;
+	unsigned int i;
 
 	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
 		   sdev->seq_queued, sdev->seq_emitted, sdev->seq_retired);
@@ -789,6 +791,14 @@ static int savage_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "moves %lld\nmove_bytes %lld\nmove_ns %lld\n",
 		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
 		   atomic64_read(&st->move_ns));
+	seq_printf(m, "global_waits %lld\n", atomic64_read(&st->global_waits));
+	for (i = 0; i < ARRAY_SIZE(st->reg_emits); i++) {
+		if (!atomic64_read(&st->reg_emits[i]))
+			continue;
+		seq_printf(m, "reg_%02x emits %lld waits %lld\n",
+			   SAVAGE_REG_FIRST + i, atomic64_read(&st->reg_emits[i]),
+			   atomic64_read(&st->wait_cause[i]));
+	}
 	return 0;
 }
 
