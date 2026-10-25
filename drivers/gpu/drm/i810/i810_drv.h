@@ -144,6 +144,7 @@ struct i810_bo {
 	struct ttm_placement placement;
 	struct ttm_place place;
 	bool display;		/* describes display driver memory, pinned */
+	u32 submit_flags;	/* scratch of the submission holding the lock */
 };
 
 struct i810_fence {

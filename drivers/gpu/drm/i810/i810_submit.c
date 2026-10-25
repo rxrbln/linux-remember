@@ -945,12 +945,24 @@ int i810_submit_ioctl(struct drm_device *dev, void *data,
 			if (!fence) {
 				ret2 = i810_wait_idle_locked(idev);
 			} else {
+				/* One fence per object: a listed duplicate has only
+				 * one reserved slot, its uses are combined
+				 */
 				for (i = 0; i < s.nr_bos; i++)
-					dma_resv_add_fence(s.bos[i].bo->tbo.base.resv,
-							   fence,
-							   (s.bos[i].flags & I810_SUBMIT_BO_WRITE) ?
+					s.bos[i].bo->submit_flags = 0;
+				for (i = 0; i < s.nr_bos; i++)
+					s.bos[i].bo->submit_flags |= s.bos[i].flags;
+				for (i = 0; i < s.nr_bos; i++) {
+					struct i810_bo *bo = s.bos[i].bo;
+
+					if (!bo->submit_flags)
+						continue;
+					dma_resv_add_fence(bo->tbo.base.resv, fence,
+							   (bo->submit_flags & I810_SUBMIT_BO_WRITE) ?
 							   DMA_RESV_USAGE_WRITE :
 							   DMA_RESV_USAGE_READ);
+					bo->submit_flags = 0;
+				}
 				dma_fence_put(fence);
 			}
 		}
