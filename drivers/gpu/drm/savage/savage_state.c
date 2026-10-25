@@ -721,15 +721,22 @@ static int savage_emit_vertices(struct savage_submit *s, u32 prim, u32 skip,
 		*p++ = cpu_to_le32(BCI_CMD_DRAW_PRIM | cont | skip |
 				   (hwprim << BCI_CMD_DRAW_PRIM_SHIFT) |
 				   (count << 16));
-		for (j = i; j < i + count; j++) {
-			u32 v = j;
+		if (!idx && prim != SAVAGE_PRIM_TRILIST_201 &&
+		    !IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
+			/* The vertices are in engine order already */
+			memcpy(p, &verts[i * vsize], count * vsize * 4);
+			p += count * vsize;
+		} else {
+			for (j = i; j < i + count; j++) {
+				u32 v = j;
 
-			if (prim == SAVAGE_PRIM_TRILIST_201)
-				v = j % 3 ? j - 1 : j + 2;
-			if (idx)
-				v = idx[v];
-			for (k = 0; k < vsize; k++)
-				*p++ = cpu_to_le32(verts[v * vsize + k]);
+				if (prim == SAVAGE_PRIM_TRILIST_201)
+					v = j % 3 ? j - 1 : j + 2;
+				if (idx)
+					v = idx[v];
+				for (k = 0; k < vsize; k++)
+					*p++ = cpu_to_le32(verts[v * vsize + k]);
+			}
 		}
 		savage_emit_end(s->sdev, p);
 		i += count;
@@ -787,7 +794,7 @@ static int savage_pkt_prim_idx(struct savage_submit *s, const u32 *data,
 		return SAVAGE_REJECT(s, "primitive without target");
 
 	idx = (const u16 *)&data[3 + nv * vsize];
-	for (i = 0; i < ni; i++) {
+	for (i = 0; !s->emit && i < ni; i++) {
 		if (idx[i] >= nv)
 			return SAVAGE_REJECT(s, "index %u of %u", idx[i], nv);
 	}
@@ -845,7 +852,7 @@ static int savage_pkt_vtx_idx(struct savage_submit *s, const u32 *data,
 		return SAVAGE_REJECT(s, "primitive without target");
 
 	idx = (const u16 *)&data[5];
-	for (i = 0; i < ni; i++) {
+	for (i = 0; !s->emit && i < ni; i++) {
 		if (idx[i] >= nv)
 			return SAVAGE_REJECT(s, "index %u of %u", idx[i], nv);
 	}
