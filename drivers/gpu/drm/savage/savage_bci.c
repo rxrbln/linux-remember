@@ -873,6 +873,11 @@ static int savage_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "flips %lld\nblits %lld\nfills %lld\nvtx_draws %lld\n",
 		   atomic64_read(&st->flips), atomic64_read(&st->blits),
 		   atomic64_read(&st->fills), atomic64_read(&st->vtx_draws));
+	seq_printf(m, "prim_verts %lld\nprim_idx_verts %lld\n",
+		   atomic64_read(&st->prim_verts),
+		   atomic64_read(&st->prim_idx_verts));
+	seq_printf(m, "draw_cmds %lld\ndraw_starts %lld\n",
+		   atomic64_read(&st->draw_cmds), atomic64_read(&st->draw_starts));
 	for (i = 0; i < ARRAY_SIZE(st->reg_emits); i++) {
 		if (!atomic64_read(&st->reg_emits[i]))
 			continue;

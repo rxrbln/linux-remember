@@ -126,6 +126,9 @@ struct savage_stats {
 	/* WAIT_3D for global state, emissions and wait causes per register */
 	atomic64_t global_waits;
 	atomic64_t flips, blits, fills, vtx_draws;
+	/* vertices drawn by inline packets, and from indices after expansion */
+	atomic64_t prim_verts, prim_idx_verts;
+	atomic64_t draw_cmds, draw_starts;	/* DRAW_PRIM commands, new primitives */
 	atomic64_t reg_emits[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
 	atomic64_t wait_cause[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
 };

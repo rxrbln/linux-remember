@@ -757,6 +757,9 @@ static int savage_emit_vertices(struct savage_submit *s, u32 prim, u32 skip,
 			}
 		}
 		savage_emit_end(s->sdev, p);
+		atomic64_inc(&s->sdev->stats.draw_cmds);
+		if (!cont)
+			atomic64_inc(&s->sdev->stats.draw_starts);
 		i += count;
 		cont = BCI_CMD_DRAW_CONT;
 	}
@@ -788,6 +791,7 @@ static int savage_pkt_prim(struct savage_submit *s, const u32 *data, u32 ndw)
 	ret = savage_flush_state(s);
 	if (ret || !s->emit || savage_clip_empty(s))
 		return ret;
+	atomic64_add(n, &s->sdev->stats.prim_verts);
 	return savage_emit_vertices(s, prim, skip, vsize, &data[2], NULL, n);
 }
 
@@ -820,6 +824,7 @@ static int savage_pkt_prim_idx(struct savage_submit *s, const u32 *data,
 	ret = savage_flush_state(s);
 	if (ret || !s->emit || savage_clip_empty(s))
 		return ret;
+	atomic64_add(ni, &s->sdev->stats.prim_idx_verts);
 	return savage_emit_vertices(s, prim, skip, vsize, &data[3], idx, ni);
 }
 
