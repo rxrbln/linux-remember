@@ -287,10 +287,13 @@ int r128_bo_create(struct r128_device *rdev, u64 size, u32 domain,
 		return ret;
 	}
 
-	/* Created in system memory, moved on first GPU use */
+	/* Created in system memory, moved on first GPU use; vertex buffers
+	 * are bound at once, a bind may wait for the engine (UniNorth)
+	 */
 	bo->domain = domain;
 	bo->tbo.bdev = &rdev->bdev;
-	r128_bo_placement(bo, R128_GEM_DOMAIN_SYSTEM);
+	r128_bo_placement(bo, domain == R128_GEM_DOMAIN_GART ?
+			  R128_GEM_DOMAIN_GART : R128_GEM_DOMAIN_SYSTEM);
 
 	/* On failure r128_bo_destroy() releases the object */
 	ret = ttm_bo_init_validate(&rdev->bdev, &bo->tbo, ttm_bo_type_device,
