@@ -79,6 +79,8 @@ struct i128_stats {
 	atomic64_t mmio_polls;
 	atomic64_t flips;
 	atomic64_t flip_waits;
+	atomic64_t reg_writes;
+	atomic64_t reg_skips;
 	atomic64_t dma_moves;
 	atomic64_t dma_bytes;
 };
@@ -115,6 +117,10 @@ struct i128_device {
 	u32 pend_val[3];
 	u32 pend_n;
 	u32 last_cmd;		/* last CMD value of the batch being built */
+
+	/* Register values the lists of the current submission left */
+	u32 shadow[128];
+	unsigned long shadow_valid[BITS_TO_LONGS(128)];
 	bool trig_3d;		/* a 3D trigger since the last command trigger */
 
 	/* Staging, batch seq lives in batch[seq % nr_batches] until started */
@@ -230,6 +236,7 @@ u32 i128_aperture_swap(struct i128_device *idev);
 int i128_ring_begin(struct i128_device *idev, u32 nwrites);
 void i128_ring_reg(struct i128_device *idev, u32 reg, u32 val);
 void i128_ring_trigger(struct i128_device *idev, u32 reg, u32 val);
+void i128_ring_shadow_reset(struct i128_device *idev);
 int i128_ring_kick(struct i128_device *idev);
 int i128_wait_idle_locked(struct i128_device *idev);
 int i128_wait_running(struct i128_device *idev);

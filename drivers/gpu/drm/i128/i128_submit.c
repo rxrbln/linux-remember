@@ -963,6 +963,7 @@ int i128_submit_ioctl(struct drm_device *dev, void *data,
 	 */
 	idev->swap = i128_aperture_swap(idev);
 	seq_start = idev->seq_queued;
+	i128_ring_shadow_reset(idev);
 	s.emit = true;
 	ret = i128_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (!ret)

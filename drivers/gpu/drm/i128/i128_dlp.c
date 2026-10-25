@@ -156,6 +156,7 @@ static void i128_lockup(struct i128_device *idev)
 	idev->wptr = 0;
 	idev->pend_n = 0;
 	idev->trig_3d = false;
+	i128_ring_shadow_reset(idev);
 
 	/* A FLOW PRV latched by the last 3D triangle clears with a command */
 	if (!i128_engine_idle(idev)) {
@@ -556,8 +557,38 @@ static void i128_ring_flush_word(struct i128_device *idev)
 	idev->pend_n = 0;
 }
 
+/* Engine state registers keep their value, writing the same is dropped */
+static bool i128_reg_shadowed(u32 reg)
+{
+	return reg >= I128_BUF_CTRL && reg != I128_DL_ADR && reg != I128_DL_CNTRL &&
+	       (reg < I128_XY0 || reg > I128_XY3) && reg != I128_3D_TRIG;
+}
+
+/* The engine keeps the state of a submission, nothing else draws then */
+void i128_ring_shadow_reset(struct i128_device *idev)
+{
+	bitmap_zero(idev->shadow_valid, ARRAY_SIZE(idev->shadow));
+}
+
 void i128_ring_reg(struct i128_device *idev, u32 reg, u32 val)
 {
+	u32 i = reg / 4;
+
+	if (i128_reg_shadowed(reg)) {
+		if (test_bit(i, idev->shadow_valid) && idev->shadow[i] == val) {
+			atomic64_inc(&idev->stats.reg_skips);
+			return;
+		}
+		idev->shadow[i] = val;
+		__set_bit(i, idev->shadow_valid);
+		/* U and V of a vertex follow a new W */
+		if (reg >= I128_CP(1) && (reg - I128_CP(1)) / 4 % 8 == I128_VC_W) {
+			__clear_bit(i + I128_VC_U - I128_VC_W, idev->shadow_valid);
+			__clear_bit(i + I128_VC_V - I128_VC_W, idev->shadow_valid);
+		}
+	}
+	atomic64_inc(&idev->stats.reg_writes);
+
 	if (reg == I128_CMD)
 		idev->last_cmd = val;
 	idev->pend_reg[idev->pend_n] = reg;
@@ -797,6 +828,8 @@ static int i128_stats_show(struct seq_file *m, void *data)
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->space_wait_ns), atomic64_read(&st->idle_wait_ns),
 		   atomic64_read(&st->polls), atomic64_read(&st->mmio_polls));
+	seq_printf(m, "reg_writes %lld\nreg_skips %lld\n",
+		   atomic64_read(&st->reg_writes), atomic64_read(&st->reg_skips));
 	seq_printf(m, "flips %lld\nflip_waits %lld\n", atomic64_read(&st->flips),
 		   atomic64_read(&st->flip_waits));
 	seq_printf(m, "dma %s\ndma_moves %lld\ndma_bytes %lld\n",
