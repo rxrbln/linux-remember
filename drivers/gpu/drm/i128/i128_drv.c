@@ -162,6 +162,7 @@ static int i128_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_reserve;
 
 	i128_stats_init(idev);
+	i128_probe_init(idev);
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)

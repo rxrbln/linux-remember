@@ -203,6 +203,9 @@ void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);
 void i128_stats_init(struct i128_device *idev);
 
+				/* i128_probe.c */
+void i128_probe_init(struct i128_device *idev);
+
 				/* i128_ttm.c */
 int i128_ttm_init(struct i128_device *idev);
 void i128_ttm_fini(struct i128_device *idev);
