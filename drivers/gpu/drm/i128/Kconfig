@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_I128
+	tristate "Number Nine Revolution IV 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated display list submission for the 3D engine of the Number
+	  Nine Imagine 128 Series 4 (Revolution IV, T2R4), used by the Mesa
+	  i128 DRI2 driver. Display is left to the X driver, which also
+	  initializes the SGRAM; video memory is used while it drives the
+	  card.
+
+	  If M is selected, the module will be called i128.
