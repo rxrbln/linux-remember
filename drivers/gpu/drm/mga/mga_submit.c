@@ -826,6 +826,9 @@ static int mga_pkt_clip(struct mga_submit *s, const u32 *data)
 				  pkt->y1, pkt->x2, pkt->y2, s->ctx.width,
 				  s->ctx.height);
 	s->clip = *pkt;
+	/* The 1064SG/2164W clip with the context state */
+	if (mga_is_storm(s->mdev))
+		s->dirty |= MGA_UPLOAD_CONTEXT;
 	return 0;
 }
 
