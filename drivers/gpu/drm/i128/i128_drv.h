@@ -354,6 +354,7 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 #	define I128_TX_MM		(1 << 1)
 #	define I128_TX_MLM		(1 << 3)
 #	define I128_TX_MLP2		(1 << 10)
+#	define I128_TX_TCT		(1 << 30)	/* texture cache tile mode */
 #	define I128_TX_MMN_SHIFT	12
 #	define I128_TX_MMSIZEX_SHIFT	16
 #	define I128_TX_MMSIZEY_SHIFT	20
