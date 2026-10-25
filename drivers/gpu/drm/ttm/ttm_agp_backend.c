@@ -122,9 +122,19 @@ void ttm_agp_destroy(struct ttm_tt *ttm)
 }
 EXPORT_SYMBOL(ttm_agp_destroy);
 
-struct ttm_tt *ttm_agp_tt_create(struct ttm_buffer_object *bo,
-				 struct agp_bridge_data *bridge,
-				 uint32_t page_flags)
+/**
+ * ttm_agp_tt_create_caching - ttm_agp_tt_create() with a CPU caching mode
+ *
+ * @bo: Buffer object we allocate the ttm for.
+ * @bridge: The agp bridge this device is sitting on.
+ * @page_flags: Page flags as identified by TTM_TT_FLAG_XX flags.
+ * @caching: CPU caching of the pages, the driver keeps cached pages
+ * coherent with the device (written back before it reads them).
+ */
+struct ttm_tt *ttm_agp_tt_create_caching(struct ttm_buffer_object *bo,
+					 struct agp_bridge_data *bridge,
+					 uint32_t page_flags,
+					 enum ttm_caching caching)
 {
 	struct ttm_agp_backend *agp_be;
 
@@ -135,11 +145,20 @@ struct ttm_tt *ttm_agp_tt_create(struct ttm_buffer_object *bo,
 	agp_be->mem = NULL;
 	agp_be->bridge = bridge;
 
-	if (ttm_tt_init(&agp_be->ttm, bo, page_flags, ttm_write_combined, 0)) {
+	if (ttm_tt_init(&agp_be->ttm, bo, page_flags, caching, 0)) {
 		kfree(agp_be);
 		return NULL;
 	}
 
 	return &agp_be->ttm;
+}
+EXPORT_SYMBOL(ttm_agp_tt_create_caching);
+
+struct ttm_tt *ttm_agp_tt_create(struct ttm_buffer_object *bo,
+				 struct agp_bridge_data *bridge,
+				 uint32_t page_flags)
+{
+	return ttm_agp_tt_create_caching(bo, bridge, page_flags,
+					 ttm_write_combined);
 }
 EXPORT_SYMBOL(ttm_agp_tt_create);

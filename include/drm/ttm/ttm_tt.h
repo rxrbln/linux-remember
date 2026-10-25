@@ -315,6 +315,10 @@ int ttm_tt_setup_backup(struct ttm_tt *tt);
  * for TT memory. This function uses the linux agpgart interface to
  * bind and unbind memory backing a ttm_tt.
  */
+struct ttm_tt *ttm_agp_tt_create_caching(struct ttm_buffer_object *bo,
+					 struct agp_bridge_data *bridge,
+					 uint32_t page_flags,
+					 enum ttm_caching caching);
 struct ttm_tt *ttm_agp_tt_create(struct ttm_buffer_object *bo,
 				 struct agp_bridge_data *bridge,
 				 uint32_t page_flags);
