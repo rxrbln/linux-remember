@@ -2,14 +2,16 @@
 /*
  * Hardware probes of the Number Nine Revolution IV driver: host DMA from
  * system memory (DMAC) and display lists fetched from system memory
- * (DL_CNTRL SVD), both documented for AGP boards only.  Reading the
- * debugfs file i128_hwprobe runs them with the engine idle.
+ * (DL_CNTRL SVD), both documented for AGP boards only, the bus master
+ * status write and the drawing done interrupt.  Reading the debugfs file
+ * i128_hwprobe runs them with the engine idle.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/pci.h>
 #include <linux/seq_file.h>
 
@@ -24,6 +26,11 @@
 #	define I128_DMA_PIPELINE	(1u << 28)
 #	define I128_DMA_IDLE		(1u << 29)
 
+#define I128_INTP		0x000
+#define I128_INTM		0x004
+#define I128_GINTP		(I128_RBASE_I + 0x00)
+#define I128_GINTM		(I128_RBASE_I + 0x04)
+#	define I128_GINTM_GM		(1 << 16)
 #define I128_PCI_BMWA		(I128_RBASE_I + 0xe0)
 #define I128_PCI_BMTM		(I128_RBASE_I + 0xe4)
 #	define I128_BMTM_ALL		0x001fffff
@@ -204,6 +211,63 @@ static void i128_probe_bmw(struct i128_device *idev, struct seq_file *m,
 	dma_free_coherent(dev, SZ_4K, (void *)st, bus);
 }
 
+static atomic_t i128_probe_irqs;
+
+static irqreturn_t i128_probe_irq_handler(int irq, void *arg)
+{
+	struct i128_device *idev = arg;
+
+	if (!(I128_READ(I128_GINTP) & (1 << 8)))
+		return IRQ_NONE;
+	I128_WRITE(I128_D(I128_INTM), 0);
+	I128_WRITE(I128_D(I128_INTP), 0);
+	atomic_inc(&i128_probe_irqs);
+	return IRQ_HANDLED;
+}
+
+/* Drawing done interrupt after a list fill, INTM armed by MMIO or, with
+ * list_intm, by a first list word
+ */
+static void i128_probe_irq(struct i128_device *idev, struct seq_file *m,
+			   u32 scratch_gpu, u32 intm, u32 gintm, u32 list_intm)
+{
+	const u32 bytes = (I128_PROBE_FILL_WORDS + 1) * I128_DL_WORD;
+	u32 list[(I128_PROBE_FILL_WORDS + 1) * 4], p0, g0, p1, g1;
+	int irqs = atomic_read(&i128_probe_irqs);
+
+	I128_WRITE(I128_D(I128_INTM), 0);
+	I128_WRITE(I128_D(I128_INTP), 0);
+	I128_WRITE(I128_GINTP, 0);
+	I128_WRITE(I128_D(I128_INTM), intm);
+	I128_WRITE(I128_GINTM, gintm);
+	p0 = I128_READ(I128_D(I128_INTP));
+	g0 = I128_READ(I128_GINTP);
+
+	/* WCNT 1: only register A, INTM at 0x004 */
+	list[0] = cpu_to_le32((I128_INTM & 0xfc) | (1 << 26));
+	list[1] = cpu_to_le32(list_intm);
+	list[2] = 0;
+	list[3] = 0;
+	i128_probe_fill(list + 4, scratch_gpu, 0x87654321);
+	memcpy_toio(idev->ring_io, list, bytes);
+	wmb();
+	i128_mw_flush(idev);
+	I128_WRITE(I128_D(I128_DL_ADR), idev->ring_gpu);
+	I128_WRITE(I128_D(I128_DL_CNTRL), idev->ring_gpu + bytes);
+	i128_probe_wait(idev, I128_D(I128_DL_CNTRL), I128_DL_STP, I128_DL_STP,
+			50000);
+	udelay(1000);
+	p1 = I128_READ(I128_D(I128_INTP));
+	g1 = I128_READ(I128_GINTP);
+	I128_WRITE(I128_GINTM, 0);
+	I128_WRITE(I128_D(I128_INTM), 0);
+	I128_WRITE(I128_D(I128_INTP), 0);
+
+	seq_printf(m, "irq INTM 0x%x list INTM 0x%x GINTM 0x%05x: INTP 0x%x -> 0x%x, GINTP 0x%x -> 0x%x, %d interrupts\n",
+		   intm, list_intm, gintm, p0, p1, g0, g1,
+		   atomic_read(&i128_probe_irqs) - irqs);
+}
+
 static int i128_hwprobe_show(struct seq_file *m, void *data)
 {
 	struct drm_debugfs_entry *entry = m->private;
@@ -249,6 +313,12 @@ static int i128_hwprobe_show(struct seq_file *m, void *data)
 	i128_probe_svd(idev, m, scratch, scratch_gpu, BIT(30));
 	i128_probe_bmw(idev, m, scratch_gpu, 19);
 	i128_probe_bmw(idev, m, scratch_gpu, 4);
+	if (pdev->irq && !request_irq(pdev->irq, i128_probe_irq_handler,
+				      IRQF_SHARED, "i128-probe", idev)) {
+		i128_probe_irq(idev, m, scratch_gpu, 3, I128_GINTM_GM, 0);
+		i128_probe_irq(idev, m, scratch_gpu, 0, I128_GINTM_GM, 3);
+		free_irq(pdev->irq, idev);
+	}
 	seq_printf(m, "FLOW 0x%02x\n", i128_probe_wait(idev, I128_D(I128_FLOW),
 						    0x1b, 0, 100000));
 out:
