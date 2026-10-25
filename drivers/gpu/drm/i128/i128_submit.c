@@ -237,10 +237,11 @@ static int i128_check_bo(struct i128_submit *s, u32 index, u32 offset,
 		return I128_REJECT(s, "bo %u access 0x%x+0x%llx beyond 0x%zx",
 				   index, offset, size, sbo->bo->tbo.base.size);
 
-	/* The image the last flip replaces may still be shown */
+	/* The image shown stays until the display takes a flip in flight */
 	if ((flags & I128_SUBMIT_BO_WRITE) && sbo->bo == s->idev->reserve_bo &&
-	    s->idev->flip_size && offset < s->idev->flip_prev + s->idev->flip_size &&
-	    offset + size > s->idev->flip_prev)
+	    !s->flip_wait && i128_flip_busy(s->idev) &&
+	    offset < s->idev->flip_shown + s->idev->flip_size &&
+	    offset + size > s->idev->flip_shown)
 		s->flip_wait = true;
 
 	*psbo = sbo;
@@ -675,8 +676,10 @@ static const u32 i128_pkt_size[] = {
 
 /*
  * Scanout switch inside the display driver's reservation: the address is
- * written once the batch holding the preceding commands retired, one flip
- * at a time.
+ * written once the batch holding the preceding commands retired.  A flip
+ * not written yet is replaced (its image never shown), so the display
+ * driver is never blocked; the image shown until the display takes the
+ * new address stays protected.
  */
 static int i128_pkt_flip(struct i128_submit *s, const u32 *data)
 {
@@ -702,45 +705,48 @@ static int i128_pkt_flip(struct i128_submit *s, const u32 *data)
 		return 0;
 
 	ret = i128_ring_kick(idev);
-	if (!ret && idev->flip_addr)
-		ret = i128_ring_wait(idev, idev->flip_seq);
 	if (ret)
 		return ret;
 
+	i128_flip_busy(idev);
 	spin_lock_irqsave(&idev->fence_lock, flags);
-	idev->flip_addr = sbo->offset + f.offset;
-	idev->flip_seq = idev->seq_queued;
-	idev->flip_prev = idev->flip_cur;
-	idev->flip_cur = f.offset;
+	/* A full queue drops its oldest flip, never shown */
+	if (idev->flipq_n == I128_FLIP_QUEUE) {
+		memmove(idev->flipq, idev->flipq + 1,
+			sizeof(idev->flipq[0]) * (I128_FLIP_QUEUE - 1));
+		idev->flipq_n--;
+	}
+	idev->flipq[idev->flipq_n].addr = sbo->offset + f.offset;
+	idev->flipq[idev->flipq_n].offset = f.offset;
+	idev->flipq[idev->flipq_n].seq = idev->seq_queued;
+	idev->flipq_n++;
 	idev->flip_size = f.pitch * f.height;
-	if (idev->seq_retired >= idev->flip_seq)
-		i128_flip_write(idev);
+	i128_flip_write(idev);
 	spin_unlock_irqrestore(&idev->fence_lock, flags);
 	return 0;
 }
 
 /*
- * Wait until the display shows the last flipped image: written once its
- * batch retired, taken at the following retrace, which stops while the
- * display is off; the wait ends after 100 ms then.
+ * Wait until the display shows another image than the one shown now: a
+ * queued flip is written once its batch retired and taken at the next
+ * retrace, which stops while the display is off; the wait ends after
+ * 100 ms then.
  */
 static int i128_flip_wait(struct i128_device *idev)
 {
 	ktime_t end = ktime_add_ms(ktime_get(), 100);
+	u32 shown = idev->flip_shown;
 	int ret;
 
-	if (idev->flip_addr) {
-		ret = i128_ring_wait(idev, idev->flip_seq);
+	atomic64_inc(&idev->stats.flip_waits);
+	if (idev->flipq_n && !idev->flip_latch) {
+		ret = i128_ring_wait(idev, idev->flipq[0].seq);
 		if (ret)
 			return ret;
 	}
-	if (!idev->flip_latch)
-		return 0;
-	atomic64_inc(&idev->stats.flip_waits);
-	while ((I128_READ(I128_DB_ADR) & I128_DB_AS) &&
+	while (i128_flip_busy(idev) && idev->flip_shown == shown &&
 	       ktime_before(ktime_get(), end))
 		usleep_range(250, 500);
-	idev->flip_latch = false;
 	return 0;
 }
 

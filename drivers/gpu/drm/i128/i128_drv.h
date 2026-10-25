@@ -48,6 +48,8 @@
 #define I128_LOCKUP_TIMEOUT	(2 * HZ)
 #define I128_MIN_RESERVE	SZ_1M
 #define I128_DL_WORD		16	/* bytes of a display list word */
+/* Flips not written yet: the X driver draws into none of the last two */
+#define I128_FLIP_QUEUE		2
 
 /* Display list staging in system memory */
 struct i128_batch {
@@ -155,11 +157,17 @@ struct i128_device {
 	wait_queue_head_t engine_queue;
 	ktime_t engine_since;
 
-	/* Page flip shown once batch flip_seq retired, fence_lock */
-	u32 flip_addr;		/* scanout address to write, 0 without */
-	u64 flip_seq;
+	/* Page flips written once their batch retired, fence_lock */
+	struct i128_flip {
+		u32 addr;	/* scanout address */
+		u32 offset;	/* image in the reservation */
+		u64 seq;
+	} flipq[I128_FLIP_QUEUE];
+	u32 flipq_n;
 	bool flip_latch;	/* written, maybe not taken at the retrace yet */
-	u32 flip_cur, flip_prev, flip_size;	/* reservation offsets */
+	u32 flip_written;	/* image whose address was written last */
+	u32 flip_shown;		/* image the display took last */
+	u32 flip_size;
 
 	/* Scanout area pinned at the start of video memory */
 	struct i128_bo *reserve_bo;
@@ -221,6 +229,7 @@ int i128_ring_kick(struct i128_device *idev);
 int i128_wait_idle_locked(struct i128_device *idev);
 int i128_wait_running(struct i128_device *idev);
 void i128_flip_write(struct i128_device *idev);
+bool i128_flip_busy(struct i128_device *idev);
 int i128_ring_wait(struct i128_device *idev, u64 seqno);
 void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);

@@ -194,15 +194,44 @@ static bool i128_seq_retired(struct i128_device *idev, u64 seqno)
 	return seqno <= READ_ONCE(idev->seq_retired);
 }
 
-/* The display takes the address at the next retrace, fence_lock held */
+/*
+ * Write the newest flip whose batch retired, older ones are never shown;
+ * the display takes the address at the next retrace.  fence_lock held.
+ */
 void i128_flip_write(struct i128_device *idev)
 {
+	u32 i, n = 0;
+
 	lockdep_assert_held(&idev->fence_lock);
 
-	I128_WRITE(I128_DB_ADR, idev->flip_addr);
-	idev->flip_addr = 0;
+	while (n < idev->flipq_n && idev->flipq[n].seq <= idev->seq_retired)
+		n++;
+	if (!n)
+		return;
+
+	I128_WRITE(I128_DB_ADR, idev->flipq[n - 1].addr);
+	idev->flip_written = idev->flipq[n - 1].offset;
 	idev->flip_latch = true;
+	for (i = n; i < idev->flipq_n; i++)
+		idev->flipq[i - n] = idev->flipq[i];
+	idev->flipq_n -= n;
 	atomic64_inc(&idev->stats.flips);
+}
+
+/* A flip in flight: not written yet, or not taken by the display yet */
+bool i128_flip_busy(struct i128_device *idev)
+{
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&idev->fence_lock, flags);
+	if (idev->flip_latch && !(I128_READ(I128_DB_ADR) & I128_DB_AS)) {
+		idev->flip_shown = idev->flip_written;
+		idev->flip_latch = false;
+	}
+	busy = idev->flipq_n || idev->flip_latch;
+	spin_unlock_irqrestore(&idev->fence_lock, flags);
+	return busy;
 }
 
 /* Retire the running batch once the list ended and the engine is idle */
@@ -246,7 +275,7 @@ static bool i128_fence_process(struct i128_device *idev)
 			idev->last_progress = jiffies;
 		}
 	}
-	if (idev->flip_addr && idev->seq_retired >= idev->flip_seq)
+	if (idev->flipq_n)
 		i128_flip_write(idev);
 	/* The list copy needs process context */
 	if (idev->seq_queued != idev->seq_emitted &&

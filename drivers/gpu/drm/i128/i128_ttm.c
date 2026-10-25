@@ -373,10 +373,10 @@ static void i128_reserve_release(struct i128_device *idev)
 	i128_bo_put(idev->reserve_bo);
 	idev->reserve_bo = NULL;
 	idev->reserve_owner = NULL;
-	idev->flip_addr = 0;
+	idev->flipq_n = 0;
 	idev->flip_latch = false;
-	idev->flip_cur = 0;
-	idev->flip_prev = 0;
+	idev->flip_written = 0;
+	idev->flip_shown = 0;
 	idev->flip_size = 0;
 }
 
