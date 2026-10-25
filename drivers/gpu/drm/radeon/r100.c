@@ -160,6 +160,8 @@ void r100_wait_for_vblank(struct radeon_device *rdev, int crtc)
  * During vblank we take the crtc lock and wait for the update_pending
  * bit to go high, when it does, we release the lock, and allow the
  * double buffered update to take place.
+ * With CRTC_OFFSET_FLIP_CNTL the update takes place at the next
+ * horizontal retrace instead, which is waited for on async flips.
  */
 void r100_page_flip(struct radeon_device *rdev, int crtc_id, u64 crtc_base, bool async)
 {
@@ -167,7 +169,15 @@ void r100_page_flip(struct radeon_device *rdev, int crtc_id, u64 crtc_base, bool
 	uint32_t crtc_pitch, pitch_pixels;
 	struct drm_framebuffer *fb = radeon_crtc->base.primary->fb;
 	u32 tmp = ((u32)crtc_base) | RADEON_CRTC_OFFSET__OFFSET_LOCK;
+	u32 cntl;
 	int i;
+
+	cntl = RREG32(RADEON_CRTC_OFFSET_CNTL + radeon_crtc->crtc_offset);
+	if (async)
+		cntl |= RADEON_CRTC_OFFSET_FLIP_CNTL;
+	else
+		cntl &= ~RADEON_CRTC_OFFSET_FLIP_CNTL;
+	WREG32(RADEON_CRTC_OFFSET_CNTL + radeon_crtc->crtc_offset, cntl);
 
 	/* Lock the graphics update lock */
 	/* update the scanout addresses */
@@ -192,6 +202,13 @@ void r100_page_flip(struct radeon_device *rdev, int crtc_id, u64 crtc_base, bool
 	tmp &= ~RADEON_CRTC_OFFSET__OFFSET_LOCK;
 	WREG32(RADEON_CRTC_OFFSET + radeon_crtc->crtc_offset, tmp);
 
+	if (async) {
+		for (i = 0; i < rdev->usec_timeout; i++) {
+			if (!r100_page_flip_pending(rdev, crtc_id))
+				break;
+			udelay(1);
+		}
+	}
 }
 
 /**

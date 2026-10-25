@@ -449,9 +449,11 @@ static void radeon_flip_work_func(struct work_struct *__work)
 	/* Wait until we're out of the vertical blank period before the one
 	 * targeted by the flip. Always wait on pre DCE4 to avoid races with
 	 * flip completion handling from vblank irq, as these old asics don't
-	 * have reliable pageflip completion interrupts.
+	 * have reliable pageflip completion interrupts. Pre-AVIVO async
+	 * flips complete below without the vblank irq.
 	 */
 	while (radeon_crtc->enabled &&
+		(ASIC_IS_AVIVO(rdev) || !work->async) &&
 		(radeon_get_crtc_scanoutpos(dev, work->crtc_id, 0,
 					    &vpos, &hpos, NULL, NULL,
 					    &crtc->hwmode)
@@ -473,6 +475,13 @@ static void radeon_flip_work_func(struct work_struct *__work)
 
 	radeon_crtc->flip_status = RADEON_FLIP_SUBMITTED;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	/* Without a pageflip irq the async flip, already latched at the
+	 * horizontal retrace, would only complete with the next vblank
+	 */
+	if (work->async && !ASIC_IS_AVIVO(rdev))
+		radeon_crtc_handle_flip(rdev, radeon_crtc->crtc_id);
+
 	up_read(&rdev->exclusive_lock);
 }
 
@@ -1596,7 +1605,8 @@ int radeon_modeset_init(struct radeon_device *rdev)
 
 	rdev_to_drm(rdev)->mode_config.funcs = &radeon_mode_funcs;
 
-	if (radeon_use_pflipirq == 2 && rdev->family >= CHIP_R600)
+	if ((radeon_use_pflipirq == 2 && rdev->family >= CHIP_R600) ||
+	    !ASIC_IS_AVIVO(rdev))
 		rdev_to_drm(rdev)->mode_config.async_page_flip = true;
 
 	if (ASIC_IS_DCE5(rdev)) {
