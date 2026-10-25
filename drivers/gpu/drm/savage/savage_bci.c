@@ -784,6 +784,11 @@ static int savage_stats_show(struct seq_file *m, void *data)
 
 	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
 		   sdev->seq_queued, sdev->seq_emitted, sdev->seq_retired);
+	if (!savage_is_s3d(sdev))
+		seq_printf(m, "status 0x%08x 0x%08x 0x%08x\n",
+			   SAVAGE_READ(SAVAGE_ALT_STATUS_WORD0),
+			   SAVAGE_READ(SAVAGE_STATUS_WORD1),
+			   SAVAGE_READ(SAVAGE_ALT_STATUS_WORD0 + 4));
 	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nbatch_bytes %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
 		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->batch_bytes));
