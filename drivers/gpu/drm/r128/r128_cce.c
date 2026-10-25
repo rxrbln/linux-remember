@@ -217,6 +217,8 @@ void r128_engine_reset(struct r128_device *rdev)
 		R128_READ(R128_PM4_BUFFER_DL_WPTR));
 	atomic64_inc(&rdev->stats.lockups);
 
+	/* The poll timer touches the pixel cache control, keep it off */
+	hrtimer_cancel(&rdev->poll_timer);
 	r128_do_cce_stop(rdev);
 	r128_do_engine_reset(rdev);
 
@@ -226,6 +228,7 @@ void r128_engine_reset(struct r128_device *rdev)
 		rdev->seq_emitted++;
 		rdev->batch_open = false;
 	}
+	rdev->reset_seq = rdev->seq_emitted;
 	spin_unlock_irqrestore(&rdev->fence_lock, flags);
 
 	r128_fence_fail_all(rdev);
@@ -371,6 +374,8 @@ int r128_batch_end(struct r128_device *rdev)
 	spin_lock_irqsave(&rdev->fence_lock, flags);
 	rdev->seq_emitted = seq;
 	rdev->batch_open = false;
+	/* The idle flush has to be repeated for the new batch */
+	rdev->pc_flushed = false;
 	spin_unlock_irqrestore(&rdev->fence_lock, flags);
 
 	r128_ring_commit(rdev);

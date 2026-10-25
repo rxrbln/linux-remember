@@ -226,6 +226,17 @@ err_fence:
 	return ret;
 }
 
+/* Stop bus mastering into the GART pages across reboot and kexec */
+static void r128_pci_shutdown(struct pci_dev *pdev)
+{
+	struct r128_device *rdev = to_r128_device(pci_get_drvdata(pdev));
+
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->cce_running)
+		r128_cce_stop(rdev);
+	mutex_unlock(&rdev->submit_lock);
+}
+
 static void r128_pci_remove(struct pci_dev *pdev)
 {
 	struct drm_device *dev = pci_get_drvdata(pdev);
@@ -299,6 +310,7 @@ static struct pci_driver r128_pci_driver = {
 	.id_table = r128_pciidlist,
 	.probe = r128_pci_probe,
 	.remove = r128_pci_remove,
+	.shutdown = r128_pci_shutdown,
 };
 
 module_pci_driver(r128_pci_driver);

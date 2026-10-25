@@ -311,8 +311,9 @@ struct drm_r128_fb_reserve {
 
 /* DRM master only: exclusive MMIO engine access for the 2D display driver,
  * command submission is stalled until released or the file is closed.  On
- * acquire the engine is idle, the CCE is stopped and the engine was reset,
- * the CCE is restarted by the next submission.  A submission of the owner
+ * acquire the engine is idle and the CCE is stopped, a running CCE is
+ * stopped with an engine reset; the CCE is restarted by the next
+ * submission.  A submission of the owner
  * runs synchronously and leaves the engine in the same state as an acquire,
  * the owner restores its 2D state afterwards.  The display driver must keep
  * bus mastering enabled (BUS_CNTL) and must not reprogram the AGP and PCI

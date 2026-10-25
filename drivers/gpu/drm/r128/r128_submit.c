@@ -356,10 +356,19 @@ static int r128_pkt_context(struct r128_submit *s, const u32 *data)
 	s->gui_master = (ctx.dp_gui_master_cntl_c &
 			 ~(R128_GMC_SRC_PITCH_OFFSET_CNTL |
 			   R128_GMC_SRC_CLIPPING |
-			   R128_GMC_DST_DATATYPE_MASK)) |
+			   R128_GMC_DST_DATATYPE_MASK |
+			   R128_DP_SRC_SOURCE_MASK)) |
 			R128_GMC_DST_PITCH_OFFSET_CNTL |
 			R128_GMC_DST_CLIPPING |
+			R128_DP_SRC_SOURCE_MEMORY |
 			(ctx.color_format << R128_GMC_DST_DATATYPE_SHIFT);
+
+	/* Only the texture/shade function, scaling reads other memory */
+	ctx.scale_3d_cntl = (ctx.scale_3d_cntl & ~R128_SCALE_3D_FCN_MASK) |
+			    R128_SCALE_3D_TEXMAP_SHADE;
+	ctx.misc_3d_state_cntl_reg =
+		(ctx.misc_3d_state_cntl_reg & ~R128_MISC_SCALE_3D_FCN_MASK) |
+		R128_MISC_SCALE_3D_TEXMAP_SHADE;
 
 	s->ctx = ctx;
 	s->ctx_valid = true;
@@ -915,12 +924,22 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 		if (!fence) {
 			r128_wait_idle_locked(rdev);
 		} else {
+			/* One fence per buffer listed several times */
 			for (i = 0; i < s.nr_bos; i++)
-				dma_resv_add_fence(s.bos[i].bo->tbo.base.resv,
-						   fence,
-						   (s.bos[i].flags & R128_SUBMIT_BO_WRITE) ?
+				s.bos[i].bo->submit_flags = 0;
+			for (i = 0; i < s.nr_bos; i++)
+				s.bos[i].bo->submit_flags |= s.bos[i].flags;
+			for (i = 0; i < s.nr_bos; i++) {
+				struct r128_bo *bo = s.bos[i].bo;
+
+				if (!bo->submit_flags)
+					continue;
+				dma_resv_add_fence(bo->tbo.base.resv, fence,
+						   (bo->submit_flags & R128_SUBMIT_BO_WRITE) ?
 						   DMA_RESV_USAGE_WRITE :
 						   DMA_RESV_USAGE_READ);
+				bo->submit_flags = 0;
+			}
 			dma_fence_put(fence);
 		}
 	}

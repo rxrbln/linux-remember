@@ -28,9 +28,16 @@ static const struct dma_fence_ops r128_fence_ops = {
 	.get_timeline_name = r128_fence_get_timeline_name,
 };
 
+/* Locked, 64-bit loads are not atomic on 32-bit hosts */
 bool r128_seq_retired(struct r128_device *rdev, u64 seqno)
 {
-	return seqno <= READ_ONCE(rdev->seq_retired);
+	unsigned long flags;
+	bool ret;
+
+	spin_lock_irqsave(&rdev->fence_lock, flags);
+	ret = seqno <= rdev->seq_retired;
+	spin_unlock_irqrestore(&rdev->fence_lock, flags);
+	return ret;
 }
 
 /* The CCE consumed the ring and the drawing engine finished */
@@ -182,6 +189,9 @@ struct dma_fence *r128_fence_create(struct r128_device *rdev, u64 seqno)
 
 	spin_lock_irqsave(&rdev->fence_lock, flags);
 	if (seqno <= rdev->seq_retired) {
+		/* Batches of the submission were dropped by a reset */
+		if (seqno <= rdev->reset_seq)
+			dma_fence_set_error(&f->base, -EIO);
 		dma_fence_signal_locked(&f->base);
 	} else {
 		/* The pending list holds its own reference */
@@ -226,7 +236,7 @@ static void r128_fence_timer(struct timer_list *t)
 
 	r128_fence_process(rdev);
 
-	if (READ_ONCE(rdev->seq_retired) == READ_ONCE(rdev->seq_emitted))
+	if (r128_seq_retired(rdev, rdev->seq_emitted))
 		return;
 
 	if (time_after(jiffies, rdev->last_progress + R128_LOCKUP_TIMEOUT))
@@ -245,6 +255,8 @@ static void r128_reset_work(struct work_struct *work)
 	if (rdev->seq_retired != rdev->seq_emitted &&
 	    time_after(jiffies, rdev->last_progress + R128_LOCKUP_TIMEOUT))
 		r128_engine_reset(rdev);
+	else if (rdev->seq_retired != rdev->seq_emitted)
+		mod_timer(&rdev->fence_timer, jiffies + msecs_to_jiffies(10));
 	mutex_unlock(&rdev->submit_lock);
 }
 

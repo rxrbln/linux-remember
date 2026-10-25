@@ -8,6 +8,7 @@
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 
+#include <drm/drm_drv.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
@@ -292,7 +293,8 @@ int r128_bo_create(struct r128_device *rdev, u64 size, u32 domain,
 int r128_bo_create_pinned(struct r128_device *rdev, u64 size, u32 mem_type,
 			  struct r128_bo **pbo)
 {
-	struct ttm_operation_ctx ctx = { .interruptible = true };
+	/* Also used from postclose with a fatal signal pending */
+	struct ttm_operation_ctx ctx = { .interruptible = false };
 	struct r128_bo *bo;
 	int ret;
 
@@ -300,7 +302,7 @@ int r128_bo_create_pinned(struct r128_device *rdev, u64 size, u32 mem_type,
 	if (ret)
 		return ret;
 
-	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	ret = ttm_bo_reserve(&bo->tbo, false, false, NULL);
 	if (ret)
 		goto err_put;
 
@@ -443,10 +445,16 @@ out:
 void r128_reserve_file_close(struct r128_device *rdev,
 			     struct drm_file *file_priv)
 {
+	int idx;
+
 	mutex_lock(&rdev->submit_lock);
 	if (rdev->reserve_owner == file_priv) {
 		r128_reserve_release(rdev);
-		r128_reserve_console(rdev);
+		/* An unplugged device has no registers and needs no console */
+		if (drm_dev_enter(&rdev->drm, &idx)) {
+			r128_reserve_console(rdev);
+			drm_dev_exit(idx);
+		}
 	}
 	mutex_unlock(&rdev->submit_lock);
 }

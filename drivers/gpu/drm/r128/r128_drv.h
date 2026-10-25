@@ -162,6 +162,7 @@ struct r128_device {
 	u64 fence_context;
 	u64 seq_emitted;
 	u64 seq_retired;
+	u64 reset_seq;		/* last batch lost to an engine reset */
 	struct list_head fence_list;
 	wait_queue_head_t fence_queue;
 	struct hrtimer poll_timer;	/* polls the scratch tag while busy */
@@ -191,6 +192,7 @@ struct r128_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
+	u32 submit_flags;	/* merged R128_SUBMIT_BO_*, same */
 };
 
 struct r128_fence {
@@ -360,6 +362,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #	define R128_GMC_DST_DATATYPE_MASK	(0x0f << 8)
 #	define R128_GMC_DST_DATATYPE_SHIFT	8
 #	define R128_GMC_SRC_DATATYPE_COLOR	(3 << 12)
+#	define R128_DP_SRC_SOURCE_MASK		(7 << 24)
 #	define R128_DP_SRC_SOURCE_MEMORY	(2 << 24)
 #	define R128_GMC_CLR_CMP_CNTL_DIS	(1 << 28)
 #	define R128_GMC_AUX_CLIP_DIS		(1 << 29)
@@ -394,6 +397,8 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 
 /* 3D engine */
 #define R128_SCALE_3D_CNTL		0x1a00
+#	define R128_SCALE_3D_FCN_MASK		(3 << 6)
+#	define R128_SCALE_3D_TEXMAP_SHADE	(2 << 6)
 #define R128_SETUP_CNTL			0x1bc4
 #define R128_WINDOW_XY_OFFSET		0x1bcc
 #define R128_DST_PITCH_OFFSET_C		0x1c80
@@ -410,6 +415,9 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #	define R128_Z_PIX_WIDTH_32		(2 << 1)
 #	define R128_Z_PIX_WIDTH_MASK		(3 << 1)
 #define R128_TEX_CNTL_C			0x1c9c
+#define R128_MISC_3D_STATE_CNTL_REG	0x1ca0
+#	define R128_MISC_SCALE_3D_FCN_MASK	(3 << 8)
+#	define R128_MISC_SCALE_3D_TEXMAP_SHADE	(2 << 8)
 #	define R128_Z_ENABLE			(1 << 0)
 #	define R128_Z_WRITE_ENABLE		(1 << 1)
 #	define R128_STENCIL_ENABLE		(1 << 3)

@@ -132,7 +132,9 @@ static void r128_agp_fini(struct r128_device *rdev)
 /* The first unbind keeps the agp_memory, only a released one binds anew */
 static void r128_agp_tt_release(struct ttm_tt *tt)
 {
-	while (ttm_agp_is_bound(tt))
+	int i;
+
+	for (i = 0; i < 2 && ttm_agp_is_bound(tt); i++)
 		ttm_agp_unbind(tt);
 }
 
@@ -178,40 +180,51 @@ static void r128_pcigart_fill(struct r128_device *rdev, u32 first, u32 count,
 	wmb();
 }
 
+static void r128_pcigart_fini(struct r128_device *rdev)
+{
+	struct device *dev = rdev->drm.dev;
+
+	if (rdev->gart_dummy) {
+		dma_unmap_page(dev, rdev->gart_dummy_bus, PAGE_SIZE,
+			       DMA_BIDIRECTIONAL);
+		__free_page(rdev->gart_dummy);
+		rdev->gart_dummy = NULL;
+	}
+	if (rdev->gart_table) {
+		dma_free_coherent(dev, R128_PCIGART_ENTRIES * 4,
+				  rdev->gart_table, rdev->gart_table_bus);
+		rdev->gart_table = NULL;
+	}
+}
+
 static int r128_pcigart_init(struct r128_device *rdev)
 {
 	struct device *dev = rdev->drm.dev;
 
 	rdev->gart_size = R128_GART_MAX_SIZE;
-	rdev->gart_table = dmam_alloc_coherent(dev, R128_PCIGART_ENTRIES * 4,
-					       &rdev->gart_table_bus,
-					       GFP_KERNEL);
+	/* Freed with TTM in r128_gart_fini, buffers may outlive the device */
+	rdev->gart_table = dma_alloc_coherent(dev, R128_PCIGART_ENTRIES * 4,
+					      &rdev->gart_table_bus,
+					      GFP_KERNEL);
 	if (!rdev->gart_table)
 		return -ENOMEM;
 
 	rdev->gart_dummy = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
-	if (!rdev->gart_dummy)
+	if (!rdev->gart_dummy) {
+		r128_pcigart_fini(rdev);
 		return -ENOMEM;
+	}
 	rdev->gart_dummy_bus = dma_map_page(dev, rdev->gart_dummy, 0,
 					    PAGE_SIZE, DMA_BIDIRECTIONAL);
 	if (dma_mapping_error(dev, rdev->gart_dummy_bus)) {
 		__free_page(rdev->gart_dummy);
 		rdev->gart_dummy = NULL;
+		r128_pcigart_fini(rdev);
 		return -ENOMEM;
 	}
 
 	r128_pcigart_fill(rdev, 0, R128_PCIGART_ENTRIES, NULL);
 	return 0;
-}
-
-static void r128_pcigart_fini(struct r128_device *rdev)
-{
-	if (!rdev->gart_dummy)
-		return;
-	dma_unmap_page(rdev->drm.dev, rdev->gart_dummy_bus, PAGE_SIZE,
-		       DMA_BIDIRECTIONAL);
-	__free_page(rdev->gart_dummy);
-	rdev->gart_dummy = NULL;
 }
 
 /* ================================================================
@@ -221,10 +234,11 @@ static void r128_pcigart_fini(struct r128_device *rdev)
 struct ttm_tt *r128_gart_tt_create(struct ttm_buffer_object *bo,
 				   u32 page_flags)
 {
-	struct r128_device *rdev = bdev_to_r128(bo->bdev);
 	struct r128_gart_tt *gtt;
 
 #if IS_ENABLED(CONFIG_AGP)
+	struct r128_device *rdev = bdev_to_r128(bo->bdev);
+
 	if (rdev->agp)
 		return ttm_agp_tt_create(bo, rdev->agp_bridge, page_flags);
 #endif
