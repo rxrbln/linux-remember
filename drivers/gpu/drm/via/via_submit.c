@@ -405,12 +405,12 @@ static int via_check_rect(struct via_submit *s, u32 index, u32 offset,
 	int ret;
 
 	if (!pitch || pitch % 16 || pitch > 0x7ff * 8 || offset % cpp || !w || !h ||
-	    w > 2048 || h > 4096 || (u64)(x + w) * cpp > pitch ||
+	    w > 2048 || h > 4096 || ((u64)x + w) * cpp > pitch ||
 	    (u64)y + h > 0x10000)
 		return VIA_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
 				  x, y, w, h, pitch, offset);
 
-	extent = (u64)(y + h - 1) * pitch + (u64)(x + w) * cpp;
+	extent = ((u64)y + h - 1) * pitch + ((u64)x + w) * cpp;
 	ret = via_lookup_bo(s, index, offset, extent, flags, addr);
 	if (ret)
 		return ret;
