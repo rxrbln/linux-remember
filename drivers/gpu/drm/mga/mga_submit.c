@@ -34,6 +34,7 @@
  */
 
 #include <linux/dma-resv.h>
+#include <linux/log2.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -548,7 +549,6 @@ static bool mga_storm_dwgctl_ok(u32 dwgctl)
 	case MGA_ATYPE_RPL:
 	case MGA_ATYPE_RSTR:
 	case MGA_ATYPE_ZI:
-	case MGA_ATYPE_BLK:
 	case MGA_ATYPE_I:
 		break;
 	default:
@@ -677,6 +677,23 @@ static u32 mga_texture_levels(u32 texfilter)
 	return min_t(u32, n + 1, 11);
 }
 
+/* TEXWIDTH/TEXHEIGHT as the Win9x HAL writes them: a power of two mask,
+ * rfw = (2 - log2) & 63 and the low byte 0x40 | log2 at setup or
+ * 0x80 | (log2 + 4) before each trapezoid; nothing else is known
+ */
+static bool mga_storm_tex_size_ok(u32 val, bool trap)
+{
+	u32 mask = (val & MGA_TW_TWMASK_MASK) >> MGA_TW_TWMASK_SHIFT;
+	u32 log2, low;
+
+	if (!is_power_of_2(mask + 1))
+		return false;
+	log2 = ilog2(mask + 1);
+	low = trap ? 0x80 | (log2 + 4) : 0x40 | log2;
+	return val == ((mask << MGA_TW_TWMASK_SHIFT) |
+		       (((2 - log2) & 63) << 9) | low);
+}
+
 static int mga_storm_pkt_texture(struct mga_submit *s,
 				 const struct drm_mga_pkt_texture *pkt)
 {
@@ -688,6 +705,10 @@ static int mga_storm_pkt_texture(struct mga_submit *s,
 	if (pkt->unit || pkt->reloc_mask != 1 || pkt->texctl & MGA_TMC_TPITCHLIN)
 		return MGA_REJECT(s, "texture unit %u reloc mask 0x%x texctl 0x%x",
 				  pkt->unit, pkt->reloc_mask, pkt->texctl);
+	if (!mga_storm_tex_size_ok(pkt->texwidth, false) ||
+	    !mga_storm_tex_size_ok(pkt->texheight, false))
+		return MGA_REJECT(s, "texture size 0x%x x 0x%x", pkt->texwidth,
+				  pkt->texheight);
 
 	switch (pkt->texctl & MGA_TMC_TFORMAT_MASK) {
 	case 0x1: /* tw8, palettized */
@@ -928,12 +949,16 @@ static int mga_storm_check_draw(struct mga_submit *s, u32 reg, u32 val)
 			return MGA_REJECT(s, "draw dwgctl 0x%x", val);
 		break;
 	case MGA_TEXWIDTH:
-		if ((val ^ tex->texwidth) & MGA_TW_TWMASK_MASK)
+		if ((val ^ tex->texwidth) & MGA_TW_TWMASK_MASK ||
+		    !(mga_storm_tex_size_ok(val, true) ||
+		      mga_storm_tex_size_ok(val, false)))
 			return MGA_REJECT(s, "draw texwidth 0x%x for 0x%x", val,
 					  tex->texwidth);
 		break;
 	case MGA_TEXHEIGHT:
-		if ((val ^ tex->texheight) & MGA_TH_THMASK_MASK)
+		if ((val ^ tex->texheight) & MGA_TH_THMASK_MASK ||
+		    !(mga_storm_tex_size_ok(val, true) ||
+		      mga_storm_tex_size_ok(val, false)))
 			return MGA_REJECT(s, "draw texheight 0x%x for 0x%x", val,
 					  tex->texheight);
 		break;
@@ -1137,7 +1162,8 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 		start += src / pkt.cpp;
 		end += src / pkt.cpp;
 
-		DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY & ~MGA_CLIPDIS,
+		/* SGN follows, its write is undefined with sgnzero set */
+		DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY & ~(MGA_CLIPDIS | MGA_SGNZERO),
 			  MGA_PLNWT, pkt.planemask,
 			  MGA_MACCESS, maccess, MGA_PITCH, pkt.dst_pitch);
 		mdev->storm_maccess = maccess;
