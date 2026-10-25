@@ -80,7 +80,18 @@ static int i128_bo_move(struct ttm_buffer_object *bo, bool evict,
 		return 0;
 	}
 
-	ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+	/* Host accesses to video memory wait for the running batch */
+	if (old_mem->mem_type == TTM_PL_VRAM || new_mem->mem_type == TTM_PL_VRAM) {
+		struct i128_device *idev = bdev_to_i128(bo->bdev);
+
+		mutex_lock(&idev->access_lock);
+		ret = i128_wait_running(idev);
+		if (!ret)
+			ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+		mutex_unlock(&idev->access_lock);
+	} else {
+		ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+	}
 	if (!ret) {
 		atomic64_inc(&st->moves);
 		atomic64_add(new_mem->size, &st->move_bytes);
@@ -151,10 +162,62 @@ static void i128_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_i128_bo(gem)->tbo);
 }
 
+/*
+ * Video memory pages are only mapped while no batch runs, a batch start
+ * unmaps them again.  Reservation before access_lock, as for buffer moves.
+ */
+static vm_fault_t i128_gem_fault(struct vm_fault *vmf)
+{
+	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
+	struct i128_device *idev = bdev_to_i128(bo->bdev);
+	bool vram;
+	vm_fault_t ret;
+
+	ret = ttm_bo_vm_reserve(bo, vmf);
+	if (ret)
+		return ret;
+
+	vram = bo->resource && bo->resource->mem_type == TTM_PL_VRAM;
+	if (vram) {
+		mutex_lock(&idev->access_lock);
+		i128_wait_running(idev);
+	}
+	ret = ttm_bo_vm_fault_reserved(vmf, vmf->vma->vm_page_prot,
+				       TTM_BO_VM_NUM_PREFAULT);
+	if (vram) {
+		idev->cpu_mapped = true;
+		mutex_unlock(&idev->access_lock);
+	}
+	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
+		return ret;
+
+	dma_resv_unlock(bo->base.resv);
+	return ret;
+}
+
+/* Debugger access to video memory would bypass the batch exclusion */
+static int i128_gem_access(struct vm_area_struct *vma, unsigned long addr,
+			   void *buf, int len, int write)
+{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+
+	if (bo->resource && bo->resource->mem_type == TTM_PL_VRAM)
+		return -EIO;
+	return ttm_bo_vm_access(vma, addr, buf, len, write);
+}
+
+static const struct vm_operations_struct i128_gem_vm_ops = {
+	.fault = i128_gem_fault,
+	.open = ttm_bo_vm_open,
+	.close = ttm_bo_vm_close,
+	.access = i128_gem_access,
+};
+
 static const struct drm_gem_object_funcs i128_gem_funcs = {
 	.free = i128_gem_free,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
+	.vm_ops = &i128_gem_vm_ops,
 };
 
 static void i128_bo_destroy(struct ttm_buffer_object *tbo)

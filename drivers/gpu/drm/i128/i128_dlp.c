@@ -27,7 +27,7 @@ MODULE_PARM_DESC(ring_kb, "Display list ring size in KiB, 16 to 1024 (default 25
 
 #define I128_POLL_NS		(25 * NSEC_PER_USEC)
 #define I128_IDLE_USEC		100000
-#define I128_MAX_BATCH		(64 * 1024)
+#define I128_NR_STAGING		4
 
 /* ================================================================
  * Engine state
@@ -124,9 +124,13 @@ static void i128_lockup(struct i128_device *idev)
 {
 	unsigned long flags;
 
-	drm_err(&idev->drm, "engine lockup (DL_ADR 0x%08x DL_CNTRL 0x%08x FLOW 0x%02x BUSY 0x%x)\n",
+	mutex_lock(&idev->access_lock);
+	drm_err(&idev->drm, "engine lockup (DL_ADR 0x%08x DL_CNTRL 0x%08x FLOW 0x%02x BUSY 0x%x, batch %llu of %u bytes)\n",
 		I128_READ(I128_D(I128_DL_ADR)), I128_READ(I128_D(I128_DL_CNTRL)),
-		I128_READ(I128_D(I128_FLOW)), I128_READ(I128_D(I128_BUSY)));
+		I128_READ(I128_D(I128_FLOW)), I128_READ(I128_D(I128_BUSY)),
+		idev->seq_emitted, idev->seq_emitted != idev->seq_retired ?
+		(I128_READ(I128_D(I128_DL_CNTRL)) & I128_DL_ADDR_MASK) -
+		idev->ring_gpu : 0);
 	atomic64_inc(&idev->stats.lockups);
 
 	hrtimer_cancel(&idev->poll_timer);
@@ -138,7 +142,6 @@ static void i128_lockup(struct i128_device *idev)
 	spin_unlock_irqrestore(&idev->fence_lock, flags);
 
 	idev->wptr = 0;
-	idev->batch_start = 0;
 	idev->pend_n = 0;
 
 	if (i128_wait_engine_idle(idev)) {
@@ -146,6 +149,7 @@ static void i128_lockup(struct i128_device *idev)
 			I128_READ(I128_D(I128_FLOW)));
 		idev->dead = true;
 	}
+	mutex_unlock(&idev->access_lock);
 }
 
 /* ================================================================
@@ -172,33 +176,6 @@ static bool i128_seq_retired(struct i128_device *idev, u64 seqno)
 	return seqno <= READ_ONCE(idev->seq_retired);
 }
 
-/* Start the oldest queued batch once the started one retired, fence_lock held */
-static void i128_start_pending(struct i128_device *idev)
-{
-	struct i128_batch *b;
-	u64 seq;
-
-	lockdep_assert_held(&idev->fence_lock);
-
-	if (idev->seq_queued == idev->seq_emitted ||
-	    idev->seq_retired != idev->seq_emitted)
-		return;
-
-	seq = idev->seq_emitted + 1;
-	b = &idev->batch[seq % idev->nr_batches];
-
-	/* List words and buffer contents written through the window first */
-	i128_mw_flush(idev);
-	I128_WRITE(I128_D(I128_DL_ADR), idev->ring_gpu + b->start);
-	I128_WRITE(I128_D(I128_DL_CNTRL), idev->ring_gpu + b->end);
-
-	idev->seq_emitted = seq;
-	idev->last_progress = jiffies;
-	idev->last_dl_adr = idev->ring_gpu + b->start;
-	atomic64_inc(&idev->stats.batches);
-	mod_timer(&idev->fence_timer, jiffies + msecs_to_jiffies(10));
-}
-
 /* Retire the running batch once the list ended and the engine is idle */
 static bool i128_fence_process(struct i128_device *idev)
 {
@@ -222,7 +199,10 @@ static bool i128_fence_process(struct i128_device *idev)
 			idev->last_progress = jiffies;
 		}
 	}
-	i128_start_pending(idev);
+	/* The list copy needs process context */
+	if (idev->seq_queued != idev->seq_emitted &&
+	    idev->seq_retired == idev->seq_emitted)
+		queue_work(system_highpri_wq, &idev->start_work);
 	busy = idev->seq_retired != idev->seq_emitted;
 
 	list_for_each_entry_safe(f, tmp, &idev->fence_list, node) {
@@ -370,8 +350,20 @@ static void i128_lockup_work(struct work_struct *work)
 	mutex_unlock(&idev->submit_lock);
 }
 
+static void i128_start_work(struct work_struct *work)
+{
+	struct i128_device *idev = container_of(work, struct i128_device,
+						start_work);
+
+	mutex_lock(&idev->access_lock);
+	i128_start_locked(idev);
+	mutex_unlock(&idev->access_lock);
+}
+
 void i128_fence_init(struct i128_device *idev)
 {
+	mutex_init(&idev->access_lock);
+	INIT_WORK(&idev->start_work, i128_start_work);
 	spin_lock_init(&idev->fence_lock);
 	INIT_LIST_HEAD(&idev->fence_list);
 	init_waitqueue_head(&idev->fence_queue);
@@ -387,30 +379,61 @@ void i128_fence_fini(struct i128_device *idev)
 	timer_delete_sync(&idev->fence_timer);
 	hrtimer_cancel(&idev->poll_timer);
 	cancel_work_sync(&idev->lockup_work);
+	cancel_work_sync(&idev->start_work);
 }
 
 /* ================================================================
- * Ring
+ * Batches
  *
- * Batches are contiguous runs of list words started one at a time once the
- * previous one retired.  The list address counter does not wrap, a batch
- * that does not fit before the end of the ring starts at its beginning.
+ * Register writes are packed into list words in a staging buffer.  A
+ * queued batch is copied to the start of the list area and started once
+ * the previous batch retired, the list address counter never wraps.
  */
 
-/* First byte still needed by a queued batch, U32_MAX without */
-static u32 i128_ring_tail(struct i128_device *idev)
+/* Hand the oldest queued batch to the list processor, access_lock held */
+void i128_start_locked(struct i128_device *idev)
 {
-	u64 oldest = READ_ONCE(idev->seq_retired) + 1;
+	struct i128_batch *b;
+	unsigned long flags;
+	u64 seq;
 
-	if (oldest <= idev->seq_queued)
-		return idev->batch[oldest % idev->nr_batches].start;
-	if (idev->wptr != idev->batch_start || idev->pend_n)
-		return idev->batch_start;
-	return U32_MAX;
+	lockdep_assert_held(&idev->access_lock);
+
+	if (idev->dead || idev->engine_owner ||
+	    READ_ONCE(idev->seq_queued) == idev->seq_emitted ||
+	    READ_ONCE(idev->seq_retired) != idev->seq_emitted)
+		return;
+
+	seq = idev->seq_emitted + 1;
+	b = &idev->batch[seq % idev->nr_batches];
+
+	/* CPU mappings fault again and wait for the engine */
+	if (idev->cpu_mapped) {
+		unmap_mapping_range(idev->drm.anon_inode->i_mapping, 0, 0, 1);
+		idev->cpu_mapped = false;
+	}
+	memcpy_toio(idev->ring_io, b->words, b->size);
+	wmb();
+	i128_mw_flush(idev);
+
+	spin_lock_irqsave(&idev->fence_lock, flags);
+	I128_WRITE(I128_D(I128_DL_ADR), idev->ring_gpu);
+	I128_WRITE(I128_D(I128_DL_CNTRL), idev->ring_gpu + b->size);
+	idev->seq_emitted = seq;
+	idev->last_progress = jiffies;
+	idev->last_dl_adr = idev->ring_gpu;
+	spin_unlock_irqrestore(&idev->fence_lock, flags);
+
+	atomic64_inc(&idev->stats.batches);
+	atomic64_add(b->size, &idev->stats.ring_bytes);
+	mod_timer(&idev->fence_timer, jiffies + msecs_to_jiffies(10));
+	i128_poll_start(idev);
+	/* The staging buffer is free again */
+	wake_up_all(&idev->fence_queue);
 }
 
 /* The window may swap bytes on the way to memory, lists are little-endian */
-static void i128_ring_put(struct i128_device *idev, u32 pos, u32 val)
+static void i128_ring_put(struct i128_device *idev, u32 *p, u32 val)
 {
 	switch (idev->swap) {
 	case 2:
@@ -420,12 +443,14 @@ static void i128_ring_put(struct i128_device *idev, u32 pos, u32 val)
 		val = swab32(val);
 		break;
 	}
-	iowrite32(val, idev->ring_io + pos);
+	*p = (__force u32)cpu_to_le32(val);
 }
 
 /* Write the pending register writes as one list word, A then B then C */
 static void i128_ring_flush_word(struct i128_device *idev)
 {
+	u32 *w = idev->batch[(idev->seq_queued + 1) % idev->nr_batches].words +
+		 idev->wptr / 4;
 	u32 n = idev->pend_n, ctl = 0, i;
 
 	if (!n)
@@ -440,13 +465,11 @@ static void i128_ring_flush_word(struct i128_device *idev)
 	}
 	ctl |= (n % 3) << 26;	/* WCNT: 1 A, 2 A and B, 0 all three */
 
-	i128_ring_put(idev, idev->wptr, ctl);
+	i128_ring_put(idev, w, ctl);
 	for (i = 0; i < 3; i++)
-		i128_ring_put(idev, idev->wptr + 4 + 4 * i,
-			      i < n ? idev->pend_val[i] : 0);
+		i128_ring_put(idev, w + 1 + i, i < n ? idev->pend_val[i] : 0);
 	idev->wptr += I128_DL_WORD;
 	idev->pend_n = 0;
-	atomic64_add(I128_DL_WORD, &idev->stats.ring_bytes);
 }
 
 void i128_ring_reg(struct i128_device *idev, u32 reg, u32 val)
@@ -468,93 +491,72 @@ void i128_ring_trigger(struct i128_device *idev, u32 reg, u32 val)
 int i128_ring_begin(struct i128_device *idev, u32 nwrites)
 {
 	u32 bytes = (nwrites + 1) * I128_DL_WORD;
+	u64 prev;
 	int ret;
 
-	if (WARN_ON(bytes > idev->ring_size / 2))
+	if (WARN_ON(bytes > idev->ring_size))
 		return -EINVAL;
 
-	if (idev->wptr - idev->batch_start + bytes > I128_MAX_BATCH) {
+	if (idev->wptr + bytes > idev->ring_size) {
 		ret = i128_ring_kick(idev);
 		if (ret)
 			return ret;
 	}
 
-	for (;;) {
-		u32 tail = i128_ring_tail(idev);
-		u64 oldest;
-
-		if (tail == U32_MAX) {
-			if (idev->wptr + bytes > idev->ring_size)
-				idev->wptr = idev->batch_start = 0;
-			return 0;
-		}
-		if (tail <= idev->wptr) {
-			if (idev->wptr + bytes <= idev->ring_size)
-				return 0;
-			/* A batch is contiguous: end it and restart at 0 */
-			if (idev->wptr != idev->batch_start || idev->pend_n) {
-				ret = i128_ring_kick(idev);
-				if (ret)
-					return ret;
-				continue;
-			}
-			if (bytes < tail) {
-				idev->wptr = idev->batch_start = 0;
-				return 0;
-			}
-		} else if (idev->wptr + bytes < tail) {
-			return 0;
-		}
-
-		/* Wait for the oldest batch, kicking the one being built */
-		oldest = idev->seq_retired + 1;
-		if (oldest > idev->seq_queued) {
-			ret = i128_ring_kick(idev);
+	/* A new batch reuses the staging of an older one once it started */
+	if (!idev->wptr && !idev->pend_n &&
+	    idev->seq_queued + 1 > idev->nr_batches) {
+		prev = idev->seq_queued + 1 - idev->nr_batches;
+		if (READ_ONCE(idev->seq_emitted) < prev) {
+			ret = i128_ring_wait(idev, prev);
 			if (ret)
 				return ret;
 		}
-		ret = i128_ring_wait(idev, oldest);
-		if (ret)
-			return ret;
 	}
+	return 0;
 }
 
 /* Queue the batch being built, starting it if the engine is idle */
 int i128_ring_kick(struct i128_device *idev)
 {
-	struct i128_batch *b;
 	unsigned long flags;
 	u64 seq;
-	int ret;
 
 	i128_ring_flush_word(idev);
-	if (idev->wptr == idev->batch_start)
+	if (!idev->wptr)
 		return 0;
 
 	seq = idev->seq_queued + 1;
-
-	/* The descriptor may still describe an older batch */
-	if (seq > idev->nr_batches && !i128_seq_retired(idev, seq - idev->nr_batches)) {
-		ret = i128_ring_wait(idev, seq - idev->nr_batches);
-		if (ret)
-			return ret;
-	}
-
-	b = &idev->batch[seq % idev->nr_batches];
-	b->start = idev->batch_start;
-	b->end = idev->wptr;
-
-	/* Make the list visible before the processor fetches it */
-	wmb();
-	ioread32(idev->ring_io + b->start);
+	idev->batch[seq % idev->nr_batches].size = idev->wptr;
+	idev->wptr = 0;
 
 	spin_lock_irqsave(&idev->fence_lock, flags);
 	idev->seq_queued = seq;
-	i128_start_pending(idev);
 	spin_unlock_irqrestore(&idev->fence_lock, flags);
 
-	idev->batch_start = idev->wptr;
+	mutex_lock(&idev->access_lock);
+	i128_start_locked(idev);
+	mutex_unlock(&idev->access_lock);
 	i128_poll_start(idev);
+	return 0;
+}
+
+/*
+ * Wait until no batch runs before host accesses to video memory,
+ * access_lock held so that no batch starts.  The lockup handling needs
+ * the lock, a locked up engine times out.
+ */
+int i128_wait_running(struct i128_device *idev)
+{
+	lockdep_assert_held(&idev->access_lock);
+
+	if (i128_fence_process(idev))
+		i128_poll_start(idev);
+	if (!wait_event_timeout(idev->fence_queue,
+				READ_ONCE(idev->seq_retired) ==
+				READ_ONCE(idev->seq_emitted),
+				I128_LOCKUP_TIMEOUT))
+		return -ETIMEDOUT;
 	return 0;
 }
 
@@ -582,19 +584,36 @@ int i128_wait_idle_locked(struct i128_device *idev)
  * Initialization
  */
 
+static void i128_batch_free(struct i128_device *idev)
+{
+	u32 i;
+
+	for (i = 0; idev->batch && i < idev->nr_batches; i++)
+		kvfree(idev->batch[i].words);
+	kfree(idev->batch);
+	idev->batch = NULL;
+}
+
 int i128_dlp_init(struct i128_device *idev)
 {
 	u32 size = clamp(i128_ring_kb, 16U, 1024U) * SZ_1K;
+	u32 i;
 	int ret;
 
 	size = rounddown_pow_of_two(size);
 	idev->ring_size = size;
 
-	/* At most one batch per 256 bytes of ring can be queued */
-	idev->nr_batches = max_t(u32, size / 256, 16);
+	idev->nr_batches = I128_NR_STAGING;
 	idev->batch = kcalloc(idev->nr_batches, sizeof(*idev->batch), GFP_KERNEL);
 	if (!idev->batch)
 		return -ENOMEM;
+	for (i = 0; i < idev->nr_batches; i++) {
+		idev->batch[i].words = kvmalloc(size, GFP_KERNEL);
+		if (!idev->batch[i].words) {
+			ret = -ENOMEM;
+			goto err_batch;
+		}
+	}
 
 	ret = i128_bo_create_pinned(idev, size, true, &idev->ring_bo);
 	if (ret)
@@ -607,7 +626,6 @@ int i128_dlp_init(struct i128_device *idev)
 	}
 
 	idev->wptr = 0;
-	idev->batch_start = 0;
 	idev->pend_n = 0;
 	return 0;
 
@@ -615,8 +633,7 @@ err_bo:
 	i128_bo_put(idev->ring_bo);
 	idev->ring_bo = NULL;
 err_batch:
-	kfree(idev->batch);
-	idev->batch = NULL;
+	i128_batch_free(idev);
 	return ret;
 }
 
@@ -635,8 +652,7 @@ void i128_dlp_fini(struct i128_device *idev)
 	idev->ring_io = NULL;
 	i128_bo_put(idev->ring_bo);
 	idev->ring_bo = NULL;
-	kfree(idev->batch);
-	idev->batch = NULL;
+	i128_batch_free(idev);
 }
 
 /* ================================================================

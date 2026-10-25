@@ -829,7 +829,7 @@ int i128_submit_ioctl(struct drm_device *dev, void *data,
 	if (!ret)
 		ret = i128_ring_kick(idev);
 	if (ret) {
-		idev->wptr = idev->batch_start;
+		idev->wptr = 0;
 		idev->pend_n = 0;
 	}
 	atomic64_add(s.triangles, &idev->stats.triangles);
@@ -899,11 +899,13 @@ int i128_engine_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 		} else {
 			ret = i128_wait_idle_locked(idev);
+			mutex_lock(&idev->access_lock);
 			if (!ret && idev->engine_owner != file_priv) {
 				idev->engine_owner = file_priv;
 				idev->engine_since = ktime_get();
 				atomic64_inc(&idev->stats.engine_acquires);
 			}
+			mutex_unlock(&idev->access_lock);
 		}
 		mutex_unlock(&idev->submit_lock);
 		return ret;
@@ -920,11 +922,14 @@ int i128_engine_ioctl(struct drm_device *dev, void *data,
 void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv)
 {
 	mutex_lock(&idev->submit_lock);
+	mutex_lock(&idev->access_lock);
 	if (idev->engine_owner == file_priv) {
 		idev->engine_owner = NULL;
 		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), idev->engine_since)),
 			     &idev->stats.engine_held_ns);
+		i128_start_locked(idev);
 	}
+	mutex_unlock(&idev->access_lock);
 	mutex_unlock(&idev->submit_lock);
 	wake_up_all(&idev->engine_queue);
 }

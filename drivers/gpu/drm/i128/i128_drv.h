@@ -49,9 +49,10 @@
 #define I128_MIN_RESERVE	SZ_1M
 #define I128_DL_WORD		16	/* bytes of a display list word */
 
+/* Display list staging in system memory */
 struct i128_batch {
-	u32 start;		/* ring byte offset */
-	u32 end;		/* ring byte offset after the batch */
+	u32 *words;		/* ring_size bytes */
+	u32 size;		/* bytes */
 };
 
 /* Cumulative counters, read from debugfs i128_stats */
@@ -85,26 +86,34 @@ struct i128_device {
 	resource_size_t vram_size;
 	u16 device_id;
 
-	/* Display list ring in pinned video memory */
+	/*
+	 * Host accesses through the memory window while the 3D engine draws
+	 * can lock up the engine.  Batches are therefore built in system
+	 * memory and copied into the list area in pinned video memory only
+	 * while no batch runs; access_lock orders the copy and start against
+	 * CPU mappings and the CPU copies of buffer moves.
+	 */
 	struct i128_bo *ring_bo;
 	void __iomem *ring_io;	/* write-combined view */
 	u32 ring_gpu;		/* local memory address */
-	u32 ring_size;		/* bytes */
-	u32 wptr;		/* next byte to write */
-	u32 batch_start;	/* first byte of the batch being built */
+	u32 ring_size;		/* bytes, also the batch size limit */
+	u32 wptr;		/* bytes of the batch being built */
 	u32 swap;		/* aperture byte swap unit, 0, 2 or 4 */
+	struct mutex access_lock;
+	struct work_struct start_work;
+	bool cpu_mapped;	/* video memory pages mapped since the last start */
 
 	/* Register writes waiting to be packed three per list word */
 	u32 pend_reg[3];
 	u32 pend_val[3];
 	u32 pend_n;
 
-	/* Queued batches, batch seq lives in batch[seq % nr_batches] */
+	/* Staging, batch seq lives in batch[seq % nr_batches] until started */
 	struct i128_batch *batch;
 	u32 nr_batches;
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
-	 * complete in the ring, emitted ones handed to the list processor.
+	 * complete in staging, emitted ones handed to the list processor.
 	 * Batches run one at a time, the next one starts once the engine idles.
 	 */
 	spinlock_t fence_lock;
@@ -187,6 +196,8 @@ void i128_ring_reg(struct i128_device *idev, u32 reg, u32 val);
 void i128_ring_trigger(struct i128_device *idev, u32 reg, u32 val);
 int i128_ring_kick(struct i128_device *idev);
 int i128_wait_idle_locked(struct i128_device *idev);
+int i128_wait_running(struct i128_device *idev);
+void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);
 void i128_stats_init(struct i128_device *idev);
 
