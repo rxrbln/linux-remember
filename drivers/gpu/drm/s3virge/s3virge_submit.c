@@ -738,8 +738,11 @@ int s3v_engine_ioctl(struct drm_device *dev, void *data,
 void s3v_engine_release(struct s3v_device *sdev, struct drm_file *file_priv)
 {
 	mutex_lock(&sdev->submit_lock);
-	if (sdev->engine_owner == file_priv)
+	if (sdev->engine_owner == file_priv) {
 		sdev->engine_owner = NULL;
+		/* The X driver restores text mode before it lets go */
+		s3v_linear_setup(sdev);
+	}
 	mutex_unlock(&sdev->submit_lock);
 	wake_up_all(&sdev->engine_queue);
 }

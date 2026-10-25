@@ -70,6 +70,25 @@ void s3v_crtc_write(struct s3v_device *sdev, u8 reg, u8 val)
 	s3v_crtc_lock(sdev, cr38, cr39);
 }
 
+/*
+ * Linear window (CR58, largest size), enhanced functions (MM850C) and enhanced
+ * memory mapping (CR31), all off after a VGA text mode boot or when the X
+ * driver restored text mode; the engine must be idle (databook 15.2.1).
+ */
+void s3v_linear_setup(struct s3v_device *sdev)
+{
+	u32 adv = S3V_READ(S3V_ADV_FUNC_CNTR);
+	u8 cr58 = s3v_crtc_read(sdev, 0x58);
+	u8 cr31 = s3v_crtc_read(sdev, 0x31);
+
+	if ((cr58 & 0x13) != 0x13)
+		s3v_crtc_write(sdev, 0x58, cr58 | 0x13);
+	if (!(cr31 & 0x08))
+		s3v_crtc_write(sdev, 0x31, cr31 | 0x08);
+	if (!(adv & S3V_ADV_ENHANCED))
+		S3V_WRITE(S3V_ADV_FUNC_CNTR, adv | S3V_ADV_ENHANCED);
+}
+
 static bool s3v_gx2_series(struct s3v_device *sdev)
 {
 	return sdev->chip == S3_VIRGE_GX2 || sdev->chip == S3_TRIO3D_2X;
@@ -582,12 +601,16 @@ int s3v_dma_init(struct s3v_device *sdev)
 			return ret;
 	}
 
-	sdev->use_dma = s3v_use_dma;
 	sdev->tail = 0;
 
+	/* Command DMA is not started yet, only the engine counts */
+	sdev->use_dma = false;
 	if (s3v_wait_engine_idle(sdev))
 		drm_warn(&sdev->drm, "engine busy at load (status 0x%08x)\n",
 			 S3V_READ(S3V_SUBSYS_STAT));
+	s3v_linear_setup(sdev);
+
+	sdev->use_dma = s3v_use_dma;
 	if (!sdev->use_dma)
 		s3v_dma_disable(sdev);
 	return 0;
