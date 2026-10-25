@@ -32,6 +32,8 @@
 #include <linux/vmalloc.h>
 
 #include <drm/drm_debugfs.h>
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_resource.h>
 
 #include "savage_drv.h"
 
@@ -891,4 +893,7 @@ static int savage_stats_show(struct seq_file *m, void *data)
 void savage_stats_init(struct savage_device *sdev)
 {
 	drm_debugfs_add_file(&sdev->drm, "savage_stats", savage_stats_show, NULL);
+	ttm_resource_manager_create_debugfs(ttm_manager_type(&sdev->bdev,
+							     TTM_PL_VRAM),
+					    sdev->drm.debugfs_root, "vram_mm");
 }
