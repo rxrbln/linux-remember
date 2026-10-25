@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Command FIFO, completion and lockup handling of the Rendition Verite
+ * driver.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The validated microcode command stream is written to the 32 entry input
+ * FIFO by the CPU.  Commands are complete once the RISC waits for input
+ * with an empty FIFO and the pixel, triangle and fill engines idle; every
+ * submission ends with such a point, so fences retire in order when the
+ * chip is seen idle.
+ */
+
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+
+#include "verite_drv.h"
+
+#define VERITE_FIFO_ENTRIES	31	/* FIFOInFree of an empty FIFO */
+#define VERITE_POLL_NS		(250 * NSEC_PER_USEC)
+
+/* Responses of sync commands are not used: drain them so the RISC never
+ * stalls on a full output FIFO
+ */
+static void verite_drain_output(struct verite_device *vdev)
+{
+	while (VERITE_RD8(VERITE_FIFOOUTVALID) & 7)
+		ioread32(vdev->fifo);
+}
+
+bool verite_engine_idle(struct verite_device *vdev)
+{
+	u8 st = VERITE_RD8(VERITE_STATUS);
+	const u8 idle = VERITE_STATUS_IDLE | VERITE_STATUS_PIXELIDLE | VERITE_STATUS_FILLIDLE;
+
+	verite_drain_output(vdev);
+	return (st & idle) == idle &&
+	       (VERITE_RD8(VERITE_FIFOINFREE) & 0x1f) == VERITE_FIFO_ENTRIES &&
+	       !(VERITE_RD8(VERITE_MEMENDIAN) & VERITE_MEMENDIAN_DMABUSY);
+}
+
+/* ================================================================
+ * Fences
+ */
+
+static const char *verite_fence_get_driver_name(struct dma_fence *fence)
+{
+	return DRIVER_NAME;
+}
+
+static const char *verite_fence_get_timeline_name(struct dma_fence *fence)
+{
+	return "verite-engine";
+}
+
+static const struct dma_fence_ops verite_fence_ops = {
+	.get_driver_name = verite_fence_get_driver_name,
+	.get_timeline_name = verite_fence_get_timeline_name,
+};
+
+/* Retire everything emitted when the chip idles; fence_lock held */
+static bool verite_fence_process(struct verite_device *vdev)
+{
+	struct verite_fence *f, *tmp;
+
+	if (vdev->seq_retired == vdev->seq_emitted)
+		return true;
+	if (!vdev->uc_running || !verite_engine_idle(vdev))
+		return false;
+
+	vdev->seq_retired = vdev->seq_emitted;
+	list_for_each_entry_safe(f, tmp, &vdev->fence_list, node) {
+		list_del_init(&f->node);
+		dma_fence_signal_locked(&f->base);
+		dma_fence_put(&f->base);
+	}
+	wake_up_all(&vdev->fence_queue);
+	return true;
+}
+
+static enum hrtimer_restart verite_poll_timer(struct hrtimer *t)
+{
+	struct verite_device *vdev = container_of(t, struct verite_device, poll_timer);
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&vdev->fence_lock, flags);
+	done = verite_fence_process(vdev);
+	spin_unlock_irqrestore(&vdev->fence_lock, flags);
+	atomic64_inc(&vdev->stats.polls);
+	if (done)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(VERITE_POLL_NS));
+	return HRTIMER_RESTART;
+}
+
+static void verite_fence_fail_all(struct verite_device *vdev)
+{
+	struct verite_fence *f, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vdev->fence_lock, flags);
+	vdev->seq_retired = vdev->seq_emitted;
+	list_for_each_entry_safe(f, tmp, &vdev->fence_list, node) {
+		list_del_init(&f->node);
+		dma_fence_set_error(&f->base, -EIO);
+		dma_fence_signal_locked(&f->base);
+		dma_fence_put(&f->base);
+	}
+	spin_unlock_irqrestore(&vdev->fence_lock, flags);
+	wake_up_all(&vdev->fence_queue);
+}
+
+/* Fence of everything written to the FIFO so far; submit_lock held */
+struct dma_fence *verite_fence_emit(struct verite_device *vdev)
+{
+	struct verite_fence *f;
+	unsigned long flags;
+
+	f = kzalloc_obj(*f);
+	if (!f)
+		return NULL;
+
+	spin_lock_irqsave(&vdev->fence_lock, flags);
+	vdev->seq_emitted++;
+	dma_fence_init(&f->base, &verite_fence_ops, &vdev->fence_lock,
+		       vdev->fence_context, vdev->seq_emitted);
+	INIT_LIST_HEAD(&f->node);
+	if (verite_fence_process(vdev)) {
+		dma_fence_signal_locked(&f->base);
+	} else {
+		dma_fence_get(&f->base);
+		list_add_tail(&f->node, &vdev->fence_list);
+		vdev->last_progress = jiffies;
+		if (!hrtimer_active(&vdev->poll_timer))
+			hrtimer_start(&vdev->poll_timer, ns_to_ktime(VERITE_POLL_NS),
+				      HRTIMER_MODE_REL);
+		mod_timer(&vdev->lockup_timer, jiffies + VERITE_LOCKUP_TIMEOUT);
+	}
+	spin_unlock_irqrestore(&vdev->fence_lock, flags);
+	return &f->base;
+}
+
+/* All emitted commands done; submit_lock held */
+int verite_wait_idle_locked(struct verite_device *vdev)
+{
+	unsigned long end = jiffies + VERITE_LOCKUP_TIMEOUT;
+	ktime_t t0 = ktime_get();
+	unsigned long flags;
+	bool done;
+
+	if (!vdev->uc_running)
+		return 0;
+	for (;;) {
+		spin_lock_irqsave(&vdev->fence_lock, flags);
+		done = verite_fence_process(vdev) && verite_engine_idle(vdev);
+		spin_unlock_irqrestore(&vdev->fence_lock, flags);
+		if (done)
+			break;
+		if (time_after(jiffies, end)) {
+			verite_lockup(vdev);
+			return -EIO;
+		}
+		usleep_range(50, 200);
+	}
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &vdev->stats.idle_wait_ns);
+	return 0;
+}
+
+/* ================================================================
+ * Lockups: the RISC is held, the context lost and the microcode reloaded
+ * by the next submission.
+ */
+
+void verite_lockup(struct verite_device *vdev)
+{
+	drm_err(&vdev->drm, "engine lockup: status 0x%02x fifo free %u intr 0x%04x\n",
+		VERITE_RD8(VERITE_STATUS), VERITE_RD8(VERITE_FIFOINFREE) & 0x1f,
+		VERITE_RD16(VERITE_INTR));
+	atomic64_inc(&vdev->stats.lockups);
+	verite_risc_hold(vdev);
+	/* SoftReset empties the FIFOs, the memory controller keeps its setup */
+	VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) & ~VERITE_MODE_DMA_EN);
+	VERITE_WR8(VERITE_DEBUG, VERITE_RD8(VERITE_DEBUG) | VERITE_DEBUG_SOFTRESET);
+	udelay(5);
+	VERITE_WR8(VERITE_DEBUG, (VERITE_RD8(VERITE_DEBUG) & ~VERITE_DEBUG_SOFTRESET) |
+		   VERITE_DEBUG_HOLDRISC);
+	vdev->uc_running = false;
+	verite_fence_fail_all(vdev);
+}
+
+static void verite_lockup_work(struct work_struct *work)
+{
+	struct verite_device *vdev = container_of(work, struct verite_device, lockup_work);
+
+	mutex_lock(&vdev->submit_lock);
+	if (vdev->seq_retired != vdev->seq_emitted &&
+	    time_after(jiffies, vdev->last_progress + VERITE_LOCKUP_TIMEOUT))
+		verite_lockup(vdev);
+	mutex_unlock(&vdev->submit_lock);
+}
+
+static void verite_lockup_timer(struct timer_list *t)
+{
+	struct verite_device *vdev = timer_container_of(vdev, t, lockup_timer);
+	u8 free = VERITE_RD8(VERITE_FIFOINFREE) & 0x1f;
+
+	if (vdev->seq_retired == vdev->seq_emitted)
+		return;
+	if (free != vdev->last_free) {
+		vdev->last_free = free;
+		vdev->last_progress = jiffies;
+	}
+	if (time_after(jiffies, vdev->last_progress + VERITE_LOCKUP_TIMEOUT))
+		schedule_work(&vdev->lockup_work);
+	else
+		mod_timer(&vdev->lockup_timer, jiffies + HZ / 4);
+}
+
+/* ================================================================
+ * FIFO
+ */
+
+/* submit_lock held; flow controlled by the free entry count */
+int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
+{
+	unsigned long end = jiffies + VERITE_LOCKUP_TIMEOUT;
+	ktime_t t0 = 0;
+
+	atomic64_add(n, &vdev->stats.fifo_words);
+	while (n) {
+		u32 free = VERITE_RD8(VERITE_FIFOINFREE) & 0x1f;
+
+		if (!free) {
+			if (!t0)
+				t0 = ktime_get();
+			verite_drain_output(vdev);
+			if (time_after(jiffies, end)) {
+				verite_lockup(vdev);
+				return -EIO;
+			}
+			cpu_relax();
+			continue;
+		}
+		end = jiffies + VERITE_LOCKUP_TIMEOUT;
+		free = min(free, n);
+		n -= free;
+		while (free--)
+			iowrite32(*words++, vdev->fifo);
+	}
+	if (t0)
+		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &vdev->stats.fifo_wait_ns);
+	return 0;
+}
+
+void verite_fence_init(struct verite_device *vdev)
+{
+	spin_lock_init(&vdev->fence_lock);
+	vdev->fence_context = dma_fence_context_alloc(1);
+	INIT_LIST_HEAD(&vdev->fence_list);
+	init_waitqueue_head(&vdev->fence_queue);
+	hrtimer_setup(&vdev->poll_timer, verite_poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	timer_setup(&vdev->lockup_timer, verite_lockup_timer, 0);
+	INIT_WORK(&vdev->lockup_work, verite_lockup_work);
+}
+
+void verite_fence_fini(struct verite_device *vdev)
+{
+	hrtimer_cancel(&vdev->poll_timer);
+	timer_delete_sync(&vdev->lockup_timer);
+	cancel_work_sync(&vdev->lockup_work);
+	verite_fence_fail_all(vdev);
+	kvfree(vdev->last_words);
+	vdev->last_words = NULL;
+}
+
+/* ================================================================
+ * debugfs
+ */
+
+static int verite_stats_show(struct seq_file *m, void *unused)
+{
+	struct verite_device *vdev = m->private;
+	struct verite_stats *st = &vdev->stats;
+
+	seq_printf(m, "submits %lld\ncmd_bytes %lld\nfifo_words %lld\ntriangles %lld\n",
+		   atomic64_read(&st->submits), atomic64_read(&st->cmd_bytes),
+		   atomic64_read(&st->fifo_words), atomic64_read(&st->triangles));
+	seq_printf(m, "submit_ns %lld\nfifo_wait_ns %lld\nidle_wait_ns %lld\n",
+		   atomic64_read(&st->submit_ns), atomic64_read(&st->fifo_wait_ns),
+		   atomic64_read(&st->idle_wait_ns));
+	seq_printf(m, "engine_acquires %lld\nucode_loads %lld\nlockups %lld\npolls %lld\n",
+		   atomic64_read(&st->engine_acquires), atomic64_read(&st->ucode_loads),
+		   atomic64_read(&st->lockups), atomic64_read(&st->polls));
+	seq_printf(m, "moves %lld\nmove_bytes %lld\nmove_ns %lld\nevictions %lld\n",
+		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
+		   atomic64_read(&st->move_ns), atomic64_read(&st->evictions));
+	seq_printf(m, "status 0x%02x fifo_free %u intr 0x%04x memendian 0x%02x mode 0x%02x\n",
+		   VERITE_RD8(VERITE_STATUS), VERITE_RD8(VERITE_FIFOINFREE) & 0x1f,
+		   VERITE_RD16(VERITE_INTR), VERITE_RD8(VERITE_MEMENDIAN),
+		   VERITE_RD8(VERITE_MODE));
+	seq_printf(m, "seq emitted %llu retired %llu ucode %s\n", vdev->seq_emitted,
+		   vdev->seq_retired, vdev->uc_running ? "running" : "stopped");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(verite_stats);
+
+/* Copy of the words of the last submission (at most 64K), submit_lock held */
+void verite_keep_last(struct verite_device *vdev, const u32 *words, u32 n)
+{
+	n = min_t(u32, n, SZ_64K);
+	if (!vdev->last_words)
+		vdev->last_words = kvmalloc_array(SZ_64K, sizeof(u32), GFP_KERNEL);
+	if (!vdev->last_words)
+		return;
+	memcpy(vdev->last_words, words, n * sizeof(u32));
+	vdev->last_n = n;
+}
+
+static int verite_last_show(struct seq_file *m, void *unused)
+{
+	struct verite_device *vdev = m->private;
+	u32 i;
+
+	mutex_lock(&vdev->submit_lock);
+	for (i = 0; i < vdev->last_n; i++)
+		seq_printf(m, "%08x\n", vdev->last_words[i]);
+	mutex_unlock(&vdev->submit_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(verite_last);
+
+void verite_stats_init(struct verite_device *vdev)
+{
+	debugfs_create_file("verite_stats", 0444, vdev->drm.primary->debugfs_root,
+			    vdev, &verite_stats_fops);
+	debugfs_create_file("verite_last", 0444, vdev->drm.primary->debugfs_root,
+			    vdev, &verite_last_fops);
+}

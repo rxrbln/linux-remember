@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_VERITE
+	tristate "Rendition Verite 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	select FW_LOADER
+	help
+	  Render-only DRM driver providing GEM/TTM managed local memory and
+	  validated command submission to the GL microcode on the RISC of the
+	  Rendition Verite V2000/V2100/V2200 (V1000 prepared), used by the
+	  Mesa verite DRI2 driver. Display and mode setting are left to the X
+	  driver; the microcode runs while it drives the card in native mode.
+
+	  If M is selected, the module will be called verite.
