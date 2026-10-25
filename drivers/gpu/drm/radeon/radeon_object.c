@@ -166,7 +166,8 @@ int radeon_bo_create(struct radeon_device *rdev,
 	 */
 	if (!(rdev->flags & RADEON_IS_PCIE)) {
 		bo->flags &= ~(RADEON_GEM_GTT_WC | RADEON_GEM_GTT_UC);
-		if (rdev->gart.unsnooped)
+		if (rdev->gart.unsnooped &&
+		    !(bo->flags & RADEON_GEM_CPU_WRITEBACK))
 			bo->flags |= RADEON_GEM_GTT_UC;
 	}
 

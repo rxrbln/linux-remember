@@ -29,6 +29,7 @@
 
 #include <linux/debugfs.h>
 
+#include <drm/drm_cache.h>
 #include <drm/drm_file.h>
 
 #include "radeon.h"
@@ -162,6 +163,12 @@ int radeon_ib_schedule(struct radeon_device *rdev, struct radeon_ib *ib,
 		radeon_vm_flush(rdev, ib->vm, ib->ring,
 				ib->sync.last_vm_update);
 
+	if (rdev->gart.unsnooped) {
+		drm_dma_writeback(ib->ptr, ib->length_dw * 4);
+		if (const_ib)
+			drm_dma_writeback(const_ib->ptr, const_ib->length_dw * 4);
+	}
+
 	if (const_ib) {
 		radeon_ring_ib_execute(rdev, const_ib->ring, const_ib);
 		radeon_sync_free(rdev, &const_ib->sync, NULL);
@@ -208,11 +215,12 @@ int radeon_ib_pool_init(struct radeon_device *rdev)
 					      RADEON_GEM_GTT_WC);
 	} else {
 		/* Before CIK, it's better to stick to cacheable GTT due
-		 * to the command stream checking
+		 * to the command stream checking, also behind UniNorth
 		 */
 		r = radeon_sa_bo_manager_init(rdev, &rdev->ring_tmp_bo,
 					      RADEON_IB_POOL_SIZE*64*1024, 256,
-					      RADEON_GEM_DOMAIN_GTT, 0);
+					      RADEON_GEM_DOMAIN_GTT,
+					      RADEON_GEM_CPU_WRITEBACK);
 	}
 	if (r) {
 		return r;

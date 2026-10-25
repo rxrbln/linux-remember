@@ -614,6 +614,11 @@ struct radeon_gart {
 	bool				unsnooped;	/* bus master reads of RAM */
 };
 
+/* Kernel only: GTT buffer written by the CPU through a cached mapping and
+ * written back before the GPU fetches it, see radeon_gart_bus_unsnooped()
+ */
+#define RADEON_GEM_CPU_WRITEBACK	(1U << 31)
+
 bool radeon_gart_bus_unsnooped(struct radeon_device *rdev);
 void radeon_gart_update_begin(struct radeon_device *rdev);
 void radeon_gart_update_end(struct radeon_device *rdev);

@@ -30,6 +30,7 @@
 #include <linux/debugfs.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_cache.h>
 #include <drm/drm_file.h>
 
 #include "radeon.h"
@@ -166,6 +167,21 @@ int radeon_ring_lock(struct radeon_device *rdev, struct radeon_ring *ring, unsig
  * Update the wptr (write pointer) to tell the GPU to
  * execute new commands on the ring buffer (all asics).
  */
+/* The dwords written since radeon_ring_alloc() leave the CPU caches */
+static void radeon_ring_writeback(struct radeon_ring *ring)
+{
+	const u32 *base = (const u32 *)ring->ring;
+	unsigned int start = ring->wptr_old & ring->ptr_mask;
+	unsigned int end = ring->wptr & ring->ptr_mask;
+
+	if (end >= start) {
+		drm_dma_writeback(base + start, (end - start) * 4);
+	} else {
+		drm_dma_writeback(base + start, (ring->ptr_mask + 1 - start) * 4);
+		drm_dma_writeback(base, end * 4);
+	}
+}
+
 void radeon_ring_commit(struct radeon_device *rdev, struct radeon_ring *ring,
 			bool hdp_flush)
 {
@@ -178,6 +194,8 @@ void radeon_ring_commit(struct radeon_device *rdev, struct radeon_ring *ring,
 	while (ring->wptr & ring->align_mask) {
 		radeon_ring_write(ring, ring->nop);
 	}
+	if (rdev->gart.unsnooped)
+		radeon_ring_writeback(ring);
 	mb();
 	/* If we are emitting the HDP flush via MMIO, we need to do it after
 	 * all CPU writes to VRAM finished.
@@ -394,7 +412,8 @@ int radeon_ring_init(struct radeon_device *rdev, struct radeon_ring *ring, unsig
 	/* Allocate ring buffer */
 	if (ring->ring_obj == NULL) {
 		r = radeon_bo_create(rdev, ring->ring_size, PAGE_SIZE, true,
-				     RADEON_GEM_DOMAIN_GTT, 0, NULL,
+				     RADEON_GEM_DOMAIN_GTT,
+				     RADEON_GEM_CPU_WRITEBACK, NULL,
 				     NULL, &ring->ring_obj);
 		if (r) {
 			dev_err(rdev->dev, "(%d) ring create failed\n", r);

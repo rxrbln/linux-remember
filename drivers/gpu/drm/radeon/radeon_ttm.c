@@ -482,15 +482,19 @@ static struct ttm_tt *radeon_ttm_tt_create(struct ttm_buffer_object *bo,
 {
 	struct radeon_ttm_tt *gtt;
 	enum ttm_caching caching;
-	struct radeon_bo *rbo;
+	struct radeon_bo *rbo = container_of(bo, struct radeon_bo, tbo);
 #if IS_ENABLED(CONFIG_AGP)
 	struct radeon_device *rdev = radeon_get_rdev(bo->bdev);
 
-	if (rdev->flags & RADEON_IS_AGP) {
-		return ttm_agp_tt_create(bo, rdev->agp->bridge, page_flags);
-	}
+	/* Kernel written buffers are cached and written back, see
+	 * RADEON_GEM_CPU_WRITEBACK
+	 */
+	if (rdev->flags & RADEON_IS_AGP)
+		return ttm_agp_tt_create_caching(bo, rdev->agp->bridge,
+						 page_flags,
+						 rbo->flags & RADEON_GEM_CPU_WRITEBACK ?
+						 ttm_cached : ttm_write_combined);
 #endif
-	rbo = container_of(bo, struct radeon_bo, tbo);
 
 	gtt = kzalloc_obj(struct radeon_ttm_tt);
 	if (gtt == NULL) {
