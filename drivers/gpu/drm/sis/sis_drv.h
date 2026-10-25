@@ -405,6 +405,7 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS6326_ENGINE_VRAM	SZ_4M
 #define SIS_SR_6326_MMIO	0x0b
 #	define SIS_SR0B_MMIO_PCI	0x60	/* MMIO at PCI BAR 14h */
+#	define SIS_SR0B_IO_GATING	0x04	/* while the write buffer drains */
 #define SIS_SR_6326_MEMCFG	0x0c
 #define SIS_SR_6326_TQ_BASE	0x2c	/* 32 KB units */
 #define SIS_SR_6326_ENGINE	0x27
@@ -412,6 +413,8 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #	define SIS_SR27_6326_ENGINE	0x40
 #define SIS_SR_6326_3D		0x39
 #	define SIS_SR39_6326_3D		0x04
+#define SIS_SR_6326_TQ_SPLIT	0x3c
+#	define SIS_SR3C_TQ_3D		0x03	/* 2D 4 KB, 3D 28 KB */
 #define SIS_6326_TOP_RESERVE	SZ_64K	/* turbo queue, cursor above it */
 
 #define SIS6326_SRC_ADDR	0x8280

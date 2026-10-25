@@ -42,12 +42,18 @@ resource_size_t sis6326_probe_vram(struct sis_device *sdev)
 				       ((cfg & 0x06) >> 1)] * SZ_1M;
 }
 
+/* 3D engine on and most of the turbo queue for 3D commands (SR3C: 2D
+ * 4 KB, 3D 28 KB) like the Utah-GLX driver did
+ */
 static void sis6326_enable_3d(struct sis_device *sdev)
 {
 	u8 v = sis_sr_read(sdev, SIS_SR_6326_3D);
 
 	if (!(v & SIS_SR39_6326_3D))
 		sis_sr_write(sdev, SIS_SR_6326_3D, v | SIS_SR39_6326_3D);
+	v = sis_sr_read(sdev, SIS_SR_6326_TQ_SPLIT);
+	if ((v & SIS_SR3C_TQ_3D) != SIS_SR3C_TQ_3D)
+		sis_sr_write(sdev, SIS_SR_6326_TQ_SPLIT, v | SIS_SR3C_TQ_3D);
 }
 
 /*
@@ -68,8 +74,10 @@ int sis6326_hw_init(struct sis_device *sdev)
 	}
 
 	v = sis_sr_read(sdev, SIS_SR_6326_MMIO);
-	if ((v & SIS_SR0B_MMIO_PCI) != SIS_SR0B_MMIO_PCI)
-		sis_sr_write(sdev, SIS_SR_6326_MMIO, v | SIS_SR0B_MMIO_PCI);
+	if ((v & (SIS_SR0B_MMIO_PCI | SIS_SR0B_IO_GATING)) !=
+	    (SIS_SR0B_MMIO_PCI | SIS_SR0B_IO_GATING))
+		sis_sr_write(sdev, SIS_SR_6326_MMIO, v | SIS_SR0B_MMIO_PCI |
+			     SIS_SR0B_IO_GATING);
 
 	/* SR20 holds address bits 26:19, SR21 bits 31:27 and the size */
 	if (sis_sr_read(sdev, 0x20) != ((fb & 0x07f80000) >> 19) ||
@@ -161,6 +169,17 @@ static int sis6326_wait_engine(struct sis_device *sdev)
  * 3D
  */
 
+/* CLEAR, COPY_INVERTED, COPY and SET do not depend on the destination */
+static bool sis6326_rop_skips_dst(u32 dstset)
+{
+	switch ((dstset & SIS6326_DST_ROP_MASK) >> 24) {
+	case 0x0: case 0x3: case 0xc: case 0xf:
+		return true;
+	default:
+		return false;
+	}
+}
+
 int sis6326_pkt_context(struct sis_submit *s, const u32 *data)
 {
 	struct drm_sis_pkt_context_6326 ctx;
@@ -247,6 +266,14 @@ int sis6326_pkt_context(struct sis_submit *s, const u32 *data)
 					     SIS6326_TE_ALPHA_WRITE);
 	s->tex6326.valid = false;
 
+	/* Raster operations reading the destination lock the engine up when
+	 * combined with alpha buffer writes (blending does not)
+	 */
+	if ((s->tenable & SIS6326_TE_ALPHA_WRITE) &&
+	    !sis6326_rop_skips_dst(ctx.dstset))
+		return SIS_REJECT(s, "6326 raster operation 0x%x with alpha writes",
+				  (ctx.dstset & SIS6326_DST_ROP_MASK) >> 24);
+
 	s->zset = (ctx.zset & SIS6326_ZSET_TEST_MASK) | SIS6326_ZFORMAT_Z16 |
 		  zpitch;
 	s->alphaset = ctx.alphaset & SIS6326_ALPHA_KEEP_MASK;
@@ -274,10 +301,10 @@ static int sis6326_emit_state(struct sis_submit *s)
 	struct sis_device *sdev = s->sdev;
 
 	if (s->dirty & SIS_DIRTY_CONTEXT) {
-		/* Mode sets through the VGA BIOS clear SR39, the 3D block then
-		 * reads all ones and ignores writes
+		/* Mode sets through the VGA BIOS clear SR39 (the 3D block then
+		 * reads all ones and ignores writes) and the queue split
 		 */
-		if (SIS_READ(SIS6326_3D_STATUS) == 0xffffffff) {
+		{
 			u8 lock = sis6326_unlock(sdev);
 
 			sis6326_enable_3d(sdev);
