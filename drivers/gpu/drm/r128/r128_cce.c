@@ -321,10 +321,14 @@ void r128_ring_commit(struct r128_device *rdev)
 	WRITE_ONCE(rdev->ring_committed, rdev->ring_tail);
 }
 
-/* Room for ndw dwords and the batch trailer */
+/* Room for ndw dwords and the batch trailer, a new batch starts with an
+ * invalidation of the pixel cache: the CPU may have written video memory
+ * (mappings, buffer moves) behind its back, textures are read through it
+ */
 int r128_ring_begin(struct r128_device *rdev, u32 ndw)
 {
-	u32 need = ndw + R128_TRAILER_DW;
+	bool open = rdev->batch_open;
+	u32 need = ndw + R128_TRAILER_DW + (open ? 0 : R128_HEADER_DW);
 	unsigned long progress = jiffies;
 	u32 rptr, last_rptr = ~0;
 	ktime_t t0;
@@ -332,9 +336,8 @@ int r128_ring_begin(struct r128_device *rdev, u32 ndw)
 	if (WARN_ON(need > rdev->ring_dw / 2))
 		return -EINVAL;
 
-	rdev->batch_open = true;
 	if (r128_ring_space(rdev) >= need)
-		return 0;
+		goto out;
 
 	t0 = ktime_get();
 	r128_ring_commit(rdev);
@@ -351,6 +354,12 @@ int r128_ring_begin(struct r128_device *rdev, u32 ndw)
 	}
 	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
 		     &rdev->stats.ring_wait_ns);
+out:
+	rdev->batch_open = true;
+	if (!open) {
+		r128_ring_out(rdev, CCE_PACKET0(R128_PC_GUI_CTLSTAT, 0));
+		r128_ring_out(rdev, R128_PC_RI_GUI | R128_PC_FLUSH_GUI);
+	}
 	return 0;
 }
 

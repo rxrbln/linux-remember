@@ -500,6 +500,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 
 /* Dwords of a batch trailer: pixel cache flush and fence tag */
 #define R128_TRAILER_DW			4
+#define R128_HEADER_DW			2	/* pixel cache invalidation */
 
 /* Free ring dwords, one is kept unused to tell a full from an empty ring */
 static inline u32 r128_ring_space(struct r128_device *rdev)
