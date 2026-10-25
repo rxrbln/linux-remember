@@ -128,6 +128,7 @@ struct r128_device {
 
 	/* GART window of the bus master, TTM_PL_TT: AGP or PCI GART */
 	bool agp;
+	bool agp_gart_idle;	/* GART updates only with the engine idle */
 	bool gart_textures;
 	u32 gart_size;
 	struct agp_bridge_data *agp_bridge;
@@ -181,6 +182,10 @@ struct r128_device {
 	struct work_struct reset_work;
 
 	struct mutex submit_lock;
+	/* Serializes ring commits (CCE fetches) against AGP GART updates,
+	 * taken after submit_lock
+	 */
+	struct mutex gart_lock;
 	struct r128_stats stats;
 
 	/* DRM master owning the MMIO 2D engine */

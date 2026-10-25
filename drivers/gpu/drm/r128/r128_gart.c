@@ -29,6 +29,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -105,12 +106,14 @@ static int r128_agp_init(struct r128_device *rdev)
 	}
 
 	rdev->agp = true;
+	rdev->agp_gart_idle = info.device && info.device->vendor == PCI_VENDOR_ID_APPLE;
 	rdev->agp_base = info.aper_base;
 	rdev->gart_size = min_t(u64, size, R128_GART_MAX_SIZE);
 	rdev->agp_aper_size = r128_agp_aper_bits(rdev->gart_size);
 
-	drm_info(&rdev->drm, "AGP %ux, %zu MiB aperture\n", 1 << __fls(rates),
-		 info.aper_size);
+	drm_info(&rdev->drm, "AGP %ux, %zu MiB aperture%s\n", 1 << __fls(rates),
+		 info.aper_size,
+		 rdev->agp_gart_idle ? ", GART updates with the engine idle" : "");
 	return 0;
 
 err_release:
@@ -127,6 +130,31 @@ static void r128_agp_fini(struct r128_device *rdev)
 	agp_backend_release(rdev->agp_bridge);
 	rdev->agp_bridge = NULL;
 	rdev->agp = false;
+}
+
+/*
+ * The Apple UniNorth AGP bridge locks up when its GART TLB is invalidated
+ * while the device fetches through the aperture; bus mastering stays dead
+ * until a reboot.  There the GART is updated only with everything committed
+ * consumed and the engine idle, ring commits wait meanwhile.
+ */
+static void r128_agp_update_begin(struct r128_device *rdev)
+{
+	unsigned long timeout = jiffies + R128_LOCKUP_TIMEOUT;
+
+	mutex_lock(&rdev->gart_lock);
+	while (rdev->agp_gart_idle && !r128_engine_idle(rdev)) {
+		if (time_after(jiffies, timeout)) {
+			drm_warn(&rdev->drm, "engine busy during an AGP GART update\n");
+			break;
+		}
+		usleep_range(20, 100);
+	}
+}
+
+static void r128_agp_update_end(struct r128_device *rdev)
+{
+	mutex_unlock(&rdev->gart_lock);
 }
 
 /* The first unbind keeps the agp_memory, only a released one binds anew */
@@ -261,6 +289,7 @@ void r128_gart_tt_destroy(struct ttm_device *bdev, struct ttm_tt *tt)
 
 #if IS_ENABLED(CONFIG_AGP)
 	if (rdev->agp) {
+		r128_gart_unbind(rdev, tt);
 		ttm_agp_destroy(tt);
 		return;
 	}
@@ -283,8 +312,11 @@ int r128_gart_bind(struct r128_device *rdev, struct ttm_buffer_object *bo,
 
 #if IS_ENABLED(CONFIG_AGP)
 	if (rdev->agp) {
+		r128_agp_update_begin(rdev);
 		r128_agp_tt_release(bo->ttm);
-		return ttm_agp_bind(bo->ttm, mem);
+		ret = ttm_agp_bind(bo->ttm, mem);
+		r128_agp_update_end(rdev);
+		return ret;
 	}
 #endif
 
@@ -311,7 +343,11 @@ void r128_gart_unbind(struct r128_device *rdev, struct ttm_tt *tt)
 
 #if IS_ENABLED(CONFIG_AGP)
 	if (rdev->agp) {
+		if (!ttm_agp_is_bound(tt))
+			return;
+		r128_agp_update_begin(rdev);
 		r128_agp_tt_release(tt);
+		r128_agp_update_end(rdev);
 		return;
 	}
 #endif

@@ -157,6 +157,7 @@ static int r128_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	rdev->family = ent->driver_data;
 	rdev->agp_card = pci_find_capability(pdev, PCI_CAP_ID_AGP);
 	mutex_init(&rdev->submit_lock);
+	mutex_init(&rdev->gart_lock);
 	init_waitqueue_head(&rdev->engine_queue);
 
 	pci_set_master(pdev);

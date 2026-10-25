@@ -343,9 +343,11 @@ void r128_ring_commit(struct r128_device *rdev)
 
 	/* The ring must be visible before the CCE fetches it */
 	wmb();
+	mutex_lock(&rdev->gart_lock);
 	R128_WRITE(R128_PM4_BUFFER_DL_WPTR, rdev->ring_tail);
 	R128_READ(R128_PM4_BUFFER_DL_WPTR);
 	WRITE_ONCE(rdev->ring_committed, rdev->ring_tail);
+	mutex_unlock(&rdev->gart_lock);
 }
 
 /* Room for ndw dwords and the batch trailer, a new batch starts with an
