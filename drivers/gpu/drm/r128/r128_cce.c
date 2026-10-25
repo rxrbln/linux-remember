@@ -206,15 +206,42 @@ static void r128_do_engine_reset(struct r128_device *rdev)
 	rdev->cce_running = false;
 }
 
+/* Keep the ring from a bit before the CCE read pointer up to the write
+ * pointer for debugfs r128_lockup
+ */
+static void r128_lockup_snapshot(struct r128_device *rdev, u32 rptr, u32 wptr)
+{
+	u32 start = (rptr - 512) & rdev->ring_mask;
+	u32 count = ((wptr - start) & rdev->ring_mask) + 8;
+	u32 i;
+
+	kvfree(rdev->lockup_ring);
+	rdev->lockup_ring = kvmalloc_array(count, sizeof(u32), GFP_KERNEL);
+	if (!rdev->lockup_ring)
+		return;
+	for (i = 0; i < count; i++)
+		rdev->lockup_ring[i] =
+			le32_to_cpu(rdev->ring[(start + i) & rdev->ring_mask]);
+	rdev->lockup_start = start;
+	rdev->lockup_count = count;
+	rdev->lockup_rptr = rptr;
+	rdev->lockup_wptr = wptr;
+}
+
 /* Recover from a lockup, outstanding batches fail.  submit_lock held. */
 void r128_engine_reset(struct r128_device *rdev)
 {
+	u32 rptr = R128_READ(R128_PM4_BUFFER_DL_RPTR) & rdev->ring_mask;
 	unsigned long flags;
 
 	drm_err(&rdev->drm, "engine lockup, resetting (GUI_STAT 0x%08x PM4_STAT 0x%08x RPTR 0x%x WPTR 0x%x)\n",
-		R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT),
-		R128_READ(R128_PM4_BUFFER_DL_RPTR),
+		R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT), rptr,
 		R128_READ(R128_PM4_BUFFER_DL_WPTR));
+	drm_err(&rdev->drm, "BUS_CNTL 0x%08x AGP_BASE 0x%08x AGP_CNTL 0x%08x BM_CHUNK_0 0x%08x PCI_GART 0x%08x\n",
+		R128_READ(R128_BUS_CNTL), R128_READ(R128_AGP_BASE),
+		R128_READ(R128_AGP_CNTL), R128_READ(R128_BM_CHUNK_0_VAL),
+		R128_READ(R128_PCI_GART_PAGE));
+	r128_lockup_snapshot(rdev, rptr, R128_READ(R128_PM4_BUFFER_DL_WPTR) & rdev->ring_mask);
 	atomic64_inc(&rdev->stats.lockups);
 
 	/* The poll timer touches the pixel cache control, keep it off */
@@ -533,6 +560,8 @@ void r128_cce_fini(struct r128_device *rdev)
 	rdev->dma_bo = NULL;
 	kfree(rdev->ucode);
 	rdev->ucode = NULL;
+	kvfree(rdev->lockup_ring);
+	rdev->lockup_ring = NULL;
 }
 
 /* ================================================================
@@ -578,7 +607,32 @@ static int r128_stats_show(struct seq_file *m, void *data)
 	return 0;
 }
 
+static int r128_lockup_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct r128_device *rdev = to_r128_device(entry->dev);
+	u32 i, j;
+
+	mutex_lock(&rdev->submit_lock);
+	if (rdev->lockup_ring) {
+		seq_printf(m, "rptr 0x%05x wptr 0x%05x\n", rdev->lockup_rptr,
+			   rdev->lockup_wptr);
+		for (i = 0; i < rdev->lockup_count; i += 8) {
+			u32 p = (rdev->lockup_start + i) & rdev->ring_mask;
+
+			seq_printf(m, "%05x%c", p,
+				   ((rdev->lockup_rptr - p) & rdev->ring_mask) < 8 ? '*' : ':');
+			for (j = i; j < i + 8 && j < rdev->lockup_count; j++)
+				seq_printf(m, " %08x", rdev->lockup_ring[j]);
+			seq_putc(m, '\n');
+		}
+	}
+	mutex_unlock(&rdev->submit_lock);
+	return 0;
+}
+
 void r128_stats_init(struct r128_device *rdev)
 {
 	drm_debugfs_add_file(&rdev->drm, "r128_stats", r128_stats_show, NULL);
+	drm_debugfs_add_file(&rdev->drm, "r128_lockup", r128_lockup_show, NULL);
 }

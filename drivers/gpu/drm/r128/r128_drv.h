@@ -112,6 +112,13 @@ struct r128_device {
 	struct drm_device drm;
 	struct ttm_device bdev;
 
+	/* Ring contents at the last lockup, debugfs r128_lockup */
+	u32 *lockup_ring;
+	u32 lockup_start;	/* ring dword of lockup_ring[0] */
+	u32 lockup_count;
+	u32 lockup_rptr;
+	u32 lockup_wptr;
+
 	void __iomem *mmio;
 	resource_size_t fb_base;
 	resource_size_t vram_size;
