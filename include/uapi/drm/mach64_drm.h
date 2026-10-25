@@ -65,6 +65,7 @@ extern "C" {
 #define MACH64_PARAM_VERTEX_MAX		3	/* max payload bytes of one vertex packet */
 #define MACH64_PARAM_AGP_SIZE		4	/* bytes of AGP memory for textures, 0 without */
 #define MACH64_PARAM_APERTURE_SWAP	5	/* aperture byte swap unit: 0, 2 or 4 bytes */
+#define MACH64_PARAM_TEX_LEVELS		6	/* levels of MACH64_PKT_TEXTURE_MIP */
 
 struct drm_mach64_getparam {
 	__u32 param;
@@ -146,6 +147,7 @@ struct drm_mach64_gem_wait {
 #define MACH64_PKT_VERTEX	0x4	/* setup engine register writes, ndw dwords */
 #define MACH64_PKT_CLEAR	0x5	/* struct drm_mach64_pkt_clear */
 #define MACH64_PKT_BLIT		0x6	/* struct drm_mach64_pkt_blit */
+#define MACH64_PKT_TEXTURE_MIP	0x7	/* struct drm_mach64_pkt_texture_mip */
 
 #define MACH64_NO_BO		0xffffffff
 
@@ -191,6 +193,20 @@ struct drm_mach64_pkt_texture {
 	__u32 tex_cntl;
 	__u32 pad;
 	struct drm_mach64_tex_unit unit[2];
+};
+
+/* Texture packet with a mipmap chain for the primary texture.  Level n has
+ * the log2 sizes of unit[0] reduced by n (at least 0) and a pitch of its
+ * width, level_offset[0] equals unit[0].offset.  At most one level per log2
+ * of the larger dimension; the engine samples the smaller levels from the
+ * last one given.
+ */
+#define MACH64_TEX_MAX_LEVELS	11
+
+struct drm_mach64_pkt_texture_mip {
+	struct drm_mach64_pkt_texture tex;
+	__u32 levels;		/* 1 ... MACH64_TEX_MAX_LEVELS */
+	__u32 level_offset[MACH64_TEX_MAX_LEVELS];	/* bytes, multiples of 8 */
 };
 
 /* Scissor rectangle for following vertex packets, exclusive x2/y2 */

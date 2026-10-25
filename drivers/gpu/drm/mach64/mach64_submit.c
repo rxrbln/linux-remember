@@ -47,6 +47,7 @@
 #define MACH64_MAX_PITCH	4088
 #define MACH64_MAX_HEIGHT	16384
 #define MACH64_MAX_TEX_LOG2	10
+static_assert(MACH64_TEX_MAX_LEVELS == MACH64_TEX_LEVELS);
 
 struct mach64_submit_bo {
 	struct mach64_bo *bo;
@@ -76,6 +77,8 @@ struct mach64_submit {
 	bool tex_agp;
 	u32 tex_format[2];
 	u32 tex_offset[2];
+	u32 tex_levels;
+	u32 tex_level_offset[MACH64_TEX_MAX_LEVELS];
 	u32 tex_size_pitch;
 	u32 tex_cntl;
 
@@ -146,7 +149,7 @@ static void mach64_emit_texture(struct mach64_submit *s)
 	u32 scale = s->ctx.scale_3d_cntl;
 	u32 tex0 = s->color_format, tex1 = s->color_format;
 	u32 levels[MACH64_TEX_LEVELS];
-	u32 tex_cntl;
+	u32 tex_cntl, max_log2;
 	int i;
 
 	/* Texturing without a texture falls back to shading */
@@ -174,9 +177,15 @@ static void mach64_emit_texture(struct mach64_submit *s)
 	if (!s->tex_valid[1])
 		tex_cntl &= ~MACH64_TEXTURE_COMPOSITE;
 
-	/* Every level points to the one image, smaller levels stay inside */
-	for (i = 0; i < MACH64_TEX_LEVELS; i++)
-		levels[i] = s->tex_offset[0];
+	/* TEX_n_OFF holds the level whose larger dimension is 2^n; levels
+	 * smaller than the last one given read inside it
+	 */
+	max_log2 = (s->tex_size_pitch >> 4) & 0xf;
+	for (i = 0; i < MACH64_TEX_LEVELS; i++) {
+		u32 level = i > max_log2 ? 0 : max_log2 - i;
+
+		levels[i] = s->tex_level_offset[min(level, s->tex_levels - 1)];
+	}
 
 	mach64_out_reg(mdev, MACH64_TEX_SIZE_PITCH, s->tex_size_pitch);
 	mach64_out_reg(mdev, MACH64_TEX_CNTL, tex_cntl);
@@ -342,14 +351,13 @@ static int mach64_pkt_context(struct mach64_submit *s, const u32 *data)
 	return 0;
 }
 
-static int mach64_pkt_texture(struct mach64_submit *s, const u32 *data)
+static int mach64_pkt_texture(struct mach64_submit *s,
+			      const struct drm_mach64_pkt_texture_mip *mip)
 {
-	struct drm_mach64_pkt_texture pkt;
+	const struct drm_mach64_pkt_texture pkt = mip->tex;
 	struct mach64_submit_bo *sbo[2] = { NULL, NULL };
 	u32 size_pitch = 0;
 	int i, ret;
-
-	memcpy(&pkt, data, sizeof(pkt));
 
 	if (!s->ctx_valid)
 		return MACH64_REJECT(s, "texture without context");
@@ -358,7 +366,7 @@ static int mach64_pkt_texture(struct mach64_submit *s, const u32 *data)
 		return MACH64_REJECT(s, "texture units");
 
 	for (i = 0; i < 2; i++) {
-		struct drm_mach64_tex_unit *u = &pkt.unit[i];
+		const struct drm_mach64_tex_unit *u = &pkt.unit[i];
 		u32 cpp = mach64_format_cpp(u->format);
 
 		s->tex_valid[i] = false;
@@ -378,6 +386,28 @@ static int mach64_pkt_texture(struct mach64_submit *s, const u32 *data)
 		if (ret)
 			return ret;
 
+		if (i == 0) {
+			u32 max_log2 = max(u->log2_width, u->log2_height);
+			u32 l;
+
+			if (!mip->levels || mip->levels > max_log2 + 1 ||
+			    mip->level_offset[0] != u->offset)
+				return MACH64_REJECT(s, "texture levels %u", mip->levels);
+			for (l = 1; l < mip->levels; l++) {
+				u32 w = u->log2_width - min(l, u->log2_width);
+				u32 h = u->log2_height - min(l, u->log2_height);
+
+				if (mip->level_offset[l] % 8)
+					return MACH64_REJECT(s, "texture level %u offset 0x%x",
+							     l, mip->level_offset[l]);
+				ret = mach64_check_bo(s, u->bo, mip->level_offset[l],
+						      (u64)cpp << (w + h),
+						      MACH64_SUBMIT_BO_READ, &sbo[0]);
+				if (ret)
+					return ret;
+			}
+		}
+
 		/* Log2 of pitch, of the larger dimension and of the height */
 		size_pitch |= (u->log2_width |
 			       (max(u->log2_width, u->log2_height) << 4) |
@@ -385,6 +415,12 @@ static int mach64_pkt_texture(struct mach64_submit *s, const u32 *data)
 		s->tex_format[i] = u->format;
 		s->tex_offset[i] = sbo[i]->offset + u->offset;
 		s->tex_valid[i] = true;
+	}
+
+	if (s->tex_valid[0]) {
+		s->tex_levels = mip->levels;
+		for (i = 0; i < mip->levels; i++)
+			s->tex_level_offset[i] = sbo[0]->offset + mip->level_offset[i];
 	}
 
 	if (s->tex_valid[1]) {
@@ -613,6 +649,7 @@ static const u32 mach64_pkt_size[] = {
 	[MACH64_PKT_CLIP] = sizeof(struct drm_mach64_pkt_clip) / 4,
 	[MACH64_PKT_CLEAR] = sizeof(struct drm_mach64_pkt_clear) / 4,
 	[MACH64_PKT_BLIT] = sizeof(struct drm_mach64_pkt_blit) / 4,
+	[MACH64_PKT_TEXTURE_MIP] = sizeof(struct drm_mach64_pkt_texture_mip) / 4,
 };
 
 static int mach64_submit_parse(struct mach64_submit *s, const u32 *cmds, u32 ndw)
@@ -643,9 +680,21 @@ static int mach64_submit_parse(struct mach64_submit *s, const u32 *cmds, u32 ndw
 		case MACH64_PKT_CONTEXT:
 			ret = mach64_pkt_context(s, data);
 			break;
-		case MACH64_PKT_TEXTURE:
-			ret = mach64_pkt_texture(s, data);
+		case MACH64_PKT_TEXTURE: {
+			struct drm_mach64_pkt_texture_mip mip = { .levels = 1 };
+
+			memcpy(&mip.tex, data, sizeof(mip.tex));
+			mip.level_offset[0] = mip.tex.unit[0].offset;
+			ret = mach64_pkt_texture(s, &mip);
 			break;
+		}
+		case MACH64_PKT_TEXTURE_MIP: {
+			struct drm_mach64_pkt_texture_mip mip;
+
+			memcpy(&mip, data, sizeof(mip));
+			ret = mach64_pkt_texture(s, &mip);
+			break;
+		}
 		case MACH64_PKT_CLIP:
 			ret = mach64_pkt_clip(s, data);
 			break;

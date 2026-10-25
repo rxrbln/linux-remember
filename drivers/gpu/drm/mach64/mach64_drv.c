@@ -68,6 +68,9 @@ static int mach64_getparam_ioctl(struct drm_device *dev, void *data,
 	case MACH64_PARAM_APERTURE_SWAP:
 		args->value = mach64_aperture_swap(mdev);
 		break;
+	case MACH64_PARAM_TEX_LEVELS:
+		args->value = MACH64_TEX_MAX_LEVELS;
+		break;
 	default:
 		return -EINVAL;
 	}
