@@ -45,6 +45,9 @@ static int i128_getparam_ioctl(struct drm_device *dev, void *data,
 	case I128_PARAM_PAGE_FLIP:
 		args->value = 1;
 		break;
+	case I128_PARAM_VBLANK:
+		args->value = idev->irq != 0;
+		break;
 	case I128_PARAM_VRAM_AVAIL:
 		mutex_lock(&idev->submit_lock);
 		args->value = idev->vram_size - idev->ring_size -
@@ -65,6 +68,7 @@ static const struct drm_ioctl_desc i128_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(I128_SUBMIT, i128_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(I128_FB_RESERVE, i128_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(I128_ENGINE, i128_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(I128_VBLANK, i128_vblank_ioctl, DRM_RENDER_ALLOW),
 };
 
 static void i128_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -163,6 +167,7 @@ static int i128_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	ret = i128_dlp_init(idev);
 	if (ret)
 		goto err_reserve;
+	i128_irq_init(idev);
 
 	i128_stats_init(idev);
 	i128_probe_init(idev);
@@ -177,6 +182,7 @@ static int i128_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	return 0;
 
 err_dlp:
+	i128_irq_fini(idev);
 	i128_dlp_fini(idev);
 err_reserve:
 	i128_bo_put(idev->reserve_bo);
@@ -192,6 +198,7 @@ static void i128_pci_remove(struct pci_dev *pdev)
 	struct i128_device *idev = to_i128_device(dev);
 
 	drm_dev_unplug(dev);
+	i128_irq_fini(idev);
 	i128_dlp_fini(idev);
 	if (idev->reserve_bo) {
 		i128_bo_put(idev->reserve_bo);

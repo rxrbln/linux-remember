@@ -22,6 +22,7 @@ extern "C" {
 #define DRM_I128_SUBMIT		0x04
 #define DRM_I128_FB_RESERVE	0x05
 #define DRM_I128_ENGINE		0x06
+#define DRM_I128_VBLANK		0x07
 
 #define DRM_IOCTL_I128_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_I128_GETPARAM, struct drm_i128_getparam)
 #define DRM_IOCTL_I128_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_I128_GEM_CREATE, struct drm_i128_gem_create)
@@ -30,6 +31,7 @@ extern "C" {
 #define DRM_IOCTL_I128_SUBMIT     DRM_IOW(DRM_COMMAND_BASE + DRM_I128_SUBMIT, struct drm_i128_submit)
 #define DRM_IOCTL_I128_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_I128_FB_RESERVE, struct drm_i128_fb_reserve)
 #define DRM_IOCTL_I128_ENGINE     DRM_IOW(DRM_COMMAND_BASE + DRM_I128_ENGINE, struct drm_i128_engine)
+#define DRM_IOCTL_I128_VBLANK     DRM_IOWR(DRM_COMMAND_BASE + DRM_I128_VBLANK, struct drm_i128_vblank)
 
 #define I128_PARAM_CHIP_ID		1	/* PCI device ID */
 #define I128_PARAM_VRAM_SIZE		2	/* bytes of video memory */
@@ -37,6 +39,7 @@ extern "C" {
 #define I128_PARAM_APERTURE_SWAP	4	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define I128_PARAM_VRAM_AVAIL		5	/* VRAM_SIZE minus pinned buffers (display, ring) */
 #define I128_PARAM_PAGE_FLIP		6	/* 1 with I128_PKT_FLIP support */
+#define I128_PARAM_VBLANK		7	/* 1 with DRM_I128_VBLANK support */
 
 struct drm_i128_getparam {
 	__u32 param;
@@ -281,6 +284,34 @@ struct drm_i128_fb_reserve {
 struct drm_i128_engine {
 	__u32 op;
 	__u32 pad;
+};
+
+/*
+ * Vertical blank counter of the display, counting from driver load, and
+ * the CLOCK_MONOTONIC time of its last increment.  QUERY returns them,
+ * WAIT blocks until sequence is reached, EVENT queues a struct
+ * drm_i128_event_vblank on the file for when sequence is reached (at
+ * once if already).
+ */
+#define I128_VBLANK_QUERY	0
+#define I128_VBLANK_WAIT	1
+#define I128_VBLANK_EVENT	2
+
+struct drm_i128_vblank {
+	__u32 op;		/* I128_VBLANK_* */
+	__u32 pad;
+	__u64 sequence;		/* in: target of WAIT and EVENT, out: current */
+	__u64 time_ns;		/* out: time of the current sequence */
+	__u64 user_data;	/* EVENT: returned in the event */
+};
+
+#define I128_EVENT_VBLANK	0x80000000
+
+struct drm_i128_event_vblank {
+	struct drm_event base;	/* type I128_EVENT_VBLANK */
+	__u64 user_data;
+	__u64 sequence;
+	__u64 time_ns;
 };
 
 #if defined(__cplusplus)

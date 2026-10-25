@@ -2,6 +2,6 @@
 #
 # Makefile for the Number Nine Revolution IV render driver.
 
-i128-y := i128_drv.o i128_dlp.o i128_probe.o i128_submit.o i128_ttm.o
+i128-y := i128_drv.o i128_dlp.o i128_probe.o i128_submit.o i128_ttm.o i128_vblank.o
 
 obj-$(CONFIG_DRM_I128)	+= i128.o

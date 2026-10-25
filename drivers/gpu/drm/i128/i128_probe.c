@@ -26,11 +26,6 @@
 #	define I128_DMA_PIPELINE	(1u << 28)
 #	define I128_DMA_IDLE		(1u << 29)
 
-#define I128_INTP		0x000
-#define I128_INTM		0x004
-#define I128_GINTP		(I128_RBASE_I + 0x00)
-#define I128_GINTM		(I128_RBASE_I + 0x04)
-#	define I128_GINTM_GM		(1 << 16)
 #define I128_PCI_BMWA		(I128_RBASE_I + 0xe0)
 #define I128_PCI_BMTM		(I128_RBASE_I + 0xe4)
 #	define I128_BMTM_ALL		0x001fffff
@@ -319,6 +314,9 @@ static int i128_hwprobe_show(struct seq_file *m, void *data)
 		i128_probe_irq(idev, m, scratch_gpu, 0, I128_GINTM_GM, 3);
 		free_irq(pdev->irq, idev);
 	}
+	/* The vblank counter's interrupt again */
+	if (idev->irq)
+		I128_WRITE(I128_GINTM, I128_GINTM_VB | I128_GINTM_GM);
 	seq_printf(m, "FLOW 0x%02x\n", i128_probe_wait(idev, I128_D(I128_FLOW),
 						    0x1b, 0, 100000));
 out:

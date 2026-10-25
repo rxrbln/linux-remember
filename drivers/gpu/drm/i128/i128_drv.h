@@ -135,6 +135,13 @@ struct i128_device {
 	struct work_struct lockup_work;
 	bool dead;		/* the engine did not recover from a lockup */
 
+	/* Vertical blank counter, drm.event_lock */
+	int irq;
+	u64 vbl_seq;
+	ktime_t vbl_time;
+	wait_queue_head_t vbl_queue;
+	struct list_head vbl_events;
+
 	/* Status dword the card writes on its idle edges, see i128_dlp.c */
 	u32 *bm_status;
 	dma_addr_t bm_bus;
@@ -218,6 +225,12 @@ int i128_ring_wait(struct i128_device *idev, u64 seqno);
 void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);
 void i128_stats_init(struct i128_device *idev);
+
+				/* i128_vblank.c */
+int i128_irq_init(struct i128_device *idev);
+void i128_irq_fini(struct i128_device *idev);
+int i128_vblank_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv);
 
 				/* i128_probe.c */
 void i128_probe_init(struct i128_device *idev);
@@ -303,9 +316,16 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
  * Drawing engine (RBASE_D), offsets as used by display lists
  */
 #define I128_D(reg)		(I128_RBASE_D + (reg))
+#define I128_GINTP		(I128_RBASE_I + 0x00)	/* write 0 clears VB, HB */
+#	define I128_GINTP_VB		(1 << 0)
+#	define I128_GINTP_DD		(1 << 8)
+#define I128_GINTM		(I128_RBASE_I + 0x04)
+#	define I128_GINTM_VB		(1 << 0)
+#	define I128_GINTM_GM		(1 << 16)
+#define I128_INT_VCNT		(I128_RBASE_G + 0x20)	/* vblank every n+1 fields */
 
-#define I128_INTP		0x000
-#define I128_INTM		0x004
+#define I128_INTP		0x000	/* drawing done and clip pending */
+#define I128_INTM		0x004	/* and their masks */
 #define I128_FLOW		0x008
 #	define I128_FLOW_DEB		(1 << 0)
 #	define I128_FLOW_MCB		(1 << 1)
