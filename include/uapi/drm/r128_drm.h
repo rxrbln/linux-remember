@@ -71,6 +71,7 @@ extern "C" {
 #define R128_PARAM_APERTURE_SWAP	6	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define R128_PARAM_IS_AGP		7	/* 1 for AGP, 0 for PCI GART bus mastering */
 #define R128_PARAM_VRAM_AVAIL		8	/* VRAM_SIZE minus the scanout reservation */
+#define R128_PARAM_INDEXED		9	/* 1: vertex buffer and index packets */
 #define R128_PARAM_FOG_TABLE		16	/* 1 with R128_PKT_FOG_TABLE */
 
 struct drm_r128_getparam {
@@ -126,14 +127,15 @@ struct drm_r128_gem_wait {
 /*
  * Byte order.
  *
- * Packet headers, packet structures and vertex data are host endian 32-bit
- * words, the kernel converts them for the little-endian command engine.  CPU
- * mappings of buffers in video memory go through frame buffer aperture 0,
- * whose byte swapping is configured by the display driver and reported as
- * R128_PARAM_APERTURE_SWAP (also on big-endian hosts it may be 0).  Buffers
- * only used as textures may be placed in AGP or PCI GART memory, which is not
- * swapped; this is only done while no aperture swapping is active, so the CPU
- * view of a buffer does not depend on its placement.
+ * Packet headers, packet structures, vertex data and index dwords are host
+ * endian 32-bit words, the kernel converts them for the little-endian
+ * command engine.  CPU mappings of buffers in video memory go through frame
+ * buffer aperture 0, whose byte swapping is configured by the display
+ * driver and reported as R128_PARAM_APERTURE_SWAP (also on big-endian hosts
+ * it may be 0).  Buffers only used as textures may be placed in AGP or PCI
+ * GART memory, which is not swapped; this is only done while no aperture
+ * swapping is active, so the CPU view of a buffer does not depend on its
+ * placement.
  */
 
 /*
@@ -160,6 +162,8 @@ struct drm_r128_gem_wait {
 #define R128_PKT_CLEAR		0x5	/* struct drm_r128_pkt_clear */
 #define R128_PKT_BLIT		0x6	/* struct drm_r128_pkt_blit */
 #define R128_PKT_STIPPLE	0x7	/* struct drm_r128_pkt_stipple */
+#define R128_PKT_VERTEX_BUFFER	0x8	/* struct drm_r128_pkt_vertex_buffer + vertex data */
+#define R128_PKT_INDICES	0x9	/* struct drm_r128_pkt_indices + indices */
 #define R128_PKT_FOG_TABLE	0xc	/* struct drm_r128_pkt_fog_table */
 
 #define R128_NO_BO		0xffffffff
@@ -253,6 +257,30 @@ struct drm_r128_pkt_vertex {
 	__u32 prim;		/* R128_PRIM_* */
 	__u32 format;		/* R128_VC_FRMT_* */
 	__u32 count;		/* vertices */
+};
+
+/* Followed by count vertices of the format, the packet holds
+ * 2 + count * vertex dwords of at most R128_PARAM_VERTEX_MAX bytes.  The
+ * vertices become the vertex buffer of following index packets until the
+ * next vertex buffer packet or the end of the submission.
+ */
+struct drm_r128_pkt_vertex_buffer {
+	__u32 format;		/* R128_VC_FRMT_* */
+	__u32 count;		/* vertices, at most 65535 */
+};
+
+#define R128_MAX_INDICES	16384
+
+/* Primitive drawn from the current vertex buffer, followed by
+ * (count + 1) / 2 dwords holding two 16-bit indices each: index 2n in bits
+ * 0-15 and index 2n+1 in bits 16-31 of dword n, the order the engine reads
+ * them in little-endian memory.  Bits 16-31 of the last dword of an odd
+ * count are ignored.  Every index must be below the vertex count of the
+ * vertex buffer.
+ */
+struct drm_r128_pkt_indices {
+	__u32 prim;		/* R128_PRIM_* */
+	__u32 count;		/* indices, at most R128_MAX_INDICES */
 };
 
 /* Solid fill, also used for depth buffers */

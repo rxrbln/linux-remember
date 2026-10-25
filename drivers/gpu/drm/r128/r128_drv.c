@@ -79,6 +79,9 @@ static int r128_getparam_ioctl(struct drm_device *dev, void *data,
 			(rdev->reserve_bo ? rdev->reserve_bo->tbo.base.size : 0);
 		mutex_unlock(&rdev->submit_lock);
 		break;
+	case R128_PARAM_INDEXED:
+		args->value = 1;
+		break;
 	default:
 		return -EINVAL;
 	}

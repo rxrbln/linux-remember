@@ -84,6 +84,11 @@ struct r128_submit {
 	struct drm_r128_pkt_clip clip;
 	u32 dirty;
 	bool tex_flush;
+
+	/* Vertex buffer of index packets */
+	u32 vb_count;		/* vertices, 0 without vertex buffer */
+	u32 vb_format;
+	u32 vb_addr;		/* bus master address once emitted */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -475,22 +480,45 @@ static u32 r128_vertex_dwords(u32 format)
 	       2 * !!(format & R128_VC_FRMT_S2_T2);
 }
 
+static bool r128_prim_valid(u32 prim)
+{
+	return prim >= R128_PRIM_POINTS && prim <= R128_PRIM_TRIANGLE_STRIP;
+}
+
+/* Copy vertices to a vertex chunk, the engine fetches little-endian */
+static int r128_vtx_upload(struct r128_device *rdev, const u32 *vtx,
+			   u32 bytes, u32 *gart)
+{
+	__le32 *dst;
+	void *cpu;
+	u32 i;
+	int ret;
+
+	ret = r128_vtx_alloc(rdev, bytes, gart, &cpu);
+	if (ret)
+		return ret;
+
+	dst = cpu;
+	for (i = 0; i < bytes / 4; i++)
+		dst[i] = cpu_to_le32(vtx[i]);
+	r128_dma_clean(dst, bytes);
+	atomic64_add(bytes, &rdev->stats.vtx_bytes);
+	return 0;
+}
+
 static int r128_pkt_vertex(struct r128_submit *s, const u32 *data, u32 ndw)
 {
 	struct r128_device *rdev = s->rdev;
 	const struct drm_r128_pkt_vertex *pkt = (const void *)data;
 	const u32 *vtx = data + sizeof(*pkt) / 4;
-	u32 vsize, bytes, gart, i;
-	__le32 *dst;
-	void *cpu;
+	u32 vsize, bytes, gart;
 	int ret;
 
 	if (ndw < sizeof(*pkt) / 4)
 		return R128_REJECT(s, "vertex packet of %u dwords", ndw);
 	vsize = r128_vertex_dwords(pkt->format);
-	if (!s->ctx_valid || !vsize || pkt->prim < R128_PRIM_POINTS ||
-	    pkt->prim > R128_PRIM_TRIANGLE_STRIP || !pkt->count ||
-	    pkt->count > 0xffff ||
+	if (!s->ctx_valid || !vsize || !r128_prim_valid(pkt->prim) ||
+	    !pkt->count || pkt->count > 0xffff ||
 	    (u64)pkt->count * vsize != ndw - sizeof(*pkt) / 4)
 		return R128_REJECT(s, "vertex prim %u format 0x%x count %u in %u dwords, context %d",
 				   pkt->prim, pkt->format, pkt->count, ndw,
@@ -501,16 +529,9 @@ static int r128_pkt_vertex(struct r128_submit *s, const u32 *data, u32 ndw)
 	if (!s->emit)
 		return 0;
 
-	ret = r128_vtx_alloc(rdev, bytes, &gart, &cpu);
+	ret = r128_vtx_upload(rdev, vtx, bytes, &gart);
 	if (ret)
 		return ret;
-
-	/* Floats and packed colors, the engine fetches little-endian */
-	dst = cpu;
-	for (i = 0; i < bytes / 4; i++)
-		dst[i] = cpu_to_le32(vtx[i]);
-	r128_dma_clean(dst, bytes);
-	atomic64_add(bytes, &rdev->stats.vtx_bytes);
 
 	ret = r128_ring_begin(rdev, R128_STATE_DW + 5);
 	if (ret)
@@ -524,6 +545,88 @@ static int r128_pkt_vertex(struct r128_submit *s, const u32 *data, u32 ndw)
 	OUT_RING(pkt->format);
 	OUT_RING(pkt->prim | R128_CCE_VC_CNTL_PRIM_WALK_LIST |
 		 (pkt->count << R128_CCE_VC_CNTL_NUM_SHIFT));
+	return 0;
+}
+
+static int r128_pkt_vertex_buffer(struct r128_submit *s, const u32 *data,
+				  u32 ndw)
+{
+	const struct drm_r128_pkt_vertex_buffer *pkt = (const void *)data;
+	const u32 *vtx = data + sizeof(*pkt) / 4;
+	u32 vsize, bytes;
+	int ret;
+
+	if (ndw < sizeof(*pkt) / 4)
+		return R128_REJECT(s, "vertex buffer packet of %u dwords", ndw);
+	vsize = r128_vertex_dwords(pkt->format);
+	if (!vsize || !pkt->count || pkt->count > 0xffff ||
+	    (u64)pkt->count * vsize != ndw - sizeof(*pkt) / 4)
+		return R128_REJECT(s, "vertex buffer format 0x%x count %u in %u dwords",
+				   pkt->format, pkt->count, ndw);
+	bytes = pkt->count * vsize * 4;
+	if (bytes > R128_VTX_CHUNK_SIZE)
+		return R128_REJECT(s, "vertex buffer of %u bytes", bytes);
+
+	s->vb_count = pkt->count;
+	s->vb_format = pkt->format;
+	if (!s->emit)
+		return 0;
+
+	ret = r128_vtx_upload(s->rdev, vtx, bytes, &s->vb_addr);
+	if (ret)
+		return ret;
+	r128_vtx_hold(s->rdev, true);
+	return 0;
+}
+
+static int r128_pkt_indices(struct r128_submit *s, const u32 *data, u32 ndw)
+{
+	struct r128_device *rdev = s->rdev;
+	const struct drm_r128_pkt_indices *pkt = (const void *)data;
+	const u32 *idx = data + sizeof(*pkt) / 4;
+	u32 n, words, i;
+	int ret;
+
+	if (ndw < sizeof(*pkt) / 4)
+		return R128_REJECT(s, "index packet of %u dwords", ndw);
+	n = pkt->count;
+	words = ndw - sizeof(*pkt) / 4;
+	if (!s->ctx_valid || !s->vb_count || !r128_prim_valid(pkt->prim) ||
+	    !n || n > R128_MAX_INDICES || words != (n + 1) / 2)
+		return R128_REJECT(s, "indices prim %u count %u in %u dwords, context %d, %u vertices",
+				   pkt->prim, n, ndw, s->ctx_valid, s->vb_count);
+
+	/* The engine must not fetch outside the vertex buffer */
+	if (!s->emit) {
+		for (i = 0; i < n / 2; i++)
+			if ((idx[i] & 0xffff) >= s->vb_count ||
+			    (idx[i] >> 16) >= s->vb_count)
+				break;
+		if (i < n / 2 ||
+		    (n & 1 && (idx[n / 2] & 0xffff) >= s->vb_count))
+			return R128_REJECT(s, "index beyond %u vertices",
+					   s->vb_count);
+		return 0;
+	}
+
+	ret = r128_ring_begin(rdev, R128_STATE_DW + 5 + words);
+	if (ret)
+		return ret;
+
+	r128_emit_state(s);
+	r128_vtx_touch(rdev);
+
+	OUT_RING(CCE_PACKET3(R128_3D_RNDR_GEN_INDX_PRIM, 3 + words));
+	OUT_RING(s->vb_addr);
+	OUT_RING(s->vb_count);
+	OUT_RING(s->vb_format);
+	OUT_RING(pkt->prim | R128_CCE_VC_CNTL_PRIM_WALK_IND |
+		 (n << R128_CCE_VC_CNTL_NUM_SHIFT));
+	for (i = 0; i < n / 2; i++)
+		OUT_RING(idx[i]);
+	if (n & 1)
+		OUT_RING(idx[n / 2] & 0xffff);
+	atomic64_add(n, &rdev->stats.indices);
 	return 0;
 }
 
@@ -746,6 +849,13 @@ static void r128_submit_reset_state(struct r128_submit *s)
 	s->tex_valid[1] = false;
 	s->tex_flush = true;
 	s->dirty = R128_DIRTY_ALL;
+	s->vb_count = 0;
+}
+
+static bool r128_pkt_variable(u32 type)
+{
+	return type == R128_PKT_VERTEX || type == R128_PKT_VERTEX_BUFFER ||
+	       type == R128_PKT_INDICES;
 }
 
 static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
@@ -764,7 +874,7 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 		if (len > ndw - pos)
 			return R128_REJECT(s, "packet 0x%x at %u overruns %u dwords",
 					   hdr, pos - 1, ndw);
-		if (type != R128_PKT_VERTEX &&
+		if (!r128_pkt_variable(type) &&
 		    (type >= ARRAY_SIZE(r128_pkt_size) || !r128_pkt_size[type] ||
 		     len != r128_pkt_size[type]))
 			return R128_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -790,6 +900,12 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case R128_PKT_STIPPLE:
 			ret = r128_pkt_stipple(s, data);
+			break;
+		case R128_PKT_VERTEX_BUFFER:
+			ret = r128_pkt_vertex_buffer(s, data, len);
+			break;
+		case R128_PKT_INDICES:
+			ret = r128_pkt_indices(s, data, len);
 			break;
 		case R128_PKT_FOG_TABLE:
 			ret = r128_pkt_fog_table(s, data);
@@ -951,6 +1067,7 @@ int r128_submit_ioctl(struct drm_device *dev, void *data,
 	seq_start = rdev->seq_emitted;
 	s.emit = true;
 	ret = r128_submit_parse(&s, cmds, args->cmds_size / 4);
+	r128_vtx_hold(rdev, false);
 	r128_batch_end(rdev);
 
 	/* The engine owner keeps MMIO access, it gets the engine back idle */

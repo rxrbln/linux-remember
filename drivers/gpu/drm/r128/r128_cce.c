@@ -474,12 +474,21 @@ int r128_vtx_alloc(struct r128_device *rdev, u32 bytes, u32 *gart, void **cpu)
 	if (rdev->vtx_used + size > R128_VTX_CHUNK_SIZE) {
 		unsigned int next = (rdev->vtx_cur + 1) % R128_VTX_CHUNKS;
 
+		/* The current vertex buffer stays in place */
+		if (next == rdev->vtx_hold)
+			next = (next + 1) % R128_VTX_CHUNKS;
 		c = &rdev->vtx[next];
-		/* Wrapped around within the batch being built */
+		/* Wrapped around within the batch being built; without an open
+		 * batch the ring does not reference the chunk
+		 */
 		if (c->seqno > rdev->seq_emitted) {
-			ret = r128_batch_end(rdev);
-			if (ret)
-				return ret;
+			if (rdev->batch_open) {
+				ret = r128_batch_end(rdev);
+				if (ret)
+					return ret;
+			} else {
+				c->seqno = 0;
+			}
 		}
 		if (!r128_seq_retired(rdev, c->seqno)) {
 			ret = r128_seq_wait(rdev, c->seqno);
@@ -501,6 +510,21 @@ int r128_vtx_alloc(struct r128_device *rdev, u32 bytes, u32 *gart, void **cpu)
 	*gart = rdev->dma_gart + ofs;
 	*cpu = rdev->dma_cpu + ofs;
 	return 0;
+}
+
+/* Keep the chunk of the last allocation, the vertex buffer of index packets,
+ * from being recycled until released at the end of the submission
+ */
+void r128_vtx_hold(struct r128_device *rdev, bool hold)
+{
+	rdev->vtx_hold = hold ? rdev->vtx_cur : -1;
+}
+
+/* The held chunk is used by the batch being built */
+void r128_vtx_touch(struct r128_device *rdev)
+{
+	if (rdev->vtx_hold >= 0)
+		rdev->vtx[rdev->vtx_hold].seqno = rdev->seq_emitted + 1;
 }
 
 /* ================================================================
@@ -559,6 +583,7 @@ int r128_cce_init(struct r128_device *rdev)
 		rdev->vtx[i].seqno = 0;
 	rdev->vtx_cur = R128_VTX_CHUNKS - 1;
 	rdev->vtx_used = R128_VTX_CHUNK_SIZE;
+	rdev->vtx_hold = -1;
 	return 0;
 
 err_bo:
@@ -618,9 +643,10 @@ static int r128_stats_show(struct seq_file *m, void *data)
 		   R128_READ(R128_PM4_BUFFER_DL_RPTR),
 		   R128_READ(R128_PM4_BUFFER_DL_WPTR),
 		   R128_READ(R128_GUI_STAT), R128_READ(R128_PM4_STAT));
-	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\n",
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nvtx_bytes %lld\nindices %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
-		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->vtx_bytes));
+		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->vtx_bytes),
+		   atomic64_read(&st->indices));
 	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nring_wait_ns %lld\nseq_wait_ns %lld\n",
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->ring_wait_ns),

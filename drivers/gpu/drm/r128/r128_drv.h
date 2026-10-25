@@ -69,9 +69,10 @@
  *
  * 2.5 - the last DRI1 interface
  * 3.0 - GEM/TTM render-only driver with a validated packet submission
+ * 3.1 - vertex buffer and index packets
  */
 #define DRIVER_MAJOR		3
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 #define R128_RING_SIZE		SZ_1M		/* bytes, power of two */
@@ -99,6 +100,7 @@ struct r128_stats {
 	atomic64_t batches;
 	atomic64_t cmd_bytes;
 	atomic64_t vtx_bytes;
+	atomic64_t indices;
 	atomic64_t submit_ns;
 	atomic64_t validate_ns;
 	atomic64_t ring_wait_ns;
@@ -166,6 +168,7 @@ struct r128_device {
 	struct r128_vtx_chunk vtx[R128_VTX_CHUNKS];
 	unsigned int vtx_cur;
 	u32 vtx_used;		/* bytes used of the current chunk */
+	int vtx_hold;		/* chunk of the current vertex buffer, or -1 */
 
 	/* Batch sequence numbers, also the dma_fence seqno: emitted batches
 	 * were handed to the CCE, the last one may still be built
@@ -258,6 +261,8 @@ int r128_batch_end(struct r128_device *rdev);
 int r128_wait_idle_locked(struct r128_device *rdev);
 int r128_vtx_alloc(struct r128_device *rdev, u32 bytes, u32 *gart,
 		   void **cpu);
+void r128_vtx_hold(struct r128_device *rdev, bool hold);
+void r128_vtx_touch(struct r128_device *rdev);
 void r128_stats_init(struct r128_device *rdev);
 
 				/* r128_fence.c */
@@ -497,6 +502,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #define R128_CCE_PACKET3		0xC0000000
 #	define R128_3D_RNDR_GEN_INDX_PRIM	0x00002300
 
+#define R128_CCE_VC_CNTL_PRIM_WALK_IND	0x00000010
 #define R128_CCE_VC_CNTL_PRIM_WALK_LIST	0x00000020
 #define R128_CCE_VC_CNTL_NUM_SHIFT	16
 
