@@ -410,6 +410,8 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 #	define I128_BLEND_ONE		1
 #	define I128_AC_BE		(1 << 10)
 #	define I128_AC_ASL		(1 << 24)
+#	define I128_AC_AMD		(1 << 25)
+#	define I128_AC_DAB		(1 << 26)
 #define I128_3D_CTRL		0x170
 #	define I128_TC_ZE		(1 << 0)
 #	define I128_TC_ZRO		(1 << 1)

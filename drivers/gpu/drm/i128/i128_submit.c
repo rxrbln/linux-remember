@@ -437,11 +437,13 @@ static bool i128_vertex_ok(const u32 *v, u32 fmt)
  * Trilinear filtering needs a second pass of the triangle in the vertex
  * registers: MLP2 selects the other level, weighted by the composite mode,
  * and is added to the first; the depth test passes the first pass' pixels.
+ * The weights apply to RGB only, the second pass adds no alpha: vertex
+ * alpha, zeroed in the colour registers (the shadow restores them).
  */
 static void i128_trilinear_pass2(struct i128_submit *s, u32 c1)
 {
 	struct i128_device *idev = s->idev;
-	u32 c2 = c1 & ~I128_TC_SPE;
+	u32 c2 = c1 & ~I128_TC_SPE, v;
 
 	if ((c1 & I128_TC_ZE) && !(c1 & I128_TC_ZRO))
 		c2 = (c2 & ~I128_TC_ZOP_MASK) | I128_TC_ZRO |
@@ -449,8 +451,14 @@ static void i128_trilinear_pass2(struct i128_submit *s, u32 c1)
 
 	i128_ring_reg(idev, I128_ALPHA, 0);
 	i128_ring_reg(idev, I128_ACNTRL, I128_AC_BE | I128_AC_ASL |
+		      (s->acntrl & I128_AC_DAB) |
 		      (I128_BLEND_ONE << I128_AC_SRC_SHIFT) |
 		      (I128_BLEND_ONE << I128_AC_DST_SHIFT));
+	for (v = 0; v < 3; v++) {
+		u32 r = I128_CP(I128_CP_VERTEX(v) + I128_VC_C);
+
+		i128_ring_reg(idev, r, idev->shadow[r / 4] & 0x00ffffff);
+	}
 	i128_ring_reg(idev, I128_3D_CTRL, c2);
 	i128_ring_reg(idev, I128_TEX_CNTRL, s->tex_cntl | I128_TX_MLP2);
 	i128_ring_trigger(idev, I128_3D_TRIG, 1);
@@ -572,7 +580,7 @@ static int i128_pkt_triangles(struct i128_submit *s, const u32 *data, u32 ndw)
 	}
 
 	/* Registers in ascending order, W before U and V of each vertex */
-	nw = 3 * stride + 2 + (s->trilinear ? 9 : 0);
+	nw = 3 * stride + 2 + (s->trilinear ? 12 : 0);
 	for (p = data + 1, t = 0; t < ntri; t++, p += 3 * stride) {
 		const u8 *perm = i128_vtx_perm_nc(idev, p, stride, comp, nc);
 		u32 c = s->ctrl_3d | (s->trilinear ? I128_TC_FEN : 0);
