@@ -144,7 +144,7 @@ static int s3v_pkt_context(struct s3v_submit *s, const u32 *data)
 	if (cmd & ~S3V_CMD_USER_MASK)
 		return S3V_REJECT(s, "context cmd 0x%x", cmd);
 
-	/* The mip map layout is not known, only the base level is used */
+	/* The mip map layout is not known: only flat levels, chosen by Mesa */
 	filter = cmd & S3VIRGE_CMD_FILTER_MASK;
 	if (filter != S3VIRGE_CMD_FILTER_NEAREST &&
 	    filter != S3VIRGE_CMD_FILTER_LINEAR &&

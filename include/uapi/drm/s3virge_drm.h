@@ -184,7 +184,7 @@ struct drm_s3virge_pkt_context {
 	__u32 depth_pitch;
 	__u32 tex_bo;		/* S3VIRGE_NO_BO without textured primitives */
 	__u32 tex_offset;
-	__u32 tex_pitch;	/* covers 2^level texels of the base level */
+	__u32 tex_pitch;	/* covers 2^level texels of the bound level */
 	__u32 cmd;		/* S3VIRGE_CMD_* */
 	__u32 tex_border_color;
 	__u32 fog_color;
