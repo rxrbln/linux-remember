@@ -1293,6 +1293,9 @@ int radeon_device_init(struct radeon_device *rdev,
 
 	rdev->shutdown = false;
 	rdev->flags = flags;
+	rdev->gart.unsnooped = radeon_gart_bus_unsnooped(rdev);
+	if (rdev->gart.unsnooped)
+		DRM_INFO("GART reads not snooped (UniNorth AGP), GTT mapped uncached\n");
 	rdev->family = flags & RADEON_FAMILY_MASK;
 	rdev->is_atom_bios = false;
 	rdev->usec_timeout = RADEON_MAX_USEC_TIMEOUT;

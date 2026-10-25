@@ -607,8 +607,14 @@ static int radeon_ttm_tt_bind(struct ttm_device *bdev,
 	if (!bo_mem)
 		return -EINVAL;
 #if IS_ENABLED(CONFIG_AGP)
-	if (rdev->flags & RADEON_IS_AGP)
-		return ttm_agp_bind(ttm, bo_mem);
+	if (rdev->flags & RADEON_IS_AGP) {
+		int r;
+
+		radeon_gart_update_begin(rdev);
+		r = ttm_agp_bind(ttm, bo_mem);
+		radeon_gart_update_end(rdev);
+		return r;
+	}
 #endif
 
 	return radeon_ttm_backend_bind(bdev, ttm, bo_mem);
@@ -621,7 +627,9 @@ static void radeon_ttm_tt_unbind(struct ttm_device *bdev,
 	struct radeon_device *rdev = radeon_get_rdev(bdev);
 
 	if (rdev->flags & RADEON_IS_AGP) {
+		radeon_gart_update_begin(rdev);
 		ttm_agp_unbind(ttm);
+		radeon_gart_update_end(rdev);
 		return;
 	}
 #endif
@@ -635,7 +643,9 @@ static void radeon_ttm_tt_destroy(struct ttm_device *bdev,
 	struct radeon_device *rdev = radeon_get_rdev(bdev);
 
 	if (rdev->flags & RADEON_IS_AGP) {
+		radeon_gart_update_begin(rdev);
 		ttm_agp_destroy(ttm);
+		radeon_gart_update_end(rdev);
 		return;
 	}
 #endif

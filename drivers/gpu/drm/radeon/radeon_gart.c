@@ -29,6 +29,7 @@
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
 
+#include <drm/drm_cache.h>
 #include <drm/radeon_drm.h>
 #ifdef CONFIG_X86
 #include <asm/set_memory.h>
@@ -58,6 +59,59 @@
 /*
  * Common GART table functions.
  */
+/**
+ * radeon_gart_bus_unsnooped - whether bus master reads miss the CPU caches
+ *
+ * @rdev: radeon_device pointer
+ *
+ * The UniNorth AGP bridge of PowerMacs does not snoop the reads of the AGP
+ * slot, also for the PCI GART: the GART table and the GTT pages have to
+ * be written back or mapped uncached there.
+ */
+bool radeon_gart_bus_unsnooped(struct radeon_device *rdev)
+{
+#ifdef CONFIG_PPC_PMAC
+	struct pci_dev *dev = NULL;
+
+	while ((dev = pci_get_device(PCI_VENDOR_ID_APPLE, PCI_ANY_ID, dev))) {
+		if (dev->bus == rdev->pdev->bus &&
+		    pci_find_capability(dev, PCI_CAP_ID_AGP)) {
+			pci_dev_put(dev);
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+
+/* Behind the UniNorth bridge GART entries (of the PCI GART and of the AGP
+ * bridge) change only with the CP idle and no commands queued meanwhile:
+ * GPU lockups otherwise, like r128
+ */
+void radeon_gart_update_begin(struct radeon_device *rdev)
+{
+	if (!rdev->gart.unsnooped || !rdev->accel_working)
+		return;
+	mutex_lock(&rdev->ring_lock);
+	radeon_fence_wait_empty(rdev, RADEON_RING_TYPE_GFX_INDEX);
+}
+
+void radeon_gart_update_end(struct radeon_device *rdev)
+{
+	if (rdev->gart.unsnooped && rdev->accel_working)
+		mutex_unlock(&rdev->ring_lock);
+}
+
+/* The GART table in system memory was written through the CPU caches */
+static void radeon_gart_table_writeback(struct radeon_device *rdev,
+					unsigned int t, unsigned int n)
+{
+	unsigned int size = rdev->gart.table_size / rdev->gart.num_gpu_pages;
+
+	if (rdev->gart.unsnooped && !rdev->gart.robj)
+		drm_dma_writeback((u8 *)rdev->gart.ptr + t * size, n * size);
+}
+
 /**
  * radeon_gart_table_ram_alloc - allocate system ram for gart page table
  *
@@ -241,7 +295,7 @@ void radeon_gart_table_vram_free(struct radeon_device *rdev)
 void radeon_gart_unbind(struct radeon_device *rdev, unsigned int offset,
 			int pages)
 {
-	unsigned int t, p;
+	unsigned int t, t0, p;
 	int i, j;
 
 	if (!rdev->gart.ready) {
@@ -250,6 +304,8 @@ void radeon_gart_unbind(struct radeon_device *rdev, unsigned int offset,
 	}
 	t = offset / RADEON_GPU_PAGE_SIZE;
 	p = t / (PAGE_SIZE / RADEON_GPU_PAGE_SIZE);
+	t0 = t;
+	radeon_gart_update_begin(rdev);
 	for (i = 0; i < pages; i++, p++) {
 		if (rdev->gart.pages[p]) {
 			rdev->gart.pages[p] = NULL;
@@ -263,9 +319,11 @@ void radeon_gart_unbind(struct radeon_device *rdev, unsigned int offset,
 		}
 	}
 	if (rdev->gart.ptr) {
+		radeon_gart_table_writeback(rdev, t0, t - t0);
 		mb();
 		radeon_gart_tlb_flush(rdev);
 	}
+	radeon_gart_update_end(rdev);
 }
 
 /**
@@ -286,7 +344,7 @@ int radeon_gart_bind(struct radeon_device *rdev, unsigned int offset,
 		     int pages, struct page **pagelist, dma_addr_t *dma_addr,
 		     uint32_t flags)
 {
-	unsigned int t, p;
+	unsigned int t, t0, p;
 	uint64_t page_base, page_entry;
 	int i, j;
 
@@ -296,7 +354,9 @@ int radeon_gart_bind(struct radeon_device *rdev, unsigned int offset,
 	}
 	t = offset / RADEON_GPU_PAGE_SIZE;
 	p = t / (PAGE_SIZE / RADEON_GPU_PAGE_SIZE);
+	t0 = t;
 
+	radeon_gart_update_begin(rdev);
 	for (i = 0; i < pages; i++, p++) {
 		rdev->gart.pages[p] = pagelist ? pagelist[i] :
 			rdev->dummy_page.page;
@@ -311,9 +371,11 @@ int radeon_gart_bind(struct radeon_device *rdev, unsigned int offset,
 		}
 	}
 	if (rdev->gart.ptr) {
+		radeon_gart_table_writeback(rdev, t0, t - t0);
 		mb();
 		radeon_gart_tlb_flush(rdev);
 	}
+	radeon_gart_update_end(rdev);
 	return 0;
 }
 

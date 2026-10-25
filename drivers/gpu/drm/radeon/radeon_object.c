@@ -161,9 +161,14 @@ int radeon_bo_create(struct radeon_device *rdev,
 				       RADEON_GEM_DOMAIN_CPU);
 
 	bo->flags = flags;
-	/* PCI GART is always snooped */
-	if (!(rdev->flags & RADEON_IS_PCIE))
+	/* PCI GART is snooped, but not behind the UniNorth AGP bridge: map
+	 * the system memory the GPU reads and writes uncached there
+	 */
+	if (!(rdev->flags & RADEON_IS_PCIE)) {
 		bo->flags &= ~(RADEON_GEM_GTT_WC | RADEON_GEM_GTT_UC);
+		if (rdev->gart.unsnooped)
+			bo->flags |= RADEON_GEM_GTT_UC;
+	}
 
 	/* Write-combined CPU mappings of GTT cause GPU hangs with RV6xx
 	 * See https://bugs.freedesktop.org/show_bug.cgi?id=91268

@@ -611,8 +611,12 @@ struct radeon_gart {
 	struct page			**pages;
 	uint64_t			*pages_entry;
 	bool				ready;
+	bool				unsnooped;	/* bus master reads of RAM */
 };
 
+bool radeon_gart_bus_unsnooped(struct radeon_device *rdev);
+void radeon_gart_update_begin(struct radeon_device *rdev);
+void radeon_gart_update_end(struct radeon_device *rdev);
 int radeon_gart_table_ram_alloc(struct radeon_device *rdev);
 void radeon_gart_table_ram_free(struct radeon_device *rdev);
 int radeon_gart_table_vram_alloc(struct radeon_device *rdev);
