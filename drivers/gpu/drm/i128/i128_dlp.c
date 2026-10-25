@@ -194,6 +194,17 @@ static bool i128_seq_retired(struct i128_device *idev, u64 seqno)
 	return seqno <= READ_ONCE(idev->seq_retired);
 }
 
+/* The display takes the address at the next retrace, fence_lock held */
+void i128_flip_write(struct i128_device *idev)
+{
+	lockdep_assert_held(&idev->fence_lock);
+
+	I128_WRITE(I128_DB_ADR, idev->flip_addr);
+	idev->flip_addr = 0;
+	idev->flip_latch = true;
+	atomic64_inc(&idev->stats.flips);
+}
+
 /* Retire the running batch once the list ended and the engine is idle */
 static bool i128_fence_process(struct i128_device *idev)
 {
@@ -235,6 +246,8 @@ static bool i128_fence_process(struct i128_device *idev)
 			idev->last_progress = jiffies;
 		}
 	}
+	if (idev->flip_addr && idev->seq_retired >= idev->flip_seq)
+		i128_flip_write(idev);
 	/* The list copy needs process context */
 	if (idev->seq_queued != idev->seq_emitted &&
 	    idev->seq_retired == idev->seq_emitted)
@@ -339,7 +352,7 @@ static int i128_seq_wait(struct i128_device *idev, u64 seqno)
 }
 
 /* Wait for a batch, aborting the list when the engine locked up */
-static int i128_ring_wait(struct i128_device *idev, u64 seqno)
+int i128_ring_wait(struct i128_device *idev, u64 seqno)
 {
 	ktime_t t0 = ktime_get();
 	int ret = i128_seq_wait(idev, seqno);
@@ -755,6 +768,8 @@ static int i128_stats_show(struct seq_file *m, void *data)
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->space_wait_ns), atomic64_read(&st->idle_wait_ns),
 		   atomic64_read(&st->polls), atomic64_read(&st->mmio_polls));
+	seq_printf(m, "flips %lld\nflip_waits %lld\n", atomic64_read(&st->flips),
+		   atomic64_read(&st->flip_waits));
 	seq_printf(m, "engine_acquires %lld\nengine_held_ns %lld\nlockups %lld\n",
 		   atomic64_read(&st->engine_acquires),
 		   atomic64_read(&st->engine_held_ns), atomic64_read(&st->lockups));

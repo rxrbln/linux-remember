@@ -10,6 +10,7 @@
  * every drawing command runs with the rectangle clip inside its target.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -43,6 +44,8 @@ struct i128_submit_bo {
 
 struct i128_submit {
 	struct i128_device *idev;
+	struct drm_file *file_priv;
+	bool flip_wait;		/* writes into the image a flip replaces */
 	struct i128_submit_bo *bos;
 	u32 nr_bos;
 	bool emit;
@@ -233,6 +236,12 @@ static int i128_check_bo(struct i128_submit *s, u32 index, u32 offset,
 	if (offset % 16 || (u64)offset + size > sbo->bo->tbo.base.size)
 		return I128_REJECT(s, "bo %u access 0x%x+0x%llx beyond 0x%zx",
 				   index, offset, size, sbo->bo->tbo.base.size);
+
+	/* The image the last flip replaces may still be shown */
+	if ((flags & I128_SUBMIT_BO_WRITE) && sbo->bo == s->idev->reserve_bo &&
+	    s->idev->flip_size && offset < s->idev->flip_prev + s->idev->flip_size &&
+	    offset + size > s->idev->flip_prev)
+		s->flip_wait = true;
 
 	*psbo = sbo;
 	return 0;
@@ -661,7 +670,79 @@ static const u32 i128_pkt_size[] = {
 	[I128_PKT_CLIP] = sizeof(struct drm_i128_pkt_clip) / 4,
 	[I128_PKT_CLEAR] = sizeof(struct drm_i128_pkt_clear) / 4,
 	[I128_PKT_BLIT] = sizeof(struct drm_i128_pkt_blit) / 4,
+	[I128_PKT_FLIP] = sizeof(struct drm_i128_pkt_flip) / 4,
 };
+
+/*
+ * Scanout switch inside the display driver's reservation: the address is
+ * written once the batch holding the preceding commands retired, one flip
+ * at a time.
+ */
+static int i128_pkt_flip(struct i128_submit *s, const u32 *data)
+{
+	struct i128_device *idev = s->idev;
+	struct drm_i128_pkt_flip f;
+	struct i128_submit_bo *sbo;
+	unsigned long flags;
+	int ret;
+
+	memcpy(&f, data, sizeof(f));
+
+	if (idev->reserve_owner != s->file_priv || !idev->reserve_bo)
+		return I128_REJECT(s, "flip without the scanout reservation");
+	if (!f.pitch || f.pitch % 16 || !f.height || f.height > I128_MAX_DIM)
+		return I128_REJECT(s, "flip pitch %u height %u", f.pitch, f.height);
+	ret = i128_check_bo(s, f.bo, f.offset, (u64)f.pitch * f.height,
+			    I128_SUBMIT_BO_READ, &sbo);
+	if (ret)
+		return ret;
+	if (sbo->bo != idev->reserve_bo)
+		return I128_REJECT(s, "flip of bo %u, not the reservation", f.bo);
+	if (!s->emit)
+		return 0;
+
+	ret = i128_ring_kick(idev);
+	if (!ret && idev->flip_addr)
+		ret = i128_ring_wait(idev, idev->flip_seq);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&idev->fence_lock, flags);
+	idev->flip_addr = sbo->offset + f.offset;
+	idev->flip_seq = idev->seq_queued;
+	idev->flip_prev = idev->flip_cur;
+	idev->flip_cur = f.offset;
+	idev->flip_size = f.pitch * f.height;
+	if (idev->seq_retired >= idev->flip_seq)
+		i128_flip_write(idev);
+	spin_unlock_irqrestore(&idev->fence_lock, flags);
+	return 0;
+}
+
+/*
+ * Wait until the display shows the last flipped image: written once its
+ * batch retired, taken at the following retrace, which stops while the
+ * display is off; the wait ends after 100 ms then.
+ */
+static int i128_flip_wait(struct i128_device *idev)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), 100);
+	int ret;
+
+	if (idev->flip_addr) {
+		ret = i128_ring_wait(idev, idev->flip_seq);
+		if (ret)
+			return ret;
+	}
+	if (!idev->flip_latch)
+		return 0;
+	atomic64_inc(&idev->stats.flip_waits);
+	while ((I128_READ(I128_DB_ADR) & I128_DB_AS) &&
+	       ktime_before(ktime_get(), end))
+		usleep_range(250, 500);
+	idev->flip_latch = false;
+	return 0;
+}
 
 static int i128_submit_parse(struct i128_submit *s, const u32 *cmds, u32 ndw)
 {
@@ -703,6 +784,9 @@ static int i128_submit_parse(struct i128_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case I128_PKT_BLIT:
 			ret = i128_pkt_blit(s, data);
+			break;
+		case I128_PKT_FLIP:
+			ret = i128_pkt_flip(s, data);
 			break;
 		default:
 			ret = -EINVAL;
@@ -771,7 +855,7 @@ int i128_submit_ioctl(struct drm_device *dev, void *data,
 	struct i128_device *idev = to_i128_device(dev);
 	struct drm_i128_submit *args = data;
 	struct drm_i128_submit_bo *ubos = NULL;
-	struct i128_submit s = { .idev = idev };
+	struct i128_submit s = { .idev = idev, .file_priv = file_priv };
 	struct dma_fence *fence;
 	struct drm_exec exec;
 	ktime_t t0, tv;
@@ -859,6 +943,12 @@ int i128_submit_ioctl(struct drm_device *dev, void *data,
 		     &idev->stats.validate_ns);
 	if (ret)
 		goto out_unlock;
+
+	if (s.flip_wait) {
+		ret = i128_flip_wait(idev);
+		if (ret)
+			goto out_unlock;
+	}
 
 	/* With the addresses known the second pass emits the lists; the
 	 * window swap applies to the list words written through it

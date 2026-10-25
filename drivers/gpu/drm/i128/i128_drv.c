@@ -42,6 +42,9 @@ static int i128_getparam_ioctl(struct drm_device *dev, void *data,
 	case I128_PARAM_APERTURE_SWAP:
 		args->value = i128_aperture_swap(idev);
 		break;
+	case I128_PARAM_PAGE_FLIP:
+		args->value = 1;
+		break;
 	case I128_PARAM_VRAM_AVAIL:
 		mutex_lock(&idev->submit_lock);
 		args->value = idev->vram_size - idev->ring_size -

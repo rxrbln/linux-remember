@@ -36,6 +36,7 @@ extern "C" {
 #define I128_PARAM_MAX_SUBMIT		3	/* max bytes of one command stream */
 #define I128_PARAM_APERTURE_SWAP	4	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define I128_PARAM_VRAM_AVAIL		5	/* VRAM_SIZE minus pinned buffers (display, ring) */
+#define I128_PARAM_PAGE_FLIP		6	/* 1 with I128_PKT_FLIP support */
 
 struct drm_i128_getparam {
 	__u32 param;
@@ -122,6 +123,7 @@ struct drm_i128_gem_wait {
 #define I128_PKT_TRIANGLES	0x4	/* format dword, then vertices */
 #define I128_PKT_CLEAR		0x5	/* struct drm_i128_pkt_clear */
 #define I128_PKT_BLIT		0x6	/* struct drm_i128_pkt_blit */
+#define I128_PKT_FLIP		0x7	/* struct drm_i128_pkt_flip */
 
 #define I128_NO_BO		0xffffffff
 
@@ -227,6 +229,19 @@ struct drm_i128_pkt_blit {
 	__u32 src_x, src_y;
 	__u32 dst_x, dst_y;
 	__u32 width, height;
+};
+
+/*
+ * DRM master holding the scanout reservation (FB_RESERVE) only: show the
+ * image at offset of the reservation once the preceding commands finished.
+ * The display takes the new address at the next vertical retrace; later
+ * submissions writing into the image it replaces wait for that.
+ */
+struct drm_i128_pkt_flip {
+	__u32 bo;		/* the reservation */
+	__u32 offset;		/* 16 byte aligned */
+	__u32 pitch;		/* bytes */
+	__u32 height;
 };
 
 #define I128_SUBMIT_BO_READ	0x1

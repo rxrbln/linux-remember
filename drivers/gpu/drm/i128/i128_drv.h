@@ -75,6 +75,8 @@ struct i128_stats {
 	atomic64_t evictions;
 	atomic64_t polls;
 	atomic64_t mmio_polls;
+	atomic64_t flips;
+	atomic64_t flip_waits;
 };
 
 struct i128_device {
@@ -146,6 +148,12 @@ struct i128_device {
 	wait_queue_head_t engine_queue;
 	ktime_t engine_since;
 
+	/* Page flip shown once batch flip_seq retired, fence_lock */
+	u32 flip_addr;		/* scanout address to write, 0 without */
+	u64 flip_seq;
+	bool flip_latch;	/* written, maybe not taken at the retrace yet */
+	u32 flip_cur, flip_prev, flip_size;	/* reservation offsets */
+
 	/* Scanout area pinned at the start of video memory */
 	struct i128_bo *reserve_bo;
 	struct drm_file *reserve_owner;
@@ -205,6 +213,8 @@ void i128_ring_trigger(struct i128_device *idev, u32 reg, u32 val);
 int i128_ring_kick(struct i128_device *idev);
 int i128_wait_idle_locked(struct i128_device *idev);
 int i128_wait_running(struct i128_device *idev);
+void i128_flip_write(struct i128_device *idev);
+int i128_ring_wait(struct i128_device *idev, u64 seqno);
 void i128_start_locked(struct i128_device *idev);
 struct dma_fence *i128_fence_create(struct i128_device *idev, u64 seqno);
 void i128_stats_init(struct i128_device *idev);
@@ -274,6 +284,7 @@ void i128_engine_release(struct i128_device *idev, struct drm_file *file_priv);
 
 /* CRT controller (RBASE_G), the scanout shown at load */
 #define I128_DB_ADR		(I128_RBASE_G + 0x28)
+#	define I128_DB_AS		(1u << 31)	/* address not taken yet */
 #define I128_DB_PTCH		(I128_RBASE_G + 0x2c)
 #define I128_CRT_VAC		(I128_RBASE_G + 0x40)
 
