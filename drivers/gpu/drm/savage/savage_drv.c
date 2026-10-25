@@ -73,6 +73,9 @@ static int savage_getparam_ioctl(struct drm_device *dev, void *data,
 	case SAVAGE_PARAM_PAGE_FLIP:
 		args->value = sdev->can_flip;
 		break;
+	case SAVAGE_PARAM_PRIM_RUNS:
+		args->value = 1;
+		break;
 	default:
 		return -EINVAL;
 	}

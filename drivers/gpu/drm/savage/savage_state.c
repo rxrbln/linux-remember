@@ -828,6 +828,68 @@ static int savage_pkt_prim_idx(struct savage_submit *s, const u32 *data,
 	return savage_emit_vertices(s, prim, skip, vsize, &data[3], idx, ni);
 }
 
+/* Primitives of one vertex array, a new primitive per run */
+static int savage_pkt_prim_runs(struct savage_submit *s, const u32 *data,
+				u32 ndw)
+{
+	u32 prim, skip, vsize, nv, nr, ni, i, off;
+	const u32 *runs;
+	const u16 *idx;
+	int ret;
+
+	if (ndw < 4)
+		return SAVAGE_REJECT(s, "run packet of %u dwords", ndw);
+	nv = data[1];
+	nr = data[2];
+	ni = data[3];
+	vsize = savage_check_prim(s, data[0] & ~0xffu, 3, &prim, &skip);
+	if (!vsize)
+		return -EINVAL;
+	if ((u64)nv * vsize + nr + DIV_ROUND_UP(ni, 2) != ndw - 4)
+		return SAVAGE_REJECT(s, "%u vertices, %u runs, %u indices in %u dwords",
+				     nv, nr, ni, ndw);
+	if (!s->target_valid)
+		return SAVAGE_REJECT(s, "primitive without target");
+
+	runs = &data[4 + nv * vsize];
+	idx = (const u16 *)&runs[nr];
+	if (!s->emit) {
+		for (i = 0, off = 0; i < nr; i++) {
+			u32 count = SAVAGE_RUN_COUNT(runs[i]);
+
+			if (!savage_check_prim(s, SAVAGE_RUN_PRIM(runs[i]) |
+					       (skip << 8), count, &prim, &skip) ||
+			    SAVAGE_RUN_PRIM(runs[i]) == SAVAGE_PRIM_TRILIST_201)
+				return SAVAGE_REJECT(s, "run 0x%x", runs[i]);
+			off += count;
+			if (off > ni)
+				return SAVAGE_REJECT(s, "runs beyond %u indices", ni);
+		}
+		if (off != ni)
+			return SAVAGE_REJECT(s, "runs of %u of %u indices", off, ni);
+		for (i = 0; i < ni; i++) {
+			if (idx[i] >= nv)
+				return SAVAGE_REJECT(s, "index %u of %u", idx[i], nv);
+		}
+	}
+
+	ret = savage_flush_state(s);
+	if (ret || !s->emit || savage_clip_empty(s))
+		return ret;
+
+	atomic64_add(ni, &s->sdev->stats.prim_idx_verts);
+	for (i = 0, off = 0; i < nr; i++) {
+		u32 count = SAVAGE_RUN_COUNT(runs[i]);
+
+		ret = savage_emit_vertices(s, SAVAGE_RUN_PRIM(runs[i]), skip,
+					   vsize, &data[4], idx + off, count);
+		if (ret)
+			return ret;
+		off += count;
+	}
+	return 0;
+}
+
 /*
  * Indexed primitives from a bus master vertex buffer, as the DRI1 driver
  * drew from its DMA buffers: VertBufAddr and DRAW_INDEXED_PRIM commands of
@@ -1196,6 +1258,7 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 					     hdr, pos - 1, ndw);
 		if (type != SAVAGE_PKT_STATE && type != SAVAGE_PKT_PRIM &&
 		    type != SAVAGE_PKT_PRIM_IDX && type != SAVAGE_PKT_VTX_IDX &&
+		    type != SAVAGE_PKT_PRIM_RUNS &&
 		    (type >= ARRAY_SIZE(savage_pkt_size) ||
 		     !savage_pkt_size[type] || len != savage_pkt_size[type]))
 			return SAVAGE_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -1221,6 +1284,9 @@ static int savage_submit_parse(struct savage_submit *s, const u32 *cmds, u32 ndw
 			break;
 		case SAVAGE_PKT_VTX_IDX:
 			ret = savage_pkt_vtx_idx(s, data, len);
+			break;
+		case SAVAGE_PKT_PRIM_RUNS:
+			ret = savage_pkt_prim_runs(s, data, len);
 			break;
 		case SAVAGE_PKT_FLIP:
 			ret = savage_pkt_flip(s, data);

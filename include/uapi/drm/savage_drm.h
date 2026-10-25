@@ -74,6 +74,7 @@ extern "C" {
 #define SAVAGE_PARAM_PRIM_MAX		7	/* max dwords of one packet */
 #define SAVAGE_PARAM_VERTEX_DMA		8	/* 1 with SAVAGE_PKT_VTX_IDX support */
 #define SAVAGE_PARAM_PAGE_FLIP		9	/* 1 with SAVAGE_PKT_FLIP support */
+#define SAVAGE_PARAM_PRIM_RUNS		10	/* 1 with SAVAGE_PKT_PRIM_RUNS support */
 
 struct drm_savage_getparam {
 	__u32 param;
@@ -169,6 +170,7 @@ struct drm_savage_gem_wait {
 #define SAVAGE_PKT_BLIT		0x8	/* struct drm_savage_pkt_blit */
 #define SAVAGE_PKT_VTX_IDX	0x9	/* prim, vertex bo, offset, vertex count, index count, indices */
 #define SAVAGE_PKT_FLIP		0xa	/* struct drm_savage_pkt_flip */
+#define SAVAGE_PKT_PRIM_RUNS	0xb	/* skip, vertex count, run count, index count, vertices, runs, indices */
 
 #define SAVAGE_NO_BO		0xffffffff
 
@@ -330,6 +332,18 @@ struct drm_savage_pkt_texture {
 #define SAVAGE_PRIM_TRILIST_201	3
 
 #define SAVAGE_PRIM(prim, skip)	((prim) | ((skip) << 8))
+
+/*
+ * Several primitives drawn from one vertex array (SAVAGE_PKT_PRIM_RUNS):
+ * the first payload dword holds the skip flags as for SAVAGE_PRIM with
+ * type 0, then the number of vertices, of runs and of indices.  Vertices
+ * follow, then one dword per run with its primitive type (TRILIST,
+ * TRISTRIP or TRIFAN) and its number of indices, then the indices of all
+ * runs in order as for SAVAGE_PKT_PRIM_IDX.
+ */
+#define SAVAGE_RUN(prim, count)		(((prim) << 24) | (count))
+#define SAVAGE_RUN_PRIM(run)		((run) >> 24)
+#define SAVAGE_RUN_COUNT(run)		((run) & 0xffffff)
 
 /*
  * Indexed primitives from a vertex buffer the engine fetches by bus
