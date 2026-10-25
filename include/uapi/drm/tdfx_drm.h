@@ -62,6 +62,7 @@ extern "C" {
 #define TDFX_PARAM_FIFO_AGP	7	/* 1 if the command FIFO lives in AGP memory */
 #define TDFX_PARAM_MAX_SUBMIT	8	/* bytes of one command stream */
 #define TDFX_PARAM_FLIP		9	/* 1 with TDFX_PKT_FLIP and TDFX_GEM_SCANOUT */
+#define TDFX_PARAM_VRAM_AVAIL	10	/* VRAM_SIZE minus pinned buffers (display, ring) */
 
 #define TDFX_CHIP_BANSHEE	1	/* Voodoo Banshee, one TMU, 16 bpp */
 #define TDFX_CHIP_VOODOO3	2	/* Avenger: Voodoo3, Velocity */

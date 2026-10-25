@@ -143,6 +143,7 @@ struct tdfx_device {
 
 	/* Scanout or console area pinned at the start of video memory */
 	struct tdfx_bo *reserve_bo;
+	atomic64_t pinned_size;		/* bytes of pinned video memory */
 	struct drm_file *reserve_owner;
 
 	/* AGP command FIFO */
