@@ -194,14 +194,26 @@ static int savage_out1(struct savage_submit *s, u32 val)
 	return savage_out(s, &val, 1);
 }
 
+/*
+ * The 2D wait ends before the last 2D writes reach video memory: 3D
+ * drawing right after a blit to the same pixels was overwritten by it
+ * (piglit copypixels-draw-sync, 3 of 4 runs).  No-op waits after it close
+ * the window, 16 sufficed in the measurement.  3D to 2D needs no padding
+ * (tools/savage-drawcopy-test.c).
+ */
+#define SAVAGE_2D_WRITE_NOPS	64
+
 static int savage_switch_engine(struct savage_submit *s, enum savage_engine e)
 {
-	int ret = 0;
+	int ret = 0, i;
 
-	if (s->last == SAVAGE_ENGINE_3D && e == SAVAGE_ENGINE_2D)
+	if (s->last == SAVAGE_ENGINE_3D && e == SAVAGE_ENGINE_2D) {
 		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_3D);
-	else if (s->last == SAVAGE_ENGINE_2D && e == SAVAGE_ENGINE_3D)
+	} else if (s->last == SAVAGE_ENGINE_2D && e == SAVAGE_ENGINE_3D) {
 		ret = savage_out1(s, BCI_CMD_WAIT | BCI_CMD_WAIT_2D);
+		for (i = 0; !ret && i < SAVAGE_2D_WRITE_NOPS; i++)
+			ret = savage_out1(s, BCI_CMD_WAIT);
+	}
 	if (s->last != SAVAGE_ENGINE_NONE && s->last != e)
 		s->waited = true;
 	s->last = e;
