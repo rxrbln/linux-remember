@@ -114,7 +114,10 @@ static int glint_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *me
 	case TTM_PL_VRAM:
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + gdev->fb_base;
 		mem->bus.is_iomem = true;
-		mem->bus.caching = ttm_write_combined;
+		/* Permedia 2: write combined bursts locked the machine up
+		 * (VX900 PCIe-PCI bridge), uncached is as fast */
+		mem->bus.caching = gdev->family == GLINT_FAMILY_GAMMA ?
+				   ttm_write_combined : ttm_uncached;
 		break;
 	default:
 		return -EINVAL;
