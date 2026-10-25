@@ -388,6 +388,8 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #define R128_DP_BRUSH_BKGD_CLR		0x1478
 #define R128_DP_BRUSH_FRGD_CLR		0x147c
 #define R128_BRUSH_DATA0		0x1480
+#define R128_FOG_TABLE_INDEX		0x1a14
+#define R128_FOG_TABLE_DATA		0x1a18
 #define R128_DST_WIDTH_HEIGHT		0x1598
 #define R128_DP_SRC_FRGD_CLR		0x15d8
 #define R128_DP_SRC_BKGD_CLR		0x15dc
@@ -413,6 +415,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 
 /* 3D engine */
 #define R128_SCALE_3D_CNTL		0x1a00
+#	define R128_FOG_TABLE			(1 << 14)	/* also MISC_3D_STATE */
 #	define R128_SCALE_3D_FCN_MASK		(3 << 6)
 #	define R128_SCALE_3D_TEXMAP_SHADE	(2 << 6)
 #define R128_SETUP_CNTL			0x1bc4
@@ -498,6 +501,7 @@ void r128_engine_release(struct r128_device *rdev, struct drm_file *file_priv);
 #define R128_CCE_VC_CNTL_NUM_SHIFT	16
 
 #define CCE_PACKET0(reg, n)	(R128_CCE_PACKET0 | ((n) << 16) | ((reg) >> 2))
+#define R128_CCE_PACKET0_ONE_REG_WR	0x00008000	/* n+1 writes to reg */
 #define CCE_PACKET1(reg0, reg1)	(R128_CCE_PACKET1 | \
 				 (((reg1) >> 2) << 11) | ((reg0) >> 2))
 #define CCE_PACKET2()		(R128_CCE_PACKET2)

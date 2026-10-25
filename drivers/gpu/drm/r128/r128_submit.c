@@ -695,6 +695,37 @@ static int r128_pkt_stipple(struct r128_submit *s, const u32 *data)
 	return 0;
 }
 
+/* The table takes writes only with table fog enabled, the context is
+ * restored before the next drawing; the index auto-increments
+ */
+static int r128_pkt_fog_table(struct r128_submit *s, const u32 *data)
+{
+	const struct drm_r128_pkt_fog_table *pkt = (const void *)data;
+	struct r128_device *rdev = s->rdev;
+	int i, ret;
+
+	if (!s->ctx_valid)
+		return R128_REJECT(s, "fog table without context");
+	if (!s->emit)
+		return 0;
+
+	ret = r128_ring_begin(rdev, 7 + 256);
+	if (ret)
+		return ret;
+
+	OUT_RING(CCE_PACKET0(R128_SCALE_3D_CNTL, 0));
+	OUT_RING(s->ctx.scale_3d_cntl | R128_FOG_TABLE);
+	OUT_RING(CCE_PACKET0(R128_MISC_3D_STATE_CNTL_REG, 0));
+	OUT_RING(s->ctx.misc_3d_state_cntl_reg | R128_FOG_TABLE);
+	OUT_RING(CCE_PACKET0(R128_FOG_TABLE_INDEX, 0));
+	OUT_RING(0);
+	OUT_RING(CCE_PACKET0(R128_FOG_TABLE_DATA, 255) | R128_CCE_PACKET0_ONE_REG_WR);
+	for (i = 0; i < 256; i++)
+		OUT_RING(pkt->factor[i]);
+	s->dirty |= R128_DIRTY_CONTEXT;
+	return 0;
+}
+
 static const u32 r128_pkt_size[] = {
 	[R128_PKT_CONTEXT] = sizeof(struct drm_r128_pkt_context) / 4,
 	[R128_PKT_TEXTURE] = sizeof(struct drm_r128_pkt_texture) / 4,
@@ -702,6 +733,7 @@ static const u32 r128_pkt_size[] = {
 	[R128_PKT_CLEAR] = sizeof(struct drm_r128_pkt_clear) / 4,
 	[R128_PKT_BLIT] = sizeof(struct drm_r128_pkt_blit) / 4,
 	[R128_PKT_STIPPLE] = sizeof(struct drm_r128_pkt_stipple) / 4,
+	[R128_PKT_FOG_TABLE] = sizeof(struct drm_r128_pkt_fog_table) / 4,
 };
 
 static void r128_submit_reset_state(struct r128_submit *s)
@@ -757,6 +789,9 @@ static int r128_submit_parse(struct r128_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case R128_PKT_STIPPLE:
 			ret = r128_pkt_stipple(s, data);
+			break;
+		case R128_PKT_FOG_TABLE:
+			ret = r128_pkt_fog_table(s, data);
 			break;
 		default:
 			ret = -EINVAL;

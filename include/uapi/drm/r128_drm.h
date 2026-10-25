@@ -71,6 +71,7 @@ extern "C" {
 #define R128_PARAM_APERTURE_SWAP	6	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define R128_PARAM_IS_AGP		7	/* 1 for AGP, 0 for PCI GART bus mastering */
 #define R128_PARAM_VRAM_AVAIL		8	/* VRAM_SIZE minus the scanout reservation */
+#define R128_PARAM_FOG_TABLE		16	/* 1 with R128_PKT_FOG_TABLE */
 
 struct drm_r128_getparam {
 	__u32 param;
@@ -157,6 +158,7 @@ struct drm_r128_gem_wait {
 #define R128_PKT_CLEAR		0x5	/* struct drm_r128_pkt_clear */
 #define R128_PKT_BLIT		0x6	/* struct drm_r128_pkt_blit */
 #define R128_PKT_STIPPLE	0x7	/* struct drm_r128_pkt_stipple */
+#define R128_PKT_FOG_TABLE	0xc	/* struct drm_r128_pkt_fog_table */
 
 #define R128_NO_BO		0xffffffff
 
@@ -281,6 +283,14 @@ struct drm_r128_pkt_blit {
 /* 32x32 polygon stipple pattern (BRUSH_DATA0-31) */
 struct drm_r128_pkt_stipple {
 	__u32 mask[32];
+};
+
+/* Table fog (R128_FOG_TABLE in SCALE_3D_CNTL and MISC_3D_STATE_CNTL_REG):
+ * fog factors indexed by window Z * 255, 255 keeps the fragment color, 0
+ * gives the fog color.
+ */
+struct drm_r128_pkt_fog_table {
+	__u8 factor[256];
 };
 
 #define R128_SUBMIT_BO_READ	0x1
