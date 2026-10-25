@@ -28,8 +28,8 @@
 				 S3VIRGE_CMD_ZUPDATE | S3VIRGE_CMD_ZBUF_MASK | \
 				 S3VIRGE_CMD_TEX_WRAP)
 
-/* Texture size limit of the experimental driver, 1024x1024 */
-#define S3V_MAX_TEX_LEVEL	10
+/* Largest texture level, 512x512 (ViRGE databook 19-31, ViRGE/VX 19-32) */
+#define S3V_MAX_TEX_LEVEL	9
 
 struct s3v_submit_bo {
 	struct s3v_bo *bo;
@@ -147,8 +147,9 @@ static int s3v_pkt_context(struct s3v_submit *s, const u32 *data)
 	/* The mip map layout is not known, only the base level is used */
 	filter = cmd & S3VIRGE_CMD_FILTER_MASK;
 	if (filter != S3VIRGE_CMD_FILTER_NEAREST &&
-	    filter != S3VIRGE_CMD_FILTER_FAST_BILINEAR &&
-	    filter != S3VIRGE_CMD_FILTER_LINEAR)
+	    filter != S3VIRGE_CMD_FILTER_LINEAR &&
+	    !(filter == S3VIRGE_CMD_FILTER_FAST_BILINEAR &&
+	      (cmd & S3VIRGE_CMD_TEX_MASK) == S3VIRGE_CMD_TEX_YUV422))
 		return S3V_REJECT(s, "context filter 0x%x", filter);
 
 	cpp = s3v_dest_cpp(cmd);
