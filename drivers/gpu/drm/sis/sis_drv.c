@@ -193,6 +193,9 @@ u64 sis_tq_top(struct sis_device *sdev)
 	u8 lock, addr, set;
 	u64 start;
 
+	if (sis_is_6326(sdev))
+		return sis6326_tq_top(sdev);
+
 	lock = sis_sr_read(sdev, SIS_SR_PASSWORD);
 	if (lock != SIS_SR_UNLOCKED)
 		sis_sr_write(sdev, SIS_SR_PASSWORD, SIS_SR_UNLOCK);
@@ -239,7 +242,7 @@ static int sis_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return -ENODEV;
 	sdev->fb_base = pci_resource_start(pdev, 0);
 
-	ret = sis_hw_init(sdev, pdev);
+	ret = sis_is_6326(sdev) ? sis6326_hw_init(sdev) : sis_hw_init(sdev, pdev);
 	if (ret)
 		return ret;
 	if (sdev->vram_size < SZ_4M) {
@@ -275,7 +278,8 @@ static int sis_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	drm_info(dev, "SiS %s, %llu KiB video memory, %s textures, %s vertices\n",
 		 sdev->chipset == SIS_CHIP_300 ? "300" :
-		 sdev->chipset == SIS_CHIP_540 ? "540" : "630/730",
+		 sdev->chipset == SIS_CHIP_540 ? "540" :
+		 sdev->chipset == SIS_CHIP_6326 ? "6326" : "630/730",
 		 (u64)sdev->vram_size >> 10,
 		 sdev->agp_tt_pages ? "AGP" : "VRAM",
 		 sdev->agp_vertex ? "AGP" : "MMIO");
@@ -305,10 +309,13 @@ static void sis_pci_remove(struct pci_dev *pdev)
 }
 
 /* Only the 300 series 3D engine is supported, the 315 and later differ */
+#define PCI_DEVICE_ID_SI_6326	0x6326
+
 static const struct pci_device_id sis_pciidlist[] = {
 	{ PCI_VDEVICE(SI, PCI_DEVICE_ID_SI_300), SIS_CHIP_300 },
 	{ PCI_VDEVICE(SI, PCI_DEVICE_ID_SI_540_VGA), SIS_CHIP_540 },
 	{ PCI_VDEVICE(SI, PCI_DEVICE_ID_SI_630_VGA), SIS_CHIP_630 },
+	{ PCI_VDEVICE(SI, PCI_DEVICE_ID_SI_6326), SIS_CHIP_6326 },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, sis_pciidlist);

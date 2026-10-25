@@ -388,7 +388,8 @@ void sis_reserve_release(struct sis_device *sdev)
  */
 static int sis_reserve_console_sizes(struct sis_device *sdev)
 {
-	return sis_reserve(sdev, sdev->vram_size / 2, SIS_TOP_RESERVE);
+	return sis_reserve(sdev, sdev->vram_size / 2, sis_is_6326(sdev) ?
+			   SIS_6326_TOP_RESERVE : SIS_TOP_RESERVE);
 }
 
 int sis_reserve_console(struct sis_device *sdev)

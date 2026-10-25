@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Command queue, engine idle detection and fences for the SiS 300 series.
+ * Command queue, engine idle detection and fences for the SiS 300 series and 6326.
  *
  * The 2D and 3D engines are programmed by MMIO register writes that pass
  * the command queue (the turbo queue in video memory when the display
@@ -19,10 +19,27 @@
  * Command queue
  */
 
+/* The 6326 shares one queue between 2D and 3D, the 3D status counts it */
 static int sis_queue_len(struct sis_device *sdev)
 {
+	if (sis_is_6326(sdev))
+		return (int)SIS6326_3D_QUEUE(SIS_READ(SIS6326_3D_STATUS)) -
+		       SIS_QUEUE_MARGIN;
 	return (int)(SIS_READ(SIS_COMMAND_QUEUE) & SIS_QUEUE_LEN_MASK) -
 	       SIS_QUEUE_MARGIN;
+}
+
+static u32 sis_queue_status(struct sis_device *sdev)
+{
+	return SIS_READ(sis_is_6326(sdev) ? SIS6326_3D_STATUS : SIS_COMMAND_QUEUE);
+}
+
+static bool sis_engine_idle_once(struct sis_device *sdev)
+{
+	if (sis_is_6326(sdev))
+		return !(SIS_READ(SIS6326_STATUS) & SIS6326_2D_BUSY) &&
+		       (SIS_READ(SIS6326_3D_STATUS) & SIS6326_3D_IDLE);
+	return (SIS_READ(SIS_COMMAND_QUEUE) & SIS_ENG_IDLE) == SIS_ENG_IDLE;
 }
 
 /* Waits until entries register writes fit into the command queue */
@@ -57,7 +74,7 @@ int sis_queue_wait(struct sis_device *sdev, int entries)
 			timeout = jiffies + SIS_LOCKUP_TIMEOUT;
 		} else if (time_after(jiffies, timeout)) {
 			drm_err(&sdev->drm, "command queue stalled at 0x%08x\n",
-				SIS_READ(SIS_COMMAND_QUEUE));
+				sis_queue_status(sdev));
 			WRITE_ONCE(sdev->hung, true);
 			sdev->queue_free = 0;
 			wake_up_all(&sdev->fence_queue);
@@ -75,7 +92,7 @@ bool sis_engine_idle(struct sis_device *sdev)
 	int i;
 
 	for (i = 0; i < 3; i++)
-		if ((SIS_READ(SIS_COMMAND_QUEUE) & SIS_ENG_IDLE) != SIS_ENG_IDLE)
+		if (!sis_engine_idle_once(sdev))
 			return false;
 	return true;
 }
@@ -221,7 +238,7 @@ static void sis_fence_timer(struct timer_list *t)
 	if (READ_ONCE(sdev->seq_retired) == READ_ONCE(sdev->seq_emitted))
 		return;
 
-	status = SIS_READ(SIS_COMMAND_QUEUE);
+	status = sis_queue_status(sdev);
 	if (status != sdev->last_status) {
 		sdev->last_status = status;
 		sdev->last_progress = jiffies;
@@ -243,7 +260,7 @@ void sis_batch_emitted(struct sis_device *sdev)
 	unsigned long flags;
 
 	/* Flush posted writes, the idle check may run on another CPU */
-	SIS_READ(SIS_COMMAND_QUEUE);
+	sis_queue_status(sdev);
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	if (sdev->seq_retired == sdev->seq_emitted)

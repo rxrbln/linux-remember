@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_SIS
-	tristate "SiS 300/540/630/730 3D acceleration"
+	tristate "SiS 300/540/630/730 and 6326 3D acceleration"
 	depends on DRM && PCI
 	depends on AGP || !AGP
 	select DRM_TTM
@@ -9,8 +9,8 @@ config DRM_SIS
 	help
 	  Render-only DRM driver providing GEM/TTM managed video memory and
 	  validated command submission for the 3D engine of the SiS 300 series
-	  (SiS 300/305, 540, 630 and 730), used by the Mesa sis DRI2 driver.
-	  Display is left to the X driver or sisfb.
+	  (SiS 300/305, 540, 630 and 730) and the SiS 6326, used by the Mesa sis
+	  DRI2 driver.  Display is left to the X driver or sisfb.
 
 	  Textures may be placed in AGP memory when an AGP bridge driver is
 	  available (module parameter agpmode).

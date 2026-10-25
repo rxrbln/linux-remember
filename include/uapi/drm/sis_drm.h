@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* sis_drm.h -- Public header for the SiS 300 series 3D driver
+/* sis_drm.h -- Public header for the SiS 300 series and 6326 3D driver
  *
  * Copyright 2005 Eric Anholt
  * Copyright 2026 René Rebe <rene@exactco.de>
@@ -40,6 +40,7 @@ extern "C" {
 #define SIS_CHIP_300		1	/* SiS 300/305 */
 #define SIS_CHIP_540		2	/* SiS 540 */
 #define SIS_CHIP_630		3	/* SiS 630/730 */
+#define SIS_CHIP_6326		4	/* SiS 6326, own 3D register layout */
 
 #define DRM_SIS_GETPARAM	0x00
 #define DRM_SIS_GEM_CREATE	0x01
@@ -123,6 +124,7 @@ struct drm_sis_gem_wait {
 #define SIS_PKT_VERTEX		0x4	/* struct drm_sis_pkt_vertex + vertices */
 #define SIS_PKT_FILL		0x5	/* struct drm_sis_pkt_fill */
 #define SIS_PKT_BLIT		0x6	/* struct drm_sis_pkt_blit */
+#define SIS_PKT_CONTEXT_6326	0x7	/* struct drm_sis_pkt_context_6326 */
 
 #define SIS_NO_BO		0xffffffff
 
@@ -178,6 +180,34 @@ struct drm_sis_pkt_context {
 	__u32 texblend_alpha1;	/* 0x8b4c */
 };
 
+/*
+ * SIS_CHIP_6326 render target and 3D state, replacing SIS_PKT_CONTEXT
+ * (the 6326 rejects the 300 series context and texture packets).  The
+ * values use the 6326 register layout; pitch, format and address fields
+ * are owned by the kernel, alpha buffer, stipple and line pattern enables
+ * are cleared.  Colour is RGB565 or ARGB8888, depth only SIS_DEPTH_Z16.
+ */
+struct drm_sis_pkt_context_6326 {
+	__u32 color_bo;
+	__u32 color_offset;
+	__u32 color_pitch;
+	__u32 color_format;	/* SIS_COLOR_* */
+	__u32 depth_bo;		/* SIS_NO_BO without depth buffer */
+	__u32 depth_offset;
+	__u32 depth_pitch;
+	__u32 depth_format;	/* SIS_DEPTH_Z16 */
+	__u32 width;		/* render target size, bounds the clip rectangle */
+	__u32 height;
+	__u32 tenable;		/* 0x8a00 */
+	__u32 zset;		/* 0x8a04, test function */
+	__u32 alphaset;		/* 0x8a0c, reference and test function */
+	__u32 dstset;		/* 0x8a14, raster operation */
+	__u32 fogset;		/* 0x8a20, mode and colour */
+	__u32 trans_low;	/* 0x8a24, transparency colour low range */
+	__u32 blend;		/* 0x8a28, factors and transparency high range */
+	__u32 pad;
+};
+
 #define SIS_TEX_LEVELS		12
 
 /*
@@ -215,12 +245,19 @@ struct drm_sis_pkt_clip {
 #define SIS_VTX_UV1		0x08	/* texture coordinate set 1 */
 #define SIS_VTX_FLAT		0x10	/* flat shading from the last vertex */
 #define SIS_VTX_CULL_CCW	0x20	/* cull counter clockwise primitives */
+#define SIS_VTX_DIR		0x40	/* a direction dword before each primitive */
 
 /*
  * Independent points, lines or triangles.  Each vertex is x, y, z as
  * floats in window coordinates, [rhw], the BGRA color as one dword,
  * [specular/fog dword], [u0, v0], [u1, v1].  The packet length minus the
  * header must be a non-zero multiple of the primitive size.
+ *
+ * The 6326 does not order vertices itself and needs SIS_VTX_DIR: vertices
+ * come top to bottom (triangles) or start to end (lines), each primitive
+ * preceded by a dword whose bit 0 is set for triangles with the middle
+ * vertex left of the long edge and for Y major lines.  It has no UV1, no
+ * flat shading and no culling (SIS_VTX_UV1, _FLAT, _CULL_CCW are refused).
  */
 struct drm_sis_pkt_vertex {
 	__u32 prim;		/* SIS_PRIM_* */

@@ -36,9 +36,12 @@ int sis_agp_init(struct sis_device *sdev)
 	unsigned int i;
 	int ret;
 
-	/* The integrated chips sit on the AGP bus of their host bridge */
-	if (!sis_agpmode || (sdev->chipset == SIS_CHIP_300 &&
-			     !pci_find_capability(pdev, PCI_CAP_ID_AGP)))
+	/* The integrated chips sit on the AGP bus of their host bridge, the
+	 * 6326 fetches only textures by its own system memory addresses
+	 */
+	if (!sis_agpmode || sis_is_6326(sdev) ||
+	    (sdev->chipset == SIS_CHIP_300 &&
+	     !pci_find_capability(pdev, PCI_CAP_ID_AGP)))
 		return 0;
 
 	sdev->agp_bridge = agp_backend_acquire(pdev);

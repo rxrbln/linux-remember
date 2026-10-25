@@ -49,7 +49,7 @@
 
 #define DRIVER_AUTHOR		"SIS, Tungsten Graphics"
 #define DRIVER_NAME		"sis"
-#define DRIVER_DESC		"SiS 300/540/630/730"
+#define DRIVER_DESC		"SiS 300/540/630/730, 6326"
 #define DRIVER_MAJOR		2
 #define DRIVER_MINOR		0
 #define DRIVER_PATCHLEVEL	0
@@ -205,6 +205,10 @@ int sis_reserve_console(struct sis_device *sdev);
 void sis_reserve_release(struct sis_device *sdev);
 void sis_reserve_file_close(struct sis_device *sdev, struct drm_file *file_priv);
 
+				/* sis6326.c */
+int sis6326_hw_init(struct sis_device *sdev);
+resource_size_t sis6326_probe_vram(struct sis_device *sdev);
+u64 sis6326_tq_top(struct sis_device *sdev);
 				/* sis_submit.c */
 int sis_submit_ioctl(struct drm_device *dev, void *data,
 		     struct drm_file *file_priv);
@@ -393,6 +397,98 @@ void sis_engine_release(struct sis_device *sdev, struct drm_file *file_priv);
 #define SIS_TEXEL_ARGB8888	0x73
 #define SIS_TEXEL_YUV422	0x20
 #define SIS_TEXEL_VUY422	0x23
+
+/*
+ * SiS 6326: older 2D engine and its own 3D register layout (datasheet
+ * docs/sis6326.pdf), engines limited to the first 4 MB of video memory
+ */
+#define SIS6326_ENGINE_VRAM	SZ_4M
+#define SIS_SR_6326_MMIO	0x0b
+#	define SIS_SR0B_MMIO_PCI	0x60	/* MMIO at PCI BAR 14h */
+#define SIS_SR_6326_MEMCFG	0x0c
+#define SIS_SR_6326_TQ_BASE	0x2c	/* 32 KB units */
+#define SIS_SR_6326_ENGINE	0x27
+#	define SIS_SR27_6326_TQ		0x80
+#	define SIS_SR27_6326_ENGINE	0x40
+#define SIS_SR_6326_3D		0x39
+#	define SIS_SR39_6326_3D		0x04
+#define SIS_6326_TOP_RESERVE	SZ_64K	/* turbo queue, cursor above it */
+
+#define SIS6326_SRC_ADDR	0x8280
+#define SIS6326_DST_ADDR	0x8284
+#define SIS6326_PITCH		0x8288	/* destination << 16 | source */
+#define SIS6326_HEIGHT_WIDTH	0x828c	/* rows - 1 << 16 | bytes - 1 */
+#define SIS6326_FG		0x8290	/* ROP << 24 | colour */
+#define SIS6326_BG		0x8294
+#define SIS6326_STATUS		0x82a8
+#	define SIS6326_2D_BUSY		0x40000000	/* or queue not empty */
+#define SIS6326_CMD		0x82aa	/* 16 bit write starts the engine */
+#	define SIS6326_CMD_SRC_BG	0x0000
+#	define SIS6326_CMD_SRC_VIDEO	0x0002
+#	define SIS6326_CMD_X_INC	0x0010
+#	define SIS6326_CMD_Y_INC	0x0020
+#define SIS6326_ROP_SRC		0xcc
+#define SIS6326_2D_MAX_PITCH	4095
+#define SIS6326_2D_MAX_DIM	4096
+
+#define SIS6326_3D_VERTEX	0x8800	/* a, b, c at 0x20 strides */
+#	define SIS6326_V_FS		0x00
+#	define SIS6326_V_Z		0x04
+#	define SIS6326_V_X		0x08
+#	define SIS6326_V_Y		0x0c
+#	define SIS6326_V_ARGB		0x10
+#	define SIS6326_V_U		0x14
+#	define SIS6326_V_V		0x18
+#	define SIS6326_V_W		0x1c
+#define SIS6326_3D_VERTEX_STRIDE 0x20
+#define SIS6326_3D_PrimitiveSet	0x89f8
+#	define SIS6326_PS_GOURAUD	(4 << 18)
+#	define SIS6326_PS_TOP_A		(0 << 16)
+#	define SIS6326_PS_MID_B		(1 << 14)
+#	define SIS6326_PS_BOT_B		(1 << 12)
+#	define SIS6326_PS_BOT_C		(2 << 12)
+#	define SIS6326_PS_FIRE_ARGB(v)	((1 + 2 * (v)) << 8)
+#	define SIS6326_PS_DIR		(1 << 7)
+#define SIS6326_3D_STATUS	0x89fc
+#	define SIS6326_3D_QUEUE(st)	(((st) >> 16) & 0xfff)
+#	define SIS6326_3D_IDLE		0x00000002	/* and queue empty */
+#define SIS6326_3D_TEnable	0x8a00
+#	define SIS6326_TE_DITHER	0x00000001
+#	define SIS6326_TE_TRANSPARENCY	0x00000002
+#	define SIS6326_TE_BLEND		0x00000004
+#	define SIS6326_TE_FOG		0x00000008
+#	define SIS6326_TE_SPECULAR	0x00000010
+#	define SIS6326_TE_LARGE_CACHE	0x00000020
+#	define SIS6326_TE_TEX_CACHE	0x00000080
+#	define SIS6326_TE_TEX_TRANSP	0x00000100
+#	define SIS6326_TE_TEX_PERSP	0x00000200
+#	define SIS6326_TE_TEXTURE	0x00000400
+#	define SIS6326_TE_SETUP		0x00000800
+#	define SIS6326_TE_ALPHA_TEST	0x00020000
+#	define SIS6326_TE_Z_TEST	0x00100000
+#	define SIS6326_TE_Z_WRITE	0x00200000
+#	define SIS6326_TE_TEX_MASK	0x00000780
+#define SIS6326_3D_ZSet		0x8a04
+#	define SIS6326_ZSET_TEST_MASK	0x00070000
+#	define SIS6326_ZFORMAT_Z16	0x00100000
+#define SIS6326_3D_ZAddress	0x8a08
+#define SIS6326_3D_AlphaSet	0x8a0c
+#	define SIS6326_ALPHA_KEEP_MASK	0x07ff0000	/* test, reference */
+#define SIS6326_3D_DstSet	0x8a14
+#	define SIS6326_DST_ROP_MASK	0x0f000000
+#define SIS6326_3D_DstAddress	0x8a18
+#define SIS6326_3D_FogSet	0x8a20
+#	define SIS6326_FOG_KEEP_MASK	0x01ffffff	/* mode, colour */
+#define SIS6326_3D_TransLow	0x8a24
+#define SIS6326_3D_Blend	0x8a28
+#define SIS6326_3D_ClipTopBottom 0x8a30
+#define SIS6326_3D_ClipLeftRight 0x8a34
+#define SIS6326_3D_EndPrimitiveList 0x8aff
+
+static inline bool sis_is_6326(struct sis_device *sdev)
+{
+	return sdev->chipset == SIS_CHIP_6326;
+}
 
 /* Writes a register through the command queue, counting free entries like
  * the X driver does; writes are dropped once the queue stalled

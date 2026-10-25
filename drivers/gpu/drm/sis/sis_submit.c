@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Validated command submission for the SiS 300 series 3D and 2D engines.
+ * Validated command submission for the SiS 300 series 3D and 2D engines,
+ * the 6326 packets are in sis6326.c.
  *
  * The DRI1 driver programmed the engines by MMIO from user space.  Here the
  * kernel parses a packet stream, checks every buffer access against the
@@ -19,63 +20,7 @@
 #include <drm/drm_exec.h>
 
 #include "sis_drv.h"
-
-#define SIS_DIRTY_CONTEXT	0x1
-#define SIS_DIRTY_TEX0		0x2
-#define SIS_DIRTY_TEX1		0x4
-#define SIS_DIRTY_CLIP		0x8
-
-/* Limits of the 12 bit pitch fields (dwords) and the 13 bit clip fields */
-#define SIS_MAX_PITCH		(SIS_DST_PITCH_MASK * 4)
-#define SIS_MAX_DIM		4096
-#define SIS_2D_MAX_PITCH	0xfffc
-#define SIS_2D_MAX_HEIGHT	2048
-#define SIS_TEX_MAX_LOG2	10	/* 1024 texels like the DRI1 driver */
-
-struct sis_submit_bo {
-	struct sis_bo *bo;
-	u32 flags;
-	u32 addr;		/* video memory offset or AGP bus address */
-	bool agp;		/* placed in AGP memory */
-	bool vram_only;		/* used other than as texture */
-};
-
-struct sis_tex_regs {
-	bool valid;
-	u32 set;
-	u32 mip;
-	u32 border;
-	u32 nlevels;
-	u32 addr[SIS_TEX_LEVELS];
-	u32 pitch[SIS_TEX_LEVELS];	/* hardware encoding */
-};
-
-struct sis_submit {
-	struct sis_device *sdev;
-	struct sis_submit_bo *bos;
-	u32 nr_bos;
-	bool emit;
-	bool wrote;		/* registers written in the emit pass */
-
-	/* Sanitized 3D state */
-	bool ctx_valid;
-	u32 width, height;
-	u32 tenable, tenable2, zset, zbias, zmask, zaddr;
-	u32 alphaset, dstset, dstmask, dstaddr;
-	u32 fogset, fogfar, foginv, fogdensity;
-	u32 stencilset, stencilset2, blend;
-	u32 texblend[5];
-	struct sis_tex_regs tex[2];
-	struct drm_sis_pkt_clip clip;
-	u32 dirty;
-};
-
-/* Rejections name the failed check, enable with drm.debug=0x2 */
-#define SIS_REJECT(s, fmt, ...) ({					\
-	drm_dbg_driver(&(s)->sdev->drm, "submit rejected: " fmt "\n",	\
-		       ##__VA_ARGS__);					\
-	-EINVAL;							\
-})
+#include "sis_submit.h"
 
 /* ================================================================
  * Register emission
@@ -195,7 +140,7 @@ static void sis_end_primitive(struct sis_device *sdev)
  * Packet validation
  */
 
-static int sis_check_bo(struct sis_submit *s, u32 index, u32 offset,
+int sis_check_bo(struct sis_submit *s, u32 index, u32 offset,
 			u64 size, u32 flags, struct sis_submit_bo **psbo)
 {
 	struct sis_submit_bo *sbo;
@@ -216,7 +161,7 @@ static int sis_check_bo(struct sis_submit *s, u32 index, u32 offset,
 }
 
 /* Render targets and 2D operations only work in video memory */
-static int sis_lookup_bo(struct sis_submit *s, u32 index, u32 offset,
+int sis_lookup_bo(struct sis_submit *s, u32 index, u32 offset,
 			 u64 size, u32 flags, u32 *addr)
 {
 	struct sis_submit_bo *sbo;
@@ -232,7 +177,7 @@ static int sis_lookup_bo(struct sis_submit *s, u32 index, u32 offset,
 }
 
 /* Bytes from the first to past the last pixel of a w x h rectangle */
-static u64 sis_rect_extent(u32 pitch, u32 cpp, u32 w, u32 h)
+u64 sis_rect_extent(u32 pitch, u32 cpp, u32 w, u32 h)
 {
 	return (u64)(h - 1) * pitch + (u64)w * cpp;
 }
@@ -758,7 +703,45 @@ static const u32 sis_pkt_size[] = {
 	[SIS_PKT_CLIP] = sizeof(struct drm_sis_pkt_clip) / 4,
 	[SIS_PKT_FILL] = sizeof(struct drm_sis_pkt_fill) / 4,
 	[SIS_PKT_BLIT] = sizeof(struct drm_sis_pkt_blit) / 4,
+	[SIS_PKT_CONTEXT_6326] = sizeof(struct drm_sis_pkt_context_6326) / 4,
 };
+
+/* Packets of the other chip generation are refused */
+static int sis_parse_packet(struct sis_submit *s, u32 type, const u32 *data,
+			    u32 len)
+{
+	if (sis_is_6326(s->sdev)) {
+		switch (type) {
+		case SIS_PKT_CONTEXT_6326:
+			return sis6326_pkt_context(s, data);
+		case SIS_PKT_CLIP:
+			return sis_pkt_clip(s, data);
+		case SIS_PKT_VERTEX:
+			return sis6326_pkt_vertex(s, data, len);
+		case SIS_PKT_FILL:
+			return sis6326_pkt_fill(s, data);
+		case SIS_PKT_BLIT:
+			return sis6326_pkt_blit(s, data);
+		}
+		return SIS_REJECT(s, "packet type 0x%x on the 6326", type);
+	}
+
+	switch (type) {
+	case SIS_PKT_CONTEXT:
+		return sis_pkt_context(s, data);
+	case SIS_PKT_TEXTURE:
+		return sis_pkt_texture(s, data);
+	case SIS_PKT_CLIP:
+		return sis_pkt_clip(s, data);
+	case SIS_PKT_VERTEX:
+		return sis_pkt_vertex(s, data, len);
+	case SIS_PKT_FILL:
+		return sis_pkt_fill(s, data);
+	case SIS_PKT_BLIT:
+		return sis_pkt_blit(s, data);
+	}
+	return SIS_REJECT(s, "packet type 0x%x on the 300 series", type);
+}
 
 static void sis_submit_reset_state(struct sis_submit *s)
 {
@@ -766,6 +749,7 @@ static void sis_submit_reset_state(struct sis_submit *s)
 	s->tex[0].valid = false;
 	s->tex[1].valid = false;
 	s->dirty = 0;
+	s->primset = 0;
 }
 
 static int sis_submit_parse(struct sis_submit *s, const u32 *cmds, u32 ndw)
@@ -789,28 +773,7 @@ static int sis_submit_parse(struct sis_submit *s, const u32 *cmds, u32 ndw)
 		     len != sis_pkt_size[type]))
 			return SIS_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
 
-		switch (type) {
-		case SIS_PKT_CONTEXT:
-			ret = sis_pkt_context(s, data);
-			break;
-		case SIS_PKT_TEXTURE:
-			ret = sis_pkt_texture(s, data);
-			break;
-		case SIS_PKT_CLIP:
-			ret = sis_pkt_clip(s, data);
-			break;
-		case SIS_PKT_VERTEX:
-			ret = sis_pkt_vertex(s, data, len);
-			break;
-		case SIS_PKT_FILL:
-			ret = sis_pkt_fill(s, data);
-			break;
-		case SIS_PKT_BLIT:
-			ret = sis_pkt_blit(s, data);
-			break;
-		default:
-			ret = -EINVAL;
-		}
+		ret = sis_parse_packet(s, type, data, len);
 		if (ret)
 			return ret;
 		pos += len;
