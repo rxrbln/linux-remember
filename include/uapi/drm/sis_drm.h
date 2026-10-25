@@ -62,6 +62,7 @@ extern "C" {
 #define SIS_PARAM_AGP_SIZE	3	/* bytes of AGP memory for textures, 0 without */
 #define SIS_PARAM_VERTEX_MAX	4	/* max vertex data bytes of one vertex packet */
 #define SIS_PARAM_AGP_VERTEX	5	/* 1 if vertices are fetched from AGP memory */
+#define SIS_PARAM_VRAM_AVAIL	6	/* VRAM_SIZE minus the pinned display areas */
 
 struct drm_sis_getparam {
 	__u32 param;
