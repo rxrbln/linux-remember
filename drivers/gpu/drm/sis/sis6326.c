@@ -535,8 +535,8 @@ int sis6326_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
 		}
 		for (j = 0; j < nv; j++, v += vsize)
 			sis6326_emit_vertex(sdev, j, v, hdr->flags);
+		sis_out8(sdev, SIS6326_3D_EndPrimitiveList, 0xff);
 	}
-	sis_out8(sdev, SIS6326_3D_EndPrimitiveList, 0xff);
 	return sis_queue_error(sdev);
 }
 
