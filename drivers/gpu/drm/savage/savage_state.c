@@ -879,6 +879,7 @@ static int savage_pkt_vtx_idx(struct savage_submit *s, const u32 *data,
 		}
 	}
 	s->waited = false;
+	atomic64_inc(&sdev->stats.vtx_draws);
 
 	rotate = prim == SAVAGE_PRIM_TRILIST_201;
 	if (rotate)
@@ -958,6 +959,7 @@ static int savage_pkt_flip(struct savage_submit *s, const u32 *data)
 	buf[2] = cpu_to_le32((sbo->addr + f->offset) | SAVAGE_PSTREAM_VSYNC_OFF);
 	buf[3] = cpu_to_le32(BCI_CMD_PAGE_FLIP);
 	s->waited = true;
+	atomic64_inc(&sdev->stats.flips);
 	return savage_emit_direct(sdev, buf, 4);
 }
 
@@ -1053,6 +1055,7 @@ static int savage_pkt_fill(struct savage_submit *s, const u32 *data)
 		buf[n++] = BCI_SET_REGISTERS(SAVAGE_BITPLANEWTMASK, 1);
 		buf[n++] = ~0u;
 	}
+	atomic64_inc(&s->sdev->stats.fills);
 	return savage_out(s, buf, n);
 }
 
@@ -1120,6 +1123,7 @@ static int savage_pkt_blit(struct savage_submit *s, const u32 *data)
 	buf[7] = BCI_X_Y(sx, sy);
 	buf[8] = BCI_X_Y(dx, dy);
 	buf[9] = BCI_W_H(b.width, b.height);
+	atomic64_inc(&s->sdev->stats.blits);
 	return savage_out(s, buf, 10);
 }
 

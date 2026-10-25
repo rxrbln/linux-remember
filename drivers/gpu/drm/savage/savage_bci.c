@@ -43,6 +43,11 @@ static bool savage_use_vtx_dma = true;
 module_param_named(vtxdma, savage_use_vtx_dma, bool, 0444);
 MODULE_PARM_DESC(vtxdma, "Fetch indexed vertices from bus master vertex buffers (default: true)");
 
+/* Experiment: the DRI1 driver never issued vertex DMA from command DMA */
+static bool savage_vtx_dma_in_batch;
+module_param_named(vtxdma_in_batch, savage_vtx_dma_in_batch, bool, 0644);
+MODULE_PARM_DESC(vtxdma_in_batch, "Issue vertex buffer draws inside command DMA batches instead of the BCI (experimental, default: false)");
+
 /* Waiting for FIFO space when the queue is full can take a while */
 #define SAVAGE_DEFAULT_USEC_TIMEOUT	1000000	/* 1s */
 #define SAVAGE_POLL_NS			(50 * NSEC_PER_USEC)
@@ -667,7 +672,7 @@ int savage_emit_direct(struct savage_device *sdev, const __le32 *val, u32 n)
 	__le32 *p;
 	int ret;
 
-	if (!sdev->use_dma) {
+	if (!sdev->use_dma || READ_ONCE(savage_vtx_dma_in_batch)) {
 		p = savage_emit_begin(sdev, n, &ret);
 		if (!p)
 			return ret;
@@ -792,6 +797,9 @@ static int savage_stats_show(struct seq_file *m, void *data)
 		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
 		   atomic64_read(&st->move_ns));
 	seq_printf(m, "global_waits %lld\n", atomic64_read(&st->global_waits));
+	seq_printf(m, "flips %lld\nblits %lld\nfills %lld\nvtx_draws %lld\n",
+		   atomic64_read(&st->flips), atomic64_read(&st->blits),
+		   atomic64_read(&st->fills), atomic64_read(&st->vtx_draws));
 	for (i = 0; i < ARRAY_SIZE(st->reg_emits); i++) {
 		if (!atomic64_read(&st->reg_emits[i]))
 			continue;

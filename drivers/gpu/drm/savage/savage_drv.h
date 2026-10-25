@@ -119,6 +119,7 @@ struct savage_stats {
 	atomic64_t moves, move_bytes, move_ns;
 	/* WAIT_3D for global state, emissions and wait causes per register */
 	atomic64_t global_waits;
+	atomic64_t flips, blits, fills, vtx_draws;
 	atomic64_t reg_emits[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
 	atomic64_t wait_cause[SAVAGE_REG_LAST - SAVAGE_REG_FIRST + 1];
 };
