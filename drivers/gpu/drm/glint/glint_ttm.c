@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Memory management of the 3Dlabs GLINT Gamma driver.
+ * Memory management of the 3Dlabs GLINT driver.
  *
  * FB buffers live in the frame buffer aperture (TTM_PL_VRAM) and are
  * evicted to system memory by CPU copies.  LB buffers live in the local
- * buffer (TTM_PL_PRIV), which the CPU cannot access, and are never evicted.
+ * buffer (TTM_PL_PRIV) of the GLINT MX, which the CPU cannot access, and
+ * are never evicted.  The Permedia 2 has one unified video memory, all its
+ * buffers are FB buffers.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -318,7 +320,7 @@ void glint_bo_put(struct glint_bo *bo)
 /* The display mode is unknown before the display driver starts */
 int glint_reserve_default(struct glint_device *gdev)
 {
-	u64 size = round_down(gdev->fb_size / 2, PAGE_SIZE);
+	u64 size = gdev->reserve_size;
 	int ret;
 
 	ret = glint_bo_create_pinned(gdev, size, &gdev->reserve_bo);

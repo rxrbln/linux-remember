@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 OR MIT */
 /*
- * Private header of the 3Dlabs GLINT Gamma DRM driver.
+ * Private header of the 3Dlabs GLINT Gamma and Permedia 2 DRM driver.
  *
  * Register usage follows the removed gamma DRM driver, the gamma DRI1 Mesa
- * driver and the xf86-video-glint X driver.
+ * driver, pm2fb, the xf86-video-glint X driver and, for the Permedia 2, the
+ * TVP4020 Programmer's Reference Manual ("PRM p." = PDF page).
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -32,10 +33,10 @@
 
 #define DRIVER_AUTHOR		"René Rebe"
 #define DRIVER_NAME		"glint"
-#define DRIVER_DESC		"3Dlabs GLINT Gamma"
+#define DRIVER_DESC		"3Dlabs GLINT Gamma and Permedia 2"
 
 #define DRIVER_MAJOR		1
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 #define GLINT_MAX_RASTERIZERS	2
@@ -66,6 +67,8 @@ struct glint_submit;
 
 enum glint_family {
 	GLINT_FAMILY_GAMMA,
+	GLINT_FAMILY_PERMEDIA2,
+	GLINT_FAMILY_PERMEDIA2V,
 };
 
 /* Chip family specific parts, selected at probe */
@@ -79,6 +82,7 @@ struct glint_chip_ops {
 	void (*emit_trailer)(struct glint_device *gdev, u64 seq);
 	int (*irq_init)(struct glint_device *gdev);
 	void (*irq_fini)(struct glint_device *gdev);
+	void (*late_init)(struct glint_device *gdev);	/* optional, engine ready */
 	/* Sync tags of the output FIFOs into sync_seq[], fence_lock and hw_lock held */
 	void (*read_output)(struct glint_device *gdev);
 	void (*drain_output)(struct glint_device *gdev);
@@ -151,6 +155,16 @@ struct glint_device {
 
 	/* Kernel owned LB pixels, target of unset LB addresses */
 	struct glint_bo *lb_dummy;
+	u64 reserve_size;	/* default scanout reservation */
+	u32 device_id;		/* PCI vendor << 16 | device */
+
+	/* Permedia 2: memory setup restored after a soft reset */
+	u32 pm2_mem_control;
+	u32 pm2_boot_address;
+	u32 pm2_mem_config;
+	u32 pm2_irq_mask;	/* IntFlags bit of the Sync interrupt, 0 polls */
+	bool pm2_sync_data;	/* the next output FIFO word is Sync data */
+	bool pm2_sync_intr;	/* Syncs of the trailer request the interrupt */
 };
 
 struct glint_bo {
@@ -290,6 +304,13 @@ int glint_fb_reserve_ioctl(struct drm_device *dev, void *data,
 int glint_reserve_default(struct glint_device *gdev);
 void glint_reserve_file_close(struct glint_device *gdev,
 			      struct drm_file *file_priv);
+
+				/* glint_pm2.c */
+extern const struct glint_chip_ops glint_pm2_ops;
+
+				/* glint_pm2_submit.c */
+int glint_pm2_emit_reset(struct glint_submit *s);
+int glint_pm2_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw);
 
 				/* glint_submit.c */
 int glint_check_bo(struct glint_submit *s, u32 index, u32 domain,
@@ -439,5 +460,71 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 
 #define GLINT_NUM_TAGS			0x800
 #define GLINT_CMD_RESERVED		0x3800	/* bits between tag and mode */
+
+/* Permedia 2 control registers (pm2fb, X driver; PRM p.15-21) */
+#define PM2_RESETSTATUS			0x0000
+#	define PM2_BEING_RESET			(1u << 31)
+#define PM2_INTENABLE			0x0008	/* bit positions not documented */
+#define PM2_INTFLAGS			0x0010	/* write 1 to acknowledge (PRM p.26) */
+#define PM2_ERRORFLAGS			0x0038
+#define PM2_APERTURE0			0x0050
+#define PM2_APERTURE1			0x0058
+#define PM2_FIFODISCON			0x0068
+#define PM2_CHIPCONFIG			0x0070
+#define PM2_MEMCONTROL			0x1040
+#define PM2_BOOTADDRESS			0x1080
+#define PM2_MEMCONFIG			0x10c0
+#	define PM2_MEMCONFIG_BANKS_SHIFT	29
+#	define PM2_MEMCONFIG_BANKS_MASK		(3u << 29)
+#define PM2_BYPASSWRITEMASK		0x1100
+#define PM2_FBWRITEMASK			0x1140
+#define PM2_SCREENBASE			0x3000	/* 64 bit words */
+#define PM2_SCREENSTRIDE		0x3008	/* 64 bit words */
+#define PM2_VTOTAL			0x3038
+#define PM2_VBEND			0x3040
+#define PM2_VIDEOCONTROL		0x3058
+#	define PM2_VIDEO_ENABLE			(1u << 0)
+#define PM2_FIFOCONTROL			0x3078
+#define PM2_VIDEO_REGS_START		0x3000	/* timing and video control */
+#define PM2_VIDEO_REGS_END		0x3078
+#define PM2V_RD_INDEX_HIGH		0x4028
+#define PM2_REGS_SIZE			0x10000	/* the byte swapped copy follows */
+
+/* Permedia 2 tags (PRM table E3, p.300-302) */
+#define PM2_TAG_RECTANGLEORIGIN		0x01a
+#define PM2_TAG_RECTANGLESIZE		0x01b
+#	define PM2_RENDER_RECTANGLE		(3u << 6)
+#	define PM2_RENDER_SYNCONBITMASK		(1u << 11)
+#	define PM2_RENDER_SYNCONHOSTDATA	(1u << 12)
+#	define PM2_RENDER_INCREASEX		(1u << 21)
+#	define PM2_RENDER_INCREASEY		(1u << 22)
+#define PM2_TAG_TEXELLUTMODE		0x0cf
+#define PM2_TAG_TEXTUREBASEADDRESS	0x0b0
+#define PM2_TAG_TEXTUREMAPFORMAT	0x0b1
+#	define PM2_TMF_TEXEL_SIZE_SHIFT		19
+#	define PM2_TMF_TEXEL_SIZE_MASK		(7u << 19)
+#define PM2_TAG_TEXTUREREADMODE		0x0ce
+#	define PM2_TRM_USER			0x0103fe1f	/* enable, wrap, size, filter, packed */
+#	define PM2_TRM_ENABLE			(1u << 0)
+#	define PM2_TRM_WIDTH_SHIFT		9
+#	define PM2_TRM_HEIGHT_SHIFT		13
+#	define PM2_TRM_LOG2_MASK		0xf
+#	define PM2_TRM_MAX_LOG2			11
+#define PM2_TAG_FBREADPIXEL		0x15a
+#define PM2_TAG_FBSOURCEBASE		0x1b0
+#define PM2_TAG_YUVMODE			0x1e0
+#define PM2_TAG_DELTAMODE		0x260
+#define PM2_TAG_DRAWTRIANGLE		0x261
+#define PM2_TAG_DRAWLINE01		0x263
+#define PM2_TAG_DRAWLINE10		0x264
+#define PM2_NUM_TAGS			0x266
+#	define PM2_FBRM_USER			0x00008600	/* read enables, data type */
+#	define PM2_LBRM_USER			0x00030600	/* read enables, data type */
+#	define PM2_WINDOW_FORCELBUPDATE		(1u << 3)
+#	define PM2_WINDOW_DISABLELBUPDATE	(1u << 18)
+#	define PM2_FILTER_SYNC_TAG_DATA		0xc00	/* PRM p.219 */
+#	define PM2_SYNC_INTERRUPT		(1u << 31)	/* PRM p.254 */
+#define PM2_MAX_SCREEN			2047	/* 11 bit ScreenSize (PRM p.247) */
+#define PM2_MAX_PITCH			2048
 
 #endif

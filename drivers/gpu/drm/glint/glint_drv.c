@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * 3Dlabs GLINT Gamma DRM driver: render-only GEM/TTM driver for the Gamma
+ * 3Dlabs GLINT DRM driver: render-only GEM/TTM driver for the Gamma
  * geometry processor with one or two GLINT MX rasterizers, the boards the
- * DRI1 gamma driver supported.  Display is left to the X driver.
+ * DRI1 gamma driver supported, and for the TI TVP4020 / 3Dlabs Permedia 2.
+ * Display is left to the X driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -17,7 +18,10 @@
 #include "glint_drv.h"
 
 #define PCI_DEVICE_ID_3DLABS_MX		0x0006
+#define PCI_DEVICE_ID_3DLABS_PERMEDIA2	0x0007
 #define PCI_DEVICE_ID_3DLABS_GAMMA	0x0008
+#define PCI_DEVICE_ID_3DLABS_PERMEDIA2V	0x0009
+#define PCI_DEVICE_ID_TI_TVP4020	0x3d07
 
 static unsigned int glint_lbsize;
 module_param_named(lbsize, glint_lbsize, uint, 0444);
@@ -60,7 +64,8 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 
 	switch (args->param) {
 	case GLINT_PARAM_CHIP:
-		args->value = GLINT_CHIP_GAMMA_MX;
+		args->value = gdev->family == GLINT_FAMILY_GAMMA ?
+			GLINT_CHIP_GAMMA_MX : GLINT_CHIP_PERMEDIA2;
 		break;
 	case GLINT_PARAM_RASTERIZERS:
 		args->value = gdev->num_rast;
@@ -82,6 +87,12 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 		break;
 	case GLINT_PARAM_AGP:
 		args->value = gdev->agp_mem != NULL;
+		break;
+	case GLINT_PARAM_VRAM_SIZE:
+		args->value = gdev->fb_size;
+		break;
+	case GLINT_PARAM_DEVICE_ID:
+		args->value = gdev->device_id;
 		break;
 	default:
 		return -EINVAL;
@@ -224,6 +235,7 @@ static int glint_probe_memory(struct glint_device *gdev, struct pci_dev *pdev)
 		}
 	}
 	gdev->lb_size = round_down(gdev->lb_size, PAGE_SIZE);
+	gdev->reserve_size = round_down(gdev->fb_size / 2, PAGE_SIZE);
 	return 0;
 }
 
@@ -302,7 +314,9 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	pci_set_drvdata(pdev, dev);
 
 	gdev->family = ent->driver_data;
-	gdev->ops = &glint_gamma_ops;
+	gdev->ops = gdev->family == GLINT_FAMILY_GAMMA ? &glint_gamma_ops :
+							 &glint_pm2_ops;
+	gdev->device_id = (pdev->vendor << 16) | pdev->device;
 
 	mutex_init(&gdev->submit_lock);
 	init_waitqueue_head(&gdev->engine_queue);
@@ -342,13 +356,21 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 			goto err_reserve;
 	}
 
+	if (gdev->ops->late_init)
+		gdev->ops->late_init(gdev);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_dummy;
 
-	drm_info(dev, "Gamma with %u MX, %llu KiB frame buffer, %llu KiB local buffer, %s DMA\n",
-		 gdev->num_rast, (u64)gdev->fb_size >> 10, gdev->lb_size >> 10,
-		 gdev->agp_mem ? "AGP" : "PCI");
+	if (gdev->family == GLINT_FAMILY_GAMMA)
+		drm_info(dev, "Gamma with %u MX, %llu KiB frame buffer, %llu KiB local buffer, %s DMA\n",
+			 gdev->num_rast, (u64)gdev->fb_size >> 10,
+			 gdev->lb_size >> 10, gdev->agp_mem ? "AGP" : "PCI");
+	else
+		drm_info(dev, "%s, %llu KiB video memory, %llu KiB reserved for the display, PCI DMA\n",
+			 gdev->ops->name, (u64)gdev->fb_size >> 10,
+			 gdev->reserve_size >> 10);
 	return 0;
 
 err_dummy:
@@ -389,6 +411,10 @@ static void glint_pci_remove(struct pci_dev *pdev)
 
 static const struct pci_device_id glint_pciidlist[] = {
 	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_GAMMA), GLINT_FAMILY_GAMMA },
+	{ PCI_VDEVICE(TI, PCI_DEVICE_ID_TI_TVP4020), GLINT_FAMILY_PERMEDIA2 },
+	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_PERMEDIA2), GLINT_FAMILY_PERMEDIA2 },
+	/* needs hw test: the X driver drives the 2v graphics core as a Permedia 2 */
+	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_PERMEDIA2V), GLINT_FAMILY_PERMEDIA2V },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, glint_pciidlist);
