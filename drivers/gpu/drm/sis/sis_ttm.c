@@ -21,10 +21,11 @@
 static struct ttm_tt *sis_ttm_tt_create(struct ttm_buffer_object *bo,
 					u32 page_flags)
 {
-	struct sis_device *sdev = bdev_to_sis(bo->bdev);
 	struct ttm_tt *tt;
 
 #if IS_ENABLED(CONFIG_AGP)
+	struct sis_device *sdev = bdev_to_sis(bo->bdev);
+
 	if (sdev->agp_tt_pages)
 		return ttm_agp_tt_create(bo, sdev->agp_bridge, page_flags);
 #endif
