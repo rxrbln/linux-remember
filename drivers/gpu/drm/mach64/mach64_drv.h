@@ -313,6 +313,8 @@ void mach64_engine_release(struct mach64_device *mdev,
 #	define MACH64_CRTC_PIX_WIDTH_SHIFT		8
 #	define MACH64_CRTC_PIX_WIDTH_MASK		0x00000700
 #	define MACH64_CRTC_EXT_DISP_EN			(1 << 24)
+#define MACH64_MEM_BUF_CNTL			0x042c	/* VTB and later */
+#	define MACH64_INVALIDATE_RB_CACHE		(1 << 23)
 
 #define MACH64_BUS_CNTL				0x04a0
 #	define MACH64_BUS_MASTER_DIS			(1 << 6)
