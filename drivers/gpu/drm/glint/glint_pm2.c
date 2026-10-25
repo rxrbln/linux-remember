@@ -20,13 +20,14 @@
 
 #include "glint_drv.h"
 
-static int glint_pm2_irq_bit = -1;
+/* Measured on a TVP4020: a Sync with interrupt request sets IntFlags bit 1 */
+static int glint_pm2_irq_bit = 1;
 module_param_named(sync_irq_bit, glint_pm2_irq_bit, int, 0444);
-MODULE_PARM_DESC(sync_irq_bit, "Permedia 2: IntFlags bit of the Sync interrupt (-1 = poll, default; see irq_probe)");
+MODULE_PARM_DESC(sync_irq_bit, "Permedia 2: IntFlags bit of the Sync interrupt (default 1, -1 = poll; see irq_probe)");
 
-static bool glint_pm2_irq_probe = true;
+static bool glint_pm2_irq_probe;
 module_param_named(irq_probe, glint_pm2_irq_probe, bool, 0444);
-MODULE_PARM_DESC(irq_probe, "Permedia 2: log the IntFlags bits set by batches with and without Sync interrupt request at load (default 1)");
+MODULE_PARM_DESC(irq_probe, "Permedia 2: log the IntFlags bits set by batches with and without Sync interrupt request at load (default 0)");
 
 static bool glint_pm2_reset = true;
 module_param_named(pm2_reset, glint_pm2_reset, bool, 0444);
