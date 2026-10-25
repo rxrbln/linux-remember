@@ -225,6 +225,10 @@ struct drm_sis_pkt_vertex {
 	__u32 flags;		/* SIS_VTX_* */
 };
 
+/* 2D engine operations: offsets are 16 byte aligned, pitches dword aligned,
+ * rectangles up to 4096x2048 pixels.
+ */
+
 /* Solid fill by the 2D engine, also used for depth/stencil buffers */
 struct drm_sis_pkt_fill {
 	__u32 bo;

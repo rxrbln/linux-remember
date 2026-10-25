@@ -28,6 +28,7 @@
 #define SIS_MAX_PITCH		(SIS_DST_PITCH_MASK * 4)
 #define SIS_MAX_DIM		4096
 #define SIS_2D_MAX_PITCH	0xfffc
+#define SIS_2D_MAX_HEIGHT	2048
 
 struct sis_submit_bo {
 	struct sis_bo *bo;
@@ -670,21 +671,37 @@ static int sis_pkt_vertex(struct sis_submit *s, const u32 *data, u32 ndw)
 				    nvtx, vsize);
 }
 
+/*
+ * Checks a 2D rectangle and returns the engine base address and the y
+ * coordinate relative to it.  The X driver uses coordinates up to 4095 on
+ * the 300 series, beyond the base moves down to a 16 byte aligned row.
+ */
 static int sis_check_rect(struct sis_submit *s, u32 index, u32 offset,
 			  u32 pitch, u32 cpp, u32 x, u32 y, u32 w, u32 h,
-			  u32 flags, u32 *addr)
+			  u32 flags, u32 *addr, u32 *ry)
 {
-	u64 row = (u64)offset + (u64)y * pitch;
+	u32 rows, base_y = 0;
+	u64 row;
+	int ret;
 
 	if (!pitch || pitch % 4 || pitch > SIS_2D_MAX_PITCH || !w || !h ||
-	    (u64)x + w > SIS_MAX_DIM || h > SIS_MAX_DIM ||
-	    ((u64)x + w) * cpp > pitch || offset % 4 || row > U32_MAX)
+	    (u64)x + w > SIS_MAX_DIM || h > SIS_2D_MAX_HEIGHT ||
+	    ((u64)x + w) * cpp > pitch || offset % 16 ||
+	    (u64)offset + (u64)y * pitch > U32_MAX)
 		return SIS_REJECT(s, "rect %u,%u %ux%u pitch %u offset 0x%x",
 				  x, y, w, h, pitch, offset);
 
-	/* The rows are rebased like the X driver does for y >= 2048 */
-	return sis_lookup_bo(s, index, row,
-			     sis_rect_extent(pitch, cpp, x + w, h), flags, addr);
+	if ((u64)y + h > SIS_MAX_DIM) {
+		rows = 16 / (1 << min(__ffs(pitch), 4ul));
+		base_y = y - y % rows;
+	}
+	row = (u64)offset + (u64)base_y * pitch;
+
+	ret = sis_lookup_bo(s, index, row,
+			    sis_rect_extent(pitch, cpp, x + w, y - base_y + h),
+			    flags, addr);
+	*ry = y - base_y;
+	return ret;
 }
 
 static u32 sis_blit_depth(u32 cpp)
@@ -696,7 +713,7 @@ static int sis_pkt_fill(struct sis_submit *s, const u32 *data)
 {
 	struct sis_device *sdev = s->sdev;
 	struct drm_sis_pkt_fill pkt;
-	u32 dst;
+	u32 dst, dy;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -705,7 +722,7 @@ static int sis_pkt_fill(struct sis_submit *s, const u32 *data)
 		return SIS_REJECT(s, "fill cpp %u", pkt.cpp);
 	ret = sis_check_rect(s, pkt.bo, pkt.offset, pkt.pitch, pkt.cpp,
 			     pkt.x, pkt.y, pkt.width, pkt.height,
-			     SIS_SUBMIT_BO_WRITE, &dst);
+			     SIS_SUBMIT_BO_WRITE, &dst, &dy);
 	if (ret || !s->emit)
 		return ret;
 
@@ -715,7 +732,7 @@ static int sis_pkt_fill(struct sis_submit *s, const u32 *data)
 		return ret;
 
 	OUT(SIS_SRC_PITCH, sis_blit_depth(pkt.cpp));
-	OUT(SIS_DST_XY, pkt.x << 16);
+	OUT(SIS_DST_XY, (pkt.x << 16) | dy);
 	OUT(SIS_DST_ADDR, dst);
 	OUT(SIS_DST_PITCH_HEIGHT, 0xffff0000 | pkt.pitch);
 	OUT(SIS_WIDTH_HEIGHT, (pkt.height << 16) | pkt.width);
@@ -730,7 +747,7 @@ static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
 	struct sis_device *sdev = s->sdev;
 	struct drm_sis_pkt_blit pkt;
 	u32 src, dst, cmd = SIS_CMD_ROP_SRC | SIS_CMD_X_INC | SIS_CMD_Y_INC;
-	u32 sx, sy = 0, dx, dy = 0;
+	u32 sx, sy, dx, dy;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -739,12 +756,12 @@ static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
 		return SIS_REJECT(s, "blit cpp %u", pkt.cpp);
 	ret = sis_check_rect(s, pkt.src_bo, pkt.src_offset, pkt.src_pitch,
 			     pkt.cpp, pkt.src_x, pkt.src_y, pkt.width,
-			     pkt.height, SIS_SUBMIT_BO_READ, &src);
+			     pkt.height, SIS_SUBMIT_BO_READ, &src, &sy);
 	if (ret)
 		return ret;
 	ret = sis_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
 			     pkt.cpp, pkt.dst_x, pkt.dst_y, pkt.width,
-			     pkt.height, SIS_SUBMIT_BO_WRITE, &dst);
+			     pkt.height, SIS_SUBMIT_BO_WRITE, &dst, &dy);
 	if (ret || !s->emit)
 		return ret;
 
@@ -753,11 +770,12 @@ static int sis_pkt_blit(struct sis_submit *s, const u32 *data)
 	dx = pkt.dst_x;
 
 	/* Overlapping copies inside one surface run against the move */
-	if (pkt.src_bo == pkt.dst_bo && pkt.src_pitch == pkt.dst_pitch &&
-	    pkt.src_offset == pkt.dst_offset) {
+	if (s->bos[pkt.src_bo].bo == s->bos[pkt.dst_bo].bo &&
+	    pkt.src_pitch == pkt.dst_pitch && pkt.src_offset == pkt.dst_offset) {
 		if (pkt.src_y < pkt.dst_y) {
 			cmd &= ~SIS_CMD_Y_INC;
-			sy = dy = pkt.height - 1;
+			sy += pkt.height - 1;
+			dy += pkt.height - 1;
 		} else if (pkt.src_y == pkt.dst_y && pkt.src_x < pkt.dst_x) {
 			cmd &= ~SIS_CMD_X_INC;
 			sx += pkt.width - 1;
