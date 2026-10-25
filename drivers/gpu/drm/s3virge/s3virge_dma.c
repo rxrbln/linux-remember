@@ -14,6 +14,8 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
+#include <drm/drm_debugfs.h>
+
 #include "s3virge_drv.h"
 
 /* Command DMA locked up a ViRGE/DX once the X driver had set up the chip */
@@ -633,4 +635,34 @@ void s3v_dma_fini(struct s3v_device *sdev)
 		s3v_engine_reset(sdev);
 	s3v_dma_disable(sdev);
 	mutex_unlock(&sdev->submit_lock);
+}
+
+/*
+ * Engine setup registers for debugging the hand over with the X driver.
+ * The CRTC index is shared with the X driver: read while it is idle.
+ */
+static int s3v_regs_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct s3v_device *sdev = to_s3v_device(entry->dev);
+	static const u8 cr[] = { 0x31, 0x3a, 0x40, 0x53, 0x54, 0x58, 0x59,
+				 0x5a, 0x63, 0x66, 0x86 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cr); i++)
+		seq_printf(m, "CR%02X 0x%02x\n", cr[i], s3v_crtc_read(sdev, cr[i]));
+	seq_printf(m, "SUBSYS_STAT 0x%08x\n", S3V_READ(S3V_SUBSYS_STAT));
+	seq_printf(m, "ADV_FUNC_CNTR 0x%08x\n", S3V_READ(S3V_ADV_FUNC_CNTR));
+	seq_printf(m, "CMD_DMA_BASE 0x%08x\n", S3V_READ(S3V_CMD_DMA_BASE));
+	seq_printf(m, "CMD_DMA_WRITEP 0x%08x\n", S3V_READ(S3V_CMD_DMA_WRITEP));
+	seq_printf(m, "CMD_DMA_READP 0x%08x\n", S3V_READ(S3V_CMD_DMA_READP));
+	seq_printf(m, "CMD_DMA_ENABLE 0x%08x\n", S3V_READ(S3V_CMD_DMA_ENABLE));
+	seq_printf(m, "use_dma %d engine_owner %d\n", sdev->use_dma,
+		   !!sdev->engine_owner);
+	return 0;
+}
+
+void s3v_debugfs_init(struct s3v_device *sdev)
+{
+	drm_debugfs_add_file(&sdev->drm, "s3virge_regs", s3v_regs_show, NULL);
 }

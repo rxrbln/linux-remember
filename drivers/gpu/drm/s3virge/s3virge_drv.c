@@ -260,6 +260,8 @@ static int s3v_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_fence;
 
+	s3v_debugfs_init(sdev);
+
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;

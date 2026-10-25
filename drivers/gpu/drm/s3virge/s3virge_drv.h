@@ -154,6 +154,7 @@ static inline u32 s3v_bo_vram_offset(struct s3v_bo *bo)
 				/* s3virge_dma.c */
 int s3v_dma_init(struct s3v_device *sdev);
 void s3v_linear_setup(struct s3v_device *sdev);
+void s3v_debugfs_init(struct s3v_device *sdev);
 void s3v_dma_fini(struct s3v_device *sdev);
 void s3v_engine_reset(struct s3v_device *sdev);
 int s3v_emit(struct s3v_device *sdev, u32 reg, const u32 *val, u32 n);
