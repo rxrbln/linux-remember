@@ -91,8 +91,8 @@ struct drm_tdfx_getparam {
 #define TDFX_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
 #define TDFX_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
 #define TDFX_GEM_SCANOUT	0x2	/* pinned in video memory for display, DRM master only */
-#define TDFX_GEM_TOPDOWN	0x4	/* placed from the top of video memory: depth and
-					 * alpha buffers do not share SDRAM pages with color */
+#define TDFX_GEM_TOPDOWN	0x4	/* placed from the top of video memory, away
+					 * from the color buffers (depth, alpha) */
 
 struct drm_tdfx_gem_create {
 	__u64 size;
