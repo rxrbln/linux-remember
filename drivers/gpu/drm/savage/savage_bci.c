@@ -619,6 +619,7 @@ int savage_kick(struct savage_device *sdev, bool drain)
 		goto err;
 
 	atomic64_inc(&sdev->stats.batches);
+	atomic64_add(slot->len, &sdev->stats.batch_bytes);
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	sdev->seq_queued = seq;
 	sdev->seq_emitted = seq;
@@ -783,9 +784,9 @@ static int savage_stats_show(struct seq_file *m, void *data)
 
 	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
 		   sdev->seq_queued, sdev->seq_emitted, sdev->seq_retired);
-	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\n",
+	seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nbatch_bytes %lld\n",
 		   atomic64_read(&st->submits), atomic64_read(&st->batches),
-		   atomic64_read(&st->cmd_bytes));
+		   atomic64_read(&st->cmd_bytes), atomic64_read(&st->batch_bytes));
 	seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nslot_wait_ns %lld\n",
 		   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
 		   atomic64_read(&st->slot_wait_ns));

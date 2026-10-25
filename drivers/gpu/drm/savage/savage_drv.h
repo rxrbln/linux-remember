@@ -111,7 +111,7 @@ struct savage_slot {
 
 /* Counters and wall time in ns, shown in debugfs savage_stats */
 struct savage_stats {
-	atomic64_t submits, batches, cmd_bytes;
+	atomic64_t submits, batches, cmd_bytes, batch_bytes;
 	atomic64_t submit_ns, validate_ns;
 	atomic64_t engine_acquires, acquire_wait_ns;
 	atomic64_t resyncs, resync_ns;
