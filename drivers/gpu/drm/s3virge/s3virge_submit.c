@@ -278,6 +278,8 @@ static int s3v_pkt_tri(struct s3v_submit *s, const u32 *data, u32 ndw)
 		block = S3VIRGE_TRI_GOURAUD_DWORDS;
 		reg = S3V_3DTRI_GOURAUD;
 		break;
+	case S3VIRGE_TRI_TEX_LIT_AFFINE:
+	case S3VIRGE_TRI_TEX_UNLIT_AFFINE:
 	case S3VIRGE_TRI_TEX_LIT:
 	case S3VIRGE_TRI_TEX_UNLIT:
 		if (!s->tex_valid)

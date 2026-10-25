@@ -35,7 +35,7 @@
 #define DRIVER_DESC		"S3 ViRGE 3D"
 
 #define DRIVER_MAJOR		1
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 /* PCI device ids, as used by the X driver */

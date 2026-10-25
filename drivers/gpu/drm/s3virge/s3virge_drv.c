@@ -42,6 +42,9 @@ static int s3v_getparam_ioctl(struct drm_device *dev, void *data,
 	case S3VIRGE_PARAM_CMD_DMA:
 		args->value = sdev->use_dma;
 		break;
+	case S3VIRGE_PARAM_TRI_AFFINE:
+		args->value = 1;
+		break;
 	default:
 		return -EINVAL;
 	}
