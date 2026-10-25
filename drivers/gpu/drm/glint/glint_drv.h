@@ -46,6 +46,7 @@
 #define GLINT_MAX_SUBMIT_BOS	65536
 #define GLINT_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define GLINT_LOCKUP_TIMEOUT	(2 * HZ)
+#define GLINT_MAX_SYNC		GLINT_MAX_RASTERIZERS
 
 /* The Gamma translates DMA addresses through a table of 4 KiB pages */
 #define GLINT_GPAGE_SHIFT	12
@@ -56,13 +57,43 @@
 
 struct glint_dma_slot {
 	void *cpu;
-	u32 addr;		/* logical address through the page table */
+	u32 addr;		/* DMAAddress of the slot */
 	u32 len;		/* bytes of the batch queued in the slot */
+};
+
+struct glint_device;
+struct glint_submit;
+
+enum glint_family {
+	GLINT_FAMILY_GAMMA,
+};
+
+/* Chip family specific parts, selected at probe */
+struct glint_chip_ops {
+	const char *name;
+	int (*probe)(struct glint_device *gdev, struct pci_dev *pdev);
+	void (*remove)(struct glint_device *gdev);
+	int (*dma_init)(struct glint_device *gdev);
+	void (*dma_hw_init)(struct glint_device *gdev);
+	void (*dma_start)(struct glint_device *gdev, struct glint_dma_slot *slot);
+	void (*emit_trailer)(struct glint_device *gdev, u64 seq);
+	int (*irq_init)(struct glint_device *gdev);
+	void (*irq_fini)(struct glint_device *gdev);
+	/* Sync tags of the output FIFOs into sync_seq[], fence_lock and hw_lock held */
+	void (*read_output)(struct glint_device *gdev);
+	void (*drain_output)(struct glint_device *gdev);
+	void (*reset_hw)(struct glint_device *gdev);	/* hw_lock held */
+	int (*emit_reset)(struct glint_submit *s);
+	int (*submit_parse)(struct glint_submit *s, const u32 *cmds, u32 ndw);
+	u64 poll_min_ns;	/* fence poll interval, doubled while busy */
+	u64 poll_max_ns;
 };
 
 struct glint_device {
 	struct drm_device drm;
 	struct ttm_device bdev;
+	enum glint_family family;
+	const struct glint_chip_ops *ops;
 
 	void __iomem *mmio;	/* Gamma registers, MX register files behind */
 	resource_size_t fb_base;
@@ -93,12 +124,16 @@ struct glint_device {
 	u64 seq_queued;
 	u64 seq_emitted;
 	u64 seq_retired;
-	u64 sync_tags[GLINT_MAX_RASTERIZERS];	/* Sync tags read per MX */
+	u64 sync_seq[GLINT_MAX_SYNC];	/* batches reported per output FIFO */
+	unsigned int num_sync;
 	bool fifo_owned;	/* output FIFOs belong to the engine owner */
 	struct list_head fence_list;
 	wait_queue_head_t fence_queue;
 	struct timer_list fence_timer;
 	struct hrtimer idle_timer;
+	u64 poll_ns;		/* current fence poll interval */
+	u64 poll_min_ns;
+	u64 poll_max_ns;
 	unsigned long last_progress;
 	struct work_struct reset_work;
 	spinlock_t hw_lock;	/* DMA kick and FIFO access from irq */
@@ -163,13 +198,50 @@ struct glint_fb_layout {
 	u32 pitch;		/* engine bytes per scanline */
 };
 
+struct glint_submit_bo {
+	struct glint_bo *bo;
+	u32 flags;
+	u64 offset;		/* FB aperture or LB byte offset once placed */
+};
+
+struct glint_submit {
+	struct glint_device *gdev;
+	struct glint_submit_bo *bos;
+	u32 nr_bos;
+	bool emit;
+
+	struct glint_fb_layout layout;
+	bool layout_valid;
+	u32 lb_dummy;		/* LB pixel address owned by the kernel */
+
+	/* Current render target */
+	bool has_color;
+	bool has_depth;
+	u32 fb_pprod;		/* FBReadMode bits owned by the kernel */
+	u32 lb_pprod;		/* LBReadMode bits owned by the kernel */
+	u32 lb_base;		/* LBWindowBase */
+};
+
+/* Rejections name the failed check, enable with drm.debug=0x2 */
+#define GLINT_REJECT(s, fmt, ...) ({					\
+	drm_dbg_driver(&(s)->gdev->drm, "submit rejected: " fmt "\n",	\
+		       ##__VA_ARGS__);					\
+	-EINVAL;							\
+})
+
 				/* glint_drv.c */
 bool glint_fb_layout(struct glint_device *gdev, struct glint_fb_layout *l);
+extern const struct glint_chip_ops glint_gamma_ops;
 
 				/* glint_dma.c */
-int glint_dma_init(struct glint_device *gdev);
+int glint_dma_alloc_slots(struct glint_device *gdev, dma_addr_t *bus);
+int glint_gamma_dma_init(struct glint_device *gdev);
+void glint_gamma_dma_hw_init(struct glint_device *gdev);
+void glint_gamma_dma_start(struct glint_device *gdev, struct glint_dma_slot *slot);
+void glint_gamma_emit_trailer(struct glint_device *gdev, u64 seq);
+void glint_gamma_reset_hw(struct glint_device *gdev);
 void glint_dma_fini(struct glint_device *gdev);
-void glint_dma_hw_init(struct glint_device *gdev);
+bool glint_wait_fifo(struct glint_device *gdev, u32 n);
 int glint_ring_begin(struct glint_device *gdev, unsigned int ndw);
 void glint_ring_emit(struct glint_device *gdev, u32 dw);
 void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val);
@@ -184,8 +256,13 @@ int glint_agp_init(struct glint_device *gdev);
 void glint_agp_fini(struct glint_device *gdev);
 
 				/* glint_irq.c */
-int glint_irq_init(struct glint_device *gdev);
-void glint_irq_fini(struct glint_device *gdev);
+void glint_fence_init(struct glint_device *gdev);
+void glint_fence_fini(struct glint_device *gdev);
+int glint_gamma_irq_init(struct glint_device *gdev);
+void glint_gamma_irq_fini(struct glint_device *gdev);
+void glint_gamma_read_output(struct glint_device *gdev);
+void glint_gamma_drain_output(struct glint_device *gdev);
+void glint_sync_reset(struct glint_device *gdev);
 void glint_fence_process(struct glint_device *gdev);
 struct dma_fence *glint_fence_create(struct glint_device *gdev, u64 seqno);
 bool glint_seq_retired(struct glint_device *gdev, u64 seqno);
@@ -215,6 +292,14 @@ void glint_reserve_file_close(struct glint_device *gdev,
 			      struct drm_file *file_priv);
 
 				/* glint_submit.c */
+int glint_check_bo(struct glint_submit *s, u32 index, u32 domain,
+		   u32 offset, u64 size, u32 flags,
+		   struct glint_submit_bo **psbo);
+int glint_pkt_regs(struct glint_submit *s, const u32 *data, u32 ndw,
+		   const u8 *tag_class, u32 num_tags,
+		   u32 (*fixup)(struct glint_submit *s, u8 cls, u32 val));
+int glint_gamma_emit_reset(struct glint_submit *s);
+int glint_gamma_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw);
 int glint_submit_ioctl(struct drm_device *dev, void *data,
 		       struct drm_file *file_priv);
 int glint_engine_ioctl(struct drm_device *dev, void *data,

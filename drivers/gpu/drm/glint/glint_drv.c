@@ -227,33 +227,17 @@ static int glint_probe_memory(struct glint_device *gdev, struct pci_dev *pdev)
 	return 0;
 }
 
-static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+static int glint_gamma_probe(struct glint_device *gdev, struct pci_dev *pdev)
 {
-	struct glint_device *gdev;
-	struct drm_device *dev;
+	struct drm_device *dev = &gdev->drm;
 	int ret;
-
-	ret = pcim_enable_device(pdev);
-	if (ret)
-		return ret;
-
-	gdev = devm_drm_dev_alloc(&pdev->dev, &glint_driver,
-				  struct glint_device, drm);
-	if (IS_ERR(gdev))
-		return PTR_ERR(gdev);
-	dev = &gdev->drm;
-	pci_set_drvdata(pdev, dev);
-
-	mutex_init(&gdev->submit_lock);
-	init_waitqueue_head(&gdev->engine_queue);
-
-	pci_set_master(pdev);
 
 	glint_find_rasterizers(gdev, pdev);
 	if (!gdev->num_rast) {
 		drm_err(dev, "no GLINT MX rasterizer found\n");
 		return -ENODEV;
 	}
+	gdev->num_sync = gdev->num_rast;
 
 	gdev->mmio = pcim_iomap_region(pdev, 0, "glint-mmio");
 	if (IS_ERR(gdev->mmio)) {
@@ -274,16 +258,67 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	ret = glint_probe_memory(gdev, pdev);
 	if (ret)
 		goto err_rast;
+	return 0;
 
-	ret = glint_irq_init(gdev);
+err_rast:
+	glint_put_rasterizers(gdev);
+	return ret;
+}
+
+const struct glint_chip_ops glint_gamma_ops = {
+	.name = "Gamma",
+	.probe = glint_gamma_probe,
+	.remove = glint_put_rasterizers,
+	.dma_init = glint_gamma_dma_init,
+	.dma_hw_init = glint_gamma_dma_hw_init,
+	.dma_start = glint_gamma_dma_start,
+	.emit_trailer = glint_gamma_emit_trailer,
+	.irq_init = glint_gamma_irq_init,
+	.irq_fini = glint_gamma_irq_fini,
+	.read_output = glint_gamma_read_output,
+	.drain_output = glint_gamma_drain_output,
+	.reset_hw = glint_gamma_reset_hw,
+	.emit_reset = glint_gamma_emit_reset,
+	.submit_parse = glint_gamma_submit_parse,
+	.poll_min_ns = 20 * NSEC_PER_USEC,
+	.poll_max_ns = 20 * NSEC_PER_USEC,
+};
+
+static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+{
+	struct glint_device *gdev;
+	struct drm_device *dev;
+	int ret;
+
+	ret = pcim_enable_device(pdev);
 	if (ret)
-		goto err_rast;
+		return ret;
 
-	ret = glint_agp_init(gdev);
+	gdev = devm_drm_dev_alloc(&pdev->dev, &glint_driver,
+				  struct glint_device, drm);
+	if (IS_ERR(gdev))
+		return PTR_ERR(gdev);
+	dev = &gdev->drm;
+	pci_set_drvdata(pdev, dev);
+
+	gdev->family = ent->driver_data;
+	gdev->ops = &glint_gamma_ops;
+
+	mutex_init(&gdev->submit_lock);
+	init_waitqueue_head(&gdev->engine_queue);
+
+	pci_set_master(pdev);
+
+	ret = gdev->ops->probe(gdev, pdev);
 	if (ret)
-		goto err_irq;
+		return ret;
 
-	ret = glint_dma_init(gdev);
+	glint_fence_init(gdev);
+	ret = gdev->ops->irq_init(gdev);
+	if (ret)
+		goto err_remove;
+
+	ret = gdev->ops->dma_init(gdev);
 	if (ret)
 		goto err_agp;
 
@@ -327,9 +362,10 @@ err_reserve:
 err_agp:
 	glint_agp_fini(gdev);
 err_irq:
-	glint_irq_fini(gdev);
-err_rast:
-	glint_put_rasterizers(gdev);
+	gdev->ops->irq_fini(gdev);
+	glint_fence_fini(gdev);
+err_remove:
+	gdev->ops->remove(gdev);
 	return ret;
 }
 
@@ -346,12 +382,13 @@ static void glint_pci_remove(struct pci_dev *pdev)
 	if (gdev->reserve_bo)
 		glint_bo_put(gdev->reserve_bo);
 	gdev->reserve_bo = NULL;
-	glint_irq_fini(gdev);
-	glint_put_rasterizers(gdev);
+	gdev->ops->irq_fini(gdev);
+	glint_fence_fini(gdev);
+	gdev->ops->remove(gdev);
 }
 
 static const struct pci_device_id glint_pciidlist[] = {
-	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_GAMMA) },
+	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_GAMMA), GLINT_FAMILY_GAMMA },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, glint_pciidlist);
