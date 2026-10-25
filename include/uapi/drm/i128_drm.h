@@ -35,6 +35,7 @@ extern "C" {
 #define I128_PARAM_VRAM_SIZE		2	/* bytes of video memory */
 #define I128_PARAM_MAX_SUBMIT		3	/* max bytes of one command stream */
 #define I128_PARAM_APERTURE_SWAP	4	/* aperture byte swap unit: 0, 2 or 4 bytes */
+#define I128_PARAM_VRAM_AVAIL		5	/* VRAM_SIZE minus pinned buffers (display, ring) */
 
 struct drm_i128_getparam {
 	__u32 param;
