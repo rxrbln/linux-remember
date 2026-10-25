@@ -177,6 +177,7 @@ struct savage_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
+	u32 submit_flags;	/* same, combined SAVAGE_SUBMIT_BO_* of duplicates */
 };
 
 struct savage_fence {
