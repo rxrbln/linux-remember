@@ -432,10 +432,14 @@ static int r128_pkt_texture(struct r128_submit *s, const u32 *data)
 	tex->size_pitch = pkt.tex_size_pitch;
 	tex->border = pkt.tex_border_color;
 
+	/* The texture cache is tagged by address, it is flushed at the start
+	 * of the submission and after clears and blits; the context carries
+	 * the unit enables
+	 */
+	if (!s->tex_valid[pkt.unit])
+		s->dirty |= R128_DIRTY_CONTEXT;
 	s->tex_valid[pkt.unit] = true;
-	s->tex_flush = true;
-	s->dirty |= R128_DIRTY_CONTEXT | R128_DIRTY_TEX0 |
-		    (pkt.unit ? R128_DIRTY_TEX1 : 0);
+	s->dirty |= R128_DIRTY_TEX0 | (pkt.unit ? R128_DIRTY_TEX1 : 0);
 	return 0;
 }
 
@@ -596,6 +600,7 @@ static int r128_pkt_clear(struct r128_submit *s, const u32 *data)
 	OUT_RING((pkt.width << 16) | pkt.height);
 
 	/* DP_WRITE_MASK is shared with the 3D engine */
+	s->tex_flush = true;
 	s->dirty |= R128_DIRTY_ALL;
 	return 0;
 }
@@ -667,6 +672,7 @@ static int r128_pkt_blit(struct r128_submit *s, const u32 *data)
 	OUT_RING(CCE_PACKET0(R128_DST_HEIGHT_WIDTH, 0));
 	OUT_RING((pkt.height << 16) | pkt.width);
 
+	s->tex_flush = true;
 	s->dirty |= R128_DIRTY_ALL;
 	return 0;
 }
