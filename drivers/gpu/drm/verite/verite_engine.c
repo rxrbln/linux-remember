@@ -34,6 +34,10 @@ static unsigned int verite_dma = 1;
 module_param_named(dma, verite_dma, uint, 0644);
 MODULE_PARM_DESC(dma, "bus master command lists, 0 falls back to CPU FIFO writes");
 
+static unsigned int verite_lockup_hold;
+module_param_named(lockup_hold, verite_lockup_hold, uint, 0644);
+MODULE_PARM_DESC(lockup_hold, "debug: hold the RISC on a lockup instead of resetting");
+
 /* The kicked command list is fetched FIFO paced in the background;
  * DMABusy clears when it is consumed.  fence_lock or submit_lock held.
  */
@@ -223,6 +227,16 @@ void verite_lockup(struct verite_device *vdev)
 		VERITE_RD8(VERITE_STATUS), VERITE_RD8(VERITE_FIFOINFREE) & 0x1f,
 		VERITE_RD16(VERITE_INTR));
 	atomic64_inc(&vdev->stats.lockups);
+	if (verite_lockup_hold) {
+		/* touch nothing more: every later path short-circuits on dead,
+		 * so verite_last stays readable for an autopsy
+		 */
+		vdev->dead = true;
+		vdev->uc_running = false;
+		vdev->dma_running = false;
+		verite_fence_fail_all(vdev);
+		return;
+	}
 	verite_risc_hold(vdev);
 	/* SoftReset empties the FIFOs, the memory controller keeps its setup */
 	VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) & ~VERITE_MODE_DMA_EN);

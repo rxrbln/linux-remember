@@ -54,7 +54,7 @@
  * microcode module, its stack and context block, and the module itself
  * (v2000gl.uc links at 0x8000 and is not position independent).
  */
-#define VERITE_UCODE_RESERVE	SZ_128K
+#define VERITE_UCODE_RESERVE	(SZ_128K + SZ_32K)	/* vgl's i-cache layout */
 #define VERITE_UC_HALT		0x07f0	/* halt, the module's return address */
 #define VERITE_UC_STACK		0x07e0
 #define VERITE_UC_CTX		0x7800	/* 0x240 bytes, 8 byte aligned */
