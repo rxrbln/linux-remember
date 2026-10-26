@@ -110,7 +110,7 @@ static int afb_sram_load(struct ffb_device *fdev, void *sram, const u32 *ucode,
 			afb_sram_block(ucode + 16 * i, sram);
 	}
 	if (!ret)
-		ret = ffb_wait_idle(fdev);
+		ret = ffb_wait_raster_idle(fdev);
 	/* the read back makes sure the last block arrived */
 	if (!ret)
 		__asm__ __volatile__("ldda	[%0] %1, %%f0\n\t"
@@ -131,12 +131,12 @@ static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 	int ret;
 
 	/* touching the enable mask while the floats run can lock up */
-	ret = ffb_wait_idle(fdev);
+	ret = ffb_wait_raster_idle(fdev);
 	if (ret)
 		return ret;
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats);
 	iowrite32be(AFB_ASCR_STOP, kregs + AFB_KREG_ASCR);
-	ret = ffb_wait_idle(fdev);
+	ret = ffb_wait_raster_idle(fdev);
 	if (ret)
 		return ret;
 
@@ -154,7 +154,7 @@ static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats);
 	iowrite32be(AFB_ASCR_RESTART, kregs + AFB_KREG_ASCR);
-	return ffb_wait_idle(fdev);
+	return ffb_wait_raster_idle(fdev);
 }
 
 int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
@@ -236,6 +236,7 @@ int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
  */
 #define AFB_REG_CMD		0x1180
 #define AFB_REG_CMD_LAST	0x11c8
+#define AFB_REG_CMD_TEX_LAST	0x11c0	/* end of texture load packets */
 #define AFB_REG_STREAM		0x1400
 #define AFB_REG_STATUS		0x0940
 #define   AFB_STATUS_IDLE	0x00200000
@@ -325,6 +326,28 @@ static int afb_float_write(struct ffb_device *fdev, u32 op, const u32 *w,
 	return 0;
 }
 
+/*
+ * End of a texture tile download: makes the texture unit sample the newly
+ * loaded bank.  Header 0x0c000021 with one data word of 0 through the
+ * texture load end port 0x11c0, exactly as Sun's library sends it; the
+ * normal end port locks the raster processor up.
+ */
+#define AFB_CMD_TEX_LOAD_END	0x0c000021
+
+static int afb_tex_load_end(struct ffb_device *fdev, const u32 *data, u32 n)
+{
+	int ret;
+
+	if (n != 2 || data[1])
+		return -EINVAL;
+	ret = ffb_fifo_reserve(fdev, 2);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, AFB_REG_CMD, AFB_CMD_TEX_LOAD_END);
+	ffb_wreg(fdev, AFB_REG_CMD_TEX_LAST, 0);
+	return 0;
+}
+
 int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
 		      const u32 *data, u32 n)
 {
@@ -334,6 +357,8 @@ int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
 
 	if (!ffb_afb_floats(fdev) || n < 2)
 		return -EINVAL;
+	if (data[0] == AFB_CMD_TEX_LOAD_END)
+		return afb_tex_load_end(fdev, data, n);
 	fop = afb_float_lookup(data[0], &idx);
 	if (!fop || n - 1 != fop->words)
 		return -EINVAL;
@@ -382,6 +407,79 @@ int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n)
 }
 
 /*
+ * Texture memory: tile banks A and B, then the color table every texel is
+ * looked up in per channel.  The table is zero after power up, which makes
+ * all texels black; it gets an identity ramp loaded the way the Solaris
+ * kernel restores texture memory (afb_cntxt_write_texbuf): download mode,
+ * packets through the float command port, the last word to 0x11c0.
+ */
+#define AFB_TEX_CLUT		0x1000
+#define AFB_CLUT_ENTRIES	256
+#define AFB_CLUT_PKT		11
+
+static bool afb_clut_identity(struct ffb_device *fdev)
+{
+	return ioread32be(fdev->afb_tex + AFB_TEX_CLUT + 4) == 0x01010101 &&
+	       ioread32be(fdev->afb_tex + AFB_TEX_CLUT + 4 * 3) == 0x03030303 &&
+	       ioread32be(fdev->afb_tex + AFB_TEX_CLUT + 4 * 255) == 0xffffffff;
+}
+
+/* The table address wraps at 256 entries: padding continues the ramp */
+static int afb_clut_packet(struct ffb_device *fdev, u32 *next, unsigned int n)
+{
+	unsigned int i;
+	int ret;
+
+	ret = ffb_fifo_reserve(fdev, n);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++, (*next)++)
+		ffb_wreg(fdev, i + 1 < n ? AFB_REG_CMD : AFB_REG_CMD_TEX_LAST,
+			 (*next % AFB_CLUT_ENTRIES) * 0x01010101);
+	return 0;
+}
+
+static int afb_clut_load(struct ffb_device *fdev)
+{
+	const unsigned int full = AFB_CLUT_ENTRIES / AFB_CLUT_PKT;
+	const unsigned int rest = AFB_CLUT_ENTRIES % AFB_CLUT_PKT;
+	/* the tail packet is odd and at least 7 words */
+	const unsigned int tail = max(rest, 7U) | 1;
+	u32 next = 0, i;
+	int ret;
+
+	ret = ffb_fifo_reserve(fdev, 5);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_AFB_TEXFMT, 0x1400 | AFB_CLUT_PKT << 2);
+	ffb_wreg(fdev, FFB_REG_AFB_DLCTL, 0x03800020 | (AFB_CLUT_PKT + 1));
+	ffb_wreg(fdev, FFB_REG_AFB_INMODE, 0x3e);
+	ffb_wreg(fdev, FFB_REG_AFB_PRIM, 0x600);
+	ffb_wreg(fdev, FFB_REG_AFB_DLADDR, 0);
+	for (i = 0; i < full && !ret; i++)
+		ret = afb_clut_packet(fdev, &next, AFB_CLUT_PKT);
+	if (!ret && rest) {
+		ret = ffb_fifo_reserve(fdev, 1);
+		if (!ret) {
+			ffb_wreg(fdev, FFB_REG_AFB_DLCTL, 0x03800020 | (tail + 1));
+			ret = afb_clut_packet(fdev, &next, tail);
+		}
+	}
+	if (!ret)
+		ret = ffb_fifo_reserve(fdev, 2);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_AFB_INMODE, 0x17);
+	ffb_wreg(fdev, FFB_REG_AFB_PRIM, 0x600);
+	ret = ffb_wait_idle(fdev);
+	if (!ret && !afb_clut_identity(fdev)) {
+		drm_err(&fdev->drm, "Elite3D texture color table load failed\n");
+		ret = -EIO;
+	}
+	return ret;
+}
+
+/*
  * Make the float processors hold the state of ctx: Sun's register init,
  * then the last command of each kind.
  */
@@ -405,6 +503,15 @@ int ffb_afb_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 		ret = afb_float_write(fdev, init[i][0], &init[i][1], 1);
 		if (ret)
 			return ret;
+	}
+	/* only this driver writes the table: check it once, with the engine idle */
+	if (!fdev->afb_clut_ok) {
+		ret = ffb_wait_idle(fdev);
+		if (!ret && !afb_clut_identity(fdev))
+			ret = afb_clut_load(fdev);
+		if (ret)
+			return ret;
+		fdev->afb_clut_ok = true;
 	}
 
 	if (ctx->fshadow) {

@@ -33,6 +33,8 @@
 #define FFB_SFB32_POFF		0x05000000UL	/* 32-bit smart frame buffer */
 #define FFB_SFB32_SIZE		0x01000000UL
 #define FFB_FBC_SIZE		0x00002000UL
+#define FFB_AFB_TEX_OFF		0x00002000UL	/* after the FBC page */
+#define FFB_AFB_TEX_SIZE	0x00002000UL
 
 #define FFB_SFB_STRIDE_SHIFT	13		/* 2048 pixels of 4 bytes */
 #define FFB_MAX_DIM		2048
@@ -154,6 +156,7 @@ struct ffb_device {
 
 	void __iomem *fbc;
 	void __iomem *sfb32;
+	void __iomem *afb_tex;		/* Elite3D texture memory, read only */
 	u32 board;			/* FFB_BOARD_* */
 	u32 caps;			/* FFB_CAP_* */
 	u32 width, height;		/* screen */
@@ -169,6 +172,7 @@ struct ffb_device {
 	struct drm_file *engine_owner;
 	bool have_master;
 	bool afb_no_ucode;		/* Elite3D floats without microcode */
+	bool afb_clut_ok;		/* texture color table holds the identity */
 	struct ffb_ctx *float_ctx;	/* context the float state belongs to */
 	struct ffb_ctx *pick_ctx;	/* context with pick enabled */
 
@@ -240,6 +244,7 @@ static inline void ffb_wreg(struct ffb_device *fdev, u32 off, u32 val)
 	iowrite32be(val, fdev->fbc + off);
 }
 
+int ffb_wait_raster_idle(struct ffb_device *fdev);
 int ffb_wait_idle(struct ffb_device *fdev);
 void ffb_ctx_init_regs(struct ffb_device *fdev, struct ffb_ctx *ctx);
 int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx);

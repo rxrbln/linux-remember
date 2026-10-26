@@ -74,7 +74,7 @@ int ffb_fifo_reserve(struct ffb_device *fdev, int n)
 	return 0;
 }
 
-int ffb_wait_idle(struct ffb_device *fdev)
+int ffb_wait_raster_idle(struct ffb_device *fdev)
 {
 	unsigned long timeout = jiffies + FFB_TIMEOUT;
 	u32 ucsr;
@@ -93,6 +93,14 @@ int ffb_wait_idle(struct ffb_device *fdev)
 	}
 	fdev->fifo_cache = (int)(ucsr & FFB_UCSR_FIFO_MASK) - 8;
 	return 0;
+}
+
+/* Queued float work still feeds the raster processor after UCSR idle */
+int ffb_wait_idle(struct ffb_device *fdev)
+{
+	int ret = ffb_afb_drain(fdev);
+
+	return ret ? ret : ffb_wait_raster_idle(fdev);
 }
 
 static int ffb_wregs(struct ffb_device *fdev, const u32 *pairs, unsigned int n)

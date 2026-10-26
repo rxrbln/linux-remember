@@ -171,7 +171,7 @@ static bool ffb_afb_value_valid(u32 off, u32 val)
 	case FFB_REG_AFB_XHR:
 		return val <= 0xf;
 	case FFB_REG_AFB_PRIM:
-		return !(val & ~0x17f5f);
+		return !(val & ~0x17f7f);
 	case FFB_REG_AFB_RASTER:
 		return !(val & ~0x070c001f);
 	case FFB_REG_AFB_SHADE:

@@ -492,6 +492,12 @@ static int ffb_drm_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	ret = ffb_probe_board(fdev, op);
+	if (!ret && fdev->board == FFB_BOARD_AFB) {
+		fdev->afb_tex = devm_ioremap(&pdev->dev, op->resource[2].start +
+					     FFB_AFB_TEX_OFF, FFB_AFB_TEX_SIZE);
+		if (!fdev->afb_tex)
+			ret = -ENOMEM;
+	}
 	if (ret)
 		return ret;
 

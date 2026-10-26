@@ -145,8 +145,10 @@ struct drm_ffb_ctx {
  * FFB_CAP_FLOATS: a float processor command, word 0 the opcode followed by
  * its parameter words.  The kernel keeps the last command of each kind
  * (and light or clip plane slot) per context and restores them.
+ * FFB_AFB_TEX_LOAD_END {0} ends a texture tile download.
  */
 #define FFB_PKT_FLOAT		3
+#define FFB_AFB_TEX_LOAD_END	0x0c000021
 /* FFB_CAP_FLOATS: words for the float input stream port, routed by FCO */
 #define FFB_PKT_STREAM		4
 
