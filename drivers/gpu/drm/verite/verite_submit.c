@@ -466,6 +466,66 @@ static int verite_pkt_clear(struct verite_submit *s, const u32 *data)
 	return 0;
 }
 
+/*
+ * Next_Bitblt with the state the ICD's swaps use: the source as an
+ * unfiltered, unclamped "same format as destination" texture, replace,
+ * copy logic op, no depth, all planes, the scissor at the destination.
+ */
+static int verite_pkt_blit(struct verite_submit *s, const u32 *data)
+{
+	struct drm_verite_pkt_blit b;
+	struct verite_submit_bo *src, *dst;
+	int sc, dc, ret;
+	u32 fmt;
+
+	memcpy(&b, data, sizeof(b));
+
+	fmt = b.cpp == 1 ? VERITE_FMT_RGB332 : b.cpp == 2 ? VERITE_FMT_RGB565 :
+	      b.cpp == 4 ? VERITE_FMT_ARGB8888 : 0;
+	sc = verite_stride_code(b.src_pitch);
+	dc = verite_stride_code(b.dst_pitch);
+	if (!fmt || sc < 0 || dc < 0 || !b.width || !b.height ||
+	    b.width > VERITE_MAX_DIM || b.height > VERITE_MAX_DIM ||
+	    b.src_x + b.width > VERITE_MAX_DIM || b.dst_x + b.width > VERITE_MAX_DIM ||
+	    b.src_y + b.height > VERITE_MAX_DIM || b.dst_y + b.height > VERITE_MAX_DIM ||
+	    (u64)(b.src_x + b.width) * b.cpp > b.src_pitch ||
+	    (u64)(b.dst_x + b.width) * b.cpp > b.dst_pitch ||
+	    b.src_offset % 4 || b.dst_offset % 4)
+		return VERITE_REJECT(s, "blit %ux%u cpp %u pitches %u %u", b.width, b.height,
+				     b.cpp, b.src_pitch, b.dst_pitch);
+	ret = verite_check_bo(s, b.src_bo, b.src_offset,
+			      (u64)(b.src_y + b.height - 1) * b.src_pitch +
+			      (u64)(b.src_x + b.width) * b.cpp, VERITE_SUBMIT_BO_READ, &src);
+	ret = ret ?: verite_check_bo(s, b.dst_bo, b.dst_offset,
+				     (u64)(b.dst_y + b.height - 1) * b.dst_pitch +
+				     (u64)(b.dst_x + b.width) * b.cpp, VERITE_SUBMIT_BO_WRITE, &dst);
+	if (ret || !s->emit)
+		return ret;
+
+	ret = verite_out_reserve(s, 32);
+	if (ret)
+		return ret;
+	verite_spr(s, VPE_SRCBASE, src->offset + b.src_offset);
+	verite_spr(s, VPE_SRCMASK, 0x07ff07ff);
+	verite_spr(s, VPE_SRCMODE, 1 << 4);		/* replace, SrcFmt = DstFmt */
+	verite_spr(s, VPE_DSTBASE, dst->offset + b.dst_offset);
+	verite_spr(s, VPE_DSTFMT, fmt);
+	verite_spr(s, VPE_STRIDE, sc | dc << 8);
+	verite_spr(s, VPE_DSTMODE, 0xc | 0x7 << 4 | 0x6 << 8);
+	verite_spr(s, VPE_PMASK, 0xffffffff);
+	verite_spr(s, VPE_SCISSORX, b.dst_x << 16 | (b.dst_x + b.width));
+	verite_spr(s, VPE_SCISSORY, b.dst_y << 16 | (b.dst_y + b.height));
+	verite_out(s, VUC_CMD_BLIT);
+	verite_out(s, b.dst_x << 16 | b.dst_y);
+	verite_out(s, b.width << 16 | b.height);
+	verite_out(s, b.src_x << 16 | b.src_y);
+
+	/* the context state comes back before later drawing */
+	if (s->ctx_valid)
+		s->dirty |= VERITE_UPLOAD_CONTEXT | VERITE_UPLOAD_TEXTURE | VERITE_UPLOAD_SCISSOR;
+	return 0;
+}
+
 static int verite_pkt_state(struct verite_submit *s, const u32 *data)
 {
 	struct drm_verite_pkt_state st;
@@ -503,6 +563,7 @@ static const u32 verite_pkt_size[] = {
 	[VERITE_PKT_SCISSOR] = sizeof(struct drm_verite_pkt_scissor) / 4,
 	[VERITE_PKT_CLEAR] = sizeof(struct drm_verite_pkt_clear) / 4,
 	[VERITE_PKT_STATE] = sizeof(struct drm_verite_pkt_state) / 4,
+	[VERITE_PKT_BLIT] = sizeof(struct drm_verite_pkt_blit) / 4,
 };
 
 static int verite_submit_parse(struct verite_submit *s, const u32 *cmds, u32 ndw)
@@ -547,6 +608,9 @@ static int verite_submit_parse(struct verite_submit *s, const u32 *cmds, u32 ndw
 			break;
 		case VERITE_PKT_STATE:
 			ret = verite_pkt_state(s, data);
+			break;
+		case VERITE_PKT_BLIT:
+			ret = verite_pkt_blit(s, data);
 			break;
 		default:
 			ret = -EINVAL;

@@ -285,6 +285,7 @@ void verite_engine_release(struct verite_device *vdev,
 #define VUC_CMD_EXIT		0
 #define VUC_CMD_SYNC		8	/* echoes the word to the output FIFO */
 #define VUC_CMD_CLEAR		13	/* addr, stride, width bytes, height, fill */
+#define VUC_CMD_BLIT		30	/* dst x<<16|y, w<<16|h, src x<<16|y */
 #define VUC_CMD_TRIANGLE	24
 #define VUC_CMD_TRISTRIP	26
 #define VUC_CMD_TRIFAN		27

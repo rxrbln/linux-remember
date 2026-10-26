@@ -123,6 +123,7 @@ struct drm_verite_gem_wait {
 #define VERITE_PKT_FAN		0x6	/* format dword, then >= 3 vertices */
 #define VERITE_PKT_CLEAR	0x7	/* struct drm_verite_pkt_clear */
 #define VERITE_PKT_STATE	0x8	/* struct drm_verite_pkt_state */
+#define VERITE_PKT_BLIT		0x9	/* struct drm_verite_pkt_blit */
 
 #define VERITE_NO_BO		0xffffffff
 
@@ -198,6 +199,24 @@ struct drm_verite_pkt_clear {
 	__u32 x, y;
 	__u32 width, height;
 	__u32 value;		/* pixel value, replicated by the kernel */
+};
+
+/*
+ * Screen to screen copy of the pixel engine, source and destination may
+ * overlap; both pitches must be encodable.  The pixel engine state of the
+ * context is restored for later drawing in the same submission.
+ */
+struct drm_verite_pkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 cpp;		/* 1, 2 or 4 */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
 };
 
 /* Pixel engine registers or fields without memory addresses (spec table 4) */
