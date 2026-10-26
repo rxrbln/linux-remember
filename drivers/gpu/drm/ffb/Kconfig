@@ -9,4 +9,4 @@ config DRM_FFB
 	  register writes limited to the window of the bound buffer.  The
 	  display stays with the ffb fbdev driver and the X server.
 
-	  If M is selected, the module will be called ffb.
+	  If M is selected, the module will be called sunffb.
