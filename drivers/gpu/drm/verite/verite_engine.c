@@ -30,6 +30,34 @@ static unsigned int verite_fifo_burst = 16;
 module_param_named(fifo_burst, verite_fifo_burst, uint, 0644);
 MODULE_PARM_DESC(fifo_burst, "FIFO words per write combined burst (1-16, default 16)");
 
+static unsigned int verite_dma = 1;
+module_param_named(dma, verite_dma, uint, 0644);
+MODULE_PARM_DESC(dma, "bus master command lists, 0 falls back to CPU FIFO writes");
+
+/* The kicked command list is fetched FIFO paced in the background;
+ * DMABusy clears when it is consumed.  fence_lock or submit_lock held.
+ */
+static int verite_dma_wait(struct verite_device *vdev)
+{
+	unsigned long end = jiffies + VERITE_LOCKUP_TIMEOUT;
+
+	if (!vdev->dma_running)
+		return 0;
+	while (VERITE_RD8(VERITE_MEMENDIAN) & VERITE_MEMENDIAN_DMABUSY) {
+		if (VERITE_RD16(VERITE_INTR) & VERITE_INTR_DMAERR ||
+		    time_after(jiffies, end)) {
+			drm_err(&vdev->drm, "DMA %s, intr 0x%04x\n",
+				time_after(jiffies, end) ? "timeout" : "error",
+				VERITE_RD16(VERITE_INTR));
+			verite_lockup(vdev);
+			return -EIO;
+		}
+		cpu_relax();
+	}
+	vdev->dma_running = false;
+	return 0;
+}
+
 /* Responses of sync commands are not used: drain them so the RISC never
  * stalls on a full output FIFO.  A read of the empty output FIFO holds the
  * PCI bus until data arrives, so the poll timer and submissions on other
@@ -198,6 +226,7 @@ void verite_lockup(struct verite_device *vdev)
 	verite_risc_hold(vdev);
 	/* SoftReset empties the FIFOs, the memory controller keeps its setup */
 	VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) & ~VERITE_MODE_DMA_EN);
+	vdev->dma_running = false;
 	VERITE_WR8(VERITE_DEBUG, VERITE_RD8(VERITE_DEBUG) | VERITE_DEBUG_SOFTRESET);
 	udelay(5);
 	VERITE_WR8(VERITE_DEBUG, (VERITE_RD8(VERITE_DEBUG) & ~VERITE_DEBUG_SOFTRESET) |
@@ -243,8 +272,37 @@ int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
 {
 	unsigned long end = jiffies + VERITE_LOCKUP_TIMEOUT;
 	ktime_t t0 = 0;
+	int ret;
 
 	atomic64_add(n, &vdev->stats.fifo_words);
+	ret = verite_dma_wait(vdev);
+	if (ret)
+		return ret;
+	if (vdev->dma_buf && verite_dma) {
+		while (n) {
+			u32 chunk = min_t(u32, n, vdev->dma_buf_size / 4);
+
+			memcpy(vdev->dma_buf, words, chunk * 4);
+			/* address even, length odd; then a link to null = stop */
+			vdev->dma_cmd[0] = cpu_to_le32(vdev->dma_buf_bus);
+			vdev->dma_cmd[1] = cpu_to_le32(chunk << 2);
+			vdev->dma_cmd[2] = cpu_to_le32(0);
+			vdev->dma_cmd[3] = cpu_to_le32(BIT(31));
+			wmb();
+			VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) | VERITE_MODE_DMA_EN);
+			VERITE_WR32(VERITE_DMACMDPTR, vdev->dma_cmd_bus);
+			vdev->dma_running = true;
+			atomic64_inc(&vdev->stats.dma_kicks);
+			words += chunk;
+			n -= chunk;
+			if (n) {
+				ret = verite_dma_wait(vdev);
+				if (ret)
+					return ret;
+			}
+		}
+		return 0;
+	}
 	while (n) {
 		u32 free = VERITE_RD8(VERITE_FIFOINFREE) & 0x1f;
 
@@ -315,6 +373,7 @@ static int verite_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "engine_acquires %lld\nucode_loads %lld\nlockups %lld\npolls %lld\n",
 		   atomic64_read(&st->engine_acquires), atomic64_read(&st->ucode_loads),
 		   atomic64_read(&st->lockups), atomic64_read(&st->polls));
+	seq_printf(m, "dma_kicks %lld\n", atomic64_read(&st->dma_kicks));
 	seq_printf(m, "moves %lld\nmove_bytes %lld\nmove_ns %lld\nevictions %lld\n",
 		   atomic64_read(&st->moves), atomic64_read(&st->move_bytes),
 		   atomic64_read(&st->move_ns), atomic64_read(&st->evictions));

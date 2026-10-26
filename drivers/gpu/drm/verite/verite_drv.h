@@ -78,6 +78,7 @@ struct verite_stats {
 	atomic64_t move_ns;
 	atomic64_t evictions;
 	atomic64_t polls;
+	atomic64_t dma_kicks;
 };
 
 struct verite_device {
@@ -87,6 +88,16 @@ struct verite_device {
 	void __iomem *mmio;	/* BAR2 registers (uncached) */
 	void __iomem *fifo;	/* input FIFO window, write combined for bursts */
 	void __iomem *fifo_out;	/* output FIFO pops (uncached, swapped window) */
+
+	/* bus master command stream (spec 6): a 16K aligned pair block and a
+	 * staging buffer the words are copied into; PIO when not allocated
+	 */
+	__le32 *dma_cmd;
+	dma_addr_t dma_cmd_bus;
+	u32 *dma_buf;
+	dma_addr_t dma_buf_bus;
+	u32 dma_buf_size;	/* bytes */
+	bool dma_running;	/* a kicked list may still be fetched */
 	resource_size_t fb_base;	/* BAR0: local memory aperture */
 	resource_size_t vram_size;
 	void __iomem *vram;	/* write combined aperture, kernel accesses */
@@ -135,6 +146,7 @@ struct verite_device {
 
 	/* microcode validation through debugfs, submit_lock */
 	struct verite_bo *raw_bo;
+	unsigned int raw_users;	/* open debugfs files, scratch freed at 0 */
 	u64 raw_ns;
 
 	/* DRM master owning the engine */

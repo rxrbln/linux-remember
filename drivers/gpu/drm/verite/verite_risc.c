@@ -309,6 +309,8 @@ int verite_ucode_start(struct verite_device *vdev)
 		return ret;
 
 	VERITE_WR16(VERITE_INTR, VERITE_INTR_HALT | VERITE_INTR_FIFOERR);
+	/* DMA pacing: request the next burst at 16 free entries (>= 3) */
+	VERITE_WR8(VERITE_LOWWATERMARK, 15);
 	vdev->uc_entry = entry;
 	verite_risc_continue(vdev);
 

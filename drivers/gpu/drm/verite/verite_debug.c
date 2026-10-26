@@ -98,9 +98,36 @@ static ssize_t verite_raw_read(struct file *f, char __user *ubuf, size_t len, lo
 	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
 }
 
+/* the pinned scratch starves rendering on 4 MB boards: hold it only while
+ * a debugfs user has the file open
+ */
+static int verite_scratch_open(struct inode *inode, struct file *f)
+{
+	struct verite_device *vdev = inode->i_private;
+
+	mutex_lock(&vdev->submit_lock);
+	vdev->raw_users++;
+	mutex_unlock(&vdev->submit_lock);
+	return simple_open(inode, f);
+}
+
+static int verite_scratch_release(struct inode *inode, struct file *f)
+{
+	struct verite_device *vdev = inode->i_private;
+
+	mutex_lock(&vdev->submit_lock);
+	if (!--vdev->raw_users) {
+		verite_bo_put(vdev->raw_bo);
+		vdev->raw_bo = NULL;
+	}
+	mutex_unlock(&vdev->submit_lock);
+	return 0;
+}
+
 static const struct file_operations verite_raw_fops = {
 	.owner = THIS_MODULE,
-	.open = simple_open,
+	.open = verite_scratch_open,
+	.release = verite_scratch_release,
 	.read = verite_raw_read,
 	.write = verite_raw_write,
 	.llseek = default_llseek,
@@ -176,7 +203,8 @@ static ssize_t verite_vram_write(struct file *f, const char __user *ubuf, size_t
 
 static const struct file_operations verite_vram_fops = {
 	.owner = THIS_MODULE,
-	.open = simple_open,
+	.open = verite_scratch_open,
+	.release = verite_scratch_release,
 	.read = verite_vram_read,
 	.write = verite_vram_write,
 	.llseek = default_llseek,

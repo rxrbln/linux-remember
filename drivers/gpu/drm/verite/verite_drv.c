@@ -221,6 +221,24 @@ static int verite_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (!vdev->mmio || !vdev->fifo || !vdev->fifo_out)
 		return -ENOMEM;
 
+	/* bus master command stream: a page holds the pair list inside its 16K
+	 * block, the staging buffer takes the submission words; without them
+	 * every write falls back to the CPU FIFO path
+	 */
+	if (!dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32))) {
+		vdev->dma_cmd = dmam_alloc_coherent(&pdev->dev, PAGE_SIZE,
+						    &vdev->dma_cmd_bus, GFP_KERNEL);
+		for (vdev->dma_buf_size = SZ_256K; vdev->dma_cmd && vdev->dma_buf_size >= SZ_64K;
+		     vdev->dma_buf_size /= 2) {
+			vdev->dma_buf = dmam_alloc_coherent(&pdev->dev, vdev->dma_buf_size,
+							    &vdev->dma_buf_bus, GFP_KERNEL);
+			if (vdev->dma_buf)
+				break;
+		}
+	}
+	if (!vdev->dma_buf)
+		drm_info(dev, "no DMA buffers, CPU FIFO writes only\n");
+
 	vdev->fb_base = pci_resource_start(pdev, 0);
 	vdev->vram = devm_ioremap(&pdev->dev, vdev->fb_base, pci_resource_len(pdev, 0));
 	if (!vdev->vram)
