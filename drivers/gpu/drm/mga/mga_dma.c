@@ -49,9 +49,9 @@
 
 #define MGA_DEFAULT_USEC_TIMEOUT	10000
 
-static bool mga_storm_dma;
+static bool mga_storm_dma = true;
 module_param_named(storm_dma, mga_storm_dma, bool, 0444);
-MODULE_PARM_DESC(storm_dma, "Bus master DMA on the 1064SG/2164W instead of CPU writes to the pseudo-DMA window (experimental)");
+MODULE_PARM_DESC(storm_dma, "Bus master DMA on the 1064SG/2164W, 0: CPU writes to the pseudo-DMA window (default 1)");
 
 /* ================================================================
  * Engine control
@@ -240,13 +240,29 @@ void mga_dma_save_swap(struct mga_device *mdev)
 }
 
 /* Primary list of the 1064SG/2164W as traced from the Win9x HAL: 32 byte
- * entries running the batch as secondary buffer, padded by a zero header.
+ * entries running the batch as secondary buffer.  The HAL pads them with a
+ * zero header, the engine executes that partial packet and reads ahead:
+ * DWGCTL writes of 0 break draw packets continued across batches, so the
+ * list and the space behind each batch hold pads.
  * An ended primary DMA (STATUS bit 17, bit 5 clear) restarts only through
  * PRIMADDRESS, a PRIMEND write alone is dropped then.  A running one gets
  * the entry appended, the status read behind the write tells whether the
  * DMA ended before it: no batch completes that fast.
  */
 #define MGA_STORM_ENTRY		32
+
+/* Pad headers and data: words the engine reads ahead of PRIMEND or SECEND
+ * execute (zeros would write DWGCTL), these only write DMAPAD
+ */
+#define MGA_STORM_READAHEAD	32
+
+static void mga_storm_pad(__le32 *p, unsigned int bytes)
+{
+	unsigned int i;
+
+	for (i = 0; i < bytes / 4; i++)
+		p[i] = cpu_to_le32(DMAREG(MGA_DMAPAD) * 0x01010101u);
+}
 
 static bool mga_storm_ended(u32 status)
 {
@@ -269,7 +285,7 @@ static bool mga_storm_kick(struct mga_device *mdev, const struct mga_prim_slot *
 	p = mdev->storm_list + mdev->storm_list_tail / 4;
 	mdev->storm_list_tail += MGA_STORM_ENTRY;
 
-	memset(p, 0, MGA_STORM_ENTRY);
+	mga_storm_pad(p, MGA_STORM_ENTRY);
 	p[0] = cpu_to_le32(DMAREG(MGA_SECADDRESS) | DMAREG(MGA_SECEND) << 8 |
 			   DMAREG(MGA_DMAPAD) << 16 | DMAREG(MGA_DMAPAD) << 24);
 	p[1] = cpu_to_le32(slot->bus | MGA_DMA_GENERAL);
@@ -508,6 +524,9 @@ int mga_ring_kick(struct mga_device *mdev)
 	seq = mdev->seq_queued + 1;
 	mga_ring_trailer(mdev, seq);
 	mdev->prim[seq % MGA_PRIM_SLOTS].len = mdev->prim_tail;
+	if (mdev->storm_list)
+		mga_storm_pad((__le32 *)(mdev->prim[seq % MGA_PRIM_SLOTS].cpu +
+					 mdev->prim_tail), MGA_STORM_READAHEAD);
 
 	if (mdev->pio)
 		return mga_pio_kick(mdev, seq);
@@ -529,8 +548,11 @@ int mga_ring_kick(struct mga_device *mdev)
 
 int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks)
 {
-	/* Four blocks are always kept for the batch trailer */
-	u32 need = (nblocks + 4) * DMA_BLOCK_SIZE;
+	/* Four blocks are always kept for the batch trailer, the storm list
+	 * pads behind it
+	 */
+	u32 need = (nblocks + 4) * DMA_BLOCK_SIZE +
+		   (mdev->storm_list ? MGA_STORM_READAHEAD : 0);
 
 	if (WARN_ON(need > MGA_PRIM_SLOT_SIZE))
 		return -EINVAL;
@@ -634,6 +656,7 @@ int mga_dma_init(struct mga_device *mdev)
 			if (!mdev->storm_list)
 				return -ENOMEM;
 			mdev->storm_list_bus = bus;
+			mga_storm_pad(mdev->storm_list, PAGE_SIZE);
 		}
 		goto no_warp;
 	}
