@@ -86,6 +86,7 @@ extern "C" {
 #define DRM_MGA_SUBMIT		0x04
 #define DRM_MGA_FB_RESERVE	0x05
 #define DRM_MGA_ENGINE		0x06
+#define DRM_MGA_SCANOUT		0x07
 
 #define DRM_IOCTL_MGA_GETPARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GETPARAM, struct drm_mga_getparam)
 #define DRM_IOCTL_MGA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GEM_CREATE, struct drm_mga_gem_create)
@@ -94,6 +95,7 @@ extern "C" {
 #define DRM_IOCTL_MGA_SUBMIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_SUBMIT, struct drm_mga_submit)
 #define DRM_IOCTL_MGA_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_FB_RESERVE, struct drm_mga_fb_reserve)
 #define DRM_IOCTL_MGA_ENGINE	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_ENGINE, struct drm_mga_engine)
+#define DRM_IOCTL_MGA_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_SCANOUT, struct drm_mga_scanout)
 
 #define MGA_PARAM_CARD_TYPE	2	/* MGA_CARD_TYPE_* */
 #define MGA_PARAM_VRAM_SIZE	3	/* bytes of video memory */
@@ -298,6 +300,19 @@ struct drm_mga_fb_reserve {
 	__u64 size;
 	__u32 handle;		/* out */
 	__u32 pad;
+};
+
+/* DRM master only: pin a buffer object in video memory as page flip
+ * scanout buffer and return its offset there, or unpin it again.  Unpin
+ * with handle 0 or closing the file releases all pins of the file.
+ */
+#define MGA_SCANOUT_PIN		1
+#define MGA_SCANOUT_UNPIN	2
+
+struct drm_mga_scanout {
+	__u32 handle;
+	__u32 flags;		/* MGA_SCANOUT_PIN or MGA_SCANOUT_UNPIN */
+	__u64 offset;		/* out: byte offset in video memory */
 };
 
 /* DRM master only: exclusive MMIO engine access for the 2D display driver,

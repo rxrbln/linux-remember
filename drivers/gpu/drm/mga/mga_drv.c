@@ -95,6 +95,7 @@ static const struct drm_ioctl_desc mga_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MGA_SUBMIT, mga_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MGA_FB_RESERVE, mga_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(MGA_ENGINE, mga_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(MGA_SCANOUT, mga_scanout_ioctl, DRM_MASTER),
 };
 
 static void mga_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -102,6 +103,7 @@ static void mga_postclose(struct drm_device *dev, struct drm_file *file_priv)
 	struct mga_device *mdev = to_mga_device(dev);
 
 	mga_engine_release(mdev, file_priv);
+	mga_scanout_file_close(mdev, file_priv);
 	mga_reserve_file_close(mdev, file_priv);
 }
 
@@ -212,6 +214,7 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	 */
 	mdev->storm_flush = pdev->device == 0x051a || pdev->device == 0x051b;
 	mutex_init(&mdev->submit_lock);
+	INIT_LIST_HEAD(&mdev->scanout_pins);
 	init_waitqueue_head(&mdev->engine_queue);
 
 	pci_set_master(pdev);

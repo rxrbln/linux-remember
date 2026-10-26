@@ -58,7 +58,7 @@
 #define DRIVER_DESC		"Matrox Mystique/Millennium II/G200/G400"
 
 #define DRIVER_MAJOR		4
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1	/* 1: MGA_SCANOUT */
 #define DRIVER_PATCHLEVEL	0
 
 #define MGA_PRIM_SLOTS		8	/* one running, the others queued */
@@ -191,6 +191,8 @@ struct mga_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct mga_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	struct list_head scanout_pins;	/* page flip buffers, pinned */
+	unsigned int scanout_nr;
 	u32 reserve_handle;
 };
 
@@ -310,6 +312,9 @@ int mga_fb_reserve_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv);
 int mga_reserve_console(struct mga_device *mdev);
 void mga_reserve_file_close(struct mga_device *mdev, struct drm_file *file_priv);
+int mga_scanout_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv);
+void mga_scanout_file_close(struct mga_device *mdev, struct drm_file *file_priv);
 
 				/* mga_submit.c */
 int mga_submit_ioctl(struct drm_device *dev, void *data,
