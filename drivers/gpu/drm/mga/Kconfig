@@ -18,7 +18,9 @@ config DRM_MGA
 
 	  On AGP cards the GART is used for DMA and texturing when an AGP
 	  bridge driver is available (module parameter agpmode), otherwise
-	  PCI bus mastering is used.
+	  PCI bus mastering is used.  The Mystique and Millennium II also
+	  use bus master DMA by default, storm_dma=0 writes the commands by
+	  CPU through the pseudo-DMA window instead.
 
 	  The desktop G200 PCI IDs are also claimed by mgag200, only one
 	  of the two drivers can bind to such a card.
