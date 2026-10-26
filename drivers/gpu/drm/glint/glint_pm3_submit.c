@@ -498,7 +498,7 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 static int glint_pm3_pkt_blit(struct glint_submit *s, const u32 *data)
 {
 	struct drm_glint_pkt_blit pkt;
-	u32 src, dst, align, dir;
+	u32 src, dst, align, dir, blocking;
 	u64 rows, sa, da;
 	int ret;
 
@@ -528,9 +528,24 @@ static int glint_pm3_pkt_blit(struct glint_submit *s, const u32 *data)
 	/* Overlapping copies run against the move */
 	sa = src + pkt.src_y * rows + pkt.src_x * pkt.cpp;
 	da = dst + pkt.dst_y * rows + pkt.dst_x * pkt.cpp;
+
+	/*
+	 * 16 bit pixel pairs copy as 32 bit pixels: 110 instead of 77 Mpixel/s
+	 * of 16 bit pixels (measured, tools/pm3-drm-test 20)
+	 */
+	if (pkt.cpp == 2 && !((pkt.pitch | pkt.src_x | pkt.dst_x | pkt.width) & 1)) {
+		pkt.cpp = 4;
+		pkt.pitch /= 2;
+		pkt.src_x /= 2;
+		pkt.dst_x /= 2;
+		pkt.width /= 2;
+	}
 	dir = PM3_RENDER2D_XPOSITIVE | PM3_RENDER2D_YPOSITIVE;
 	if (s->bos[pkt.src_bo].bo == s->bos[pkt.dst_bo].bo && sa < da)
 		dir = 0;
+	/* reads finish before writes where they may overlap: 45 vs 66 Mpixel/s */
+	blocking = s->bos[pkt.src_bo].bo == s->bos[pkt.dst_bo].bo ?
+		   PM3_CONFIG2D_BLOCKING : 0;
 	align = pkt.src_x & 31;
 
 	if (!s->emit) {
@@ -564,7 +579,7 @@ static int glint_pm3_pkt_blit(struct glint_submit *s, const u32 *data)
 	glint_pm3_reg(s, 0x032, ((pkt.dst_y + pkt.height) << 16) |
 		      (pkt.dst_x + pkt.width));			/* ScissorMaxXY */
 	glint_pm3_reg(s, PM3_TAG_CONFIG2D, PM3_CONFIG2D_FOREGROUNDROP(3) |
-		      PM3_CONFIG2D_FBWRITEENABLE | PM3_CONFIG2D_BLOCKING |
+		      PM3_CONFIG2D_FBWRITEENABLE | blocking |
 		      (1u << 2) /* UserScissorEnable */);
 	glint_pm3_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
 	glint_pm3_reg(s, PM3_TAG_RECTANGLEPOSITION,
