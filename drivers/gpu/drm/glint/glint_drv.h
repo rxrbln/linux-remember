@@ -607,6 +607,7 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM3_TMW_BORDERLAYOUT		(1u << 12)
 #	define PM3_TMW_LAYOUT_SHIFT		13
 #	define PM3_TMW_LAYOUT_MASK		(3u << 13)
+#	define PM3_TMW_LAYOUT_PATCH32_2		2
 #	define PM3_TMW_LAYOUT_PATCH2		3
 #	define PM3_TMW_HOSTTEXTURE		(1u << 15)
 #define PM3_TEXTURE_SLOTS		16

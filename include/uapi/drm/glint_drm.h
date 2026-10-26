@@ -355,7 +355,10 @@ struct drm_glint_pkt_target {
  * holds level i - base of max(width >> l, 2) x max(height >> l, 2) texels
  * (the hardware reads at least 2x2 texels of a level) at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
  * is TextureMapWidth: the width in texels (bits 0-11, at least the level
- * width) and the layout (bits 13-14: 0 linear rows, 3 2x2 texel patches).
+ * width) and the layout (bits 13-14: 0 linear rows, 2 32x32 texel patches
+ * of 2x2 texel subpatches, texel (x, y) at (y & ~31) * W + (y & 0x1e) * 32
+ * + (y & 1) * 2 + (x & ~31) * 32 + (x & 0x1e) * 2 + (x & 1) for map width
+ * W, bounded as whole patches; 3 2x2 texel patches).
  * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
  * read_mode 0 disables the unit.
  *

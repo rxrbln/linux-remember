@@ -440,10 +440,12 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 			u64 texels;
 
 			if ((pkt.map_width[i] & ~(PM3_TMW_WIDTH_MASK | PM3_TMW_LAYOUT_MASK)) ||
-			    (layout && layout != PM3_TMW_LAYOUT_PATCH2) || mw < w)
+			    layout == 1 || mw < w)
 				return GLINT_REJECT(s, "texture map width 0x%x level %u",
 						    pkt.map_width[i], i);
-			if (layout == PM3_TMW_LAYOUT_PATCH2)
+			if (layout == PM3_TMW_LAYOUT_PATCH32_2)
+				texels = (u64)ALIGN(h, 32) * ALIGN(mw, 32);
+			else if (layout == PM3_TMW_LAYOUT_PATCH2)
 				texels = (u64)ALIGN(h, 2) * ALIGN(mw, 2);
 			else
 				texels = (u64)(h - 1) * mw + w;
