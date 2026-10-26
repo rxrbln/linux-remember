@@ -99,6 +99,21 @@ void glint_ring_emit(struct glint_device *gdev, u32 dw)
 	gdev->slot_tail += 4;
 }
 
+/* n data dwords of a command, reserved before */
+void glint_ring_emit_data(struct glint_device *gdev, const u32 *data, unsigned int n)
+{
+	struct glint_dma_slot *slot = glint_build_slot(gdev);
+	__le32 *dst = slot->cpu + gdev->slot_tail;
+	unsigned int i;
+
+	if (IS_ENABLED(CONFIG_CPU_LITTLE_ENDIAN))
+		memcpy(dst, data, n * 4);
+	else
+		for (i = 0; i < n; i++)
+			dst[i] = cpu_to_le32(data[i]);
+	gdev->slot_tail += n * 4;
+}
+
 void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val)
 {
 	glint_ring_emit(gdev, GLINT_CMD_HOLD(tag, 1));

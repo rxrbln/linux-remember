@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 OR MIT */
 /*
- * Private header of the 3Dlabs GLINT Gamma and Permedia 2 DRM driver.
+ * Private header of the 3Dlabs GLINT Gamma, Permedia 2 and Permedia 3 DRM
+ * driver.
  *
  * Register usage follows the removed gamma DRM driver, the gamma DRI1 Mesa
- * driver, pm2fb, the xf86-video-glint X driver and, for the Permedia 2, the
- * TVP4020 Programmer's Reference Manual ("PRM p." = PDF page).
+ * driver, pm2fb, pm3fb, the xf86-video-glint X driver and, for the
+ * Permedia 2, the TVP4020 Programmer's Reference Manual ("PRM p." = PDF
+ * page).  Permedia 3 tags not in pm3fb.h or the X driver were taken from
+ * the command words of the 3Dlabs Windows 2000 display driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -33,10 +36,10 @@
 
 #define DRIVER_AUTHOR		"René Rebe"
 #define DRIVER_NAME		"glint"
-#define DRIVER_DESC		"3Dlabs GLINT Gamma and Permedia 2"
+#define DRIVER_DESC		"3Dlabs GLINT Gamma, Permedia 2 and Permedia 3"
 
 #define DRIVER_MAJOR		1
-#define DRIVER_MINOR		1
+#define DRIVER_MINOR		2
 #define DRIVER_PATCHLEVEL	0
 
 #define GLINT_MAX_RASTERIZERS	2
@@ -69,6 +72,7 @@ enum glint_family {
 	GLINT_FAMILY_GAMMA,
 	GLINT_FAMILY_PERMEDIA2,
 	GLINT_FAMILY_PERMEDIA2V,
+	GLINT_FAMILY_PERMEDIA3,
 };
 
 /* Chip family specific parts, selected at probe */
@@ -166,9 +170,13 @@ struct glint_device {
 	u32 pm2_mem_control;
 	u32 pm2_boot_address;
 	u32 pm2_mem_config;
+	/* Permedia 2 and 3: Sync fences through the output FIFO */
 	u32 pm2_irq_mask;	/* IntFlags bit of the Sync interrupt, 0 polls */
 	bool pm2_sync_data;	/* the next output FIFO word is Sync data */
 	bool pm2_sync_intr;	/* Syncs of the trailer request the interrupt */
+
+	/* Permedia 3: LocalMem* setup restored after a soft reset */
+	u32 pm3_local_mem[5];
 };
 
 struct glint_bo {
@@ -238,6 +246,16 @@ struct glint_submit {
 	u32 fb_pprod;		/* FBReadMode bits owned by the kernel */
 	u32 lb_pprod;		/* LBReadMode bits owned by the kernel */
 	u32 lb_base;		/* LBWindowBase */
+
+	/* Permedia 3 render target */
+	u32 pm3_lb_mode;	/* LB*Mode width and Packed16 bits */
+	u32 pm3_fb_addr;	/* FBWriteBufferAddr0 */
+	u32 pm3_pitch;		/* pixels */
+	u32 pm3_tex_size[2];	/* log2 height << 4 | log2 width per unit, 0 unbound */
+	u32 pm3_tex_slots[2];	/* TextureBaseAddr slots bound per unit */
+	u32 pm3_tex_rm0;	/* TextureReadMode0 */
+	bool pm3_tex_share;	/* unit 1 reads the texture of unit 0 */
+	bool pm3_tex_3d;	/* unit 0 reads a 3D texture with both units */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -262,6 +280,7 @@ void glint_dma_fini(struct glint_device *gdev);
 bool glint_wait_fifo(struct glint_device *gdev, u32 n);
 int glint_ring_begin(struct glint_device *gdev, unsigned int ndw);
 void glint_ring_emit(struct glint_device *gdev, u32 dw);
+void glint_ring_emit_data(struct glint_device *gdev, const u32 *data, unsigned int n);
 void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val);
 int glint_ring_kick(struct glint_device *gdev);
 void glint_dma_start_pending(struct glint_device *gdev);
@@ -309,8 +328,24 @@ int glint_reserve_default(struct glint_device *gdev);
 void glint_reserve_file_close(struct glint_device *gdev,
 			      struct drm_file *file_priv);
 
-				/* glint_pm2.c */
+				/* glint_pm2.c, the control helpers shared with the Permedia 3 */
 extern const struct glint_chip_ops glint_pm2_ops;
+int glint_pm2_dma_init(struct glint_device *gdev);
+void glint_pm2_dma_hw_init(struct glint_device *gdev);
+void glint_pm2_dma_start(struct glint_device *gdev, struct glint_dma_slot *slot);
+void glint_pm2_emit_trailer(struct glint_device *gdev, u64 seq);
+void glint_pm2_read_output(struct glint_device *gdev);
+void glint_pm2_drain_output(struct glint_device *gdev);
+int glint_pm2_irq_setup(struct glint_device *gdev, int bit);
+void glint_pm2_irq_fini(struct glint_device *gdev);
+void glint_pm2_irq_discover(struct glint_device *gdev);
+
+				/* glint_pm3.c */
+extern const struct glint_chip_ops glint_pm3_ops;
+
+				/* glint_pm3_submit.c */
+int glint_pm3_emit_reset(struct glint_submit *s);
+int glint_pm3_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw);
 
 				/* glint_pm2_submit.c */
 int glint_pm2_emit_reset(struct glint_submit *s);
@@ -538,5 +573,151 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM2_SYNC_INTERRUPT		(1u << 31)	/* PRM p.254 */
 #define PM2_MAX_SCREEN			2047	/* 11 bit ScreenSize (PRM p.247) */
 #define PM2_MAX_PITCH			2048
+
+/* Permedia 3 control registers (pm3fb.h), the others as on the Permedia 2 */
+#define PM3_MEMBYPASSWRITEMASK		0x1008
+#define PM3_LOCALMEMCAPS		0x1018	/* LocalMem* registers, 8 apart */
+#define PM3_LOCALMEM_REGS		5
+#define PM3_BYAPERTURE1MODE		0x0300
+#define PM3_BYAPERTURE2MODE		0x0328
+#define PM3_SCREENBASE			0x3000	/* 128 bit words */
+#define PM3_SCREENSTRIDE		0x3008	/* 128 bit words */
+#define PM3_VTOTAL			0x3038
+#define PM3_VBEND			0x3040
+#define PM3_VIDEOCONTROL		0x3058
+#	define PM3_VIDEO_ENABLE			(1u << 0)
+#define PM3_VIDEO_REGS_END		0x3080
+#define PM3_REGS_SIZE			0x10000	/* the byte swapped copy follows */
+#define PM3_APERTURE_SIZE		SZ_64M
+
+/* Permedia 3 tags: register offset 0x8000 + 8 * tag (pm3fb.h) */
+#define PM3_TAG_PIXELSIZE		0x018	/* 0 32 bpp, 1 16 bpp, 2 8 bpp */
+#	define PM3_PIXELSIZE_ALL_UNITS		0x15555	/* 2 bit fields of 9 units */
+#	define PM3_PIXELSIZE_LB_SHIFT		14
+#	define PM3_PIXELSIZE_INDIVIDUAL		(1u << 31)
+#define PM3_TAG_SPANCOLORMASK		0x02d
+#define PM3_TAG_TEXTURECOORDMODE	0x070
+#define PM3_TAG_TEXTURECACHECONTROL	0x092
+#	define PM3_TCC_INVALIDATE		3	/* glintdd */
+#define PM3_TAG_LUTADDRESS		0x09a
+#define PM3_TAG_LUTTRANSFER		0x09b
+#define PM3_TAG_TEXTUREFILTERMODE	0x09c
+#define PM3_TAG_TEXTUREBASEADDR(n)	(0x0a0 + (n))
+#define PM3_TEXTUREBASEADDR_COUNT	16
+#define PM3_TAG_TEXTUREMAPWIDTH(n)	(0x0b0 + (n))
+#	define PM3_TMW_WIDTH_MASK		0xfff
+#	define PM3_TMW_BORDERLAYOUT		(1u << 12)
+#	define PM3_TMW_LAYOUT_SHIFT		13
+#	define PM3_TMW_LAYOUT_MASK		(3u << 13)
+#	define PM3_TMW_LAYOUT_PATCH32_2		2
+#	define PM3_TMW_LAYOUT_PATCH2		3
+#	define PM3_TMW_HOSTTEXTURE		(1u << 15)
+#define PM3_TEXTURE_SLOTS		16
+#define PM3_TAG_TEXTUREREADMODE		0x0ce	/* the Permedia 2 register */
+#define PM3_TAG_TEXTUREAPPLICATIONMODE	0x0d0
+#define PM3_TAG_CHROMATESTMODE		0x1e3
+#define PM3_TAG_YUVMODE			0x1e0
+#define PM3_TAG_DELTAMODE		0x260
+#define PM3_TAG_DRAWTRIANGLE		0x261
+#define PM3_TAG_DRAWLINE01		0x263
+#define PM3_TAG_DRAWLINE10		0x264
+#define PM3_TAG_DELTACONTROL		0x26a
+#define PM3_TAG_XBIAS			0x290
+#define PM3_TAG_YBIAS			0x291
+#define PM3_TAG_FBDESTREADBUFFERADDR(n)	(0x5d0 + (n))
+#define PM3_TAG_FBDESTREADBUFFEROFFSET(n) (0x5d4 + (n))
+#define PM3_TAG_FBDESTREADBUFFERWIDTH(n) (0x5d8 + (n))
+#define PM3_TAG_FBDESTREADMODE		0x5dc
+#	define PM3_FBDRM_READENABLE		(1u << 0)
+#	define PM3_FBDRM_ENABLE0		(1u << 8)
+#	define PM3_FBDRM_USER			(PM3_FBDRM_READENABLE | PM3_FBDRM_ENABLE0 | \
+						 (1u << 26) | (1u << 27))
+#define PM3_TAG_FBDESTREADENABLES	0x5dd
+#define PM3_TAG_FBSOURCEREADMODE	0x5e0
+#	define PM3_FBSRM_READENABLE		(1u << 0)
+#	define PM3_FBSRM_BLOCKING		(1u << 11)
+#define PM3_TAG_FBSOURCEREADBUFFERADDR	0x5e1
+#define PM3_TAG_FBSOURCEREADBUFFEROFFSET 0x5e2
+#define PM3_TAG_FBSOURCEREADBUFFERWIDTH	0x5e3
+#define PM3_TAG_ALPHABLENDCOLORMODE	0x5f4
+#define PM3_TAG_ALPHABLENDALPHAMODE	0x5f5
+#define PM3_TAG_FBWRITEBUFFERADDR(n)	(0x600 + (n))
+#define PM3_TAG_FBWRITEBUFFEROFFSET(n)	(0x604 + (n))
+#define PM3_TAG_FBWRITEBUFFERWIDTH(n)	(0x608 + (n))
+#define PM3_FB_BUFFERS			4
+#	define PM3_FBWM_WRITEENABLE		(1u << 0)
+#	define PM3_FBWM_REPLICATE		(1u << 4)
+#	define PM3_FBWM_OPAQUESPAN		(1u << 5)
+#	define PM3_FBWM_ENABLE0			(1u << 12)
+#	define PM3_FBWM_USER			(PM3_FBWM_WRITEENABLE | PM3_FBWM_REPLICATE | \
+						 PM3_FBWM_OPAQUESPAN)
+#define PM3_TAG_SIZEOFFRAMEBUFFER	0x615
+#define PM3_TAG_TEXTURECOMPOSITEMODE	0x660
+#define PM3_TAG_TEXTURECOMPOSITE(n)	(0x661 + (n))	/* color/alpha mode 0/1 */
+#define PM3_TAG_TEXTUREINDEXMODE(n)	(0x667 + (n))
+#define PM3_TAG_LUTMODE			0x66f
+#	define PM3_LUTMODE_DEFAULT		0x20	/* Windows driver without palette */
+/* Named after the Windows driver's state list order, values from its context init */
+#define PM3_TAG_TEXTURELODBIAS(n)	(0x08a + (n))	/* S, T; 8 fraction bits */
+#define PM3_TAG_LODRANGE(n)		(0x669 + (n))
+#	define PM3_LODRANGE_DEFAULT		0xc00000
+#define PM3_TAG_TEXTURECACHEREPLACEMENTMODE 0x66b
+#	define PM3_TCRM_DEFAULT			7
+#define PM3_TAG_TEXTURELAYOUTMODE	0x686
+#	define PM3_TLM_DEFAULT			0xc71	/* cache policy of the Windows driver */
+#define PM3_TAG_TEXTUREREADMODE01(n)	(0x680 + (n))
+/* TextureReadMode0/1 fields as the Windows OpenGL driver programs them */
+#	define PM3_TRM_ENABLE			(1u << 0)
+#	define PM3_TRM_WIDTH_SHIFT		1	/* log2, 4 bits, then height */
+#	define PM3_TRM_LOG2_MASK		0xf
+#	define PM3_TRM_MAX_LOG2			11
+#	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
+#	define PM3_TRM_TEXELSIZE_MASK		(3u << 9)
+#	define PM3_TRM_COMBINECACHES		(1u << 12)
+#	define PM3_TRM_BASELEVEL_SHIFT		13
+#	define PM3_TRM_MAXLEVEL_SHIFT		17
+/* bit 21 selects logical (page table) texture addresses (Windows OpenGL driver) */
+#	define PM3_TRM_USER			0x019fffff	/* no logical addresses, unknown bits */
+#	define PM3_TRM_TYPE_SHIFT		23
+#	define PM3_TRM_TYPE_MASK		(3u << 23)	/* 1 LUT, 2 UYVY, 3 YUYV (measured) */
+#	define PM3_TRM_LEVELS_MASK		(0xffu << 13)	/* base and maximum slot */
+#	define PM3_TRM_3D			(1u << 11)
+#define PM3_TIM_SIZE_MASK		0x1fe	/* TextureIndexMode log2 width, height */
+#define PM3_TIM_BORDER			(1u << 9)
+#define PM3_TIM_3D			(1u << 19)
+#define PM3_TCM_SIZE_SHIFT		9	/* TextureCoordMode unit 0 log2 sizes */
+#define PM3_TCM_SIZE_MASK		(0xffu << 9)
+#define PM3_TAG_TEXTUREMAPSIZE		0x685
+#define PM3_TAG_LBDESTREADMODE		0x6a0
+#define PM3_TAG_LBDESTREADENABLES	0x6a1
+#define PM3_TAG_LBDESTREADBUFFERADDR	0x6a2
+#define PM3_TAG_LBDESTREADBUFFEROFFSET	0x6a3
+#define PM3_TAG_LBSOURCEREADMODE	0x6a4
+#define PM3_TAG_LBSOURCEREADBUFFERADDR	0x6a5
+#define PM3_TAG_LBSOURCEREADBUFFEROFFSET 0x6a6
+#define PM3_TAG_GIDMODE			0x6a7
+#define PM3_TAG_LBWRITEBUFFERADDR	0x6a8
+#define PM3_TAG_LBWRITEBUFFEROFFSET	0x6a9
+/* LBDestReadMode and LBWriteMode share the width and Packed16 fields */
+#	define PM3_LBM_ENABLE			(1u << 0)
+#	define PM3_LBDRM_USERREADENABLES	(1u << 10)
+#	define PM3_LBM_PACKED16			(1u << 11)
+#	define PM3_LBM_WIDTH_SHIFT		12
+/* LBWriteMode byte enables, all set by the Windows driver */
+#	define PM3_LBWM_BYTEENABLES		(0xfu << 24)
+#define PM3_TAG_RECTANGLEPOSITION	0x6c0
+#define PM3_TAG_CONFIG2D		0x6c3
+#	define PM3_CONFIG2D_FOREGROUNDROP(r)	((1u << 6) | ((r) << 7))
+#	define PM3_CONFIG2D_FBWRITEENABLE	(1u << 17)
+#	define PM3_CONFIG2D_BLOCKING		(1u << 18)
+#define PM3_TAG_RENDER2D		0x6c8
+#define PM3_TAG_FBSOURCEDATA		0x155
+#	define PM3_RENDER2D_SYNCONHOSTDATA	(1u << 12)
+#	define PM3_RENDER2D_FBSOURCEREAD	(1u << 14)
+#	define PM3_RENDER2D_SPANOPERATION	(1u << 15)
+#	define PM3_RENDER2D_XPOSITIVE		(1u << 28)
+#	define PM3_RENDER2D_YPOSITIVE		(1u << 29)
+#define PM3_NUM_TAGS			0x6d0
+#define PM3_MAX_SCREEN			4095	/* 12 bit buffer widths and 2D sizes */
 
 #endif
