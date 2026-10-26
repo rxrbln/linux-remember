@@ -143,6 +143,7 @@ struct mga_device {
 	struct work_struct pio_work;
 	__le32 *storm_list;	/* 1064SG/2164W primary list, batches run as */
 	u32 storm_list_bus;	/* secondary buffers like the Win9x HAL does */
+	u32 storm_list_tail;
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
@@ -278,6 +279,7 @@ int mga_warp_init(struct mga_device *mdev);
 int mga_irq_init(struct mga_device *mdev);
 void mga_irq_fini(struct mga_device *mdev);
 void mga_fence_process(struct mga_device *mdev);
+void mga_fence_poll_arm(struct mga_device *mdev);
 struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
 bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
 int mga_seq_wait(struct mga_device *mdev, u64 seqno);
@@ -489,6 +491,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_VLINEPEN			(1 << 5)
 #	define MGA_DWGENGSTS			(1 << 16)
 #	define MGA_ENDPRDMASTS			(1 << 17)
+#	define MGA_STORM_STATUS_B5		(1 << 5)	/* HAL: append, no restart */
 #define MGA_STENCIL			0x2cc8
 #define MGA_STENCILCTL			0x2ccc
 

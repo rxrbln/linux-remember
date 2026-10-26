@@ -112,8 +112,10 @@ static bool __mga_fence_process(struct mga_device *mdev)
 	mga_dma_start_pending(mdev);
 	if (mdev->seq_retired == mdev->seq_queued && !mdev->starved_since)
 		mdev->starved_since = ktime_get();
-	/* The soft trap interrupt can arrive before the tag, keep looking */
-	poll = mdev->seq_retired != mdev->seq_emitted;
+	/* The soft trap interrupt can arrive before the tag, keep looking,
+	 * the storm list starts queued batches once the DMA ended
+	 */
+	poll = mdev->seq_retired != mdev->seq_queued;
 
 	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
 		if (f->base.seqno > mdev->seq_retired)
@@ -131,6 +133,14 @@ static bool __mga_fence_process(struct mga_device *mdev)
 
 	wake_up_all(&mdev->fence_queue);
 	return poll;
+}
+
+/* Completion without interrupt: poll until the queued batches retired */
+void mga_fence_poll_arm(struct mga_device *mdev)
+{
+	if (!hrtimer_is_queued(&mdev->idle_timer))
+		hrtimer_start(&mdev->idle_timer, mga_idle_poll(mdev),
+			      HRTIMER_MODE_REL_HARD);
 }
 
 void mga_fence_process(struct mga_device *mdev)
