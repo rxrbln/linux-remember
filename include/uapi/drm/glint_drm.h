@@ -515,16 +515,17 @@ struct drm_glint_engine {
 	__u32 pad;
 };
 
-/* DRM master only, Permedia 2 (not the Permedia 3): display the frame at offset in the buffer
- * object from the next vertical blank on, queued behind all submitted
- * commands (SuspendUntilFrameBlank, PRM p.35, p.244); later frame buffer
- * accesses wait for that blank.  The buffer stays pinned in video memory
+/* DRM master only, Permedia 2 and 3: display the frame at offset in the
+ * buffer object from the next vertical blank on, queued behind all
+ * submitted commands (SuspendUntilFrameBlank, PRM p.35, p.244); later frame
+ * buffer accesses wait for that blank.  The offset is a multiple of 8
+ * bytes, 16 on the Permedia 3.  The buffer stays pinned in video memory
  * while it may be displayed.  The caller must not hold the engine.
  */
 struct drm_glint_flip {
 	__u32 handle;
 	__u32 pad;
-	__u64 offset;		/* bytes, multiple of 8 */
+	__u64 offset;		/* bytes, multiple of 8 (16 on the Permedia 3) */
 };
 
 #if defined(__cplusplus)

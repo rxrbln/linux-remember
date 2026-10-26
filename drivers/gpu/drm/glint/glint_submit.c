@@ -958,7 +958,7 @@ void glint_engine_release(struct glint_device *gdev, struct drm_file *file_priv)
 }
 
 /* ================================================================
- * Page flips of the display driver, Permedia 2
+ * Page flips of the display driver, Permedia 2 and 3
  */
 
 struct glint_flip_release {
@@ -1009,9 +1009,12 @@ int glint_flip_ioctl(struct drm_device *dev, void *data,
 	bool screen;
 	int ret;
 
+	/* ScreenBase counts 64 bit words, 128 bit words on the Permedia 3 */
+	const unsigned int shift = gdev->family == GLINT_FAMILY_PERMEDIA3 ? 4 : 3;
+
 	if (!gdev->flip_wq)
 		return -EOPNOTSUPP;
-	if (args->pad || args->offset % 8)
+	if (args->pad || args->offset % BIT(shift))
 		return -EINVAL;
 
 	gem = drm_gem_object_lookup(file_priv, args->handle);
@@ -1055,11 +1058,11 @@ int glint_flip_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_unlock;
 
-	/* ScreenBase counts 64 bit words (X driver GLINTAdjustFrame) */
+	/* Windows display driver flips the Permedia 3 the same way (glintdd) */
 	seq_start = gdev->seq_queued;
 	ret = glint_ring_begin(gdev, 2);
 	if (!ret) {
-		glint_ring_reg(gdev, PM2_TAG_SUSPENDUNTILFRAMEBLANK, addr >> 3);
+		glint_ring_reg(gdev, PM2_TAG_SUSPENDUNTILFRAMEBLANK, addr >> shift);
 		ret = glint_ring_kick(gdev);
 	}
 	if (gdev->seq_queued != seq_start) {

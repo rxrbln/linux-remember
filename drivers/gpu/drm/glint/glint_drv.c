@@ -383,9 +383,8 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	if (gdev->ops->late_init)
 		gdev->ops->late_init(gdev);
 
-	/* Without the queue flips are refused, the Permedia 3 has no frame blank wait */
-	if (gdev->family == GLINT_FAMILY_PERMEDIA2 ||
-	    gdev->family == GLINT_FAMILY_PERMEDIA2V)
+	/* Without the queue flips are refused */
+	if (gdev->family != GLINT_FAMILY_GAMMA)
 		gdev->flip_wq = alloc_ordered_workqueue("glint-flip", 0);
 
 	ret = drm_dev_register(dev, 0);
