@@ -463,6 +463,10 @@ struct drm_glint_pkt_pm2_texture {
  * through TextureDownloadOffset/TextureData, followed by a
  * WaitForCompletion; texels are packed into the dwords with the first texel
  * in the least significant bits.
+ *
+ * Permedia 3: likewise into a VRAM buffer (offset a multiple of 4), written
+ * by the 2D unit as host data (SyncOnHostData, FBSourceData) after earlier
+ * reads finished; the engine state is reset afterwards as after a BLIT.
  */
 struct drm_glint_pkt_texupload {
 	__u32 bo;		/* LB buffer */

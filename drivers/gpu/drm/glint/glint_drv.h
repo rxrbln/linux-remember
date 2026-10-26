@@ -280,6 +280,7 @@ void glint_dma_fini(struct glint_device *gdev);
 bool glint_wait_fifo(struct glint_device *gdev, u32 n);
 int glint_ring_begin(struct glint_device *gdev, unsigned int ndw);
 void glint_ring_emit(struct glint_device *gdev, u32 dw);
+void glint_ring_emit_data(struct glint_device *gdev, const u32 *data, unsigned int n);
 void glint_ring_reg(struct glint_device *gdev, u32 tag, u32 val);
 int glint_ring_kick(struct glint_device *gdev);
 void glint_dma_start_pending(struct glint_device *gdev);
@@ -710,6 +711,8 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM3_CONFIG2D_FBWRITEENABLE	(1u << 17)
 #	define PM3_CONFIG2D_BLOCKING		(1u << 18)
 #define PM3_TAG_RENDER2D		0x6c8
+#define PM3_TAG_FBSOURCEDATA		0x155
+#	define PM3_RENDER2D_SYNCONHOSTDATA	(1u << 12)
 #	define PM3_RENDER2D_FBSOURCEREAD	(1u << 14)
 #	define PM3_RENDER2D_SPANOPERATION	(1u << 15)
 #	define PM3_RENDER2D_XPOSITIVE		(1u << 28)

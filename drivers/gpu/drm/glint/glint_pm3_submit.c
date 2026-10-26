@@ -634,6 +634,117 @@ static int glint_pm3_pkt_blit(struct glint_submit *s, const u32 *data)
 	return glint_pm3_emit_reset(s);
 }
 
+/*
+ * One rectangle of host data dwords through the 2D unit at (x, y) of a
+ * 1024 pixel pitch, all in one DMA slot: the trailer ending a slot would
+ * go to the 2D unit waiting for host data
+ */
+static int glint_pm3_upload_rect(struct glint_submit *s, u32 x, u32 y, u32 w, u32 h,
+				 const u32 *data)
+{
+	u32 n = w * h, chunk;
+	int ret;
+
+	ret = glint_ring_begin(s->gdev, 2 * 4 + n + DIV_ROUND_UP(n, GLINT_MAX_CMD));
+	if (ret)
+		return ret;
+	glint_pm3_reg(s, 0x031, (y << 16) | x);			/* ScissorMinXY */
+	glint_pm3_reg(s, 0x032, ((y + h) << 16) | (x + w));	/* ScissorMaxXY */
+	glint_pm3_reg(s, PM3_TAG_RECTANGLEPOSITION, (y << 16) | x);
+	glint_pm3_reg(s, PM3_TAG_RENDER2D, PM3_RENDER2D_SPANOPERATION |
+		      PM3_RENDER2D_SYNCONHOSTDATA | PM3_RENDER2D_XPOSITIVE |
+		      PM3_RENDER2D_YPOSITIVE | (h << 16) | w);
+	while (n) {
+		chunk = min_t(u32, n, GLINT_MAX_CMD);
+		glint_ring_emit(s->gdev, GLINT_CMD_HOLD(PM3_TAG_FBSOURCEDATA, chunk));
+		glint_ring_emit_data(s->gdev, data, chunk);
+		data += chunk;
+		n -= chunk;
+	}
+	return 0;
+}
+
+#define PM3_UPLOAD_PITCH	1024
+#define PM3_UPLOAD_ROWS		14	/* 14336 dwords fit a DMA slot */
+
+/*
+ * Data dwords to consecutive 32 bit words of a VRAM buffer: host data of
+ * the 2D unit (SyncOnHostData, FBSourceData) into 32 bit pixels of a
+ * 1024 pixel pitch surface, fed by the bus master DMA with the commands
+ */
+static int glint_pm3_pkt_texupload(struct glint_submit *s, const u32 *data, u32 ndw)
+{
+	const u32 hdr = sizeof(struct drm_glint_pkt_texupload) / 4;
+	struct drm_glint_pkt_texupload pkt;
+	u32 addr, base, x, n, w, rows;
+	int ret;
+
+	if (ndw <= hdr)
+		return GLINT_REJECT(s, "texupload of %u dwords", ndw);
+	memcpy(&pkt, data, sizeof(pkt));
+	data += hdr;
+	n = ndw - hdr;
+	if (pkt.pad[0] || pkt.pad[1])
+		return GLINT_REJECT(s, "texupload pad");
+	ret = glint_pm3_address(s, pkt.bo, pkt.offset, (u64)n * 4, 4,
+				GLINT_SUBMIT_BO_WRITE, &addr);
+	if (ret)
+		return ret;
+	if (!s->emit) {
+		glint_pm3_state_reset(s);
+		return 0;
+	}
+
+	ret = glint_pm3_emit_reset(s);
+	if (ret)
+		return ret;
+	ret = glint_ring_begin(s->gdev, 2 * 8);
+	if (ret)
+		return ret;
+	/* reads of the old texels finish first */
+	glint_pm3_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
+	glint_pm3_reg(s, PM3_TAG_PIXELSIZE, glint_pm3_pixel_size(4, 0));
+	glint_pm3_reg(s, PM3_TAG_FBWRITEBUFFEROFFSET(0), 0);
+	glint_pm3_reg(s, PM3_TAG_FBWRITEBUFFERWIDTH(0), PM3_UPLOAD_PITCH);
+	glint_pm3_reg(s, GLINT_TAG_FBWRITEMODE, PM3_FBWM_WRITEENABLE |
+		      PM3_FBWM_OPAQUESPAN | PM3_FBWM_ENABLE0);
+	glint_pm3_reg(s, GLINT_TAG_SCREENSIZE, ((PM3_UPLOAD_ROWS + 1) << 16) |
+		      PM3_UPLOAD_PITCH);
+	glint_pm3_reg(s, GLINT_TAG_SCISSORMODE, GLINT_SCISSOR_USER | GLINT_SCISSOR_SCREEN);
+	glint_pm3_reg(s, PM3_TAG_CONFIG2D, PM3_CONFIG2D_FOREGROUNDROP(3) |
+		      PM3_CONFIG2D_FBWRITEENABLE | (1u << 2) /* UserScissorEnable */);
+
+	/* a partial row up to the pitch, else whole rows, from each segment start */
+	while (n) {
+		base = addr & ~(GLINT_PM3_ADDR_ALIGN - 1);
+		x = (addr - base) / 4;
+		ret = glint_ring_begin(s->gdev, 2);
+		if (ret)
+			return ret;
+		glint_pm3_reg(s, PM3_TAG_FBWRITEBUFFERADDR(0), base);
+		if (x || n < PM3_UPLOAD_PITCH) {
+			w = min_t(u32, n, PM3_UPLOAD_PITCH - x);
+			ret = glint_pm3_upload_rect(s, x, 0, w, 1, data);
+		} else {
+			rows = min_t(u32, n / PM3_UPLOAD_PITCH, PM3_UPLOAD_ROWS);
+			w = rows * PM3_UPLOAD_PITCH;
+			ret = glint_pm3_upload_rect(s, 0, 0, PM3_UPLOAD_PITCH, rows, data);
+		}
+		if (ret)
+			return ret;
+		data += w;
+		n -= w;
+		addr += w * 4;
+	}
+
+	ret = glint_ring_begin(s->gdev, 2 * 2);
+	if (ret)
+		return ret;
+	glint_pm3_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
+	glint_pm3_reg(s, PM3_TAG_CONFIG2D, 0);
+	return glint_pm3_emit_reset(s);
+}
+
 static const u32 glint_pm3_pkt_size[] = {
 	[GLINT_PKT_BLIT] = sizeof(struct drm_glint_pkt_blit) / 4,
 	[GLINT_PKT_PM3_TARGET] = sizeof(struct drm_glint_pkt_pm3_target) / 4,
@@ -657,7 +768,7 @@ int glint_pm3_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
 		if (len > ndw - pos)
 			return GLINT_REJECT(s, "packet 0x%x at %u overruns %u dwords",
 					    hdr, pos - 1, ndw);
-		if (type != GLINT_PKT_REGS &&
+		if (type != GLINT_PKT_REGS && type != GLINT_PKT_TEXUPLOAD &&
 		    (type >= ARRAY_SIZE(glint_pm3_pkt_size) ||
 		     !glint_pm3_pkt_size[type] || len != glint_pm3_pkt_size[type]))
 			return GLINT_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -675,6 +786,9 @@ int glint_pm3_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case GLINT_PKT_PM3_TEXTURE:
 			ret = glint_pm3_pkt_texture(s, data);
+			break;
+		case GLINT_PKT_TEXUPLOAD:
+			ret = glint_pm3_pkt_texupload(s, data, len);
 			break;
 		default:
 			ret = -EINVAL;
