@@ -349,16 +349,20 @@ struct drm_glint_pkt_target {
  * Permedia 3 texture of one unit (GLINT_PKT_PM3_TEXTURE).  read_mode is
  * TextureReadMode0/1: enable (bit 0), log2 width (bits 1-4) and height
  * (5-8) up to 11, texel size (9-10: 0 8 bit, 1 16 bit, 2 32 bit), bit 12,
- * the base (13-16) and maximum (17-20) level slot; 3D, logical (page
- * table) addressing (bit 21), texture type and the other bits are
- * rejected.  Level slot i (base <= i <= max)
+ * the base (13-16) and maximum (17-20) level slot, the texture type
+ * (23-24) 0 or with 16 bit texels 2 (UYVY 4:2:2 pairs) or 3 (YUYV),
+ * unpacked to B = Y, G = Cb, R = Cr (YUVMode converts them to RGB);
+ * 3D, logical (page table) addressing (bit 21), the LUT type 1 and the
+ * other bits are rejected.  Level slot i (base <= i <= max)
  * holds level i - base of max(width >> l, 2) x max(height >> l, 2) texels
  * (the hardware reads at least 2x2 texels of a level) at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
  * is TextureMapWidth: the width in texels (bits 0-11, at least the level
  * width) and the layout (bits 13-14: 0 linear rows, 2 32x32 texel patches
  * of 2x2 texel subpatches, texel (x, y) at (y & ~31) * W + (y & 0x1e) * 32
  * + (y & 1) * 2 + (x & ~31) * 32 + (x & 0x1e) * 2 + (x & 1) for map width
- * W, bounded as whole patches; 3 2x2 texel patches).
+ * W, bounded as whole patches; 3 2x2 texel patches; the patch layouts
+ * take the map width down to a multiple of 8 texels for 8 bit texels, of
+ * 4 texels otherwise).
  * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
  * read_mode 0 disables the unit.
  *

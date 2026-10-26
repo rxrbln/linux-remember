@@ -676,7 +676,9 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM3_TRM_BASELEVEL_SHIFT		13
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
 /* bit 21 selects logical (page table) texture addresses (Windows OpenGL driver) */
-#	define PM3_TRM_USER			0x001fffff	/* no logical addresses, type, unknown bits */
+#	define PM3_TRM_USER			0x019fffff	/* no logical addresses, unknown bits */
+#	define PM3_TRM_TYPE_SHIFT		23
+#	define PM3_TRM_TYPE_MASK		(3u << 23)	/* 1 LUT, 2 UYVY, 3 YUYV (measured) */
 #	define PM3_TRM_LEVELS_MASK		(0xffu << 13)	/* base and maximum slot */
 #	define PM3_TRM_3D			(1u << 11)
 #define PM3_TIM_SIZE_MASK		0x1fe	/* TextureIndexMode log2 width, height */

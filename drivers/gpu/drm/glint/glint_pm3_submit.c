@@ -98,6 +98,7 @@ static const u8 glint_pm3_tag_class[PM3_NUM_TAGS] = {
 	[0x60c ... 0x614] = PM3_TAG_OK,		/* FBBlockColor0-3, FBBlockColorBack0-3, Back */
 	[0x618 ... 0x619] = PM3_TAG_OK,		/* ForegroundColor, BackgroundColor */
 	/* chroma test */
+	[PM3_TAG_YUVMODE] = PM3_TAG_OK,
 	[0x1e1 ... 0x1e3] = PM3_TAG_OK,		/* ChromaUpper, ChromaLower, ChromaTestMode */
 	/* Delta setup unit */
 	[0x200 ... 0x25f] = PM3_TAG_OK,		/* V0-V2 Fixed and Float */
@@ -394,7 +395,7 @@ static int glint_pm3_pkt_target(struct glint_submit *s, const u32 *data)
 static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 {
 	struct drm_glint_pkt_pm3_texture pkt;
-	u32 rm = 0, wl = 0, hl = 0, dl, base = 0, max = 0, bpt, slots = 0;
+	u32 rm = 0, wl = 0, hl = 0, dl, base = 0, max = 0, bpt, type, slots = 0;
 	u32 addr[PM3_TEXTURE_SLOTS];
 	bool is3d;
 	unsigned int i;
@@ -440,7 +441,10 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 		bpt = 1u << ((rm & PM3_TRM_TEXELSIZE_MASK) >> PM3_TRM_TEXELSIZE_SHIFT);
 		base = (rm >> PM3_TRM_BASELEVEL_SHIFT) & 0xf;
 		max = (rm >> PM3_TRM_MAXLEVEL_SHIFT) & 0xf;
-		if ((rm & ~PM3_TRM_USER) || (!is3d && (rm & PM3_TRM_3D)) || bpt > 4 ||
+		type = (rm & PM3_TRM_TYPE_MASK) >> PM3_TRM_TYPE_SHIFT;
+		/* the LUT type is not supported, 4:2:2 YUV needs 16 bit texels */
+		if (type == 1 || (type && bpt != 2) ||
+		    (rm & ~PM3_TRM_USER) || (!is3d && (rm & PM3_TRM_3D)) || bpt > 4 ||
 		    wl > PM3_TRM_MAX_LOG2 || hl > PM3_TRM_MAX_LOG2 || max < base ||
 		    (is3d && max != base))
 			return GLINT_REJECT(s, "texture read mode 0x%x", rm);
