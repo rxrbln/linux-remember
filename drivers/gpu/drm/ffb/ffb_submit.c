@@ -26,6 +26,7 @@ enum {
 	FFB_RC_CMP,
 	FFB_RC_ROP,
 	FFB_RC_VCLIP,
+	FFB_RC_STENCIL,		/* stencil state, FFB_CAP_STENCIL only */
 };
 
 #define RC(off, cls)	[FFB_REG_IDX(off)] = (cls)
@@ -91,6 +92,8 @@ static const u8 ffb_reg_class[FFB_NREGS] = {
 	RC(FFB_REG_FONTW, FFB_RC_STATE),
 	RC(FFB_REG_FONTINC, FFB_RC_STATE),
 	RC(FFB_REG_FONT, FFB_RC_DATA),
+	RC(FFB_REG_STENCIL, FFB_RC_STENCIL),
+	RC(FFB_REG_STENCILCTL, FFB_RC_STENCIL),
 	RC(FFB_REG_DCSS1, FFB_RC_STATE2),
 	RC(FFB_REG_DCSS2, FFB_RC_STATE2),
 	RC(FFB_REG_DCSS3, FFB_RC_STATE2),
@@ -141,6 +144,13 @@ static int ffb_write_user_reg(struct ffb_device *fdev, struct ffb_ctx *ctx,
 			return -EINVAL;
 		fallthrough;
 	case FFB_RC_STATE:
+		ctx->regs[idx] = val;
+		break;
+	case FFB_RC_STENCIL:
+		if (!(fdev->caps & FFB_CAP_STENCIL))
+			return -EINVAL;
+		if (off == FFB_REG_STENCILCTL)
+			val &= ~FFB_STENCILCTL_RSVD;
 		ctx->regs[idx] = val;
 		break;
 	case FFB_RC_DRAWOP:
@@ -453,7 +463,9 @@ int ffb_pixels_ioctl(struct drm_device *dev, void *data,
 	struct ffb_view *view;
 	int ret;
 
-	if (args->flags || args->op > FFB_PIXELS_WRITE)
+	if ((args->flags & ~FFB_PIXELS_STENCIL) || args->op > FFB_PIXELS_WRITE ||
+	    ((args->flags & FFB_PIXELS_STENCIL) &&
+	     (args->op != FFB_PIXELS_WRITE || !(fdev->caps & FFB_CAP_STENCIL))))
 		return -EINVAL;
 
 	view = ffb_view_lookup(file_priv, args->handle);

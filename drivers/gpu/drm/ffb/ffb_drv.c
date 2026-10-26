@@ -402,7 +402,8 @@ static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
 
 	if (of_node_name_eq(np, "SUNW,afb")) {
 		fdev->board = FFB_BOARD_AFB;
-		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER;
+		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER |
+			     FFB_CAP_STENCIL;
 		return 0;
 	}
 

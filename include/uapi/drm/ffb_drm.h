@@ -86,6 +86,7 @@ extern "C" {
 
 #define FFB_CAP_DOUBLE_BUFFER	0x1	/* plane B available */
 #define FFB_CAP_Z_BUFFER	0x2	/* plane C available */
+#define FFB_CAP_STENCIL		0x4	/* 4-bit stencil test in plane C (Elite3D) */
 
 struct drm_ffb_getparam {
 	__u32 param;
@@ -174,10 +175,13 @@ struct drm_ffb_wait {
  * Color views: 0xXXBBGGRR, the X (WID) byte is ignored on writes and writes
  * only reach pixels of the view's window.  Depth views: Z in bits 0-27 and
  * Y in bits 28-31 on reads, writes only update Z.  Pixels outside the
- * screen read as zero.
+ * screen read as zero.  With FFB_PIXELS_STENCIL depth view writes update
+ * only Y (FFB_CAP_STENCIL).
  */
 #define FFB_PIXELS_READ		0
 #define FFB_PIXELS_WRITE	1
+
+#define FFB_PIXELS_STENCIL	0x1	/* flags */
 
 struct drm_ffb_pixels {
 	__u32 handle;
@@ -304,6 +308,8 @@ struct drm_ffb_engine {
 #define FFB_REG_FONTW		0x318
 #define FFB_REG_FONTINC		0x31c
 #define FFB_REG_FONT		0x320
+#define FFB_REG_STENCIL		0x338	/* FFB_CAP_STENCIL */
+#define FFB_REG_STENCILCTL	0x33c	/* FFB_CAP_STENCIL */
 #define FFB_REG_DCSS1		0x350	/* FFB2 and later */
 #define FFB_REG_DCSS2		0x354
 #define FFB_REG_DCSS3		0x358

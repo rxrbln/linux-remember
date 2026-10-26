@@ -141,6 +141,8 @@ void ffb_ctx_init_regs(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	R(FFB_REG_ZPMASK) = 0x0fffffff;
 	R(FFB_REG_FONTW) = 32;
 	R(FFB_REG_FONTINC) = 1 << 16;
+	R(FFB_REG_STENCIL) = FFB_STENCIL_DEFAULT;
+	R(FFB_REG_STENCILCTL) = FFB_STENCILCTL_OFF;
 }
 
 static const u16 ffb_state_regs[] = {
@@ -156,6 +158,10 @@ static const u16 ffb_state_regs[] = {
 	FFB_REG_AUXCLIP(2), FFB_REG_AUXCLIP(2) + 4,
 	FFB_REG_AUXCLIP(3), FFB_REG_AUXCLIP(3) + 4,
 	FFB_REG_LPAT, FFB_REG_FONTXY, FFB_REG_FONTW, FFB_REG_FONTINC,
+};
+
+static const u16 ffb_stencil_regs[] = {
+	FFB_REG_STENCIL, FFB_REG_STENCILCTL,
 };
 
 /* These registers only exist on FFB2 and later chips */
@@ -264,6 +270,9 @@ int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	if (!ret && fdev->board != FFB_BOARD_FFB1)
 		ret = ffb_write_list(fdev, ctx, ffb2_state_regs,
 				     ARRAY_SIZE(ffb2_state_regs));
+	if (!ret && (fdev->caps & FFB_CAP_STENCIL))
+		ret = ffb_write_list(fdev, ctx, ffb_stencil_regs,
+				     ARRAY_SIZE(ffb_stencil_regs));
 	if (ret)
 		return ret;
 
@@ -480,6 +489,7 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 		  const struct drm_ffb_pixels *args)
 {
 	const bool depth = view->plane == FFB_PLANE_C;
+	const bool stencil = depth && (args->flags & FFB_PIXELS_STENCIL);
 	u8 __user *data = u64_to_user_ptr(args->data);
 	struct ffb_rect r;
 	u32 *buf, fbc, ppc;
@@ -508,6 +518,9 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 				     FFB_PPC_ZS_CONST | FFB_PPC_CS_VAR);
 	if (args->op == FFB_PIXELS_READ)
 		fbc |= FFB_FBC_DISABLED;
+	else if (stencil)
+		fbc |= FFB_FBC_WE_FORCEON | FFB_FBC_ZE_OFF | FFB_FBC_YE_ON |
+		       FFB_FBC_XE_OFF | FFB_FBC_RGBE_OFF;
 	else if (depth)
 		fbc |= FFB_FBC_WE_FORCEON | FFB_FBC_ZE_ON | FFB_FBC_YE_OFF |
 		       FFB_FBC_XE_OFF | FFB_FBC_RGBE_OFF;
@@ -516,6 +529,21 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 
 	ret = ffb_raw_setup(fdev, fbc, ppc, view->wid,
 			    depth ? 0xffffffff : 0x00ffffff);
+	if (!ret && stencil) {
+		/* Y of the written words replaces the stencil value */
+		const u32 regs[] = {
+			FFB_REG_PPC, (FFB_PPC_RAW & ~FFB_PPC_YS_MASK) |
+				     FFB_PPC_YS_VAR | FFB_PPC_ZS_CONST |
+				     FFB_PPC_CS_CONST,
+			FFB_REG_STENCIL, FFB_STENCIL_DEFAULT,
+			FFB_REG_STENCILCTL, FFB_STENCILCTL_REPLACE,
+			FFB_REG_YPMASK, 0xf,
+		};
+
+		ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
+		if (!ret)
+			ret = ffb_wait_idle(fdev);
+	}
 	if (!ret && args->op == FFB_PIXELS_READ)
 		ret = ffb_sfb_read_ahead(fdev, true);
 	if (ret)

@@ -42,8 +42,6 @@
 #define FFB_REG_SUVTX		0x100
 #define FFB_REG_FBCFG0		0x270
 #define FFB_REG_RAWSTENCILCTL	0x2cc
-#define FFB_REG_STENCIL		0x338
-#define FFB_REG_STENCILCTL	0x33c
 #define FFB_REG_UCSR		0x900
 #define FFB_REG_MER		0x980	/* mode enable */
 #define FFB_MER_DRA		0x00000040	/* no SFB read-ahead */
@@ -71,7 +69,9 @@
 #define FFB_PPC_TBE_OPAQUE	0x000200
 #define FFB_PPC_ZS_VAR		0x000080
 #define FFB_PPC_ZS_CONST	0x0000c0
+#define FFB_PPC_YS_VAR		0x000020
 #define FFB_PPC_YS_CONST	0x000030
+#define FFB_PPC_YS_MASK		0x000030
 #define FFB_PPC_XS_WID		0x000004
 #define FFB_PPC_XS_MASK		0x00000c
 #define FFB_PPC_CS_VAR		0x000002
@@ -97,6 +97,7 @@
 #define FFB_FBC_ZE_ON		0x00000800
 #define FFB_FBC_ZE_MASK		0x00000c00
 #define FFB_FBC_YE_OFF		0x00000100
+#define FFB_FBC_YE_ON		0x00000200
 #define FFB_FBC_YE_MASK		0x00000300
 #define FFB_FBC_XE_OFF		0x00000040
 #define FFB_FBC_XE_ON		0x00000080
@@ -119,6 +120,12 @@
 #define FFB_CMP_MATCH_EQ	0x82
 #define FFB_CMP_MAGN_ALWAYS	0x80
 #define FFB_MATCHAB_WID		0xff000000
+
+/* Stencil control: fail, zfail, zpass ops and function nibbles */
+#define FFB_STENCILCTL_OFF	0x11100000	/* keep, always */
+#define FFB_STENCILCTL_REPLACE	0x33300000
+#define FFB_STENCILCTL_RSVD	0x00080000	/* always written as zero */
+#define FFB_STENCIL_DEFAULT	0xf0000000
 
 #define FFB_UCSR_FIFO_MASK	0x00000fff
 #define FFB_UCSR_FB_BUSY	0x01000000
