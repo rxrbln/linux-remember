@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_MGA
-	tristate "Matrox G200/G400/G550 3D acceleration"
+	tristate "Matrox Mystique/Millennium II/G200/G400/G550 3D acceleration"
 	depends on DRM && PCI
 	depends on AGP || !AGP
 	select DRM_TTM
@@ -10,13 +10,17 @@ config DRM_MGA
 	help
 	  Render-only DRM driver providing GEM/TTM managed video memory and
 	  command submission for the 3D engine of Matrox G200, G400, G450
-	  and G550 cards, used by the Mesa mga DRI2 driver. Display is left
-	  to the X driver or another display driver. The WARP microcode
-	  matrox/g200_warp.fw or matrox/g400_warp.fw is required.
+	  and G550 cards, used by the Mesa mga DRI2 driver, and of the
+	  Mystique (MGA-1064SG) and Millennium II (MGA-2164W), used by the
+	  Mesa mystique DRI2 driver. Display is left to the X driver or
+	  another display driver. The G200 and later need the WARP microcode
+	  matrox/g200_warp.fw or matrox/g400_warp.fw.
 
 	  On AGP cards the GART is used for DMA and texturing when an AGP
 	  bridge driver is available (module parameter agpmode), otherwise
-	  PCI bus mastering is used.
+	  PCI bus mastering is used.  The Mystique and Millennium II also
+	  use bus master DMA by default, storm_dma=0 writes the commands by
+	  CPU through the pseudo-DMA window instead.
 
 	  The desktop G200 PCI IDs are also claimed by mgag200, only one
 	  of the two drivers can bind to such a card.

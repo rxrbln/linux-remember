@@ -1,4 +1,4 @@
-/* mga_drv.h -- Private header for the Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drv.h -- Private header for the Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Mon Dec 13 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -55,10 +55,10 @@
 #define DRIVER_AUTHOR		"Gareth Hughes, VA Linux Systems Inc."
 
 #define DRIVER_NAME		"mga"
-#define DRIVER_DESC		"Matrox G200/G400"
+#define DRIVER_DESC		"Matrox Mystique/Millennium II/G200/G400"
 
 #define DRIVER_MAJOR		4
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1	/* 1: MGA_SCANOUT */
 #define DRIVER_PATCHLEVEL	0
 
 #define MGA_PRIM_SLOTS		8	/* one running, the others queued */
@@ -128,6 +128,23 @@ struct mga_device {
 	struct mga_prim_slot prim[MGA_PRIM_SLOTS];
 	u32 prim_tail;		/* fill of the slot being built */
 	bool dma_started;	/* primary DMA ran since init or reset */
+	bool pio;		/* batches written to DMAWIN by the CPU */
+	bool storm_flush;	/* 051a/051b: 8 MACCESS writes before idle waits */
+	u32 storm_fastblt;	/* 2164W WRAM fast bitblt below this, 0: none */
+	u32 storm_maccess;	/* last MACCESS of the stream */
+
+	/* 1064SG/2164W batch completion without DWGSYNC: the last batch of a
+	 * submission fills one pixel of this private VRAM page with its seq
+	 */
+	u32 marker_offset;
+	u32 __iomem *marker;
+
+	/* CPU written batches are fed to DMAWIN by this worker */
+	struct workqueue_struct *pio_wq;
+	struct work_struct pio_work;
+	__le32 *storm_list;	/* 1064SG/2164W primary list, batches run as */
+	u32 storm_list_bus;	/* secondary buffers like the Win9x HAL does */
+	u32 storm_list_tail;
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
@@ -141,8 +158,11 @@ struct mga_device {
 	unsigned long agp_tt_pages;
 	u32 dma_access;		/* MGA_PAGPXFER for AGP DMA */
 
-	/* DMA byte swapping of the display driver, restored on engine handover */
+	/* DMA byte swapping (and mode) of the display driver, restored on
+	 * engine handover
+	 */
 	u32 ddx_dmadatasiz;
+	bool ddx_dmadatasiz_saved;	/* by a release of the display driver */
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
 	 * built, emitted ones started on the engine
@@ -173,6 +193,8 @@ struct mga_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct mga_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	struct list_head scanout_pins;	/* page flip buffers, pinned */
+	unsigned int scanout_nr;
 	u32 reserve_handle;
 };
 
@@ -216,6 +238,15 @@ static inline u32 mga_bo_vram_offset(struct mga_bo *bo)
 	return bo->tbo.resource->start << PAGE_SHIFT;
 }
 
+/* MGA-1064SG (Mystique) and MGA-2164W (Millennium II): no WARP setup engine,
+ * no AGP texturing, no DWGSYNC and no source/destination origin registers
+ */
+static inline bool mga_is_storm(struct mga_device *mdev)
+{
+	return mdev->chipset == MGA_CARD_TYPE_1064SG ||
+	       mdev->chipset == MGA_CARD_TYPE_2164W;
+}
+
 static inline bool mga_bo_in_agp(struct mga_bo *bo)
 {
 	return bo->tbo.resource->mem_type == TTM_PL_TT;
@@ -229,7 +260,9 @@ void mga_engine_reset(struct mga_device *mdev);
 int mga_ring_begin(struct mga_device *mdev, unsigned int nblocks);
 void mga_ring_block(struct mga_device *mdev, u32 reg0, u32 val0,
 		    u32 reg1, u32 val1, u32 reg2, u32 val2, u32 reg3, u32 val3);
+void mga_ring_raw(struct mga_device *mdev, const u32 *blocks, u32 nblocks);
 int mga_ring_kick(struct mga_device *mdev);
+int mga_ring_kick_final(struct mga_device *mdev);
 int mga_wait_idle_locked(struct mga_device *mdev);
 int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk);
 void mga_dma_save_swap(struct mga_device *mdev);
@@ -250,10 +283,13 @@ int mga_warp_init(struct mga_device *mdev);
 int mga_irq_init(struct mga_device *mdev);
 void mga_irq_fini(struct mga_device *mdev);
 void mga_fence_process(struct mga_device *mdev);
+void mga_fence_poll_arm(struct mga_device *mdev);
 struct dma_fence *mga_fence_create(struct mga_device *mdev, u64 seqno);
 bool mga_seq_retired(struct mga_device *mdev, u64 seqno);
 int mga_seq_wait(struct mga_device *mdev, u64 seqno);
 void mga_fence_fail_all(struct mga_device *mdev);
+bool mga_storm_marker_retire(struct mga_device *mdev, u64 *seq);
+bool mga_softrap_ack(struct mga_device *mdev);
 
 void mga_stats_init(struct mga_device *mdev);
 
@@ -278,6 +314,9 @@ int mga_fb_reserve_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv);
 int mga_reserve_console(struct mga_device *mdev);
 void mga_reserve_file_close(struct mga_device *mdev, struct drm_file *file_priv);
+int mga_scanout_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv);
+void mga_scanout_file_close(struct mga_device *mdev, struct drm_file *file_priv);
 
 				/* mga_submit.c */
 int mga_submit_ioctl(struct drm_device *dev, void *data,
@@ -290,6 +329,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #define MGA_READ(reg)		readl(mdev->mmio + (reg))
 #define MGA_WRITE8(reg, val)	writeb(val, mdev->mmio + (reg))
 #define MGA_WRITE(reg, val)	writel(val, mdev->mmio + (reg))
+
+#define MGA_DMAWIN_SIZE	0x1c00	/* pseudo-DMA window at the start of MMIO */
 
 #define DWGREG0		0x1c00
 #define DWGREG0_END	0x1dff
@@ -326,12 +367,15 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #define MGA_AR4				0x1c70
 #define MGA_AR5				0x1c74
 #define MGA_AR6				0x1c78
+#define MGA_BCOL			0x1c20
 
 #define MGA_CXBNDRY			0x1c80
 #define MGA_CXLEFT			0x1ca0
 #define MGA_CXRIGHT			0x1ca4
 
 #define MGA_DMAPAD			0x1c54
+#define MGA_DR0				0x1cc0
+#define MGA_DR15			0x1cfc
 #define MGA_DSTORG			0x2cb8
 #define MGA_DWGCTL			0x1c00
 #	define MGA_OPCOD_MASK			(15 << 0)
@@ -381,6 +425,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 
 #define MGA_FCOL			0x1c24
 #define MGA_FIFOSTATUS			0x1e10
+#	define MGA_FIFOCOUNT_MASK		0x7f
+#	define MGA_BEMPTY			(1 << 9)
 #define MGA_FOGCOL			0x1cf4
 #define MGA_FXBNDRY			0x1c84
 #define MGA_FXLEFT			0x1ca8
@@ -410,6 +456,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_MA_DIT555			(1u << 31)
 
 #define MGA_OPMODE			0x1e54
+#	define MGA_OPMODE_DMAMOD_MASK		(3 << 2)
 #	define MGA_OPMODE_DMADATASIZ_MASK	(3 << 8)
 #	define MGA_OPMODE_DIRDATASIZ_MASK	(3 << 16)
 #	define MGA_OPMODE_DIRDATASIZ_SHIFT	16
@@ -451,6 +498,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_VLINEPEN			(1 << 5)
 #	define MGA_DWGENGSTS			(1 << 16)
 #	define MGA_ENDPRDMASTS			(1 << 17)
+#	define MGA_STORM_STATUS_B5		(1 << 5)	/* HAL: append, no restart */
 #define MGA_STENCIL			0x2cc8
 #define MGA_STENCILCTL			0x2ccc
 
@@ -462,6 +510,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_TMC_TPITCHLIN		(1 << 8)
 #	define MGA_TMC_TPITCHEXT_SHIFT		9
 #	define MGA_TMC_TPITCHEXT_MASK		(0x7ff << 9)
+#	define MGA_TMC_TPITCH_SHIFT		16	/* 1064SG/2164W: 8 << n texels */
+#	define MGA_TMC_TPITCH_MASK		(7 << 16)
 #define MGA_TEXCTL2			0x2c3c
 #	define MGA_DUALTEX			(1 << 7)
 #	define MGA_G400_TC2_MAGIC		(1 << 15)
@@ -481,6 +531,8 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_TEXORGACC_AGP		(1 << 1)
 #	define MGA_TEXORGOFFSETSEL		(1 << 2)
 #	define MGA_TEXORG_ADDR_MASK		(~0x1fu)
+#define MGA_TMR0			0x2c00
+#define MGA_TMR8			0x2c20
 #define MGA_TEXORG1			0x2ca4
 #define MGA_TEXORG2			0x2ca8
 #define MGA_TEXORG3			0x2cac
@@ -511,6 +563,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_WCACHEFLUSH_ENABLE		(1 << 3)
 #define MGA_WVRTXSZ			0x1dcc
 
+#define MGA_XDST			0x1cb0
 #define MGA_YBOT			0x1c9c
 #define MGA_YDST			0x1c90
 #define MGA_YDSTLEN			0x1c88
@@ -561,6 +614,9 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 				 MGA_TRANSC |				\
 				 MGA_CLIPDIS)
 
+/* 2164W WRAM fast bitblt as the Win9x HAL writes it: left to right, down */
+#define MGA_DWGCTL_FBITBLT	0x040a600c
+
 #define MGA_DWGCTL_COPY		(MGA_OPCOD_BITBLT |			\
 				 MGA_ATYPE_RPL |			\
 				 MGA_SGNZERO |				\
@@ -581,7 +637,8 @@ static inline bool mga_is_idle(struct mga_device *mdev)
 	u32 status = MGA_READ(MGA_STATUS);
 
 	if (!mdev->dma_started)
-		return !(status & (MGA_SOFTRAPEN | MGA_DWGENGSTS));
+		return !(status & (MGA_SOFTRAPEN | MGA_DWGENGSTS)) &&
+		       (!mdev->pio || (MGA_READ(MGA_FIFOSTATUS) & MGA_BEMPTY));
 	return (status & MGA_ENGINE_IDLE_MASK) == MGA_ENDPRDMASTS;
 }
 

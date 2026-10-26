@@ -485,6 +485,137 @@ void mga_reserve_file_close(struct mga_device *mdev, struct drm_file *file_priv)
 	mutex_unlock(&mdev->submit_lock);
 }
 
+/* Flip buffers are few: the display driver pins two per flipping window */
+#define MGA_SCANOUT_MAX		4
+
+struct mga_scanout_pin {
+	struct list_head node;
+	struct mga_bo *bo;
+	struct drm_file *owner;
+};
+
+/* Called with submit_lock held */
+static void mga_scanout_unpin(struct mga_device *mdev, struct mga_scanout_pin *pin)
+{
+	struct mga_bo *bo = pin->bo;
+
+	ttm_bo_reserve(&bo->tbo, false, false, NULL);
+	ttm_bo_unpin(&bo->tbo);
+	ttm_bo_unreserve(&bo->tbo);
+	drm_gem_object_put(&bo->tbo.base);
+	list_del(&pin->node);
+	kfree(pin);
+	mdev->scanout_nr--;
+}
+
+/* Called with submit_lock held */
+static void mga_scanout_unpin_all(struct mga_device *mdev, struct drm_file *owner)
+{
+	struct mga_scanout_pin *pin, *tmp;
+
+	list_for_each_entry_safe(pin, tmp, &mdev->scanout_pins, node)
+		if (pin->owner == owner)
+			mga_scanout_unpin(mdev, pin);
+}
+
+int mga_scanout_ioctl(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct mga_device *mdev = to_mga_device(dev);
+	struct drm_mga_scanout *args = data;
+	struct mga_scanout_pin *pin;
+	struct drm_gem_object *gem;
+	struct mga_bo *bo;
+	int ret = 0;
+
+	if (args->flags != MGA_SCANOUT_PIN && args->flags != MGA_SCANOUT_UNPIN)
+		return -EINVAL;
+
+	mutex_lock(&mdev->submit_lock);
+	args->offset = 0;
+	if (!args->handle) {
+		if (args->flags == MGA_SCANOUT_UNPIN)
+			mga_scanout_unpin_all(mdev, file_priv);
+		else
+			ret = -EINVAL;
+		goto out;
+	}
+
+	gem = drm_gem_object_lookup(file_priv, args->handle);
+	if (!gem) {
+		ret = -ENOENT;
+		goto out;
+	}
+	bo = to_mga_bo(gem);
+
+	list_for_each_entry(pin, &mdev->scanout_pins, node)
+		if (pin->bo == bo)
+			break;
+	if (list_entry_is_head(pin, &mdev->scanout_pins, node))
+		pin = NULL;
+
+	if (args->flags == MGA_SCANOUT_UNPIN) {
+		if (pin && pin->owner == file_priv)
+			mga_scanout_unpin(mdev, pin);
+		else
+			ret = -ENOENT;
+		goto put;
+	}
+
+	if (pin) {
+		if (pin->owner != file_priv)
+			ret = -EBUSY;
+		else
+			args->offset = (u64)bo->tbo.resource->start << PAGE_SHIFT;
+		goto put;
+	}
+
+	if (mdev->scanout_nr >= MGA_SCANOUT_MAX) {
+		ret = -ENOSPC;
+		goto put;
+	}
+	pin = kzalloc_obj(*pin);
+	if (!pin) {
+		ret = -ENOMEM;
+		goto put;
+	}
+
+	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	if (!ret) {
+		mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (!ret) {
+			ttm_bo_pin(&bo->tbo);
+			args->offset = (u64)bo->tbo.resource->start << PAGE_SHIFT;
+		}
+		ttm_bo_unreserve(&bo->tbo);
+	}
+	if (ret) {
+		kfree(pin);
+		goto put;
+	}
+
+	/* The lookup reference stays with the pin */
+	pin->bo = bo;
+	pin->owner = file_priv;
+	list_add(&pin->node, &mdev->scanout_pins);
+	mdev->scanout_nr++;
+	goto out;
+put:
+	drm_gem_object_put(gem);
+out:
+	mutex_unlock(&mdev->submit_lock);
+	return ret;
+}
+
+void mga_scanout_file_close(struct mga_device *mdev, struct drm_file *file_priv)
+{
+	mutex_lock(&mdev->submit_lock);
+	mga_scanout_unpin_all(mdev, file_priv);
+	mutex_unlock(&mdev->submit_lock);
+}
+
 /* ================================================================
  * GEM ioctls
  */

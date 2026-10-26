@@ -1,4 +1,4 @@
-/* mga_drv.c -- Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drv.c -- Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Mon Dec 13 01:56:22 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -42,6 +42,14 @@
 #define MGA_PCI_OPTION		0x40
 #	define MGA_OPTION_SGRAM		(1 << 14)
 
+static unsigned int mga_vram_kb;
+module_param_named(vram_kb, mga_vram_kb, uint, 0444);
+MODULE_PARM_DESC(vram_kb, "Video memory size in KiB, 0 probes it (default)");
+
+static bool mga_storm_fastblt_param = true;
+module_param_named(storm_fastblt, mga_storm_fastblt_param, bool, 0444);
+MODULE_PARM_DESC(storm_fastblt, "WRAM fast bitblt for copies on the 2164W (default on)");
+
 static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file_priv)
 {
@@ -59,7 +67,7 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = mdev->vram_size;
 		break;
 	case MGA_PARAM_VERTEX_MAX:
-		args->value = MGA_VTX_CHUNK_SIZE;
+		args->value = mga_is_storm(mdev) ? 0 : MGA_VTX_CHUNK_SIZE;
 		break;
 	case MGA_PARAM_SGRAM:
 		args->value = mdev->sgram;
@@ -91,6 +99,7 @@ static const struct drm_ioctl_desc mga_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MGA_SUBMIT, mga_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MGA_FB_RESERVE, mga_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(MGA_ENGINE, mga_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(MGA_SCANOUT, mga_scanout_ioctl, DRM_MASTER),
 };
 
 static void mga_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -98,6 +107,7 @@ static void mga_postclose(struct drm_device *dev, struct drm_file *file_priv)
 	struct mga_device *mdev = to_mga_device(dev);
 
 	mga_engine_release(mdev, file_priv);
+	mga_scanout_file_close(mdev, file_priv);
 	mga_reserve_file_close(mdev, file_priv);
 }
 
@@ -145,6 +155,10 @@ static resource_size_t mga_probe_vram(struct mga_device *mdev,
 		iowrite16(0xaa55, mem + offset);
 		iowrite16(0xaa55, mem + offset + 0x100);
 
+		/* The X driver gives up on the 2164W, host reads may hit the
+		 * read cache instead of the memory just written
+		 */
+		mga_flush_host_read_cache(mdev);
 		test1 = ioread16(mem + offset);
 		test2 = ioread16(mem);
 
@@ -163,12 +177,27 @@ static resource_size_t mga_probe_vram(struct mga_device *mdev,
 	return offset;
 }
 
+static const char *mga_chip_name(struct mga_device *mdev)
+{
+	switch (mdev->chipset) {
+	case MGA_CARD_TYPE_1064SG:
+		return "1064SG";
+	case MGA_CARD_TYPE_2164W:
+		return "2164W";
+	case MGA_CARD_TYPE_G200:
+		return "G200";
+	default:
+		return "G400";
+	}
+}
+
 static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	struct mga_device *mdev;
 	struct drm_device *dev;
 	resource_size_t fb_len;
 	void __iomem *fb;
+	int mmio_bar = 1, fb_bar = 0;
 	u32 option;
 	int ret;
 
@@ -184,24 +213,48 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	pci_set_drvdata(pdev, dev);
 
 	mdev->chipset = ent->driver_data;
+	/* The Win9x HAL pushes 8 MACCESS writes into the FIFO before every
+	 * engine idle wait on the PCI 1064SG/2164W, not on the AGP parts
+	 */
+	mdev->storm_flush = pdev->device == 0x051a || pdev->device == 0x051b;
 	mutex_init(&mdev->submit_lock);
+	INIT_LIST_HEAD(&mdev->scanout_pins);
 	init_waitqueue_head(&mdev->engine_queue);
 
 	pci_set_master(pdev);
 
-	/* BAR 1 contains registers, BAR 0 the frame buffer aperture */
-	mdev->mmio = pcim_iomap_region(pdev, 1, "mga-mmio");
+	/* BAR 1 contains registers, BAR 0 the frame buffer aperture, swapped on
+	 * 1064SG before revision 3 like the X driver does
+	 */
+	if (mdev->chipset == MGA_CARD_TYPE_1064SG && pdev->revision < 3) {
+		mmio_bar = 0;
+		fb_bar = 1;
+	}
+	mdev->mmio = pcim_iomap_region(pdev, mmio_bar, "mga-mmio");
 	if (IS_ERR(mdev->mmio))
 		return PTR_ERR(mdev->mmio);
 
-	mdev->fb_base = pci_resource_start(pdev, 0);
-	fb_len = min_t(resource_size_t, pci_resource_len(pdev, 0), SZ_32M);
+	mdev->fb_base = pci_resource_start(pdev, fb_bar);
+	fb_len = min_t(resource_size_t, pci_resource_len(pdev, fb_bar), SZ_32M);
 
 	fb = ioremap(mdev->fb_base, fb_len);
 	if (!fb)
 		return -ENOMEM;
-	mdev->vram_size = mga_probe_vram(mdev, fb, fb_len);
+	mdev->vram_size = mga_vram_kb ? min_t(resource_size_t, (resource_size_t)mga_vram_kb << 10,
+					      fb_len) :
+				      mga_probe_vram(mdev, fb, fb_len);
 	iounmap(fb);
+	/* The storm family's batch completion marker, outside of TTM */
+	if (mga_is_storm(mdev) && mdev->vram_size >= SZ_2M) {
+		mdev->vram_size -= PAGE_SIZE;
+		mdev->marker_offset = mdev->vram_size;
+		mdev->marker = devm_ioremap(&pdev->dev, mdev->fb_base + mdev->marker_offset,
+					    PAGE_SIZE);
+		if (!mdev->marker)
+			return -ENOMEM;
+		iowrite32(0, mdev->marker);
+	}
+
 	if (mdev->vram_size < SZ_2M) {
 		drm_err(dev, "unusable video memory size %pa\n",
 			&mdev->vram_size);
@@ -209,8 +262,16 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 
 	pci_read_config_dword(pdev, MGA_PCI_OPTION, &option);
-	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 &&
+	/* OPTION bit 14 is reserved on the 1064SG/2164W */
+	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 && !mga_is_storm(mdev) &&
 		      (option & MGA_OPTION_SGRAM);
+
+	/* WRAM fast bitblts stay inside one memory chip, 4 MB interleaved
+	 * (the X driver interleaves above 2 MB), not with memconfig 10
+	 */
+	if (mdev->chipset == MGA_CARD_TYPE_2164W && mga_storm_fastblt_param &&
+	    ((option >> 12) & 3) != 2)
+		mdev->storm_fastblt = mdev->vram_size > SZ_2M ? SZ_4M : SZ_2M;
 
 	ret = mga_irq_init(mdev);
 	if (ret)
@@ -243,9 +304,10 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_reserve;
 
-	drm_info(dev, "%s, %llu KiB %s, %s DMA\n",
-		 mdev->chipset >= MGA_CARD_TYPE_G400 ? "G400" : "G200",
-		 (u64)mdev->vram_size >> 10, mdev->sgram ? "SGRAM" : "SDRAM",
+	drm_info(dev, "%s, %llu KiB %s, %s DMA\n", mga_chip_name(mdev),
+		 (u64)mdev->vram_size >> 10,
+		 mdev->chipset == MGA_CARD_TYPE_2164W ? "WRAM" :
+		 mdev->chipset == MGA_CARD_TYPE_1064SG || mdev->sgram ? "SGRAM" : "SDRAM",
 		 mdev->agp_mem ? "AGP" : "PCI");
 	return 0;
 
@@ -275,6 +337,10 @@ static void mga_pci_remove(struct pci_dev *pdev)
 }
 
 static const struct pci_device_id mga_pciidlist[] = {
+	{ PCI_VDEVICE(MATROX, 0x051a), MGA_CARD_TYPE_1064SG },
+	{ PCI_VDEVICE(MATROX, 0x051e), MGA_CARD_TYPE_1064SG },
+	{ PCI_VDEVICE(MATROX, 0x051b), MGA_CARD_TYPE_2164W },
+	{ PCI_VDEVICE(MATROX, 0x051f), MGA_CARD_TYPE_2164W },
 	{ PCI_VDEVICE(MATROX, 0x0520), MGA_CARD_TYPE_G200 },
 	{ PCI_VDEVICE(MATROX, 0x0521), MGA_CARD_TYPE_G200 },
 	{ PCI_VDEVICE(MATROX, 0x0525), MGA_CARD_TYPE_G400 },

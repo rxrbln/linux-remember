@@ -1,4 +1,4 @@
-/* mga_drm.h -- Public header for the Matrox G200/G400 driver -*- linux-c -*-
+/* mga_drm.h -- Public header for the Matrox 1064SG/2164W/G200/G400 driver -*- linux-c -*-
  * Created: Tue Jan 25 01:50:01 1999 by jhartmann@precisioninsight.com
  *
  * Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
@@ -76,6 +76,8 @@ extern "C" {
 #define MGA_CARD_TYPE_G400	2
 #define MGA_CARD_TYPE_G450	3	/* not currently used */
 #define MGA_CARD_TYPE_G550	4
+#define MGA_CARD_TYPE_1064SG	5	/* Mystique: no WARP, drawn with MGA_PKT_DRAW */
+#define MGA_CARD_TYPE_2164W	6	/* Millennium II: likewise */
 
 #define DRM_MGA_GETPARAM	0x00
 #define DRM_MGA_GEM_CREATE	0x01
@@ -84,6 +86,7 @@ extern "C" {
 #define DRM_MGA_SUBMIT		0x04
 #define DRM_MGA_FB_RESERVE	0x05
 #define DRM_MGA_ENGINE		0x06
+#define DRM_MGA_SCANOUT		0x07
 
 #define DRM_IOCTL_MGA_GETPARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GETPARAM, struct drm_mga_getparam)
 #define DRM_IOCTL_MGA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_GEM_CREATE, struct drm_mga_gem_create)
@@ -92,6 +95,7 @@ extern "C" {
 #define DRM_IOCTL_MGA_SUBMIT	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_SUBMIT, struct drm_mga_submit)
 #define DRM_IOCTL_MGA_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_FB_RESERVE, struct drm_mga_fb_reserve)
 #define DRM_IOCTL_MGA_ENGINE	 DRM_IOW(DRM_COMMAND_BASE + DRM_MGA_ENGINE, struct drm_mga_engine)
+#define DRM_IOCTL_MGA_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_MGA_SCANOUT, struct drm_mga_scanout)
 
 #define MGA_PARAM_CARD_TYPE	2	/* MGA_CARD_TYPE_* */
 #define MGA_PARAM_VRAM_SIZE	3	/* bytes of video memory */
@@ -169,11 +173,14 @@ struct drm_mga_gem_wait {
 #define MGA_PKT_VERTEX		0x5	/* WARP vertex data, ndw dwords */
 #define MGA_PKT_CLEAR		0x6	/* struct drm_mga_pkt_clear */
 #define MGA_PKT_BLIT		0x7	/* struct drm_mga_pkt_blit */
+#define MGA_PKT_DRAW		0x8	/* 1064SG/2164W register blocks, see below */
 
 #define MGA_NO_BO		0xffffffff
 
 /* Render target and 3D state.  Pitch is in pixels and shared by color and
- * depth buffer; offsets are byte offsets inside the buffer objects.
+ * depth buffer; offsets are byte offsets inside the buffer objects.  The
+ * 1064SG/2164W use maccess, plnwt, dwgctl and fcol only and need color and
+ * depth buffers at 512 byte aligned video memory addresses.
  */
 struct drm_mga_pkt_context {
 	__u32 color_bo;
@@ -199,6 +206,9 @@ struct drm_mga_pkt_context {
 /* Texture unit state.  texorg[n] with bit n set in reloc_mask is a byte
  * offset into the buffer object, otherwise it is passed through (G400
  * offset selection mode, texorg[1] holding the size of the base level).
+ * The 1064SG/2164W have one level (reloc_mask 1) with a power of two pitch
+ * in texctl bits 18:16 (8 << n texels) and ignore texctl2, texfilter and
+ * texbordercol.
  */
 struct drm_mga_pkt_texture {
 	__u32 unit;
@@ -250,6 +260,21 @@ struct drm_mga_pkt_blit {
 	__u32 planemask;
 };
 
+/*
+ * Drawing engine register blocks (MGA_PKT_DRAW, 1064SG/2164W only).  The
+ * payload is a multiple of five dwords, each block a header of four register
+ * indices (bits 7:0 the first) followed by the four values, the general
+ * purpose pseudo-DMA format: an index below 0x80 is register 0x1c00 + 4 *
+ * index, others 0x2c00 + 4 * (index & 0x7f).  Allowed are DWGCTL (TRAP or
+ * TEXTURE_TRAP), FCOL, BCOL, DMAPAD, SGN, LEN, AR0-AR6, FXBNDRY, YDSTLEN,
+ * YDST, FXLEFT, FXRIGHT, XDST, DR0-DR15, their engine starting aliases at
+ * 0x1d00 + 4 * n, TMR0-TMR8 and TEXWIDTH/TEXHEIGHT, whose mask fields must
+ * match the last texture packet.  Origins, pitch, clipping and the texture
+ * origin come from the context, clip and texture packets.
+ */
+#define MGA_DRAW_INDEX(reg)	((reg) >= 0x2c00 ? (((reg) - 0x2c00) >> 2) | 0x80 : \
+				 ((reg) - 0x1c00) >> 2)
+
 #define MGA_SUBMIT_BO_READ	0x1
 #define MGA_SUBMIT_BO_WRITE	0x2
 
@@ -275,6 +300,19 @@ struct drm_mga_fb_reserve {
 	__u64 size;
 	__u32 handle;		/* out */
 	__u32 pad;
+};
+
+/* DRM master only: pin a buffer object in video memory as page flip
+ * scanout buffer and return its offset there, or unpin it again.  Unpin
+ * with handle 0 or closing the file releases all pins of the file.
+ */
+#define MGA_SCANOUT_PIN		1
+#define MGA_SCANOUT_UNPIN	2
+
+struct drm_mga_scanout {
+	__u32 handle;
+	__u32 flags;		/* MGA_SCANOUT_PIN or MGA_SCANOUT_UNPIN */
+	__u64 offset;		/* out: byte offset in video memory */
 };
 
 /* DRM master only: exclusive MMIO engine access for the 2D display driver,

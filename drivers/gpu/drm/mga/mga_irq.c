@@ -62,6 +62,13 @@ bool mga_seq_retired(struct mga_device *mdev, u64 seqno)
 }
 
 #define MGA_IDLE_POLL_NS	(20 * NSEC_PER_USEC)
+/* the storm family polls the marker in video memory, an uncached read */
+#define MGA_STORM_POLL_NS	(250 * NSEC_PER_USEC)
+
+static ktime_t mga_idle_poll(struct mga_device *mdev)
+{
+	return ns_to_ktime(mga_is_storm(mdev) ? MGA_STORM_POLL_NS : MGA_IDLE_POLL_NS);
+}
 
 /* Retire batches up to the DWGSYNC tag, true while drawing still runs */
 static bool __mga_fence_process(struct mga_device *mdev)
@@ -75,9 +82,23 @@ static bool __mga_fence_process(struct mga_device *mdev)
 
 	spin_lock_irqsave(&mdev->fence_lock, flags);
 
-	tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
 	outstanding = mdev->seq_emitted - mdev->seq_retired;
-	delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
+	if (mga_is_storm(mdev)) {
+		u64 marked;
+
+		/* Batches are done up to the marker, all of them once the
+		 * engine went idle behind the last one written
+		 */
+		mga_softrap_ack(mdev);
+		delta = 0;
+		if (outstanding && mga_is_idle(mdev))
+			delta = outstanding;
+		else if (outstanding && mga_storm_marker_retire(mdev, &marked))
+			delta = marked - mdev->seq_retired;
+	} else {
+		tag = MGA_SYNC_TAG_SEQ(MGA_READ(MGA_DWGSYNC)) & MGA_SYNC_SEQ_MASK;
+		delta = (tag - (u32)mdev->seq_retired) & MGA_SYNC_SEQ_MASK;
+	}
 	if (delta && delta <= outstanding) {
 		/* The tag passes with the DMA, drawing may still be running */
 		if (mdev->seq_retired + delta == mdev->seq_emitted &&
@@ -91,8 +112,10 @@ static bool __mga_fence_process(struct mga_device *mdev)
 	mga_dma_start_pending(mdev);
 	if (mdev->seq_retired == mdev->seq_queued && !mdev->starved_since)
 		mdev->starved_since = ktime_get();
-	/* The soft trap interrupt can arrive before the tag, keep looking */
-	poll = mdev->seq_retired != mdev->seq_emitted;
+	/* The soft trap interrupt can arrive before the tag, keep looking,
+	 * the storm list starts queued batches once the DMA ended
+	 */
+	poll = mdev->seq_retired != mdev->seq_queued;
 
 	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
 		if (f->base.seqno > mdev->seq_retired)
@@ -112,10 +135,18 @@ static bool __mga_fence_process(struct mga_device *mdev)
 	return poll;
 }
 
+/* Completion without interrupt: poll until the queued batches retired */
+void mga_fence_poll_arm(struct mga_device *mdev)
+{
+	if (!hrtimer_is_queued(&mdev->idle_timer))
+		hrtimer_start(&mdev->idle_timer, mga_idle_poll(mdev),
+			      HRTIMER_MODE_REL_HARD);
+}
+
 void mga_fence_process(struct mga_device *mdev)
 {
 	if (__mga_fence_process(mdev) && !hrtimer_is_queued(&mdev->idle_timer))
-		hrtimer_start(&mdev->idle_timer, ns_to_ktime(MGA_IDLE_POLL_NS),
+		hrtimer_start(&mdev->idle_timer, mga_idle_poll(mdev),
 			      HRTIMER_MODE_REL_HARD);
 }
 
@@ -123,7 +154,8 @@ void mga_fence_process(struct mga_device *mdev)
 static enum hrtimer_restart mga_idle_timer(struct hrtimer *t)
 {
 	if (__mga_fence_process(container_of(t, struct mga_device, idle_timer)))
-		hrtimer_start(t, ns_to_ktime(MGA_IDLE_POLL_NS), HRTIMER_MODE_REL_HARD);
+		hrtimer_start(t, mga_idle_poll(container_of(t, struct mga_device, idle_timer)),
+			      HRTIMER_MODE_REL_HARD);
 	return HRTIMER_NORESTART;
 }
 
@@ -198,7 +230,7 @@ int mga_seq_wait(struct mga_device *mdev, u64 seqno)
  */
 
 /* Acknowledge a soft trap and continue the primary DMA behind it */
-static bool mga_softrap_ack(struct mga_device *mdev)
+bool mga_softrap_ack(struct mga_device *mdev)
 {
 	unsigned long flags;
 	bool pending;
