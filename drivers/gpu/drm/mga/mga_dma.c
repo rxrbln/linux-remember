@@ -223,12 +223,15 @@ static void mga_dma_noswap(struct mga_device *mdev)
 		MGA_WRITE(MGA_OPMODE, opmode & ~mask);
 }
 
-/* Hand the DMA mode of the display driver back for its own transfers */
+/* Hand the DMA mode of the display driver back for its own transfers, as
+ * it left it: the mode at load is the console's, the X driver sets its own
+ */
 void mga_dma_restore_swap(struct mga_device *mdev)
 {
 	u32 opmode = MGA_READ(MGA_OPMODE) & ~mga_dma_opmode_mask(mdev);
 
-	MGA_WRITE(MGA_OPMODE, opmode | mdev->ddx_dmadatasiz);
+	if (mdev->ddx_dmadatasiz_saved)
+		MGA_WRITE(MGA_OPMODE, opmode | mdev->ddx_dmadatasiz);
 }
 
 void mga_dma_save_swap(struct mga_device *mdev)

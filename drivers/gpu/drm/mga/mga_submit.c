@@ -1560,6 +1560,7 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv)
 	mutex_lock(&mdev->submit_lock);
 	if (mdev->engine_owner == file_priv) {
 		mga_dma_save_swap(mdev);
+		mdev->ddx_dmadatasiz_saved = true;
 		mdev->engine_owner = NULL;
 		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), mdev->engine_since)),
 			     &mdev->stats.engine_held_ns);

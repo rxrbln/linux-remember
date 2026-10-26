@@ -162,6 +162,7 @@ struct mga_device {
 	 * engine handover
 	 */
 	u32 ddx_dmadatasiz;
+	bool ddx_dmadatasiz_saved;	/* by a release of the display driver */
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
 	 * built, emitted ones started on the engine
