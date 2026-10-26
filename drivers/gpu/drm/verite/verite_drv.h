@@ -132,6 +132,10 @@ struct verite_device {
 	u32 *last_words;
 	u32 last_n;
 
+	/* microcode validation through debugfs, submit_lock */
+	struct verite_bo *raw_bo;
+	u64 raw_ns;
+
 	/* DRM master owning the engine */
 	struct drm_file *engine_owner;
 	wait_queue_head_t engine_queue;
@@ -183,6 +187,7 @@ static inline u32 verite_bo_vram_offset(struct verite_bo *bo)
 				/* verite_risc.c */
 bool verite_hw_ready(struct verite_device *vdev);
 u32 verite_aperture_swap(struct verite_device *vdev);
+u32 verite_ap_word(u32 mode, u32 v);
 int verite_risc_hold(struct verite_device *vdev);
 void verite_risc_continue(struct verite_device *vdev);
 int verite_ucode_start(struct verite_device *vdev);
@@ -199,6 +204,8 @@ void verite_keep_last(struct verite_device *vdev, const u32 *words, u32 n);
 struct dma_fence *verite_fence_emit(struct verite_device *vdev);
 void verite_lockup(struct verite_device *vdev);
 void verite_stats_init(struct verite_device *vdev);
+void verite_debug_init(struct verite_device *vdev);
+void verite_debug_fini(struct verite_device *vdev);
 
 				/* verite_ttm.c */
 int verite_ttm_init(struct verite_device *vdev);

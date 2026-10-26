@@ -64,7 +64,7 @@ u32 verite_aperture_swap(struct verite_device *vdev)
  * mode: the chip applies it when it processes queued aperture writes, so
  * switching it around accesses corrupts the display driver's writes.
  */
-static u32 verite_ap_word(u32 mode, u32 v)
+u32 verite_ap_word(u32 mode, u32 v)
 {
 	switch (mode) {
 	case 1:

@@ -247,6 +247,7 @@ static int verite_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (ret)
 		goto err_reserve;
 	verite_stats_init(vdev);
+	verite_debug_init(vdev);
 
 	drm_info(dev, "Verite %s rev %u, %llu KiB local memory%s\n",
 		 vdev->has_3d ? "V2x00" : "V1000", vdev->revision,
@@ -275,6 +276,7 @@ static void verite_pci_remove(struct pci_dev *pdev)
 	mutex_lock(&vdev->submit_lock);
 	verite_wait_idle_locked(vdev);
 	verite_ucode_fini(vdev);
+	verite_debug_fini(vdev);
 	verite_native_restore(vdev);
 	mutex_unlock(&vdev->submit_lock);
 	verite_fence_fini(vdev);
