@@ -256,7 +256,7 @@ static long verite_ucode_load(struct verite_device *vdev, const u8 *img, size_t 
  */
 int verite_ucode_start(struct verite_device *vdev)
 {
-	u32 mode = verite_aperture_swap(vdev);
+	u32 mode = verite_aperture_swap(vdev), i;
 	long entry;
 	int ret;
 
@@ -288,6 +288,11 @@ int verite_ucode_start(struct verite_device *vdev)
 		return entry;
 	}
 	verite_uc_write(vdev, mode, VERITE_UC_HALT, (u32)OP_HALT << 24 | 0x42);
+	/* context_init/resume and the aaedge readers read the context block:
+	 * power-on garbage there derails the module's command parsing
+	 */
+	for (i = 0; i < 0x240; i += 4)
+		verite_uc_write(vdev, mode, VERITE_UC_CTX + i, 0);
 	ioread32(vdev->vram);			/* flush the queued writes */
 
 	ret = verite_flush_icache(vdev);
