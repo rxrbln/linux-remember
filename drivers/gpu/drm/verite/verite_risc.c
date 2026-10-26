@@ -21,6 +21,10 @@
 
 #include "verite_drv.h"
 
+static char *verite_firmware = VERITE_FIRMWARE_GL;
+module_param_named(firmware, verite_firmware, charp, 0444);
+MODULE_PARM_DESC(firmware, "GL microcode with the v2000gl.uc protocol (default " VERITE_FIRMWARE_GL ")");
+
 #define RISC_SP		252
 #define RISC_RA		254
 #define RISC_FP		255
@@ -263,12 +267,14 @@ int verite_ucode_start(struct verite_device *vdev)
 		return -ENODEV;
 
 	if (!vdev->fw) {
-		ret = request_firmware(&vdev->fw, VERITE_FIRMWARE_GL, vdev->drm.dev);
+		ret = request_firmware(&vdev->fw, verite_firmware, vdev->drm.dev);
 		if (ret) {
 			drm_err(&vdev->drm, "microcode %s not found: %d\n",
-				VERITE_FIRMWARE_GL, ret);
+				verite_firmware, ret);
 			return ret;
 		}
+		drm_info(&vdev->drm, "microcode %s, %zu bytes\n",
+			 verite_firmware, vdev->fw->size);
 	}
 
 	ret = verite_risc_hold(vdev);
