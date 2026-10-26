@@ -1108,6 +1108,30 @@ static int mga_pkt_clear(struct mga_submit *s, const u32 *data)
 #define BLIT_LEFT	1
 #define BLIT_UP		4
 
+/* WRAM fast bitblt (2164W 4.5.6.3): plain forward copies with every row
+ * of source and destination aligned alike (the X driver's masks) inside
+ * the memory of one chip
+ */
+static bool mga_storm_fastblt(struct mga_device *mdev,
+			      const struct drm_mga_pkt_blit *p, u32 src, u32 dst,
+			      u32 sgn)
+{
+	const u32 align = p->cpp == 1 ? 128 : p->cpp == 2 ? 64 : 32;
+	u64 s0, d0;
+
+	if (!mdev->storm_fastblt || sgn || p->planemask != 0xffffffff ||
+	    ((s64)p->src_pitch - p->dst_pitch) % align)
+		return false;
+	s0 = src / p->cpp + (u64)p->src_y * p->src_pitch + p->src_x;
+	d0 = dst / p->cpp + (u64)p->dst_y * p->dst_pitch + p->dst_x;
+	if ((s0 - d0) % align)
+		return false;
+	return (s0 + (u64)(p->height - 1) * p->src_pitch + p->width) * p->cpp <=
+		mdev->storm_fastblt &&
+	       (d0 + (u64)(p->height - 1) * p->dst_pitch + p->width) * p->cpp <=
+		mdev->storm_fastblt;
+}
+
 static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 {
 	struct mga_device *mdev = s->mdev;
@@ -1115,6 +1139,7 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 	u32 src, dst, sgn = 0, w;
 	u32 srcy, dsty, start, end;
 	int maccess, ret;
+	bool fast;
 
 	memcpy(&pkt, data, sizeof(pkt));
 
@@ -1170,14 +1195,18 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 		start += src / pkt.cpp;
 		end += src / pkt.cpp;
 
-		/* SGN follows, its write is undefined with sgnzero set */
-		DMA_BLOCK(MGA_DWGCTL, MGA_DWGCTL_COPY & ~(MGA_CLIPDIS | MGA_SGNZERO),
+		/* SGN follows, its write is undefined with sgnzero set: the
+		 * fast bitblt runs forward only and leaves it out
+		 */
+		fast = mga_storm_fastblt(mdev, &pkt, src, dst, sgn);
+		DMA_BLOCK(MGA_DWGCTL, fast ? MGA_DWGCTL_FBITBLT :
+			  MGA_DWGCTL_COPY & ~(MGA_CLIPDIS | MGA_SGNZERO),
 			  MGA_PLNWT, pkt.planemask,
 			  MGA_MACCESS, maccess, MGA_PITCH, pkt.dst_pitch);
 		mdev->storm_maccess = maccess;
 
 		DMA_BLOCK(MGA_YDSTORG, org,
-			  MGA_SGN, sgn,
+			  fast ? MGA_DMAPAD : MGA_SGN, sgn,
 			  MGA_AR5, (sgn & BLIT_UP) ? -pkt.src_pitch : pkt.src_pitch,
 			  MGA_CXBNDRY, ((pkt.dst_x + w) << 16) | pkt.dst_x);
 

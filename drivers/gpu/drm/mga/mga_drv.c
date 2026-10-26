@@ -46,6 +46,10 @@ static unsigned int mga_vram_kb;
 module_param_named(vram_kb, mga_vram_kb, uint, 0444);
 MODULE_PARM_DESC(vram_kb, "Video memory size in KiB, 0 probes it (default)");
 
+static bool mga_storm_fastblt_param = true;
+module_param_named(storm_fastblt, mga_storm_fastblt_param, bool, 0444);
+MODULE_PARM_DESC(storm_fastblt, "WRAM fast bitblt for copies on the 2164W (default on)");
+
 static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 			      struct drm_file *file_priv)
 {
@@ -261,6 +265,13 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	/* OPTION bit 14 is reserved on the 1064SG/2164W */
 	mdev->sgram = mdev->chipset != MGA_CARD_TYPE_G550 && !mga_is_storm(mdev) &&
 		      (option & MGA_OPTION_SGRAM);
+
+	/* WRAM fast bitblts stay inside one memory chip, 4 MB interleaved
+	 * (the X driver interleaves above 2 MB), not with memconfig 10
+	 */
+	if (mdev->chipset == MGA_CARD_TYPE_2164W && mga_storm_fastblt_param &&
+	    ((option >> 12) & 3) != 2)
+		mdev->storm_fastblt = mdev->vram_size > SZ_2M ? SZ_4M : SZ_2M;
 
 	ret = mga_irq_init(mdev);
 	if (ret)

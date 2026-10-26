@@ -130,6 +130,7 @@ struct mga_device {
 	bool dma_started;	/* primary DMA ran since init or reset */
 	bool pio;		/* batches written to DMAWIN by the CPU */
 	bool storm_flush;	/* 051a/051b: 8 MACCESS writes before idle waits */
+	u32 storm_fastblt;	/* 2164W WRAM fast bitblt below this, 0: none */
 	u32 storm_maccess;	/* last MACCESS of the stream */
 
 	/* 1064SG/2164W batch completion without DWGSYNC: the last batch of a
@@ -611,6 +612,9 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 				 MGA_BLTMOD_BMONOLEF |			\
 				 MGA_TRANSC |				\
 				 MGA_CLIPDIS)
+
+/* 2164W WRAM fast bitblt as the Win9x HAL writes it: left to right, down */
+#define MGA_DWGCTL_FBITBLT	0x040a600c
 
 #define MGA_DWGCTL_COPY		(MGA_OPCOD_BITBLT |			\
 				 MGA_ATYPE_RPL |			\
