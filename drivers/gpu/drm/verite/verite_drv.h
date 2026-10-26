@@ -298,6 +298,7 @@ void verite_engine_release(struct verite_device *vdev,
 #	define VERITE_MODE_VGA		0x02
 #	define VERITE_MODE_DMA_EN	0x08
 #define VERITE_CRTCCTL		0x84
+#	define VERITE_CRTCCTL_VIDEOEN	0x1000	/* display fetch enable */
 #define VERITE_FRAMEBASEA	0x94
 #define VERITE_MEMCTL		0xa0
 

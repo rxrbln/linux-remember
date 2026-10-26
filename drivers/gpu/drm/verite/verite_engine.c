@@ -223,6 +223,8 @@ int verite_wait_idle_locked(struct verite_device *vdev)
 
 void verite_lockup(struct verite_device *vdev)
 {
+	u32 crtc;
+
 	drm_err(&vdev->drm, "engine lockup: status 0x%02x fifo free %u intr 0x%04x\n",
 		VERITE_RD8(VERITE_STATUS), VERITE_RD8(VERITE_FIFOINFREE) & 0x1f,
 		VERITE_RD16(VERITE_INTR));
@@ -237,6 +239,17 @@ void verite_lockup(struct verite_device *vdev)
 		verite_fence_fail_all(vdev);
 		return;
 	}
+	/*
+	 * A fill/pixel engine stuck busy under active scanout hangs the
+	 * memory controller: display fetch keeps hammering it, so the reset
+	 * cannot clear it and the register writes below would hang on the
+	 * bus.  Control registers (BAR2) answer independent of VRAM traffic,
+	 * so stop display fetch first, reset, then restore it.
+	 */
+	crtc = VERITE_RD32(VERITE_CRTCCTL);
+	if (crtc & VERITE_CRTCCTL_VIDEOEN)
+		VERITE_WR32(VERITE_CRTCCTL, crtc & ~VERITE_CRTCCTL_VIDEOEN);
+
 	verite_risc_hold(vdev);
 	/* SoftReset empties the FIFOs, the memory controller keeps its setup */
 	VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) & ~VERITE_MODE_DMA_EN);
@@ -245,6 +258,12 @@ void verite_lockup(struct verite_device *vdev)
 	udelay(5);
 	VERITE_WR8(VERITE_DEBUG, (VERITE_RD8(VERITE_DEBUG) & ~VERITE_DEBUG_SOFTRESET) |
 		   VERITE_DEBUG_HOLDRISC);
+
+	/* restore display fetch (the scanout base and timing are untouched) */
+	if (crtc & VERITE_CRTCCTL_VIDEOEN)
+		VERITE_WR32(VERITE_CRTCCTL, VERITE_RD32(VERITE_CRTCCTL) |
+			    VERITE_CRTCCTL_VIDEOEN);
+
 	vdev->uc_running = false;
 	verite_fence_fail_all(vdev);
 }
