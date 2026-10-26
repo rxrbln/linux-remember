@@ -594,6 +594,7 @@ void glint_flip_fini(struct glint_device *gdev);
 #define PM3_TAG_SPANCOLORMASK		0x02d
 #define PM3_TAG_TEXTURECOORDMODE	0x070
 #define PM3_TAG_TEXTURECACHECONTROL	0x092
+#	define PM3_TCC_INVALIDATE		3	/* glintdd */
 #define PM3_TAG_LUTADDRESS		0x09a
 #define PM3_TAG_LUTTRANSFER		0x09b
 #define PM3_TAG_TEXTUREFILTERMODE	0x09c

@@ -442,11 +442,17 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 	if (!s->emit)
 		return 0;
 
-	ret = glint_ring_begin(s->gdev, 2 * (2 + 2 * (slots ? max - base + 1 : 0)));
+	ret = glint_ring_begin(s->gdev, 2 * (4 + 2 * (slots ? max - base + 1 : 0)));
 	if (ret)
 		return ret;
-	/* Reads of the previous texture finish before its slots change */
+	/*
+	 * Reads of the previous texture finish before its slots change, the
+	 * texture cache is invalidated as the Windows drivers do before
+	 * texture changes
+	 */
 	glint_pm3_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
+	glint_pm3_reg(s, PM3_TAG_TEXTURECACHECONTROL, PM3_TCC_INVALIDATE);
+	glint_pm3_reg(s, PM3_TAG_TEXTURECACHEREPLACEMENTMODE, PM3_TCRM_DEFAULT);
 	for (i = base; slots && i <= max; i++) {
 		glint_pm3_reg(s, PM3_TAG_TEXTUREBASEADDR(i), addr[i]);
 		glint_pm3_reg(s, PM3_TAG_TEXTUREMAPWIDTH(i), pkt.map_width[i]);
