@@ -251,6 +251,8 @@ struct glint_submit {
 	u32 pm3_lb_mode;	/* LB*Mode width and Packed16 bits */
 	u32 pm3_fb_addr;	/* FBWriteBufferAddr0 */
 	u32 pm3_pitch;		/* pixels */
+	u32 pm3_tex_size[2];	/* log2 height << 4 | log2 width per unit, 0 unbound */
+	u32 pm3_tex_slots[2];	/* TextureBaseAddr slots bound per unit */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -598,7 +600,13 @@ void glint_flip_fini(struct glint_device *gdev);
 #define PM3_TAG_TEXTUREBASEADDR(n)	(0x0a0 + (n))
 #define PM3_TEXTUREBASEADDR_COUNT	16
 #define PM3_TAG_TEXTUREMAPWIDTH(n)	(0x0b0 + (n))
+#	define PM3_TMW_WIDTH_MASK		0xfff
+#	define PM3_TMW_BORDERLAYOUT		(1u << 12)
+#	define PM3_TMW_LAYOUT_SHIFT		13
+#	define PM3_TMW_LAYOUT_MASK		(3u << 13)
+#	define PM3_TMW_LAYOUT_PATCH2		3
 #	define PM3_TMW_HOSTTEXTURE		(1u << 15)
+#define PM3_TEXTURE_SLOTS		16
 #define PM3_TAG_TEXTUREREADMODE		0x0ce	/* the Permedia 2 register */
 #define PM3_TAG_TEXTUREAPPLICATIONMODE	0x0d0
 #define PM3_TAG_CHROMATESTMODE		0x1e3
@@ -642,7 +650,33 @@ void glint_flip_fini(struct glint_device *gdev);
 #define PM3_TAG_TEXTURECOMPOSITE(n)	(0x661 + (n))	/* color/alpha mode 0/1 */
 #define PM3_TAG_TEXTUREINDEXMODE(n)	(0x667 + (n))
 #define PM3_TAG_LUTMODE			0x66f
+#	define PM3_LUTMODE_DEFAULT		0x20	/* Windows driver without palette */
+/* Named after the Windows driver's state list order, values from its context init */
+#define PM3_TAG_LODRANGE(n)		(0x669 + (n))
+#	define PM3_LODRANGE_DEFAULT		0xc00000
+#define PM3_TAG_TEXTURECACHEREPLACEMENTMODE 0x66b
+#	define PM3_TCRM_DEFAULT			7
+#define PM3_TAG_TEXTURELAYOUTMODE	0x686
+#	define PM3_TLM_DEFAULT			0xc71	/* cache policy of the Windows driver */
 #define PM3_TAG_TEXTUREREADMODE01(n)	(0x680 + (n))
+/* TextureReadMode0/1 fields as the Windows OpenGL driver programs them */
+#	define PM3_TRM_ENABLE			(1u << 0)
+#	define PM3_TRM_WIDTH_SHIFT		1	/* log2, 4 bits, then height */
+#	define PM3_TRM_LOG2_MASK		0xf
+#	define PM3_TRM_MAX_LOG2			11
+#	define PM3_TRM_TEXELSIZE_SHIFT		9	/* 0 8, 1 16, 2 32 bit */
+#	define PM3_TRM_TEXELSIZE_MASK		(3u << 9)
+#	define PM3_TRM_COMBINECACHES		(1u << 12)
+#	define PM3_TRM_BASELEVEL_SHIFT		13
+#	define PM3_TRM_MAXLEVEL_SHIFT		17
+/* bit 21 selects logical (page table) texture addresses (Windows OpenGL driver) */
+#	define PM3_TRM_USER			0x001fffff	/* no logical addresses, type, unknown bits */
+#	define PM3_TRM_3D			(1u << 11)
+#define PM3_TIM_SIZE_MASK		0x1fe	/* TextureIndexMode log2 width, height */
+#define PM3_TIM_BORDER			(1u << 9)
+#define PM3_TIM_3D			(1u << 19)
+#define PM3_TCM_SIZE_SHIFT		9	/* TextureCoordMode unit 0 log2 sizes */
+#define PM3_TCM_SIZE_MASK		(0xffu << 9)
 #define PM3_TAG_TEXTUREMAPSIZE		0x685
 #define PM3_TAG_LBDESTREADMODE		0x6a0
 #define PM3_TAG_LBDESTREADENABLES	0x6a1

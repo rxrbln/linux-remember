@@ -28,6 +28,9 @@ enum glint_pm3_tag_class {
 	PM3_TAG_C_FBSOURCEREADMODE,
 	PM3_TAG_C_LBWRITEMODE,
 	PM3_TAG_C_LBDESTREADMODE,
+	PM3_TAG_C_TEXCOORDMODE,
+	PM3_TAG_C_TEXINDEXMODE0,
+	PM3_TAG_C_TEXINDEXMODE1,
 };
 
 static const u8 glint_pm3_tag_class[PM3_NUM_TAGS] = {
@@ -48,12 +51,22 @@ static const u8 glint_pm3_tag_class[PM3_NUM_TAGS] = {
 	/* texture coordinates, chroma keys, LUT data, application */
 	[0x071 ... 0x07d] = PM3_TAG_OK,		/* S/T/Q DDA, LOD, dS/dT/dQdy */
 	[0x080 ... 0x08b] = PM3_TAG_OK,		/* S1/T1/Q1 DDA, LOD1, LOD bias */
+	[PM3_TAG_TEXTURECOORDMODE] = PM3_TAG_C_TEXCOORDMODE,
+	[PM3_TAG_TEXTUREINDEXMODE(0)] = PM3_TAG_C_TEXINDEXMODE0,
+	[PM3_TAG_TEXTUREINDEXMODE(1)] = PM3_TAG_C_TEXINDEXMODE1,
+	[PM3_TAG_TEXTUREFILTERMODE] = PM3_TAG_OK,	/* texel formats */
+	[0x092] = PM3_TAG_OK,			/* TextureCacheControl */
+	[0x095] = PM3_TAG_OK,			/* TextureBorderColor0 */
+	[0x09f] = PM3_TAG_OK,			/* TextureBorderColor1 */
 	[0x098 ... 0x099] = PM3_TAG_OK,		/* LUTIndex, LUTData */
 	[0x09d ... 0x09e] = PM3_TAG_OK,		/* TextureChromaUpper0/Lower0 */
 	[0x0c0 ... 0x0c1] = PM3_TAG_OK,		/* TextureChromaUpper1/Lower1 */
 	[PM3_TAG_TEXTUREAPPLICATIONMODE] = PM3_TAG_OK,
 	[0x0d1] = PM3_TAG_OK,			/* TextureEnvColor */
 	[0x660 ... 0x666] = PM3_TAG_OK,		/* TextureComposite modes and factors */
+	[PM3_TAG_LODRANGE(0)] = PM3_TAG_OK,
+	[PM3_TAG_LODRANGE(1)] = PM3_TAG_OK,
+	[PM3_TAG_TEXTURECACHEREPLACEMENTMODE] = PM3_TAG_OK,
 	/* fog, color DDA */
 	[0x0d2 ... 0x0d7] = PM3_TAG_OK,		/* FogMode, FogColor, F DDA, ZFogBias */
 	[0x0f0 ... 0x0fe] = PM3_TAG_OK,		/* R/G/B/A DDA, ColorDDAMode, ConstantColor, Color */
@@ -163,7 +176,11 @@ static const struct {
 	{ PM3_TAG_TEXTUREINDEXMODE(1), 0 },
 	{ PM3_TAG_TEXTUREAPPLICATIONMODE, 0 },
 	{ PM3_TAG_TEXTURECOMPOSITEMODE, 0 },
-	{ PM3_TAG_LUTMODE, 0 },
+	{ PM3_TAG_LUTMODE, PM3_LUTMODE_DEFAULT },
+	{ PM3_TAG_TEXTURELAYOUTMODE, PM3_TLM_DEFAULT },
+	{ PM3_TAG_TEXTURECACHEREPLACEMENTMODE, PM3_TCRM_DEFAULT },
+	{ PM3_TAG_LODRANGE(0), PM3_LODRANGE_DEFAULT },
+	{ PM3_TAG_LODRANGE(1), PM3_LODRANGE_DEFAULT },
 	{ PM3_TAG_YUVMODE, 0 },
 	{ PM3_TAG_CHROMATESTMODE, 0 },
 	{ GLINT_TAG_ALPHATESTMODE, 0 },
@@ -199,6 +216,8 @@ static void glint_pm3_state_reset(struct glint_submit *s)
 	s->pm3_lb_mode = 0;
 	s->pm3_fb_addr = 0;
 	s->pm3_pitch = 0;
+	s->pm3_tex_size[0] = s->pm3_tex_size[1] = 0;
+	s->pm3_tex_slots[0] = s->pm3_tex_slots[1] = 0;
 }
 
 /* Units disabled, no render target and no texture (X driver Permedia3InitializeEngine) */
@@ -237,6 +256,14 @@ static u32 glint_pm3_fixup(struct glint_submit *s, u8 cls, u32 val)
 	case PM3_TAG_C_LBDESTREADMODE:
 		return s->has_depth ? (val & (PM3_LBM_ENABLE | PM3_LBDRM_USERREADENABLES)) |
 				      s->pm3_lb_mode : 0;
+	/* Texel indices stay within the bound map: sizes follow the texture */
+	case PM3_TAG_C_TEXCOORDMODE:
+		return (val & ~PM3_TCM_SIZE_MASK) |
+		       (s->pm3_tex_size[0] << PM3_TCM_SIZE_SHIFT);
+	case PM3_TAG_C_TEXINDEXMODE0:
+	case PM3_TAG_C_TEXINDEXMODE1:
+		return (val & ~(PM3_TIM_SIZE_MASK | PM3_TIM_BORDER | PM3_TIM_3D)) |
+		       (s->pm3_tex_size[cls - PM3_TAG_C_TEXINDEXMODE0] << 1);
 	default:
 		return val;
 	}
@@ -353,6 +380,82 @@ static int glint_pm3_pkt_target(struct glint_submit *s, const u32 *data)
 }
 
 /*
+ * Texture of one unit: TextureReadMode, the base address and map width of
+ * each level slot between the base and maximum level.  Each level lies in
+ * the buffer: linear rows of the map width, or 2x2 texel patches.  The
+ * slots of the two units do not overlap.
+ */
+static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
+{
+	struct drm_glint_pkt_pm3_texture pkt;
+	u32 rm = 0, wl = 0, hl = 0, base = 0, max = 0, bpt, slots = 0;
+	u32 addr[PM3_TEXTURE_SLOTS];
+	unsigned int i;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+	if (pkt.unit > 1 || pkt.pad)
+		return GLINT_REJECT(s, "texture unit %u", pkt.unit);
+
+	if (pkt.bo != GLINT_NO_BO) {
+		rm = pkt.read_mode;
+		wl = (rm >> PM3_TRM_WIDTH_SHIFT) & PM3_TRM_LOG2_MASK;
+		hl = (rm >> (PM3_TRM_WIDTH_SHIFT + 4)) & PM3_TRM_LOG2_MASK;
+		bpt = 1u << ((rm & PM3_TRM_TEXELSIZE_MASK) >> PM3_TRM_TEXELSIZE_SHIFT);
+		base = (rm >> PM3_TRM_BASELEVEL_SHIFT) & 0xf;
+		max = (rm >> PM3_TRM_MAXLEVEL_SHIFT) & 0xf;
+		if ((rm & ~PM3_TRM_USER) || (rm & PM3_TRM_3D) || bpt > 4 ||
+		    wl > PM3_TRM_MAX_LOG2 || hl > PM3_TRM_MAX_LOG2 || max < base)
+			return GLINT_REJECT(s, "texture read mode 0x%x", rm);
+		slots = GENMASK(max, base);
+		if (slots & s->pm3_tex_slots[!pkt.unit])
+			return GLINT_REJECT(s, "texture slots 0x%x in use", slots);
+
+		for (i = base; i <= max; i++) {
+			u32 mw = pkt.map_width[i] & PM3_TMW_WIDTH_MASK;
+			u32 layout = (pkt.map_width[i] & PM3_TMW_LAYOUT_MASK) >>
+				     PM3_TMW_LAYOUT_SHIFT;
+			u32 w = max_t(u32, BIT(wl) >> (i - base), 1);
+			u32 h = max_t(u32, BIT(hl) >> (i - base), 1);
+			u64 texels;
+
+			if ((pkt.map_width[i] & ~(PM3_TMW_WIDTH_MASK | PM3_TMW_LAYOUT_MASK)) ||
+			    (layout && layout != PM3_TMW_LAYOUT_PATCH2) || mw < w)
+				return GLINT_REJECT(s, "texture map width 0x%x level %u",
+						    pkt.map_width[i], i);
+			if (layout == PM3_TMW_LAYOUT_PATCH2)
+				texels = (u64)ALIGN(h, 2) * ALIGN(mw, 2);
+			else
+				texels = (u64)(h - 1) * mw + w;
+			ret = glint_pm3_address(s, pkt.bo, pkt.offset[i], texels * bpt,
+						bpt, GLINT_SUBMIT_BO_READ, &addr[i]);
+			if (ret)
+				return ret;
+		}
+	} else if (pkt.read_mode) {
+		return GLINT_REJECT(s, "texture read mode 0x%x without buffer",
+				    pkt.read_mode);
+	}
+
+	s->pm3_tex_size[pkt.unit] = slots ? (hl << 4) | wl : 0;
+	s->pm3_tex_slots[pkt.unit] = slots;
+	if (!s->emit)
+		return 0;
+
+	ret = glint_ring_begin(s->gdev, 2 * (2 + 2 * (slots ? max - base + 1 : 0)));
+	if (ret)
+		return ret;
+	/* Reads of the previous texture finish before its slots change */
+	glint_pm3_reg(s, GLINT_TAG_WAITFORCOMPLETION, 0);
+	for (i = base; slots && i <= max; i++) {
+		glint_pm3_reg(s, PM3_TAG_TEXTUREBASEADDR(i), addr[i]);
+		glint_pm3_reg(s, PM3_TAG_TEXTUREMAPWIDTH(i), pkt.map_width[i]);
+	}
+	glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(pkt.unit), rm);
+	return 0;
+}
+
+/*
  * Rectangle copy by the 2D unit as the X driver's screen to screen copy:
  * the span operation reads from a 32 pixel aligned source column, the user
  * scissor clips the widened rectangle.  State reset after.
@@ -444,6 +547,7 @@ static int glint_pm3_pkt_blit(struct glint_submit *s, const u32 *data)
 static const u32 glint_pm3_pkt_size[] = {
 	[GLINT_PKT_BLIT] = sizeof(struct drm_glint_pkt_blit) / 4,
 	[GLINT_PKT_PM3_TARGET] = sizeof(struct drm_glint_pkt_pm3_target) / 4,
+	[GLINT_PKT_PM3_TEXTURE] = sizeof(struct drm_glint_pkt_pm3_texture) / 4,
 };
 
 int glint_pm3_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
@@ -478,6 +582,9 @@ int glint_pm3_submit_parse(struct glint_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case GLINT_PKT_BLIT:
 			ret = glint_pm3_pkt_blit(s, data);
+			break;
+		case GLINT_PKT_PM3_TEXTURE:
+			ret = glint_pm3_pkt_texture(s, data);
 			break;
 		default:
 			ret = -EINVAL;

@@ -177,6 +177,7 @@ struct drm_glint_gem_wait {
 #define GLINT_PKT_BLIT		0x5	/* struct drm_glint_pkt_blit */
 #define GLINT_PKT_PM2_TEXTURE	0x6	/* struct drm_glint_pkt_pm2_texture */
 #define GLINT_PKT_PM3_TARGET	0x7	/* struct drm_glint_pkt_pm3_target */
+#define GLINT_PKT_PM3_TEXTURE	0x8	/* struct drm_glint_pkt_pm3_texture */
 
 #define GLINT_NO_BO		0xffffffff
 
@@ -265,9 +266,9 @@ struct drm_glint_gem_wait {
  * all buffer address, offset and width registers of the FB write, FB
  * source/destination read and LB write, source/destination read units,
  * SizeOfFramebuffer, LBSourceReadMode, the texture addressing registers
- * (TextureBaseAddr*, TextureMapWidth*, TextureMapSize, TextureReadMode*,
- * TextureCoordMode, TextureFilterMode, TextureIndexMode*, LUTMode,
- * LUTAddress/Transfer, SetLogicalTexturePage), TextureData,
+ * (TextureBaseAddr*, TextureMapWidth*, TextureMapSize, TextureReadMode*
+ * set by the PM3_TEXTURE packet, LUTMode, LUTAddress/Transfer,
+ * SetLogicalTexturePage), TextureData,
  * TextureDownloadOffset, the Fill* and 2D unit tags (Config2D, Render2D,
  * RectanglePosition, ...), all And/Or bit modify registers, FilterMode,
  * StatisticMode, Sync, the context and picking tags and BroadcastMask.
@@ -287,6 +288,10 @@ struct drm_glint_gem_wait {
  *                   follow the render target
  *   LBDestReadMode  the enable and UserReadEnables bits, with a depth
  *                   buffer; width and Packed16 follow the render target
+ *   TextureCoordMode the unit 0 log2 width and height (bits 9-16) follow
+ *                   the bound texture of unit 0
+ *   TextureIndexMode0/1 log2 width and height (bits 1-8) follow the bound
+ *                   texture of the unit, border and 3D bits are cleared
  */
 
 /*
@@ -339,6 +344,31 @@ struct drm_glint_pkt_target {
  * the kernel.  The color buffer is also the FB source read buffer.
  */
 #define GLINT_PM3_ADDR_ALIGN	16
+
+/*
+ * Permedia 3 texture of one unit (GLINT_PKT_PM3_TEXTURE).  read_mode is
+ * TextureReadMode0/1: enable (bit 0), log2 width (bits 1-4) and height
+ * (5-8) up to 11, texel size (9-10: 0 8 bit, 1 16 bit, 2 32 bit), bit 12,
+ * the base (13-16) and maximum (17-20) level slot; 3D, logical (page
+ * table) addressing (bit 21), texture type and the other bits are
+ * rejected.  Level slot i (base <= i <= max)
+ * holds level i - base of max(width >> l, 1) x max(height >> l, 1) texels
+ * at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
+ * is TextureMapWidth: the width in texels (bits 0-11, at least the level
+ * width) and the layout (bits 13-14: 0 linear rows, 3 2x2 texel patches).
+ * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
+ * read_mode 0 disables the unit.
+ */
+#define GLINT_PM3_TEXTURE_SLOTS	16
+
+struct drm_glint_pkt_pm3_texture {
+	__u32 unit;		/* 0 or 1 */
+	__u32 bo;		/* VRAM buffer or GLINT_NO_BO */
+	__u32 read_mode;	/* TextureReadMode */
+	__u32 pad;
+	__u32 offset[GLINT_PM3_TEXTURE_SLOTS];		/* bytes */
+	__u32 map_width[GLINT_PM3_TEXTURE_SLOTS];	/* TextureMapWidth */
+};
 
 struct drm_glint_pkt_pm3_target {
 	__u32 color_bo;		/* VRAM buffer */
