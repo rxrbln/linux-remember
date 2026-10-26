@@ -127,6 +127,10 @@
 #define FFB_STENCILCTL_RSVD	0x00080000	/* always written as zero */
 #define FFB_STENCIL_DEFAULT	0xf0000000
 
+#define FFB_UCSR_PICK_CLEAR	0x00020000
+#define FFB_UCSR_PICK_DISABLE	0x00080000
+#define FFB_UCSR_PICK_ENABLE	0x000c0000
+#define FFB_UCSR_PICK_HIT	0x00030000
 #define FFB_UCSR_FIFO_MASK	0x00000fff
 #define FFB_UCSR_FB_BUSY	0x01000000
 #define FFB_UCSR_RP_BUSY	0x02000000
@@ -166,6 +170,7 @@ struct ffb_device {
 	bool have_master;
 	bool afb_no_ucode;		/* Elite3D floats without microcode */
 	struct ffb_ctx *float_ctx;	/* context the float state belongs to */
+	struct ffb_ctx *pick_ctx;	/* context with pick enabled */
 
 	u32 view_seq;
 };
@@ -204,6 +209,7 @@ struct ffb_ctx {
 	u32 regs[FFB_NREGS];	/* effective register values */
 	struct ffb_binding bind;
 	struct ffb_float_shadow *fshadow;	/* last float commands */
+	bool pick_active, pick_hit;
 };
 
 struct ffb_file {
@@ -247,6 +253,8 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 int ffb_hw_paint_wid(struct ffb_device *fdev, const struct drm_clip_rect *rects,
 		     u32 nr_rects, u32 wid, u32 planes);
 void ffb_hw_init(struct ffb_device *fdev);
+int ffb_pick_suspend(struct ffb_device *fdev);
+int ffb_pick_resume(struct ffb_device *fdev, struct ffb_ctx *ctx);
 
 /* ffb_submit.c */
 int ffb_hw_begin(struct ffb_device *fdev, struct drm_file *file_priv);
@@ -260,6 +268,8 @@ int ffb_paint_wid_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv);
 int ffb_engine_ioctl(struct drm_device *dev, void *data,
 		     struct drm_file *file_priv);
+int ffb_pick_ioctl(struct drm_device *dev, void *data,
+		   struct drm_file *file_priv);
 void ffb_engine_release(struct ffb_device *fdev, struct drm_file *file_priv);
 
 /* ffb_drv.c */

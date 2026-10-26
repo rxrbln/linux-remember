@@ -437,6 +437,40 @@ int ffb_hw_begin(struct ffb_device *fdev, struct drm_file *file_priv)
 	return 0;
 }
 
+int ffb_pick_ioctl(struct drm_device *dev, void *data,
+		   struct drm_file *file_priv)
+{
+	struct ffb_device *fdev = to_ffb_device(dev);
+	struct ffb_file *ffile = file_priv->driver_priv;
+	struct drm_ffb_pick *args = data;
+	struct ffb_ctx *ctx;
+	int ret;
+
+	if (args->pad || !(fdev->caps & FFB_CAP_PICK) ||
+	    (args->op != FFB_PICK_BEGIN && args->op != FFB_PICK_END))
+		return -EINVAL;
+
+	ret = ffb_hw_begin(fdev, file_priv);
+	if (ret)
+		return ret;
+	ctx = xa_load(&ffile->ctxs, args->ctx_id);
+	if (!ctx) {
+		ret = -EINVAL;
+	} else if (args->op == FFB_PICK_BEGIN) {
+		ctx->pick_active = true;
+		ctx->pick_hit = false;
+		if (fdev->hw_ctx == ctx)
+			ret = ffb_pick_resume(fdev, ctx);
+	} else {
+		if (fdev->pick_ctx == ctx)
+			ret = ffb_pick_suspend(fdev);
+		args->result = ctx->pick_hit;
+		ctx->pick_active = false;
+	}
+	mutex_unlock(&fdev->hw_lock);
+	return ret;
+}
+
 static void ffb_put_views(struct ffb_view **views, u32 n)
 {
 	u32 i;
@@ -613,7 +647,9 @@ int ffb_engine_ioctl(struct drm_device *dev, void *data,
 		if (fdev->engine_owner && fdev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			ret = ffb_wait_idle(fdev);
+			ret = ffb_pick_suspend(fdev);
+			if (!ret)
+				ret = ffb_wait_idle(fdev);
 			if (!ret)
 				fdev->engine_owner = file_priv;
 		}

@@ -58,6 +58,7 @@ extern "C" {
 #define DRM_FFB_VIEW_EXCHANGE	0x09
 #define DRM_FFB_PAINT_WID	0x0a
 #define DRM_FFB_ENGINE		0x0b
+#define DRM_FFB_PICK		0x0c
 
 #define DRM_IOCTL_FFB_GETPARAM	   DRM_IOWR(DRM_COMMAND_BASE + DRM_FFB_GETPARAM, struct drm_ffb_getparam)
 #define DRM_IOCTL_FFB_CTX_CREATE   DRM_IOWR(DRM_COMMAND_BASE + DRM_FFB_CTX_CREATE, struct drm_ffb_ctx)
@@ -71,6 +72,7 @@ extern "C" {
 #define DRM_IOCTL_FFB_VIEW_EXCHANGE DRM_IOW(DRM_COMMAND_BASE + DRM_FFB_VIEW_EXCHANGE, struct drm_ffb_view_exchange)
 #define DRM_IOCTL_FFB_PAINT_WID	   DRM_IOW(DRM_COMMAND_BASE + DRM_FFB_PAINT_WID, struct drm_ffb_paint_wid)
 #define DRM_IOCTL_FFB_ENGINE	   DRM_IOW(DRM_COMMAND_BASE + DRM_FFB_ENGINE, struct drm_ffb_engine)
+#define DRM_IOCTL_FFB_PICK	   DRM_IOWR(DRM_COMMAND_BASE + DRM_FFB_PICK, struct drm_ffb_pick)
 
 #define FFB_PARAM_BOARD		1	/* FFB_BOARD_* */
 #define FFB_PARAM_CAPS		2	/* FFB_CAP_* */
@@ -88,6 +90,7 @@ extern "C" {
 #define FFB_CAP_Z_BUFFER	0x2	/* plane C available */
 #define FFB_CAP_STENCIL		0x4	/* 4-bit stencil test in plane C (Elite3D) */
 #define FFB_CAP_FLOATS		0x8	/* Elite3D float processors with microcode */
+#define FFB_CAP_PICK		0x10	/* pick hit detection (Elite3D) */
 
 struct drm_ffb_getparam {
 	__u32 param;
@@ -257,6 +260,21 @@ struct drm_ffb_paint_wid {
 
 struct drm_ffb_engine {
 	__u32 op;
+	__u32 pad;
+};
+
+/*
+ * FFB_CAP_PICK: detect whether any pixel passed the tests between BEGIN
+ * and END, for occlusion queries.  Commands submitted before BEGIN do not
+ * count, END waits for the engine and returns result 1 for a hit.
+ */
+#define FFB_PICK_BEGIN		1
+#define FFB_PICK_END		2
+
+struct drm_ffb_pick {
+	__u32 ctx_id;
+	__u32 op;		/* FFB_PICK_* */
+	__u32 result;		/* out for END */
 	__u32 pad;
 };
 

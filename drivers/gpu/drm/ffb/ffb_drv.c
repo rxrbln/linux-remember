@@ -250,6 +250,8 @@ static void ffb_ctx_destroy(struct ffb_device *fdev, struct ffb_file *ffile,
 		fdev->hw_ctx = NULL;
 	if (ctx && fdev->float_ctx == ctx)
 		fdev->float_ctx = NULL;
+	if (ctx && fdev->pick_ctx == ctx)
+		ffb_pick_suspend(fdev);
 	mutex_unlock(&fdev->hw_lock);
 	if (ctx)
 		ffb_afb_ctx_fini(ctx);
@@ -325,6 +327,7 @@ static const struct drm_ioctl_desc ffb_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(FFB_VIEW_EXCHANGE, ffb_view_exchange_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(FFB_PAINT_WID, ffb_paint_wid_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(FFB_ENGINE, ffb_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(FFB_PICK, ffb_pick_ioctl, DRM_RENDER_ALLOW),
 };
 
 static int ffb_open(struct drm_device *dev, struct drm_file *file_priv)
@@ -416,7 +419,7 @@ static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
 	if (of_node_name_eq(np, "SUNW,afb")) {
 		fdev->board = FFB_BOARD_AFB;
 		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER |
-			     FFB_CAP_STENCIL;
+			     FFB_CAP_STENCIL | FFB_CAP_PICK;
 		return 0;
 	}
 

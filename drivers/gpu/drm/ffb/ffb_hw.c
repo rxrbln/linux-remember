@@ -269,6 +269,50 @@ int ffb_apply_binding(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	return ffb_wregs(fdev, regs, 6);
 }
 
+/*
+ * Pick hits belong to the context of the occlusion query: other rendering
+ * runs with pick disabled, a hit so far is kept in the context.
+ */
+int ffb_pick_suspend(struct ffb_device *fdev)
+{
+	struct ffb_ctx *ctx = fdev->pick_ctx;
+	int ret;
+
+	if (!ctx)
+		return 0;
+	fdev->pick_ctx = NULL;
+	ret = ffb_wait_idle(fdev);
+	if (ret)
+		return ret;
+	if ((ffb_rreg(fdev, FFB_REG_UCSR) & FFB_UCSR_PICK_HIT) == FFB_UCSR_PICK_HIT)
+		ctx->pick_hit = true;
+	ret = ffb_fifo_reserve(fdev, 2);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_UCSR, FFB_UCSR_PICK_CLEAR);
+	ffb_wreg(fdev, FFB_REG_UCSR, FFB_UCSR_PICK_DISABLE);
+	return 0;
+}
+
+int ffb_pick_resume(struct ffb_device *fdev, struct ffb_ctx *ctx)
+{
+	int ret;
+
+	if (!ctx->pick_active || fdev->pick_ctx == ctx)
+		return 0;
+	ret = ffb_pick_suspend(fdev);
+	if (!ret)
+		ret = ffb_wait_idle(fdev);
+	if (!ret)
+		ret = ffb_fifo_reserve(fdev, 2);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_UCSR, FFB_UCSR_PICK_CLEAR);
+	ffb_wreg(fdev, FFB_REG_UCSR, FFB_UCSR_PICK_ENABLE);
+	fdev->pick_ctx = ctx;
+	return 0;
+}
+
 /* Reload the complete register state of a context, like a DRI1 switch */
 int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 {
@@ -276,6 +320,9 @@ int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	int ret;
 
 	fdev->hw_ctx = NULL;
+	ret = ffb_pick_suspend(fdev);
+	if (ret)
+		return ret;
 
 	ret = ffb_write_list(fdev, ctx, ffb_state_regs,
 			     ARRAY_SIZE(ffb_state_regs));
@@ -320,6 +367,8 @@ int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 
 	ret = ffb_apply_binding(fdev, ctx);
 	if (!ret)
+		ret = ffb_pick_resume(fdev, ctx);
+	if (!ret)
 		fdev->hw_ctx = ctx;
 	return ret;
 }
@@ -355,7 +404,9 @@ static int ffb_raw_setup(struct ffb_device *fdev, u32 fbc, u32 ppc, u32 wid,
 	int ret;
 
 	fdev->hw_ctx = NULL;
-	ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
+	ret = ffb_pick_suspend(fdev);
+	if (!ret)
+		ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
 	if (!ret)
 		ret = ffb_wait_idle(fdev);
 	return ret;
@@ -637,7 +688,9 @@ int ffb_hw_paint_wid(struct ffb_device *fdev, const struct drm_clip_rect *rects,
 		};
 
 		fdev->hw_ctx = NULL;
-		ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
+		ret = ffb_pick_suspend(fdev);
+		if (!ret)
+			ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
 		if (ret)
 			return ret;
 	}
