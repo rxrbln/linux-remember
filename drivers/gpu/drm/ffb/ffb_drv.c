@@ -480,6 +480,13 @@ static int ffb_drm_probe(struct platform_device *pdev)
 
 	ffb_hw_init(fdev);
 
+	/* Elite3D raster acceleration locks up without the float microcode */
+	ret = ffb_afb_load_ucode(fdev, op->resource[0].start);
+	fdev->afb_no_ucode = ffb_afb_ucode_missing(fdev);
+	if (fdev->afb_no_ucode)
+		drm_warn(&fdev->drm, "Elite3D float microcode not loaded (%d), "
+			 "no acceleration until afbinit loads afb.ucode\n", ret);
+
 	ret = drm_dev_register(&fdev->drm, 0);
 	if (ret)
 		return ret;

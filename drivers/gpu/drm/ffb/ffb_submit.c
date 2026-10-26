@@ -328,6 +328,15 @@ int ffb_hw_begin(struct ffb_device *fdev, struct drm_file *file_priv)
 		mutex_lock(&fdev->hw_lock);
 	}
 
+	/* Elite3D without float microcode locks up; afbinit may load it later */
+	if (fdev->afb_no_ucode) {
+		fdev->afb_no_ucode = ffb_afb_ucode_missing(fdev);
+		if (fdev->afb_no_ucode) {
+			mutex_unlock(&fdev->hw_lock);
+			return -ENODEV;
+		}
+	}
+
 	/* The X server uses the FBC directly while it owns the engine */
 	if (fdev->engine_owner) {
 		fdev->fifo_cache = 0;

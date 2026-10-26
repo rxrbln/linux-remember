@@ -28,6 +28,8 @@
 
 /* Physical offsets from the board base (OF reg entry 0) */
 #define FFB_EXP_POFF		0x00200000UL	/* board strapping bits */
+#define FFB_FBC_KREGS_POFF	0x00610000UL	/* FBC kernel registers */
+#define FFB_FBC_KREGS_SIZE	0x00002000UL
 #define FFB_SFB32_POFF		0x05000000UL	/* 32-bit smart frame buffer */
 #define FFB_SFB32_SIZE		0x01000000UL
 #define FFB_FBC_SIZE		0x00002000UL
@@ -155,6 +157,7 @@ struct ffb_device {
 	wait_queue_head_t engine_queue;
 	struct drm_file *engine_owner;
 	bool have_master;
+	bool afb_no_ucode;		/* Elite3D floats without microcode */
 
 	u32 view_seq;
 };
@@ -195,6 +198,10 @@ struct ffb_ctx {
 struct ffb_file {
 	struct xarray ctxs;
 };
+
+/* ffb_afb.c */
+bool ffb_afb_ucode_missing(struct ffb_device *fdev);
+int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base);
 
 /* ffb_hw.c */
 static inline u32 ffb_rreg(struct ffb_device *fdev, u32 off)
