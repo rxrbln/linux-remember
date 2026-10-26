@@ -108,6 +108,7 @@ struct verite_device {
 
 	/* Submissions are complete once the chip idles with an empty FIFO */
 	spinlock_t fence_lock;
+	spinlock_t out_lock;		/* output FIFO reads, nests in fence_lock */
 	u64 fence_context;
 	u64 seq_emitted;
 	u64 seq_retired;

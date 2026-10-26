@@ -23,12 +23,18 @@
 #define VERITE_POLL_NS		(250 * NSEC_PER_USEC)
 
 /* Responses of sync commands are not used: drain them so the RISC never
- * stalls on a full output FIFO
+ * stalls on a full output FIFO.  A read of the empty output FIFO holds the
+ * PCI bus until data arrives, so the poll timer and submissions on other
+ * CPUs must not both read an entry seen as valid.
  */
 static void verite_drain_output(struct verite_device *vdev)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&vdev->out_lock, flags);
 	while (VERITE_RD8(VERITE_FIFOOUTVALID) & 7)
 		ioread32(vdev->fifo);
+	spin_unlock_irqrestore(&vdev->out_lock, flags);
 }
 
 bool verite_engine_idle(struct verite_device *vdev)
@@ -259,6 +265,7 @@ int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
 void verite_fence_init(struct verite_device *vdev)
 {
 	spin_lock_init(&vdev->fence_lock);
+	spin_lock_init(&vdev->out_lock);
 	vdev->fence_context = dma_fence_context_alloc(1);
 	INIT_LIST_HEAD(&vdev->fence_list);
 	init_waitqueue_head(&vdev->fence_queue);
