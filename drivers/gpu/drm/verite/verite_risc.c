@@ -82,7 +82,7 @@ static int verite_poll8(struct verite_device *vdev, u32 reg, u8 mask, u8 val)
 {
 	u8 v;
 
-	return readx_poll_timeout_atomic(ioread8, vdev->mmio + VERITE_REG_BASE + reg,
+	return readx_poll_timeout_atomic(ioread8, vdev->mmio + reg,
 					 v, (v & mask) == val, 1, 100000);
 }
 
@@ -90,7 +90,7 @@ static int verite_poll32(struct verite_device *vdev, u32 reg, u32 val)
 {
 	u32 v;
 
-	return readx_poll_timeout_atomic(ioread32, vdev->mmio + VERITE_REG_BASE + reg,
+	return readx_poll_timeout_atomic(ioread32, vdev->mmio + reg,
 					 v, v == val, 1, 100000);
 }
 

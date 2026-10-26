@@ -208,10 +208,18 @@ static int verite_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	ret = pcim_request_region(pdev, 2, "verite-mmio");
 	if (ret)
 		return ret;
-	vdev->mmio = devm_ioremap(&pdev->dev, pci_resource_start(pdev, 2), VERITE_MMIO_SIZE);
-	if (!vdev->mmio)
+	vdev->mmio = devm_ioremap(&pdev->dev, pci_resource_start(pdev, 2) + VERITE_REG_BASE,
+				  VERITE_MMIO_SIZE - VERITE_REG_BASE);
+	/* the input FIFO window repeats over 32K for in order burst writes
+	 * (spec 5.1); pops use an uncached window so reads are never
+	 * speculated, the swap of the values does not matter
+	 */
+	vdev->fifo = devm_ioremap_wc(&pdev->dev, pci_resource_start(pdev, 2) +
+				     VERITE_FIFO_NOSWAP, SZ_32K);
+	vdev->fifo_out = devm_ioremap(&pdev->dev, pci_resource_start(pdev, 2) +
+				      VERITE_FIFO_SWAP_B3B0, SZ_32K);
+	if (!vdev->mmio || !vdev->fifo || !vdev->fifo_out)
 		return -ENOMEM;
-	vdev->fifo = vdev->mmio + VERITE_FIFO_NOSWAP;
 
 	vdev->fb_base = pci_resource_start(pdev, 0);
 	vdev->vram = devm_ioremap(&pdev->dev, vdev->fb_base, pci_resource_len(pdev, 0));

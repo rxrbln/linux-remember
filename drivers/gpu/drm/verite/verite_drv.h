@@ -84,8 +84,9 @@ struct verite_device {
 	struct drm_device drm;
 	struct ttm_device bdev;
 
-	void __iomem *mmio;	/* BAR2: FIFO windows and registers */
-	void __iomem *fifo;	/* FIFO window: iowrite32 puts the word on the bus */
+	void __iomem *mmio;	/* BAR2 registers (uncached) */
+	void __iomem *fifo;	/* input FIFO window, write combined for bursts */
+	void __iomem *fifo_out;	/* output FIFO pops (uncached, swapped window) */
 	resource_size_t fb_base;	/* BAR0: local memory aperture */
 	resource_size_t vram_size;
 	void __iomem *vram;	/* write combined aperture, kernel accesses */
@@ -288,12 +289,12 @@ void verite_engine_release(struct verite_device *vdev,
 #define VERITE_FRAMEBASEA	0x94
 #define VERITE_MEMCTL		0xa0
 
-#define VERITE_RD8(r)		ioread8(vdev->mmio + VERITE_REG_BASE + (r))
-#define VERITE_WR8(r, v)	iowrite8(v, vdev->mmio + VERITE_REG_BASE + (r))
-#define VERITE_RD16(r)		ioread16(vdev->mmio + VERITE_REG_BASE + (r))
-#define VERITE_WR16(r, v)	iowrite16(v, vdev->mmio + VERITE_REG_BASE + (r))
-#define VERITE_RD32(r)		ioread32(vdev->mmio + VERITE_REG_BASE + (r))
-#define VERITE_WR32(r, v)	iowrite32(v, vdev->mmio + VERITE_REG_BASE + (r))
+#define VERITE_RD8(r)		ioread8(vdev->mmio + (r))
+#define VERITE_WR8(r, v)	iowrite8(v, vdev->mmio + (r))
+#define VERITE_RD16(r)		ioread16(vdev->mmio + (r))
+#define VERITE_WR16(r, v)	iowrite16(v, vdev->mmio + (r))
+#define VERITE_RD32(r)		ioread32(vdev->mmio + (r))
+#define VERITE_WR32(r, v)	iowrite32(v, vdev->mmio + (r))
 
 /* ================================================================
  * Microcode protocol of v2000gl.uc (tools/rendition/NOTES.md)

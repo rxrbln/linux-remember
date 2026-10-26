@@ -33,7 +33,7 @@ static void verite_drain_output(struct verite_device *vdev)
 
 	spin_lock_irqsave(&vdev->out_lock, flags);
 	while (VERITE_RD8(VERITE_FIFOOUTVALID) & 7)
-		ioread32(vdev->fifo);
+		ioread32(vdev->fifo_out);
 	spin_unlock_irqrestore(&vdev->out_lock, flags);
 }
 
@@ -252,11 +252,16 @@ int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
 			continue;
 		}
 		end = jiffies + VERITE_LOCKUP_TIMEOUT;
-		free = min(free, n);
+		/* one 64 byte line of the write combined window per burst, so
+		 * the words leave as a single in order write; the uncached
+		 * FIFOInFree read above flushes the buffer between bursts
+		 */
+		free = min3(free, n, 16U);
 		n -= free;
-		while (free--)
-			iowrite32(*words++, vdev->fifo);
+		__iowrite32_copy(vdev->fifo, words, free);
+		words += free;
 	}
+	(void)VERITE_RD8(VERITE_FIFOINFREE);	/* flush the last burst */
 	if (t0)
 		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &vdev->stats.fifo_wait_ns);
 	return 0;
