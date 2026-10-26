@@ -255,6 +255,7 @@ struct glint_submit {
 	u32 pm3_tex_slots[2];	/* TextureBaseAddr slots bound per unit */
 	u32 pm3_tex_rm0;	/* TextureReadMode0 */
 	bool pm3_tex_share;	/* unit 1 reads the texture of unit 0 */
+	bool pm3_tex_3d;	/* unit 0 reads a 3D texture with both units */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -676,6 +677,7 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM3_TRM_MAXLEVEL_SHIFT		17
 /* bit 21 selects logical (page table) texture addresses (Windows OpenGL driver) */
 #	define PM3_TRM_USER			0x001fffff	/* no logical addresses, type, unknown bits */
+#	define PM3_TRM_LEVELS_MASK		(0xffu << 13)	/* base and maximum slot */
 #	define PM3_TRM_3D			(1u << 11)
 #define PM3_TIM_SIZE_MASK		0x1fe	/* TextureIndexMode log2 width, height */
 #define PM3_TIM_BORDER			(1u << 9)

@@ -222,6 +222,7 @@ static void glint_pm3_state_reset(struct glint_submit *s)
 	s->pm3_tex_slots[0] = s->pm3_tex_slots[1] = 0;
 	s->pm3_tex_rm0 = 0;
 	s->pm3_tex_share = false;
+	s->pm3_tex_3d = false;
 }
 
 /* Units disabled, no render target and no texture (X driver Permedia3InitializeEngine) */
@@ -266,7 +267,8 @@ static u32 glint_pm3_fixup(struct glint_submit *s, u8 cls, u32 val)
 		       (s->pm3_tex_size[0] << PM3_TCM_SIZE_SHIFT);
 	case PM3_TAG_C_TEXINDEXMODE0:
 	case PM3_TAG_C_TEXINDEXMODE1:
-		return (val & ~(PM3_TIM_SIZE_MASK | PM3_TIM_BORDER | PM3_TIM_3D)) |
+		return (val & ~(PM3_TIM_SIZE_MASK | PM3_TIM_BORDER |
+				(s->pm3_tex_3d ? 0 : PM3_TIM_3D))) |
 		       (s->pm3_tex_size[cls - PM3_TAG_C_TEXINDEXMODE0] << 1);
 	default:
 		return val;
@@ -392,18 +394,27 @@ static int glint_pm3_pkt_target(struct glint_submit *s, const u32 *data)
 static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 {
 	struct drm_glint_pkt_pm3_texture pkt;
-	u32 rm = 0, wl = 0, hl = 0, base = 0, max = 0, bpt, slots = 0;
+	u32 rm = 0, wl = 0, hl = 0, dl, base = 0, max = 0, bpt, slots = 0;
 	u32 addr[PM3_TEXTURE_SLOTS];
+	bool is3d;
 	unsigned int i;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
-	if (pkt.unit > 1 || (pkt.flags & ~GLINT_PM3_TEXTURE_SHARE) ||
+	dl = (pkt.flags >> 8) & 0xf;
+	is3d = pkt.flags & GLINT_PM3_TEXTURE_3D;
+	if (pkt.unit > 1 ||
+	    (pkt.flags & ~(GLINT_PM3_TEXTURE_SHARE | GLINT_PM3_TEXTURE_3D |
+			   GLINT_PM3_TEXTURE_DEPTH(0xf))) ||
 	    ((pkt.flags & GLINT_PM3_TEXTURE_SHARE) &&
-	     (pkt.unit != 1 || pkt.bo != GLINT_NO_BO || pkt.read_mode)))
+	     (pkt.unit != 1 || pkt.bo != GLINT_NO_BO || pkt.read_mode || is3d)) ||
+	    (is3d && (pkt.unit || pkt.bo == GLINT_NO_BO || dl > PM3_TRM_MAX_LOG2)) ||
+	    (!is3d && dl))
 		return GLINT_REJECT(s, "texture unit %u flags 0x%x", pkt.unit, pkt.flags);
 
 	if (pkt.flags & GLINT_PM3_TEXTURE_SHARE) {
+		if (s->pm3_tex_3d)
+			return GLINT_REJECT(s, "texture share with a 3D texture");
 		s->pm3_tex_share = true;
 		s->pm3_tex_size[1] = s->pm3_tex_size[0];
 		s->pm3_tex_slots[1] = 0;
@@ -416,6 +427,12 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 		return 0;
 	}
 
+	/* both units read a 3D texture, unit 1 has none of its own */
+	if (pkt.unit == 1 && s->pm3_tex_3d && pkt.bo != GLINT_NO_BO)
+		return GLINT_REJECT(s, "unit 1 texture with a 3D texture");
+	if (is3d && s->pm3_tex_slots[1])
+		return GLINT_REJECT(s, "3D texture with unit 1 bound");
+
 	if (pkt.bo != GLINT_NO_BO) {
 		rm = pkt.read_mode;
 		wl = (rm >> PM3_TRM_WIDTH_SHIFT) & PM3_TRM_LOG2_MASK;
@@ -423,9 +440,12 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 		bpt = 1u << ((rm & PM3_TRM_TEXELSIZE_MASK) >> PM3_TRM_TEXELSIZE_SHIFT);
 		base = (rm >> PM3_TRM_BASELEVEL_SHIFT) & 0xf;
 		max = (rm >> PM3_TRM_MAXLEVEL_SHIFT) & 0xf;
-		if ((rm & ~PM3_TRM_USER) || (rm & PM3_TRM_3D) || bpt > 4 ||
-		    wl > PM3_TRM_MAX_LOG2 || hl > PM3_TRM_MAX_LOG2 || max < base)
+		if ((rm & ~PM3_TRM_USER) || (!is3d && (rm & PM3_TRM_3D)) || bpt > 4 ||
+		    wl > PM3_TRM_MAX_LOG2 || hl > PM3_TRM_MAX_LOG2 || max < base ||
+		    (is3d && max != base))
 			return GLINT_REJECT(s, "texture read mode 0x%x", rm);
+		if (is3d)
+			rm |= PM3_TRM_3D;
 		slots = GENMASK(max, base);
 		if (slots & s->pm3_tex_slots[!pkt.unit])
 			return GLINT_REJECT(s, "texture slots 0x%x in use", slots);
@@ -440,10 +460,12 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 			u64 texels;
 
 			if ((pkt.map_width[i] & ~(PM3_TMW_WIDTH_MASK | PM3_TMW_LAYOUT_MASK)) ||
-			    layout == 1 || mw < w)
+			    layout == 1 || mw < w || (is3d && (layout || mw != w)))
 				return GLINT_REJECT(s, "texture map width 0x%x level %u",
 						    pkt.map_width[i], i);
-			if (layout == PM3_TMW_LAYOUT_PATCH32_2)
+			if (is3d)	/* the slices and the one fetched after the last */
+				texels = ((u64)BIT(dl) + 1) * mw * h;
+			else if (layout == PM3_TMW_LAYOUT_PATCH32_2)
 				texels = (u64)ALIGN(h, 32) * ALIGN(mw, 32);
 			else if (layout == PM3_TMW_LAYOUT_PATCH2)
 				texels = (u64)ALIGN(h, 2) * ALIGN(mw, 2);
@@ -461,17 +483,26 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 
 	s->pm3_tex_size[pkt.unit] = slots ? (hl << 4) | wl : 0;
 	s->pm3_tex_slots[pkt.unit] = slots;
-	if (pkt.unit == 1)
+	if (pkt.unit == 1) {
 		s->pm3_tex_share = false;
-	else
+	} else {
 		s->pm3_tex_rm0 = rm;
+		/* a 3D texture is read by both units, unit 1 over the depth */
+		if (s->pm3_tex_3d && !is3d)
+			s->pm3_tex_share = false;
+		s->pm3_tex_3d = is3d;
+		if (is3d) {
+			s->pm3_tex_share = true;
+			s->pm3_tex_size[1] = (hl << 4) | dl;
+		}
+	}
 	/* a sharing unit 1 follows unit 0 to its new levels */
-	if (pkt.unit == 0 && s->pm3_tex_share)
+	if (pkt.unit == 0 && s->pm3_tex_share && !is3d)
 		s->pm3_tex_size[1] = s->pm3_tex_size[0];
 	if (!s->emit)
 		return 0;
 
-	ret = glint_ring_begin(s->gdev, 2 * (5 + 2 * (slots ? max - base + 1 : 0)));
+	ret = glint_ring_begin(s->gdev, 2 * (6 + 2 * (slots ? max - base + 1 : 0)));
 	if (ret)
 		return ret;
 	/*
@@ -489,6 +520,9 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 	glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(pkt.unit), rm);
 	if (pkt.unit == 0 && s->pm3_tex_share)
 		glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(1), rm);
+	if (pkt.unit == 0)	/* the slice stride of 3D textures */
+		glint_pm3_reg(s, PM3_TAG_TEXTUREMAPSIZE, is3d ?
+			      (pkt.map_width[base] & PM3_TMW_WIDTH_MASK) << hl : 0);
 	return 0;
 }
 

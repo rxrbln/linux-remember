@@ -362,6 +362,15 @@ struct drm_glint_pkt_target {
  * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
  * read_mode 0 disables the unit.
  *
+ * GLINT_PM3_TEXTURE_3D (unit 0): a 3D texture of one level, 1 << depth
+ * slices (GLINT_PM3_TEXTURE_DEPTH) of width x height texels in linear
+ * rows (map width = width) one after the other; the buffer holds one
+ * more slice, read after the last one when the R wrap (the S wrap of
+ * TextureIndexMode1: 1 repeat, 2 mirror, 3 clamp to edge) is 0.  Both
+ * read units read it (TextureReadMode bit 11 is accepted, unit 1 shares
+ * unit 0, the two neighbouring slices of linear filtering), and
+ * TextureIndexMode1 gets log2 depth as its width.
+ *
  * GLINT_PM3_TEXTURE_SHARE (unit 1, bo GLINT_NO_BO, read_mode 0): unit 1
  * reads the texture of unit 0 (TextureReadMode1 = TextureReadMode0, as
  * the Windows driver sets up mipmapped textures: the read units serve
@@ -370,6 +379,8 @@ struct drm_glint_pkt_target {
  */
 #define GLINT_PM3_TEXTURE_SLOTS	16
 #define GLINT_PM3_TEXTURE_SHARE	0x1
+#define GLINT_PM3_TEXTURE_3D	0x2
+#define GLINT_PM3_TEXTURE_DEPTH(log2)	((log2) << 8)	/* 3D: log2 depth, 0-11 */
 
 struct drm_glint_pkt_pm3_texture {
 	__u32 unit;		/* 0 or 1 */
