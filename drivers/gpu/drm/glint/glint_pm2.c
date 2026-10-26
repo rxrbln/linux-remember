@@ -27,7 +27,7 @@ MODULE_PARM_DESC(sync_irq_bit, "Permedia 2: IntFlags bit of the Sync interrupt (
 
 static bool glint_pm2_irq_probe;
 module_param_named(irq_probe, glint_pm2_irq_probe, bool, 0444);
-MODULE_PARM_DESC(irq_probe, "Permedia 2: log the IntFlags bits set by batches with and without Sync interrupt request at load (default 0)");
+MODULE_PARM_DESC(irq_probe, "Permedia 2 and 3: log the IntFlags bits set by batches with and without Sync interrupt request at load (default 0)");
 
 static bool glint_pm2_reset = true;
 module_param_named(pm2_reset, glint_pm2_reset, bool, 0444);
@@ -131,7 +131,7 @@ static void glint_pm2_remove(struct glint_device *gdev)
  */
 
 /* DMAAddress is a physical bus address of a contiguous buffer */
-static int glint_pm2_dma_init(struct glint_device *gdev)
+int glint_pm2_dma_init(struct glint_device *gdev)
 {
 	dma_addr_t bus[GLINT_DMA_SLOTS];
 	int ret, i;
@@ -145,22 +145,22 @@ static int glint_pm2_dma_init(struct glint_device *gdev)
 }
 
 /* Interrupt enables are lost when the display driver used the engine */
-static void glint_pm2_dma_hw_init(struct glint_device *gdev)
+void glint_pm2_dma_hw_init(struct glint_device *gdev)
 {
 	if (gdev->pm2_irq_mask)
 		GLINT_WRITE(PM2_INTENABLE, gdev->pm2_irq_mask);
 }
 
 /* DMACount read 0 before (glint_dma_busy()), the count is below 64K words */
-static void glint_pm2_dma_start(struct glint_device *gdev,
-				struct glint_dma_slot *slot)
+void glint_pm2_dma_start(struct glint_device *gdev,
+			 struct glint_dma_slot *slot)
 {
 	GLINT_WRITE(GLINT_DMAADDRESS, slot->addr);
 	GLINT_WRITE(GLINT_DMACOUNT, slot->len / 4);
 }
 
 /* The Sync data carries the low 31 bits of the batch number (PRM p.254) */
-static void glint_pm2_emit_trailer(struct glint_device *gdev, u64 seq)
+void glint_pm2_emit_trailer(struct glint_device *gdev, u64 seq)
 {
 	u32 data = lower_32_bits(seq) & ~PM2_SYNC_INTERRUPT;
 
@@ -209,12 +209,12 @@ static void glint_pm2_read_fifo(struct glint_device *gdev, bool count)
 	}
 }
 
-static void glint_pm2_read_output(struct glint_device *gdev)
+void glint_pm2_read_output(struct glint_device *gdev)
 {
 	glint_pm2_read_fifo(gdev, true);
 }
 
-static void glint_pm2_drain_output(struct glint_device *gdev)
+void glint_pm2_drain_output(struct glint_device *gdev)
 {
 	glint_pm2_read_fifo(gdev, false);
 	gdev->pm2_sync_data = false;
@@ -293,7 +293,8 @@ static irqreturn_t glint_pm2_irq_handler(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-static int glint_pm2_irq_init(struct glint_device *gdev)
+/* Sync interrupt on IntFlags bit 'bit', polled fences for bit < 0 */
+int glint_pm2_irq_setup(struct glint_device *gdev, int bit)
 {
 	struct pci_dev *pdev = to_pci_dev(gdev->drm.dev);
 	int ret;
@@ -301,17 +302,16 @@ static int glint_pm2_irq_init(struct glint_device *gdev)
 	/* Stale output of earlier users would count as Syncs */
 	glint_drain_output(gdev);
 
-	if (glint_pm2_irq_bit < 0)
+	if (bit < 0)
 		return 0;
-	if (glint_pm2_irq_bit > 31 || !pdev->irq) {
-		drm_warn(&gdev->drm, "sync_irq_bit %d unusable, polling\n",
-			 glint_pm2_irq_bit);
+	if (bit > 31 || !pdev->irq) {
+		drm_warn(&gdev->drm, "Sync interrupt bit %d unusable, polling\n", bit);
 		return 0;
 	}
 
 	GLINT_WRITE(PM2_INTENABLE, 0);
-	GLINT_WRITE(PM2_INTFLAGS, BIT(glint_pm2_irq_bit));
-	gdev->pm2_irq_mask = BIT(glint_pm2_irq_bit);
+	GLINT_WRITE(PM2_INTFLAGS, BIT(bit));
+	gdev->pm2_irq_mask = BIT(bit);
 	ret = request_irq(pdev->irq, glint_pm2_irq_handler, IRQF_SHARED,
 			  DRIVER_NAME, gdev);
 	if (ret) {
@@ -325,11 +325,16 @@ static int glint_pm2_irq_init(struct glint_device *gdev)
 	gdev->poll_max_ns = PM2_POLL_IRQ_NS;
 	GLINT_WRITE(PM2_INTENABLE, gdev->pm2_irq_mask);
 	drm_info(&gdev->drm, "Sync interrupt on IntFlags bit %d, irq %u\n",
-		 glint_pm2_irq_bit, pdev->irq);
+		 bit, pdev->irq);
 	return 0;
 }
 
-static void glint_pm2_irq_fini(struct glint_device *gdev)
+static int glint_pm2_irq_init(struct glint_device *gdev)
+{
+	return glint_pm2_irq_setup(gdev, glint_pm2_irq_bit);
+}
+
+void glint_pm2_irq_fini(struct glint_device *gdev)
 {
 	struct pci_dev *pdev = to_pci_dev(gdev->drm.dev);
 
@@ -368,9 +373,13 @@ static u32 glint_pm2_probe_batch(struct glint_device *gdev, bool intr)
 	return after & ~before;
 }
 
-static void glint_pm2_irq_discover(struct glint_device *gdev)
+/* With irq_probe and polled fences */
+void glint_pm2_irq_discover(struct glint_device *gdev)
 {
 	u32 plain, intr, cand;
+
+	if (!glint_pm2_irq_probe || gdev->pm2_irq_mask)
+		return;
 
 	mutex_lock(&gdev->submit_lock);
 	plain = glint_pm2_probe_batch(gdev, false);
@@ -381,8 +390,9 @@ static void glint_pm2_irq_discover(struct glint_device *gdev)
 	drm_info(&gdev->drm, "IntEnable 0x%08x, IntFlags 0x%08x; new flags after a batch: 0x%08x, with Sync interrupt request: 0x%08x\n",
 		 GLINT_READ(PM2_INTENABLE), GLINT_READ(PM2_INTFLAGS), plain, intr);
 	if (hweight32(cand) == 1)
-		drm_info(&gdev->drm, "Sync interrupt flag candidate: bit %u (try sync_irq_bit=%u)\n",
-			 ffs(cand) - 1, ffs(cand) - 1);
+		drm_info(&gdev->drm, "Sync interrupt flag candidate: bit %u (try %s=%u)\n",
+			 ffs(cand) - 1, gdev->family == GLINT_FAMILY_PERMEDIA3 ?
+			 "pm3_sync_irq_bit" : "sync_irq_bit", ffs(cand) - 1);
 }
 
 /* ================================================================
@@ -431,8 +441,7 @@ static int glint_pm2_state_show(struct seq_file *m, void *data)
 static void glint_pm2_late_init(struct glint_device *gdev)
 {
 	drm_debugfs_add_file(&gdev->drm, "glint_pm2_state", glint_pm2_state_show, NULL);
-	if (glint_pm2_irq_probe && !gdev->pm2_irq_mask)
-		glint_pm2_irq_discover(gdev);
+	glint_pm2_irq_discover(gdev);
 }
 
 const struct glint_chip_ops glint_pm2_ops = {

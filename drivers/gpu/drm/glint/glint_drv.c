@@ -21,6 +21,7 @@
 #define PCI_DEVICE_ID_3DLABS_PERMEDIA2	0x0007
 #define PCI_DEVICE_ID_3DLABS_GAMMA	0x0008
 #define PCI_DEVICE_ID_3DLABS_PERMEDIA2V	0x0009
+#define PCI_DEVICE_ID_3DLABS_PERMEDIA3	0x000a
 #define PCI_DEVICE_ID_TI_TVP4020	0x3d07
 
 static unsigned int glint_lbsize;
@@ -64,8 +65,9 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 
 	switch (args->param) {
 	case GLINT_PARAM_CHIP:
-		args->value = gdev->family == GLINT_FAMILY_GAMMA ?
-			GLINT_CHIP_GAMMA_MX : GLINT_CHIP_PERMEDIA2;
+		args->value = gdev->family == GLINT_FAMILY_GAMMA ? GLINT_CHIP_GAMMA_MX :
+			      gdev->family == GLINT_FAMILY_PERMEDIA3 ? GLINT_CHIP_PERMEDIA3 :
+			      GLINT_CHIP_PERMEDIA2;
 		break;
 	case GLINT_PARAM_RASTERIZERS:
 		args->value = gdev->num_rast;
@@ -95,7 +97,8 @@ static int glint_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = gdev->device_id;
 		break;
 	case GLINT_PARAM_PM2_SUBPATCH:
-		args->value = gdev->family != GLINT_FAMILY_GAMMA;
+		args->value = gdev->family == GLINT_FAMILY_PERMEDIA2 ||
+			      gdev->family == GLINT_FAMILY_PERMEDIA2V;
 		break;
 	case GLINT_PARAM_FLIP:
 		args->value = gdev->flip_wq != NULL;
@@ -327,8 +330,16 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	pci_set_drvdata(pdev, dev);
 
 	gdev->family = ent->driver_data;
-	gdev->ops = gdev->family == GLINT_FAMILY_GAMMA ? &glint_gamma_ops :
-							 &glint_pm2_ops;
+	switch (gdev->family) {
+	case GLINT_FAMILY_GAMMA:
+		gdev->ops = &glint_gamma_ops;
+		break;
+	case GLINT_FAMILY_PERMEDIA3:
+		gdev->ops = &glint_pm3_ops;
+		break;
+	default:
+		gdev->ops = &glint_pm2_ops;
+	}
 	gdev->device_id = (pdev->vendor << 16) | pdev->device;
 
 	mutex_init(&gdev->submit_lock);
@@ -372,8 +383,9 @@ static int glint_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent
 	if (gdev->ops->late_init)
 		gdev->ops->late_init(gdev);
 
-	/* Without the queue flips are refused */
-	if (gdev->family != GLINT_FAMILY_GAMMA)
+	/* Without the queue flips are refused, the Permedia 3 has no frame blank wait */
+	if (gdev->family == GLINT_FAMILY_PERMEDIA2 ||
+	    gdev->family == GLINT_FAMILY_PERMEDIA2V)
 		gdev->flip_wq = alloc_ordered_workqueue("glint-flip", 0);
 
 	ret = drm_dev_register(dev, 0);
@@ -434,6 +446,7 @@ static const struct pci_device_id glint_pciidlist[] = {
 	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_PERMEDIA2), GLINT_FAMILY_PERMEDIA2 },
 	/* needs hw test: the X driver drives the 2v graphics core as a Permedia 2 */
 	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_PERMEDIA2V), GLINT_FAMILY_PERMEDIA2V },
+	{ PCI_VDEVICE(3DLABS, PCI_DEVICE_ID_3DLABS_PERMEDIA3), GLINT_FAMILY_PERMEDIA3 },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, glint_pciidlist);

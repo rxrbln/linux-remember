@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_GLINT
-	tristate "3Dlabs GLINT Gamma and Permedia 2 3D acceleration"
+	tristate "3Dlabs GLINT Gamma, Permedia 2 and Permedia 3 3D acceleration"
 	depends on DRM && PCI
 	depends on AGP || !AGP
 	select DRM_TTM
@@ -11,8 +11,9 @@ config DRM_GLINT
 	  command submission for the 3Dlabs GLINT Gamma geometry processor
 	  with one or two GLINT MX rasterizers (e.g. Oxygen GMX 2000), used
 	  by the Mesa glint DRI2 driver, and for the TI TVP4020 / 3Dlabs
-	  Permedia 2 and 2v, used by the Mesa permedia2 DRI2 driver. Display
-	  is left to the X driver (pm2fb claims the same Permedia 2 devices).
+	  Permedia 2, 2v and GLINT R3 / Permedia 3, used by the Mesa permedia
+	  DRI2 driver. Display is left to the X driver (pm2fb and pm3fb claim
+	  the same devices).
 
 	  On Gamma AGP boards the command DMA can use AGP (module parameter
 	  agpmode), otherwise PCI bus mastering is used.

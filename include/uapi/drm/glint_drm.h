@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * glint_drm.h -- Public header for the 3Dlabs GLINT Gamma and Permedia 2
- * DRM driver
+ * glint_drm.h -- Public header for the 3Dlabs GLINT Gamma, Permedia 2 and
+ * Permedia 3 DRM driver
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
@@ -49,7 +49,8 @@ extern "C" {
  *
  * The same interface drives the TI TVP4020 / 3Dlabs Permedia 2
  * (GLINT_PARAM_CHIP GLINT_CHIP_PERMEDIA2), with the differences described
- * in the "Permedia 2" sections below.
+ * in the "Permedia 2" sections below, and the 3Dlabs GLINT R3 / Permedia 3
+ * (GLINT_CHIP_PERMEDIA3) as described in the "Permedia 3" sections.
  */
 
 #define DRM_GLINT_GETPARAM	0x00
@@ -72,6 +73,7 @@ extern "C" {
 
 #define GLINT_CHIP_GAMMA_MX	1
 #define GLINT_CHIP_PERMEDIA2	2	/* TI TVP4020, 3Dlabs Permedia 2 and 2v */
+#define GLINT_CHIP_PERMEDIA3	3	/* 3Dlabs GLINT R3 / Permedia 3 */
 
 #define GLINT_PARAM_CHIP	1	/* GLINT_CHIP_* */
 #define GLINT_PARAM_RASTERIZERS	2	/* number of MX rasterizers, 1 or 2 */
@@ -174,6 +176,7 @@ struct drm_glint_gem_wait {
 #define GLINT_PKT_TEXUPLOAD	0x4	/* struct drm_glint_pkt_texupload + texels */
 #define GLINT_PKT_BLIT		0x5	/* struct drm_glint_pkt_blit */
 #define GLINT_PKT_PM2_TEXTURE	0x6	/* struct drm_glint_pkt_pm2_texture */
+#define GLINT_PKT_PM3_TARGET	0x7	/* struct drm_glint_pkt_pm3_target */
 
 #define GLINT_NO_BO		0xffffffff
 
@@ -251,6 +254,41 @@ struct drm_glint_gem_wait {
  */
 
 /*
+ * Permedia 3 REGS packets: the tags of the rasterizer, scissor, stipple,
+ * texture coordinate, chroma key, LUT data, texture application and
+ * composite, fog, color DDA, alpha test, antialias, dither, write mask,
+ * logic op, router, alpha blend (AlphaBlendColorMode/AlphaMode, source and
+ * destination colors), stencil, depth, GID, chroma test and Delta units,
+ * FBData/FBSourceData, block and foreground/background colors.
+ *
+ * Owned by the kernel and rejected: PixelSize, ScreenSize, WindowOrigin,
+ * all buffer address, offset and width registers of the FB write, FB
+ * source/destination read and LB write, source/destination read units,
+ * SizeOfFramebuffer, LBSourceReadMode, the texture addressing registers
+ * (TextureBaseAddr*, TextureMapWidth*, TextureMapSize, TextureReadMode*,
+ * TextureCoordMode, TextureFilterMode, TextureIndexMode*, LUTMode,
+ * LUTAddress/Transfer, SetLogicalTexturePage), TextureData,
+ * TextureDownloadOffset, the Fill* and 2D unit tags (Config2D, Render2D,
+ * RectanglePosition, ...), all And/Or bit modify registers, FilterMode,
+ * StatisticMode, Sync, the context and picking tags and BroadcastMask.
+ *
+ * Accepted with kernel controlled bits:
+ *   Render, DrawTriangle, DrawLine01, DrawLine10
+ *                   SyncOnBitMask and SyncOnHostData are cleared
+ *   ScissorMode     the screen scissor is always enabled
+ *   FBWriteMode     WriteEnable, Replicate and OpaqueSpan pass with a render
+ *                   target, buffer 0 enabled, linear top left layout
+ *   FBDestReadMode  ReadEnable, Enable0, UseReadEnabled and AlphaFiltering
+ *                   pass with a render target
+ *   FBSourceReadMode ReadEnable and Blocking pass with a render target, the
+ *                   source is the color buffer itself
+ *   LBWriteMode     the enable bit, with a depth buffer; width and Packed16
+ *                   follow the render target
+ *   LBDestReadMode  the enable and UserReadEnables bits, with a depth
+ *                   buffer; width and Packed16 follow the render target
+ */
+
+/*
  * Render target.  Color (FB) and depth (LB) buffer share the pitch, which
  * must be a width supported by the partial products (a multiple of 32 up
  * to 4096, not all of them) and with two rasterizers equal to
@@ -288,6 +326,31 @@ struct drm_glint_pkt_target {
  * pixels for the depth buffer), FBReadPixel and the screen scissor are set
  * by the kernel.
  */
+
+/*
+ * Permedia 3 render target (GLINT_PKT_PM3_TARGET): VRAM buffers, pitch,
+ * width and height up to 4095 pixels, color cpp 2 or 4, depth_cpp 2 (16 bit
+ * local buffer pixels, Packed16) or 4.  The color buffer holds height rows
+ * of pitch * cpp bytes from color_offset, the depth buffer height rows of
+ * pitch * depth_cpp bytes from depth_offset; both buffer addresses must be
+ * multiples of GLINT_PM3_ADDR_ALIGN.  The origin is the top left corner;
+ * the buffer addresses, widths, PixelSize and the screen scissor are set by
+ * the kernel.  The color buffer is also the FB source read buffer.
+ */
+#define GLINT_PM3_ADDR_ALIGN	16
+
+struct drm_glint_pkt_pm3_target {
+	__u32 color_bo;		/* VRAM buffer */
+	__u32 color_offset;	/* bytes */
+	__u32 depth_bo;		/* VRAM buffer or GLINT_NO_BO */
+	__u32 depth_offset;	/* bytes */
+	__u32 pitch;		/* pixels */
+	__u32 width;
+	__u32 height;
+	__u32 cpp;		/* 2 or 4 */
+	__u32 depth_cpp;	/* 2 or 4 */
+	__u32 pad;
+};
 
 /*
  * Texture map.  The width and height (log2) fields of read_mode bound the
@@ -358,6 +421,10 @@ struct drm_glint_pkt_texupload {
  *
  * Permedia 2: between VRAM buffers, dst_x + width and dst_y + height at
  * most 2047.
+ *
+ * Permedia 3: between VRAM buffers (offsets multiples of
+ * GLINT_PM3_ADDR_ALIGN), pitch up to 4095, src_y/dst_y + height at most
+ * 4095.
  */
 struct drm_glint_pkt_blit {
 	__u32 src_bo;
@@ -410,7 +477,7 @@ struct drm_glint_engine {
 	__u32 pad;
 };
 
-/* DRM master only, Permedia 2: display the frame at offset in the buffer
+/* DRM master only, Permedia 2 (not the Permedia 3): display the frame at offset in the buffer
  * object from the next vertical blank on, queued behind all submitted
  * commands (SuspendUntilFrameBlank, PRM p.35, p.244); later frame buffer
  * accesses wait for that blank.  The buffer stays pinned in video memory
