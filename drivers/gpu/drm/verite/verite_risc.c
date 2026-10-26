@@ -25,6 +25,16 @@ static char *verite_firmware = VERITE_FIRMWARE_GL;
 module_param_named(firmware, verite_firmware, charp, 0444);
 MODULE_PARM_DESC(firmware, "GL microcode with the v2000gl.uc protocol (default " VERITE_FIRMWARE_GL ")");
 
+static unsigned int verite_mem_refresh;
+module_param_named(mem_refresh, verite_mem_refresh, uint, 0644);
+MODULE_PARM_DESC(mem_refresh,
+	"override DRAM refresh period (MemCtl 23:16) for GL, 0 = keep the boot/DDX value; a longer period (e.g. 0x33, as native mode) frees memory bandwidth for the engine under scanout");
+
+static unsigned int verite_sclkpll;
+module_param_named(sclkpll, verite_sclkpll, uint, 0644);
+MODULE_PARM_DESC(sclkpll,
+	"override the SClk/MClk PLL (SCLKPLL register) for GL, 0 = keep the boot/DDX clock; e.g. 0x000a4846 for mclk 100 / sclk 50 as native mode (overclock, use with care)");
+
 #define RISC_SP		252
 #define RISC_RA		254
 #define RISC_FP		255
@@ -282,6 +292,16 @@ int verite_ucode_start(struct verite_device *vdev)
 		return ret;
 	VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) & ~VERITE_MODE_DMA_EN);
 
+	/* optional clock override (RISC held, engine idle): reprogram the PLL
+	 * before loading the microcode so the aperture writes run at the new
+	 * clock; the DDX boot clock is kept unless the user sets sclkpll
+	 */
+	if (verite_sclkpll) {
+		VERITE_WR32(VERITE_SCLKPLL, verite_sclkpll);
+		udelay(1000);			/* PLL lock */
+		drm_info(&vdev->drm, "clock override: sclkpll 0x%08x\n", verite_sclkpll);
+	}
+
 	entry = verite_ucode_load(vdev, vdev->fw->data, vdev->fw->size);
 	if (entry < 0) {
 		drm_err(&vdev->drm, "unusable microcode image: %ld\n", entry);
@@ -311,6 +331,24 @@ int verite_ucode_start(struct verite_device *vdev)
 	VERITE_WR16(VERITE_INTR, VERITE_INTR_HALT | VERITE_INTR_FIFOERR);
 	/* DMA pacing: request the next burst at 16 free entries (>= 3) */
 	VERITE_WR8(VERITE_LOWWATERMARK, 15);
+
+	/*
+	 * DRAM refresh period (MemCtl bits 23:16, cycles = n*32+31).  The DDX
+	 * programs a short period for display (~0x14) whose frequent refresh
+	 * cycles steal enough memory bandwidth from the Fill/Pixel Engine to
+	 * starve it under active scanout and wedge it (status 0x04).  The
+	 * render-only native setup uses 0x33 and is rock stable; use the same
+	 * engine-friendly period for GL.  Only the refresh field is changed;
+	 * the memory type/size/speed/swizzle the DDX set is preserved.
+	 */
+	if (verite_mem_refresh) {
+		u32 mc = VERITE_RD32(VERITE_MEMCTL);
+
+		mc = (mc & ~0x00ff0000u) | ((verite_mem_refresh & 0xff) << 16);
+		VERITE_WR32(VERITE_MEMCTL, mc);
+		drm_info(&vdev->drm, "MemCtl refresh override: 0x%08x\n",
+			 VERITE_RD32(VERITE_MEMCTL));
+	}
 	vdev->uc_entry = entry;
 	verite_risc_continue(vdev);
 
@@ -325,6 +363,15 @@ int verite_ucode_start(struct verite_device *vdev)
 	vdev->uc_running = true;
 	atomic64_inc(&vdev->stats.ucode_loads);
 	drm_dbg_driver(&vdev->drm, "microcode entered at 0x%lx\n", entry);
+
+	/* display fetch was stopped by a lockup recovery to free the memory
+	 * bus for the reset and this reload; restore it now
+	 */
+	if (vdev->crtc_blanked) {
+		VERITE_WR32(VERITE_CRTCCTL, VERITE_RD32(VERITE_CRTCCTL) |
+			    VERITE_CRTCCTL_VIDEOEN);
+		vdev->crtc_blanked = false;
+	}
 	return 0;
 }
 

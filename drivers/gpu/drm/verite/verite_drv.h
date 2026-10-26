@@ -116,6 +116,7 @@ struct verite_device {
 	u32 uc_entry;
 	bool uc_running;	/* loaded, entered and waiting for commands */
 	bool dead;		/* did not recover from a lockup */
+	bool crtc_blanked;	/* display fetch stopped for a lockup recovery */
 
 	/*
 	 * Host accesses to video memory wait for the engine: access_lock orders
@@ -299,6 +300,9 @@ void verite_engine_release(struct verite_device *vdev,
 #	define VERITE_MODE_DMA_EN	0x08
 #define VERITE_CRTCCTL		0x84
 #	define VERITE_CRTCCTL_VIDEOEN	0x1000	/* display fetch enable */
+#define VERITE_CRTCSTATUS	0x9c		/* CRTC scan position */
+#	define VERITE_CRTCSTATUS_VERT_MASK	0xc00000
+#	define VERITE_CRTCSTATUS_VERT_ACTIVE	0x000000  /* 0 = active display */
 #define VERITE_FRAMEBASEA	0x94
 #define VERITE_MEMCTL		0xa0
 

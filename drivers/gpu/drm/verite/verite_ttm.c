@@ -268,8 +268,12 @@ int verite_bo_create_pinned(struct verite_device *vdev, u64 size, u64 start,
 		goto err_put;
 
 	verite_bo_placement(bo, VERITE_GEM_DOMAIN_VRAM);
+	/* Place at or after `start` (past the microcode); no upper bound so a
+	 * larger reservation can float past any occupant instead of being
+	 * forced into an exact range that may need an unevictable eviction and
+	 * hang.  The caller reads the resulting offset back. */
 	bo->place.fpfn = start >> PAGE_SHIFT;
-	bo->place.lpfn = (start + bo->tbo.base.size) >> PAGE_SHIFT;
+	bo->place.lpfn = vdev->vram_size >> PAGE_SHIFT;
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret)
 		ttm_bo_pin(&bo->tbo);

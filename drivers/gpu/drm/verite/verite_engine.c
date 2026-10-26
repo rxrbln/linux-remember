@@ -38,6 +38,31 @@ static unsigned int verite_lockup_hold;
 module_param_named(lockup_hold, verite_lockup_hold, uint, 0644);
 MODULE_PARM_DESC(lockup_hold, "debug: hold the RISC on a lockup instead of resetting");
 
+static unsigned int verite_dma_timeout_s = 2;
+module_param_named(dma_timeout_s, verite_dma_timeout_s, uint, 0644);
+MODULE_PARM_DESC(dma_timeout_s, "DMA wait timeout in seconds before declaring a lockup (default 2)");
+
+static unsigned int verite_vsync_dma;
+module_param_named(vsync_dma, verite_vsync_dma, uint, 0644);
+MODULE_PARM_DESC(vsync_dma,
+	"kick the bus master only in vertical blank (sleep-poll CRTCStatus), handing the engine the memory controller while the CRTC is not fetching");
+
+/* Sleep until the CRTC leaves active display (vertical blank), bounded to
+ * one frame.  Called under submit_lock/access_lock (sleepable), so it yields
+ * the CPU instead of spinning - a spin here soft-locks the machine.
+ */
+static void verite_wait_vblank(struct verite_device *vdev)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), 20);
+
+	while ((VERITE_RD32(VERITE_CRTCSTATUS) & VERITE_CRTCSTATUS_VERT_MASK) ==
+	       VERITE_CRTCSTATUS_VERT_ACTIVE) {
+		if (ktime_after(ktime_get(), end))
+			return;
+		usleep_range(50, 150);
+	}
+}
+
 /* The kicked command list is fetched FIFO paced in the background;
  * DMABusy clears when it is consumed.  fence_lock or submit_lock held.
  */
@@ -47,12 +72,17 @@ static int verite_dma_wait(struct verite_device *vdev)
 
 	if (!vdev->dma_running)
 		return 0;
-	while (VERITE_RD8(VERITE_MEMENDIAN) & VERITE_MEMENDIAN_DMABUSY) {
+	/* The vendor VxD waits for the DMA command list to drain on DMACmdPtr
+	 * bit 0 (list active), not MemEndian DMABusy.  Poll the same bit. */
+	end = jiffies + verite_dma_timeout_s * HZ;
+	while (VERITE_RD32(VERITE_DMACMDPTR) & 1) {
 		if (VERITE_RD16(VERITE_INTR) & VERITE_INTR_DMAERR ||
 		    time_after(jiffies, end)) {
-			drm_err(&vdev->drm, "DMA %s, intr 0x%04x\n",
+			drm_err(&vdev->drm,
+				"DMA %s, cmdptr 0x%08x memendian 0x%02x status 0x%02x intr 0x%04x\n",
 				time_after(jiffies, end) ? "timeout" : "error",
-				VERITE_RD16(VERITE_INTR));
+				VERITE_RD32(VERITE_DMACMDPTR), VERITE_RD8(VERITE_MEMENDIAN),
+				VERITE_RD8(VERITE_STATUS), VERITE_RD16(VERITE_INTR));
 			verite_lockup(vdev);
 			return -EIO;
 		}
@@ -247,8 +277,14 @@ void verite_lockup(struct verite_device *vdev)
 	 * so stop display fetch first, reset, then restore it.
 	 */
 	crtc = VERITE_RD32(VERITE_CRTCCTL);
-	if (crtc & VERITE_CRTCCTL_VIDEOEN)
+	if (crtc & VERITE_CRTCCTL_VIDEOEN) {
 		VERITE_WR32(VERITE_CRTCCTL, crtc & ~VERITE_CRTCCTL_VIDEOEN);
+		/* kept blanked across the reset AND the next ucode reload: the
+		 * aperture writes of the reload also hang on a scanout-busy
+		 * bus; verite_ucode_start restores it
+		 */
+		vdev->crtc_blanked = true;
+	}
 
 	verite_risc_hold(vdev);
 	/* SoftReset empties the FIFOs, the memory controller keeps its setup */
@@ -258,11 +294,6 @@ void verite_lockup(struct verite_device *vdev)
 	udelay(5);
 	VERITE_WR8(VERITE_DEBUG, (VERITE_RD8(VERITE_DEBUG) & ~VERITE_DEBUG_SOFTRESET) |
 		   VERITE_DEBUG_HOLDRISC);
-
-	/* restore display fetch (the scanout base and timing are untouched) */
-	if (crtc & VERITE_CRTCCTL_VIDEOEN)
-		VERITE_WR32(VERITE_CRTCCTL, VERITE_RD32(VERITE_CRTCCTL) |
-			    VERITE_CRTCCTL_VIDEOEN);
 
 	vdev->uc_running = false;
 	verite_fence_fail_all(vdev);
@@ -322,6 +353,8 @@ int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
 			vdev->dma_cmd[2] = cpu_to_le32(0);
 			vdev->dma_cmd[3] = cpu_to_le32(BIT(31));
 			wmb();
+			if (verite_vsync_dma)
+				verite_wait_vblank(vdev);
 			VERITE_WR8(VERITE_MODE, VERITE_RD8(VERITE_MODE) | VERITE_MODE_DMA_EN);
 			VERITE_WR32(VERITE_DMACMDPTR, vdev->dma_cmd_bus);
 			vdev->dma_running = true;
