@@ -43,6 +43,9 @@
 #define FFB_REG_STENCIL		0x338
 #define FFB_REG_STENCILCTL	0x33c
 #define FFB_REG_UCSR		0x900
+#define FFB_REG_MER		0x980	/* mode enable */
+#define FFB_MER_DRA		0x00000040	/* no SFB read-ahead */
+#define FFB_MER_EIRA		0x00000080	/* read-ahead, increasing addresses */
 #define FFB_REG_AFB_FEM		0x1540
 
 /* Pixel processor control, two bit fields of zero keep the old value */

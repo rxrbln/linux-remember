@@ -341,6 +341,54 @@ static void __iomem *ffb_sfb_addr(struct ffb_device *fdev, s32 x, s32 y)
 	       ((unsigned long)x << 2);
 }
 
+/*
+ * A row of SFB32 pixels, two per bus transaction where 8 byte aligned
+ * (big endian: the first pixel is the high word)
+ */
+static void ffb_sfb_read_row(const void __iomem *s, u32 *buf, s32 w)
+{
+	s32 i = 0;
+
+	if (((unsigned long)s & 4) && w)
+		buf[i++] = __raw_readl(s);
+	for (; i + 1 < w; i += 2) {
+		u64 v = __raw_readq(s + 4 * i);
+
+		buf[i] = v >> 32;
+		buf[i + 1] = v;
+	}
+	if (i < w)
+		buf[i] = __raw_readl(s + 4 * i);
+}
+
+static void ffb_sfb_write_row(void __iomem *d, const u32 *buf, s32 w)
+{
+	s32 i = 0;
+
+	if (((unsigned long)d & 4) && w) {
+		__raw_writel(buf[0], d);
+		i = 1;
+	}
+	for (; i + 1 < w; i += 2)
+		__raw_writeq((u64)buf[i] << 32 | buf[i + 1], d + 4 * i);
+	if (i < w)
+		__raw_writel(buf[i], d + 4 * i);
+}
+
+/* SFB read-ahead along the rows, FFB2 only (the X driver; AFB locks up) */
+static int ffb_sfb_read_ahead(struct ffb_device *fdev, bool on)
+{
+	int ret;
+
+	if (fdev->board != FFB_BOARD_FFB2 && fdev->board != FFB_BOARD_FFB2PLUS)
+		return 0;
+	ret = ffb_fifo_reserve(fdev, 1);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_MER, on ? FFB_MER_EIRA : FFB_MER_DRA);
+	return ffb_wait_idle(fdev);
+}
+
 struct ffb_rect {
 	s32 x1, y1, x2, y2;
 };
@@ -369,7 +417,7 @@ int ffb_hw_copy(struct ffb_device *fdev, struct ffb_view *src,
 	struct ffb_rect r;
 	s32 dx, dy, row, w, step, end;
 	u32 *buf, fbc;
-	int i, ret;
+	int ret;
 
 	if (src->plane == FFB_PLANE_C || dst->plane == FFB_PLANE_C)
 		return -EINVAL;
@@ -403,6 +451,9 @@ int ffb_hw_copy(struct ffb_device *fdev, struct ffb_view *src,
 			    FFB_PPC_CS_VAR, dst->wid, 0x00ffffff);
 	if (ret)
 		goto out;
+	ret = ffb_sfb_read_ahead(fdev, true);
+	if (ret)
+		goto out;
 
 	/* Rows go away from an overlapping destination */
 	if (src->plane == dst->plane && dy > 0) {
@@ -415,15 +466,11 @@ int ffb_hw_copy(struct ffb_device *fdev, struct ffb_view *src,
 		step = 1;
 	}
 	for (; row != end; row += step) {
-		void __iomem *s = ffb_sfb_addr(fdev, r.x1 - dx, row - dy);
-		void __iomem *d = ffb_sfb_addr(fdev, r.x1, row);
-
-		for (i = 0; i < w; i++)
-			buf[i] = ioread32be(s + 4 * i);
-		for (i = 0; i < w; i++)
-			iowrite32be(buf[i], d + 4 * i);
+		ffb_sfb_read_row(ffb_sfb_addr(fdev, r.x1 - dx, row - dy), buf, w);
+		ffb_sfb_write_row(ffb_sfb_addr(fdev, r.x1, row), buf, w);
 		cond_resched();
 	}
+	ret = ffb_sfb_read_ahead(fdev, false);
 out:
 	kvfree(buf);
 	return ret;
@@ -436,7 +483,7 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 	u8 __user *data = u64_to_user_ptr(args->data);
 	struct ffb_rect r;
 	u32 *buf, fbc, ppc;
-	s32 x0, y0, row, i;
+	s32 x0, y0, row;
 	int ret;
 
 	if (args->width > view->width || args->height > view->height ||
@@ -469,6 +516,8 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 
 	ret = ffb_raw_setup(fdev, fbc, ppc, view->wid,
 			    depth ? 0xffffffff : 0x00ffffff);
+	if (!ret && args->op == FFB_PIXELS_READ)
+		ret = ffb_sfb_read_ahead(fdev, true);
 	if (ret)
 		goto out;
 
@@ -486,12 +535,9 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 
 		if (args->op == FFB_PIXELS_READ) {
 			memset(buf, 0, args->width * 4);
-			if (visible) {
-				void __iomem *s = ffb_sfb_addr(fdev, r.x1, y);
-
-				for (i = 0; i < r.x2 - r.x1; i++)
-					buf[r.x1 - x0 + i] = ioread32be(s + 4 * i);
-			}
+			if (visible)
+				ffb_sfb_read_row(ffb_sfb_addr(fdev, r.x1, y),
+						 buf + r.x1 - x0, r.x2 - r.x1);
 			if (copy_to_user(line, buf, args->width * 4)) {
 				ret = -EFAULT;
 				break;
@@ -503,10 +549,15 @@ int ffb_hw_pixels(struct ffb_device *fdev, struct ffb_view *view,
 				ret = -EFAULT;
 				break;
 			}
-			for (i = 0; i < r.x2 - r.x1; i++)
-				iowrite32be(buf[r.x1 - x0 + i], d + 4 * i);
+			ffb_sfb_write_row(d, buf + r.x1 - x0, r.x2 - r.x1);
 		}
 		cond_resched();
+	}
+	if (args->op == FFB_PIXELS_READ) {
+		int err = ffb_sfb_read_ahead(fdev, false);
+
+		if (!ret)
+			ret = err;
 	}
 out:
 	kvfree(buf);

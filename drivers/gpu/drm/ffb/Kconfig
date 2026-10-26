@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_FFB
 	tristate "Sun Creator/Creator3D/Elite3D 3D acceleration"
-	depends on DRM && OF && (SPARC64 || COMPILE_TEST)
+	depends on DRM && OF && SPARC64
 	help
 	  Render-only DRM driver for the raster pipeline of the Sun UPA
 	  Creator, Creator3D and Elite3D (FFB/AFB) frame buffers, used by
