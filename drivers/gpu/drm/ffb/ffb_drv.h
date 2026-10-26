@@ -138,8 +138,8 @@
 #define FFB_FBCFG0_RES_MASK	0x00000030
 #define FFB_FBCFG0_RES_HIGH	0x00000030
 
-/* Register file shadowed per context, user writable state below 0x400 */
-#define FFB_NREGS		(0x400 / 4)
+/* Register file shadowed per context: the FBC page, Elite3D floats above 0x1000 */
+#define FFB_NREGS		(0x2000 / 4)
 #define FFB_REG_IDX(off)	((off) >> 2)
 
 /* Largest command stream accepted by one submission */
@@ -165,6 +165,7 @@ struct ffb_device {
 	struct drm_file *engine_owner;
 	bool have_master;
 	bool afb_no_ucode;		/* Elite3D floats without microcode */
+	struct ffb_ctx *float_ctx;	/* context the float state belongs to */
 
 	u32 view_seq;
 };
@@ -197,9 +198,12 @@ struct ffb_binding {
 	s32 x1, y1, x2, y2;	/* clip, exclusive */
 };
 
+struct ffb_float_shadow;
+
 struct ffb_ctx {
 	u32 regs[FFB_NREGS];	/* effective register values */
 	struct ffb_binding bind;
+	struct ffb_float_shadow *fshadow;	/* last float commands */
 };
 
 struct ffb_file {
@@ -209,6 +213,13 @@ struct ffb_file {
 /* ffb_afb.c */
 bool ffb_afb_ucode_missing(struct ffb_device *fdev);
 int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base);
+bool ffb_afb_floats(struct ffb_device *fdev);
+int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
+		      const u32 *data, u32 n);
+int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n);
+int ffb_afb_restore(struct ffb_device *fdev, struct ffb_ctx *ctx);
+int ffb_afb_drain(struct ffb_device *fdev);
+void ffb_afb_ctx_fini(struct ffb_ctx *ctx);
 
 /* ffb_hw.c */
 static inline u32 ffb_rreg(struct ffb_device *fdev, u32 off)

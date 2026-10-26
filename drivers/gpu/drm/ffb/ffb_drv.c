@@ -248,7 +248,11 @@ static void ffb_ctx_destroy(struct ffb_device *fdev, struct ffb_file *ffile,
 	ctx = xa_erase(&ffile->ctxs, id);
 	if (ctx && fdev->hw_ctx == ctx)
 		fdev->hw_ctx = NULL;
+	if (ctx && fdev->float_ctx == ctx)
+		fdev->float_ctx = NULL;
 	mutex_unlock(&fdev->hw_lock);
+	if (ctx)
+		ffb_afb_ctx_fini(ctx);
 	kfree(ctx);
 }
 
@@ -280,6 +284,15 @@ static int ffb_getparam_ioctl(struct drm_device *dev, void *data,
 		break;
 	case FFB_PARAM_CAPS:
 		args->value = fdev->caps;
+		/* afbinit may load the microcode after the probe */
+		if (fdev->board == FFB_BOARD_AFB) {
+			mutex_lock(&fdev->hw_lock);
+			if (fdev->afb_no_ucode)
+				fdev->afb_no_ucode = ffb_afb_ucode_missing(fdev);
+			mutex_unlock(&fdev->hw_lock);
+			if (ffb_afb_floats(fdev))
+				args->value |= FFB_CAP_FLOATS;
+		}
 		break;
 	case FFB_PARAM_WIDTH:
 		args->value = fdev->width;

@@ -87,6 +87,7 @@ extern "C" {
 #define FFB_CAP_DOUBLE_BUFFER	0x1	/* plane B available */
 #define FFB_CAP_Z_BUFFER	0x2	/* plane C available */
 #define FFB_CAP_STENCIL		0x4	/* 4-bit stencil test in plane C (Elite3D) */
+#define FFB_CAP_FLOATS		0x8	/* Elite3D float processors with microcode */
 
 struct drm_ffb_getparam {
 	__u32 param;
@@ -137,6 +138,14 @@ struct drm_ffb_ctx {
 #define FFB_PKT_BIND		1	/* struct drm_ffb_pkt_bind */
 /* Copy a rectangle between color views, coordinates relative to the views */
 #define FFB_PKT_COPY		2	/* struct drm_ffb_pkt_copy */
+/*
+ * FFB_CAP_FLOATS: a float processor command, word 0 the opcode followed by
+ * its parameter words.  The kernel keeps the last command of each kind
+ * (and light or clip plane slot) per context and restores them.
+ */
+#define FFB_PKT_FLOAT		3
+/* FFB_CAP_FLOATS: words for the float input stream port, routed by FCO */
+#define FFB_PKT_STREAM		4
 
 #define FFB_NO_BO		0xffffffff
 
@@ -320,6 +329,22 @@ struct drm_ffb_engine {
 #define FFB_REG_DCD3		0x374
 #define FFB_REG_DCD4		0x378
 #define FFB_REG_PATTERN(n)	(0x380 + (n) * 4)	/* 32 words */
+
+/* Elite3D float processors and texture unit, FFB_CAP_FLOATS */
+#define FFB_REG_AFB_TPPCR	0x340	/* texture pixel processor control */
+#define FFB_REG_AFB_TEXENV	0x344	/* GL_BLEND env color, ABGR */
+#define FFB_REG_AFB_TEXFMT	0x348
+#define FFB_REG_AFB_TEXLVL	0x34c
+#define FFB_REG_AFB_MER		0x980	/* 0x03, texturing 0x20 off / 0x30 on */
+#define FFB_REG_AFB_ATTR	0x1000	/* vertex attributes, +0x200 launches */
+#define FFB_REG_AFB_XHR		0x1080	/* vertex header / sequencing */
+#define FFB_REG_AFB_FCO(n)	(0x1510 + (n) * 4)	/* stream routing, 4 words */
+#define FFB_REG_AFB_PRIM	0x1530	/* primitive header */
+#define FFB_REG_AFB_RASTER	0x1538	/* raster primitive kind */
+#define FFB_REG_AFB_SHADE	0x153c	/* flat shading */
+#define FFB_REG_AFB_INMODE	0x1554	/* 0x17 geometry, 0x3e texture load */
+#define FFB_REG_AFB_DLADDR	0x1558
+#define FFB_REG_AFB_DLCTL	0x155c
 
 /* Draw operations available to clients */
 #define FFB_DRAWOP_DOT		0x00

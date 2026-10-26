@@ -143,6 +143,9 @@ void ffb_ctx_init_regs(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	R(FFB_REG_FONTINC) = 1 << 16;
 	R(FFB_REG_STENCIL) = FFB_STENCIL_DEFAULT;
 	R(FFB_REG_STENCILCTL) = FFB_STENCILCTL_OFF;
+	R(FFB_REG_AFB_MER) = 0x03;
+	R(FFB_REG_AFB_INMODE) = 0x17;
+	R(FFB_REG_AFB_RASTER) = 0x04000016;
 }
 
 static const u16 ffb_state_regs[] = {
@@ -162,6 +165,15 @@ static const u16 ffb_state_regs[] = {
 
 static const u16 ffb_stencil_regs[] = {
 	FFB_REG_STENCIL, FFB_REG_STENCILCTL,
+};
+
+/* Elite3D float processor and texture state */
+static const u16 ffb_afb_state_regs[] = {
+	FFB_REG_AFB_TPPCR, FFB_REG_AFB_TEXENV, FFB_REG_AFB_TEXFMT,
+	FFB_REG_AFB_TEXLVL, FFB_REG_AFB_FCO(0), FFB_REG_AFB_FCO(1),
+	FFB_REG_AFB_FCO(2), FFB_REG_AFB_FCO(3), FFB_REG_AFB_RASTER,
+	FFB_REG_AFB_SHADE, FFB_REG_AFB_DLADDR, FFB_REG_AFB_DLCTL,
+	FFB_REG_AFB_MER, FFB_REG_AFB_INMODE,
 };
 
 /* These registers only exist on FFB2 and later chips */
@@ -273,6 +285,11 @@ int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
 	if (!ret && (fdev->caps & FFB_CAP_STENCIL))
 		ret = ffb_write_list(fdev, ctx, ffb_stencil_regs,
 				     ARRAY_SIZE(ffb_stencil_regs));
+	if (!ret && fdev->float_ctx != ctx)
+		ret = ffb_afb_restore(fdev, ctx);
+	if (!ret && ffb_afb_floats(fdev))
+		ret = ffb_write_list(fdev, ctx, ffb_afb_state_regs,
+				     ARRAY_SIZE(ffb_afb_state_regs));
 	if (ret)
 		return ret;
 

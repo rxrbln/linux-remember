@@ -27,6 +27,9 @@ enum {
 	FFB_RC_ROP,
 	FFB_RC_VCLIP,
 	FFB_RC_STENCIL,		/* stencil state, FFB_CAP_STENCIL only */
+	FFB_RC_AFB_DATA,	/* Elite3D vertex attributes */
+	FFB_RC_AFB_STATE,	/* Elite3D float and texture state */
+	FFB_RC_AFB_CHECKED,	/* Elite3D float state with checked values */
 };
 
 #define RC(off, cls)	[FFB_REG_IDX(off)] = (cls)
@@ -105,6 +108,24 @@ static const u8 ffb_reg_class[FFB_NREGS] = {
 	RC(FFB_REG_DCD4, FFB_RC_STATE2),
 	[FFB_REG_IDX(FFB_REG_PATTERN(0)) ...
 	 FFB_REG_IDX(FFB_REG_PATTERN(31))] = FFB_RC_STATE,
+	RC(FFB_REG_AFB_TPPCR, FFB_RC_AFB_STATE),
+	RC(FFB_REG_AFB_TEXENV, FFB_RC_AFB_STATE),
+	RC(FFB_REG_AFB_TEXFMT, FFB_RC_AFB_STATE),
+	RC(FFB_REG_AFB_TEXLVL, FFB_RC_AFB_STATE),
+	RC(FFB_REG_AFB_MER, FFB_RC_AFB_CHECKED),
+	/* the command ports at 0x1180 and their launch aliases are excluded */
+	[FFB_REG_IDX(0x1000) ... FFB_REG_IDX(0x107c)] = FFB_RC_AFB_DATA,
+	RC(FFB_REG_AFB_XHR, FFB_RC_AFB_CHECKED),
+	[FFB_REG_IDX(0x1084) ... FFB_REG_IDX(0x117c)] = FFB_RC_AFB_DATA,
+	[FFB_REG_IDX(0x1200) ... FFB_REG_IDX(0x137c)] = FFB_RC_AFB_DATA,
+	[FFB_REG_IDX(FFB_REG_AFB_FCO(0)) ...
+	 FFB_REG_IDX(FFB_REG_AFB_FCO(3))] = FFB_RC_AFB_CHECKED,
+	RC(FFB_REG_AFB_PRIM, FFB_RC_AFB_CHECKED),
+	RC(FFB_REG_AFB_RASTER, FFB_RC_AFB_CHECKED),
+	RC(FFB_REG_AFB_SHADE, FFB_RC_AFB_CHECKED),
+	RC(FFB_REG_AFB_INMODE, FFB_RC_AFB_CHECKED),
+	RC(FFB_REG_AFB_DLADDR, FFB_RC_AFB_STATE),
+	RC(FFB_REG_AFB_DLCTL, FFB_RC_AFB_STATE),
 };
 
 #undef RC
@@ -127,6 +148,41 @@ static u32 ffb_merge_edit_bytes(u32 old, u32 val)
 	return (old & ~m) | (val & m);
 }
 
+/* Stream routing codes: attribute word, launch 0x40, raw 0x80 */
+static bool ffb_afb_fco_valid(u32 val)
+{
+	int i;
+
+	for (i = 0; i < 4; i++, val >>= 8) {
+		u32 code = val & 0x3f;
+
+		if (code > 0x0c && code != 0x20)
+			return false;
+	}
+	return true;
+}
+
+/* Elite3D float header registers, values as Sun's library writes them */
+static bool ffb_afb_value_valid(u32 off, u32 val)
+{
+	switch (off) {
+	case FFB_REG_AFB_MER:
+		return !(val & ~0x33);
+	case FFB_REG_AFB_XHR:
+		return val <= 0xf;
+	case FFB_REG_AFB_PRIM:
+		return !(val & ~0x17f5f);
+	case FFB_REG_AFB_RASTER:
+		return !(val & ~0x070c001f);
+	case FFB_REG_AFB_SHADE:
+		return !(val & ~0x11800);
+	case FFB_REG_AFB_INMODE:
+		return val == 0x17 || val == 0x3e;
+	default:
+		return ffb_afb_fco_valid(val);
+	}
+}
+
 static int ffb_write_user_reg(struct ffb_device *fdev, struct ffb_ctx *ctx,
 			      u32 off, u32 val)
 {
@@ -144,6 +200,19 @@ static int ffb_write_user_reg(struct ffb_device *fdev, struct ffb_ctx *ctx,
 			return -EINVAL;
 		fallthrough;
 	case FFB_RC_STATE:
+		ctx->regs[idx] = val;
+		break;
+	case FFB_RC_AFB_DATA:
+		if (!ffb_afb_floats(fdev))
+			return -EINVAL;
+		break;
+	case FFB_RC_AFB_CHECKED:
+		if (!ffb_afb_value_valid(off, val))
+			return -EINVAL;
+		fallthrough;
+	case FFB_RC_AFB_STATE:
+		if (!ffb_afb_floats(fdev))
+			return -EINVAL;
 		ctx->regs[idx] = val;
 		break;
 	case FFB_RC_STENCIL:
@@ -197,6 +266,13 @@ static int ffb_write_user_reg(struct ffb_device *fdev, struct ffb_ctx *ctx,
 		break;
 	default:
 		return -EINVAL;
+	}
+
+	/* The line pattern is not ordered behind queued float work */
+	if (off == FFB_REG_LPAT) {
+		ret = ffb_afb_drain(fdev);
+		if (ret)
+			return ret;
 	}
 
 	ret = ffb_fifo_reserve(fdev, 1);
@@ -295,6 +371,12 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 				if (n != sizeof(struct drm_ffb_pkt_copy) / 4)
 					return -EINVAL;
 				ret = ffb_pkt_copy(fdev, ctx, views, nr_views, p);
+				break;
+			case FFB_PKT_FLOAT:
+				ret = ffb_afb_float_pkt(fdev, ctx, p, n);
+				break;
+			case FFB_PKT_STREAM:
+				ret = ffb_afb_stream(fdev, p, n);
 				break;
 			default:
 				return -EINVAL;

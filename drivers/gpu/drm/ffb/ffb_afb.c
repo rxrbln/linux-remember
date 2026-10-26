@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Elite3D (AFB) float processor microcode
+ * Elite3D (AFB) float processors: microcode, geometry engine commands
  *
  * The boot firmware leaves the AFB float processors with a minimal program
  * (FloatEnableMask 0x01) on which raster acceleration locks the machine up.
@@ -17,6 +17,7 @@
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/preempt.h>
+#include <linux/slab.h>
 #include <asm/asi.h>
 #include <asm/visasm.h>
 
@@ -226,5 +227,228 @@ int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
 }
 
 #endif
+
+/*
+ * Float processor commands: opcode, parameter words to the command port,
+ * the last one to the end-of-packet port.  Encodings from Sun's
+ * oglSUNWafb.so.8.  Light blocks and clip planes carry their slot in word
+ * 0 as a multiple of slot_div.
+ */
+#define AFB_REG_CMD		0x1180
+#define AFB_REG_CMD_LAST	0x11c8
+#define AFB_REG_STREAM		0x1400
+#define AFB_REG_STATUS		0x0940
+#define   AFB_STATUS_IDLE	0x00200000
+#define   AFB_STATUS_EMPTY	0x00000080
+
+struct afb_float_op {
+	u8 op, words, slots, slot_div;
+};
+
+static const struct afb_float_op afb_float_ops[] = {
+	{ 0x05, 1, 1, 0 },	/* stereo */
+	{ 0x50, 16, 1, 0 },	/* model -> clip matrix */
+	{ 0x52, 6, 1, 0 },	/* clip -> device */
+	{ 0x53, 16, 1, 0 },	/* clip -> eye matrix */
+	{ 0x54, 9, 1, 0 },	/* normal matrix */
+	{ 0x55, 5, 1, 0 },	/* device -> eye vector */
+	{ 0x57, 6, 1, 0 },	/* eye direction, position */
+	{ 0x59, 6, 1, 0 },	/* eye vector */
+	{ 0x60, 12, 1, 0 },	/* front material */
+	{ 0x61, 12, 1, 0 },	/* back material */
+	{ 0x62, 4, 1, 0 },	/* front ambient, shininess */
+	{ 0x63, 4, 1, 0 },	/* back ambient, shininess */
+	{ 0x64, 1, 1, 0 },	/* color material */
+	{ 0x65, 1, 1, 0 },	/* lighting mode */
+	{ 0x66, 13, 8, 12 },	/* light */
+	{ 0x67, 16, 8, 15 },	/* positional light */
+	{ 0x68, 5, 1, 0 },	/* light list */
+	{ 0x69, 1, 1, 0 },	/* clip planes enable */
+	{ 0x6a, 5, 6, 4 },	/* clip plane */
+	{ 0x6b, 1, 1, 0 },	/* clip plane count */
+	{ 0x6c, 1, 1, 0 },
+	{ 0x6d, 1, 1, 0 },	/* point radius */
+	{ 0x6e, 2, 1, 0 },	/* line width */
+	{ 0x6f, 1, 1, 0 },	/* min != mag filter */
+	{ 0x70, 1, 1, 0 },	/* two sided lighting */
+	{ 0x71, 1, 1, 0 },	/* cull face */
+	{ 0x72, 1, 1, 0 },	/* two sided lighting */
+	{ 0x73, 1, 1, 0 },	/* perspective */
+	{ 0x76, 2, 1, 0 },	/* texture header */
+	{ 0x77, 1, 1, 0 },	/* infinite viewer */
+	{ 0x78, 3, 1, 0 },	/* scene ambient */
+	{ 0x7a, 1, 1, 0 },
+	{ 0x7b, 1, 1, 0 },
+	{ 0x7f, 3, 1, 0 },	/* polygon offset */
+};
+
+#define AFB_FLOAT_NOPS		ARRAY_SIZE(afb_float_ops)
+#define AFB_FLOAT_MAX_SLOTS	8
+#define AFB_FLOAT_MAX_WORDS	16
+
+struct ffb_float_shadow {
+	u8 valid[AFB_FLOAT_NOPS];	/* slot bit mask */
+	u32 words[AFB_FLOAT_NOPS][AFB_FLOAT_MAX_SLOTS][AFB_FLOAT_MAX_WORDS];
+};
+
+/* The geometry engine needs the Sun microcode */
+bool ffb_afb_floats(struct ffb_device *fdev)
+{
+	return fdev->board == FFB_BOARD_AFB && !fdev->afb_no_ucode;
+}
+
+static const struct afb_float_op *afb_float_lookup(u32 op, unsigned int *idx)
+{
+	unsigned int i;
+
+	for (i = 0; i < AFB_FLOAT_NOPS; i++)
+		if (afb_float_ops[i].op == op) {
+			*idx = i;
+			return &afb_float_ops[i];
+		}
+	return NULL;
+}
+
+static int afb_float_write(struct ffb_device *fdev, u32 op, const u32 *w,
+			   unsigned int n)
+{
+	unsigned int i;
+	int ret;
+
+	ret = ffb_fifo_reserve(fdev, n + 1);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, AFB_REG_CMD, op);
+	for (i = 0; i + 1 < n; i++)
+		ffb_wreg(fdev, AFB_REG_CMD, w[i]);
+	ffb_wreg(fdev, AFB_REG_CMD_LAST, w[n - 1]);
+	return 0;
+}
+
+int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
+		      const u32 *data, u32 n)
+{
+	const struct afb_float_op *fop;
+	unsigned int idx, slot = 0;
+	int ret;
+
+	if (!ffb_afb_floats(fdev) || n < 2)
+		return -EINVAL;
+	fop = afb_float_lookup(data[0], &idx);
+	if (!fop || n - 1 != fop->words)
+		return -EINVAL;
+	if (fop->slot_div) {
+		if (data[1] % fop->slot_div)
+			return -EINVAL;
+		slot = data[1] / fop->slot_div;
+		if (slot >= fop->slots)
+			return -EINVAL;
+	}
+
+	if (!ctx->fshadow) {
+		ctx->fshadow = kzalloc(sizeof(*ctx->fshadow), GFP_KERNEL);
+		if (!ctx->fshadow)
+			return -ENOMEM;
+	}
+	if (fdev->float_ctx != ctx) {
+		ret = ffb_afb_restore(fdev, ctx);
+		if (ret)
+			return ret;
+	}
+
+	memcpy(ctx->fshadow->words[idx][slot], data + 1, fop->words * 4);
+	ctx->fshadow->valid[idx] |= 1U << slot;
+	return afb_float_write(fdev, data[0], data + 1, fop->words);
+}
+
+int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n)
+{
+	u32 i, chunk;
+	int ret;
+
+	if (!ffb_afb_floats(fdev))
+		return -EINVAL;
+	while (n) {
+		chunk = min_t(u32, n, 64);
+		ret = ffb_fifo_reserve(fdev, chunk);
+		if (ret)
+			return ret;
+		for (i = 0; i < chunk; i++)
+			ffb_wreg(fdev, AFB_REG_STREAM, data[i]);
+		data += chunk;
+		n -= chunk;
+	}
+	return 0;
+}
+
+/*
+ * Make the float processors hold the state of ctx: Sun's register init,
+ * then the last command of each kind.
+ */
+int ffb_afb_restore(struct ffb_device *fdev, struct ffb_ctx *ctx)
+{
+	static const u32 init[][2] = { { 0x6c, 2 }, { 0x6f, 1 }, { 0x05, 0 } };
+	unsigned int i, slot;
+	int ret;
+
+	if (!ffb_afb_floats(fdev))
+		return 0;
+	fdev->float_ctx = NULL;
+
+	ret = ffb_fifo_reserve(fdev, 3);
+	if (ret)
+		return ret;
+	ffb_wreg(fdev, FFB_REG_AFB_PRIM, 0);
+	ffb_wreg(fdev, FFB_REG_AFB_INMODE, 0x17);
+	ffb_wreg(fdev, FFB_REG_AFB_MER, 0x03);
+	for (i = 0; i < ARRAY_SIZE(init); i++) {
+		ret = afb_float_write(fdev, init[i][0], &init[i][1], 1);
+		if (ret)
+			return ret;
+	}
+
+	if (ctx->fshadow) {
+		for (i = 0; i < AFB_FLOAT_NOPS; i++)
+			for (slot = 0; slot < afb_float_ops[i].slots; slot++) {
+				if (!(ctx->fshadow->valid[i] & (1U << slot)))
+					continue;
+				ret = afb_float_write(fdev, afb_float_ops[i].op,
+						      ctx->fshadow->words[i][slot],
+						      afb_float_ops[i].words);
+				if (ret)
+					return ret;
+			}
+	}
+	fdev->float_ctx = ctx;
+	return 0;
+}
+
+/* Raster writes that are not FIFO ordered wait until the floats are empty */
+int ffb_afb_drain(struct ffb_device *fdev)
+{
+	unsigned long timeout = jiffies + 2 * HZ;
+	u32 v;
+
+	if (!ffb_afb_floats(fdev))
+		return 0;
+	for (;;) {
+		v = ffb_rreg(fdev, AFB_REG_STATUS);
+		if ((v & AFB_STATUS_IDLE) && (v & 0xfff) == AFB_STATUS_EMPTY)
+			break;
+		if (time_after(jiffies, timeout)) {
+			drm_err(&fdev->drm, "float processors busy, status 0x%08x\n", v);
+			return -EIO;
+		}
+		udelay(1);
+	}
+	fdev->fifo_cache = 0;
+	return 0;
+}
+
+void ffb_afb_ctx_fini(struct ffb_ctx *ctx)
+{
+	kfree(ctx->fshadow);
+	ctx->fshadow = NULL;
+}
 
 MODULE_FIRMWARE(AFB_UCODE_FILE);
