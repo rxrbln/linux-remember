@@ -239,20 +239,29 @@ void mga_dma_save_swap(struct mga_device *mdev)
 /* Primary list of the 1064SG/2164W as traced from the Win9x HAL: 32 byte
  * entries running the batch as secondary buffer, padded by a zero header.
  * An ended primary DMA (STATUS bit 17, bit 5 clear) restarts only through
- * PRIMADDRESS, a PRIMEND write alone is dropped then.
+ * PRIMADDRESS, a PRIMEND write alone is dropped then.  A running one gets
+ * the entry appended, the status read behind the write tells whether the
+ * DMA ended before it: no batch completes that fast.
  */
 #define MGA_STORM_ENTRY		32
 
+static bool mga_storm_ended(u32 status)
+{
+	return (status & MGA_ENDPRDMASTS) && !(status & MGA_STORM_STATUS_B5);
+}
+
 static bool mga_storm_kick(struct mga_device *mdev, const struct mga_prim_slot *slot)
 {
-	u32 st = MGA_READ(MGA_STATUS), start;
+	bool ended = mga_storm_ended(MGA_READ(MGA_STATUS));
+	u32 start;
 	__le32 *p;
 
-	if (!(st & MGA_ENDPRDMASTS) || (st & MGA_STORM_STATUS_B5))
-		return false;
-
-	if (mdev->storm_list_tail + MGA_STORM_ENTRY > PAGE_SIZE)
+	/* The list wraps only behind an ended DMA */
+	if (mdev->storm_list_tail + MGA_STORM_ENTRY > PAGE_SIZE) {
+		if (!ended)
+			return false;
 		mdev->storm_list_tail = 0;
+	}
 	start = mdev->storm_list_bus + mdev->storm_list_tail;
 	p = mdev->storm_list + mdev->storm_list_tail / 4;
 	mdev->storm_list_tail += MGA_STORM_ENTRY;
@@ -264,44 +273,19 @@ static bool mga_storm_kick(struct mga_device *mdev, const struct mga_prim_slot *
 	p[2] = cpu_to_le32(slot->bus + slot->len);
 	wmb();
 
+	if (!ended) {
+		MGA_WRITE(MGA_PRIMEND, start + MGA_STORM_ENTRY);
+		if (!mga_storm_ended(MGA_READ(MGA_STATUS)))
+			return true;
+	}
 	MGA_WRITE(MGA_PRIMADDRESS, start | MGA_DMA_GENERAL);
 	MGA_WRITE(MGA_PRIMEND, start);
 	MGA_WRITE(MGA_PRIMEND, start + MGA_STORM_ENTRY);
 	return true;
 }
 
-/* Start the oldest queued batch once the started ones retired, fence_lock held */
-void mga_dma_start_pending(struct mga_device *mdev)
+static void mga_dma_started(struct mga_device *mdev, u64 seq)
 {
-	struct mga_prim_slot *slot;
-	unsigned long flags;
-	u64 seq;
-
-	lockdep_assert_held(&mdev->fence_lock);
-
-	if (mdev->pio || mdev->seq_queued == mdev->seq_emitted ||
-	    mdev->seq_retired != mdev->seq_emitted)
-		return;
-
-	seq = mdev->seq_emitted + 1;
-	slot = &mdev->prim[seq % MGA_PRIM_SLOTS];
-
-	spin_lock_irqsave(&mdev->hw_lock, flags);
-	mga_dma_noswap(mdev);
-	if (mdev->storm_list) {
-		bool started = mga_storm_kick(mdev, slot);
-
-		spin_unlock_irqrestore(&mdev->hw_lock, flags);
-		/* No interrupt: the poll retires and retries the start */
-		mga_fence_poll_arm(mdev);
-		if (!started)
-			return;
-	} else {
-		MGA_WRITE(MGA_PRIMADDRESS, slot->bus | MGA_DMA_GENERAL);
-		MGA_WRITE(MGA_PRIMEND, (slot->bus + slot->len) | mdev->dma_access);
-		spin_unlock_irqrestore(&mdev->hw_lock, flags);
-	}
-
 	if (mdev->starved_since) {
 		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), mdev->starved_since)),
 			     &mdev->stats.gpu_starved_ns);
@@ -312,6 +296,51 @@ void mga_dma_start_pending(struct mga_device *mdev)
 	mdev->last_progress = jiffies;
 	atomic64_inc(&mdev->stats.batches);
 	mod_timer(&mdev->fence_timer, jiffies + msecs_to_jiffies(10));
+}
+
+/*
+ * Start queued batches, fence_lock held: the storm list chains all of
+ * them behind the running DMA, other chips start the oldest one once the
+ * started ones retired.
+ */
+void mga_dma_start_pending(struct mga_device *mdev)
+{
+	struct mga_prim_slot *slot;
+	unsigned long flags;
+	u64 seq;
+
+	lockdep_assert_held(&mdev->fence_lock);
+
+	if (mdev->pio || mdev->seq_queued == mdev->seq_emitted)
+		return;
+
+	if (mdev->storm_list) {
+		spin_lock_irqsave(&mdev->hw_lock, flags);
+		mga_dma_noswap(mdev);
+		while (mdev->seq_emitted != mdev->seq_queued) {
+			seq = mdev->seq_emitted + 1;
+			if (!mga_storm_kick(mdev, &mdev->prim[seq % MGA_PRIM_SLOTS]))
+				break;
+			mga_dma_started(mdev, seq);
+		}
+		spin_unlock_irqrestore(&mdev->hw_lock, flags);
+		/* No interrupt: the poll retires and retries a deferred start */
+		mga_fence_poll_arm(mdev);
+		return;
+	}
+
+	if (mdev->seq_retired != mdev->seq_emitted)
+		return;
+
+	seq = mdev->seq_emitted + 1;
+	slot = &mdev->prim[seq % MGA_PRIM_SLOTS];
+
+	spin_lock_irqsave(&mdev->hw_lock, flags);
+	mga_dma_noswap(mdev);
+	MGA_WRITE(MGA_PRIMADDRESS, slot->bus | MGA_DMA_GENERAL);
+	MGA_WRITE(MGA_PRIMEND, (slot->bus + slot->len) | mdev->dma_access);
+	spin_unlock_irqrestore(&mdev->hw_lock, flags);
+	mga_dma_started(mdev, seq);
 }
 
 /* Wait for a batch, resetting the engine when it locked up */
