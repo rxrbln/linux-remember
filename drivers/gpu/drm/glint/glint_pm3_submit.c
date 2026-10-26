@@ -179,6 +179,8 @@ static const struct {
 	{ PM3_TAG_LUTMODE, PM3_LUTMODE_DEFAULT },
 	{ PM3_TAG_TEXTURELAYOUTMODE, PM3_TLM_DEFAULT },
 	{ PM3_TAG_TEXTURECACHEREPLACEMENTMODE, PM3_TCRM_DEFAULT },
+	{ PM3_TAG_TEXTURELODBIAS(0), 0 },
+	{ PM3_TAG_TEXTURELODBIAS(1), 0 },
 	{ PM3_TAG_LODRANGE(0), PM3_LODRANGE_DEFAULT },
 	{ PM3_TAG_LODRANGE(1), PM3_LODRANGE_DEFAULT },
 	{ PM3_TAG_YUVMODE, 0 },
@@ -218,6 +220,8 @@ static void glint_pm3_state_reset(struct glint_submit *s)
 	s->pm3_pitch = 0;
 	s->pm3_tex_size[0] = s->pm3_tex_size[1] = 0;
 	s->pm3_tex_slots[0] = s->pm3_tex_slots[1] = 0;
+	s->pm3_tex_rm0 = 0;
+	s->pm3_tex_share = false;
 }
 
 /* Units disabled, no render target and no texture (X driver Permedia3InitializeEngine) */
@@ -394,8 +398,23 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
-	if (pkt.unit > 1 || pkt.pad)
-		return GLINT_REJECT(s, "texture unit %u", pkt.unit);
+	if (pkt.unit > 1 || (pkt.flags & ~GLINT_PM3_TEXTURE_SHARE) ||
+	    ((pkt.flags & GLINT_PM3_TEXTURE_SHARE) &&
+	     (pkt.unit != 1 || pkt.bo != GLINT_NO_BO || pkt.read_mode)))
+		return GLINT_REJECT(s, "texture unit %u flags 0x%x", pkt.unit, pkt.flags);
+
+	if (pkt.flags & GLINT_PM3_TEXTURE_SHARE) {
+		s->pm3_tex_share = true;
+		s->pm3_tex_size[1] = s->pm3_tex_size[0];
+		s->pm3_tex_slots[1] = 0;
+		if (!s->emit)
+			return 0;
+		ret = glint_ring_begin(s->gdev, 2);
+		if (ret)
+			return ret;
+		glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(1), s->pm3_tex_rm0);
+		return 0;
+	}
 
 	if (pkt.bo != GLINT_NO_BO) {
 		rm = pkt.read_mode;
@@ -415,8 +434,9 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 			u32 mw = pkt.map_width[i] & PM3_TMW_WIDTH_MASK;
 			u32 layout = (pkt.map_width[i] & PM3_TMW_LAYOUT_MASK) >>
 				     PM3_TMW_LAYOUT_SHIFT;
-			u32 w = max_t(u32, BIT(wl) >> (i - base), 1);
-			u32 h = max_t(u32, BIT(hl) >> (i - base), 1);
+			/* levels are read as at least 2x2 texels (Windows driver padding) */
+			u32 w = max_t(u32, BIT(wl) >> (i - base), 2);
+			u32 h = max_t(u32, BIT(hl) >> (i - base), 2);
 			u64 texels;
 
 			if ((pkt.map_width[i] & ~(PM3_TMW_WIDTH_MASK | PM3_TMW_LAYOUT_MASK)) ||
@@ -439,10 +459,17 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 
 	s->pm3_tex_size[pkt.unit] = slots ? (hl << 4) | wl : 0;
 	s->pm3_tex_slots[pkt.unit] = slots;
+	if (pkt.unit == 1)
+		s->pm3_tex_share = false;
+	else
+		s->pm3_tex_rm0 = rm;
+	/* a sharing unit 1 follows unit 0 to its new levels */
+	if (pkt.unit == 0 && s->pm3_tex_share)
+		s->pm3_tex_size[1] = s->pm3_tex_size[0];
 	if (!s->emit)
 		return 0;
 
-	ret = glint_ring_begin(s->gdev, 2 * (4 + 2 * (slots ? max - base + 1 : 0)));
+	ret = glint_ring_begin(s->gdev, 2 * (5 + 2 * (slots ? max - base + 1 : 0)));
 	if (ret)
 		return ret;
 	/*
@@ -458,6 +485,8 @@ static int glint_pm3_pkt_texture(struct glint_submit *s, const u32 *data)
 		glint_pm3_reg(s, PM3_TAG_TEXTUREMAPWIDTH(i), pkt.map_width[i]);
 	}
 	glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(pkt.unit), rm);
+	if (pkt.unit == 0 && s->pm3_tex_share)
+		glint_pm3_reg(s, PM3_TAG_TEXTUREREADMODE01(1), rm);
 	return 0;
 }
 

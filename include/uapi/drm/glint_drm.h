@@ -352,20 +352,27 @@ struct drm_glint_pkt_target {
  * the base (13-16) and maximum (17-20) level slot; 3D, logical (page
  * table) addressing (bit 21), texture type and the other bits are
  * rejected.  Level slot i (base <= i <= max)
- * holds level i - base of max(width >> l, 1) x max(height >> l, 1) texels
- * at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
+ * holds level i - base of max(width >> l, 2) x max(height >> l, 2) texels
+ * (the hardware reads at least 2x2 texels of a level) at offset[i] (a multiple of the texel size) of the buffer, map_width[i]
  * is TextureMapWidth: the width in texels (bits 0-11, at least the level
  * width) and the layout (bits 13-14: 0 linear rows, 3 2x2 texel patches).
  * The level slots of the two units must not overlap.  bo GLINT_NO_BO with
  * read_mode 0 disables the unit.
+ *
+ * GLINT_PM3_TEXTURE_SHARE (unit 1, bo GLINT_NO_BO, read_mode 0): unit 1
+ * reads the texture of unit 0 (TextureReadMode1 = TextureReadMode0, as
+ * the Windows driver sets up mipmapped textures: the read units serve
+ * alternate levels); it follows later unit 0 textures until unit 1 is
+ * bound again.
  */
 #define GLINT_PM3_TEXTURE_SLOTS	16
+#define GLINT_PM3_TEXTURE_SHARE	0x1
 
 struct drm_glint_pkt_pm3_texture {
 	__u32 unit;		/* 0 or 1 */
 	__u32 bo;		/* VRAM buffer or GLINT_NO_BO */
 	__u32 read_mode;	/* TextureReadMode */
-	__u32 pad;
+	__u32 flags;		/* GLINT_PM3_TEXTURE_* */
 	__u32 offset[GLINT_PM3_TEXTURE_SLOTS];		/* bytes */
 	__u32 map_width[GLINT_PM3_TEXTURE_SLOTS];	/* TextureMapWidth */
 };

@@ -253,6 +253,8 @@ struct glint_submit {
 	u32 pm3_pitch;		/* pixels */
 	u32 pm3_tex_size[2];	/* log2 height << 4 | log2 width per unit, 0 unbound */
 	u32 pm3_tex_slots[2];	/* TextureBaseAddr slots bound per unit */
+	u32 pm3_tex_rm0;	/* TextureReadMode0 */
+	bool pm3_tex_share;	/* unit 1 reads the texture of unit 0 */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -653,6 +655,7 @@ void glint_flip_fini(struct glint_device *gdev);
 #define PM3_TAG_LUTMODE			0x66f
 #	define PM3_LUTMODE_DEFAULT		0x20	/* Windows driver without palette */
 /* Named after the Windows driver's state list order, values from its context init */
+#define PM3_TAG_TEXTURELODBIAS(n)	(0x08a + (n))	/* S, T; 8 fraction bits */
 #define PM3_TAG_LODRANGE(n)		(0x669 + (n))
 #	define PM3_LODRANGE_DEFAULT		0xc00000
 #define PM3_TAG_TEXTURECACHEREPLACEMENTMODE 0x66b
