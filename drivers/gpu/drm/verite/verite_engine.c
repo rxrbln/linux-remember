@@ -22,6 +22,14 @@
 #define VERITE_FIFO_ENTRIES	31	/* FIFOInFree of an empty FIFO */
 #define VERITE_POLL_NS		(250 * NSEC_PER_USEC)
 
+/* under a running X server burst writes reach the known lockup within
+ * seconds (render-only native mode is stable): single words until the X
+ * integration is fixed
+ */
+static unsigned int verite_fifo_burst = 16;
+module_param_named(fifo_burst, verite_fifo_burst, uint, 0644);
+MODULE_PARM_DESC(fifo_burst, "FIFO words per write combined burst (1-16, default 16)");
+
 /* Responses of sync commands are not used: drain them so the RISC never
  * stalls on a full output FIFO.  A read of the empty output FIFO holds the
  * PCI bus until data arrives, so the poll timer and submissions on other
@@ -256,7 +264,7 @@ int verite_fifo_write(struct verite_device *vdev, const u32 *words, u32 n)
 		 * the words leave as a single in order write; the uncached
 		 * FIFOInFree read above flushes the buffer between bursts
 		 */
-		free = min3(free, n, 16U);
+		free = min3(free, n, clamp(verite_fifo_burst, 1U, 16U));
 		n -= free;
 		__iowrite32_copy(vdev->fifo, words, free);
 		words += free;
