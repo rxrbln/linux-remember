@@ -10,6 +10,7 @@
  * X driver; the RISC and local memory are only used in native mode.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 
 #include <drm/drm_drv.h>
@@ -18,6 +19,10 @@
 #include <drm/drm_managed.h>
 
 #include "verite_drv.h"
+
+static bool verite_native;
+module_param_named(native, verite_native, bool, 0444);
+MODULE_PARM_DESC(native, "Set up the native mode for rendering without a display driver (video off)");
 
 static int verite_getparam_ioctl(struct drm_device *dev, void *data,
 				 struct drm_file *file_priv)
@@ -127,6 +132,54 @@ static resource_size_t verite_probe_vram(struct verite_device *vdev, resource_si
 	return off;
 }
 
+/*
+ * Render-only native mode as the X driver sets it up, without the CRTC:
+ * clocks and DRAM timing first with the RISC held, video off, then the
+ * native mode.  The saved state comes back on remove.
+ */
+static void verite_native_init(struct verite_device *vdev)
+{
+	u32 memctl;
+
+	vdev->saved_mode = VERITE_RD8(VERITE_MODE);
+	vdev->saved_memendian = VERITE_RD8(VERITE_MEMENDIAN) & VERITE_MEMENDIAN_MASK;
+	vdev->saved_sclkpll = VERITE_RD32(VERITE_SCLKPLL);
+	vdev->saved_memctl = VERITE_RD32(VERITE_MEMCTL);
+	vdev->saved_crtcctl = VERITE_RD32(VERITE_CRTCCTL);
+
+	VERITE_WR8(VERITE_DEBUG, VERITE_RD8(VERITE_DEBUG) | VERITE_DEBUG_HOLDRISC);
+	VERITE_WR32(VERITE_CRTCCTL, 0);
+	VERITE_WR8(VERITE_MODE, VERITE_MODE_VESA);
+	VERITE_WR8(VERITE_MEMENDIAN, 3);
+	if (vdev->has_3d) {
+		VERITE_WR32(VERITE_SCLKPLL, VERITE_SCLKPLL_50MHZ);
+		/* the PLL needs 200 us after an M/N change */
+		usleep_range(500, 1000);
+	}
+	/* DRAM timing bits of the X driver's mode setup */
+	memctl = (VERITE_RD32(VERITE_MEMCTL) & 0xdfff) | 0x330000;
+	VERITE_WR32(VERITE_MEMCTL, memctl);
+	if (vdev->has_3d)
+		VERITE_WR32(VERITE_MEMCTL, VERITE_RD32(VERITE_MEMCTL) & ~0x1800);
+	vdev->native_owned = true;
+	drm_info(&vdev->drm, "render-only native mode (memctl 0x%08x -> 0x%08x)\n",
+		 vdev->saved_memctl, VERITE_RD32(VERITE_MEMCTL));
+}
+
+static void verite_native_restore(struct verite_device *vdev)
+{
+	if (!vdev->native_owned)
+		return;
+	VERITE_WR8(VERITE_DEBUG, VERITE_RD8(VERITE_DEBUG) | VERITE_DEBUG_HOLDRISC);
+	VERITE_WR32(VERITE_MEMCTL, vdev->saved_memctl);
+	VERITE_WR32(VERITE_SCLKPLL, vdev->saved_sclkpll);
+	usleep_range(500, 1000);
+	VERITE_WR8(VERITE_MEMENDIAN, vdev->saved_memendian);
+	VERITE_WR32(VERITE_CRTCCTL, vdev->saved_crtcctl);
+	VERITE_WR8(VERITE_MODE, vdev->saved_mode);
+	vdev->native_owned = false;
+}
+
 static int verite_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	struct verite_device *vdev;
@@ -169,6 +222,8 @@ static int verite_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		drm_err(dev, "unusable local memory size %pa\n", &vdev->vram_size);
 		return -ENODEV;
 	}
+	if (verite_native && !verite_hw_ready(vdev))
+		verite_native_init(vdev);
 
 	verite_fence_init(vdev);
 
@@ -207,6 +262,7 @@ err_ucode:
 	vdev->ucode_bo = NULL;
 err_fence:
 	verite_fence_fini(vdev);
+	verite_native_restore(vdev);
 	return ret;
 }
 
@@ -219,6 +275,7 @@ static void verite_pci_remove(struct pci_dev *pdev)
 	mutex_lock(&vdev->submit_lock);
 	verite_wait_idle_locked(vdev);
 	verite_ucode_fini(vdev);
+	verite_native_restore(vdev);
 	mutex_unlock(&vdev->submit_lock);
 	verite_fence_fini(vdev);
 	verite_bo_put(vdev->reserve_bo);

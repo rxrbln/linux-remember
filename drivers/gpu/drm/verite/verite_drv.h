@@ -93,6 +93,11 @@ struct verite_device {
 	u8 revision;
 	bool has_3d;		/* triangle engine (V2x00) */
 
+	/* board state before the render-only native mode setup (native=1) */
+	bool native_owned;
+	u8 saved_mode, saved_memendian;
+	u32 saved_sclkpll, saved_memctl, saved_crtcctl;
+
 	/* Microcode module state, submit_lock */
 	struct verite_bo *ucode_bo;	/* the reserve at address 0 */
 	const struct firmware *fw;
@@ -266,7 +271,10 @@ void verite_engine_release(struct verite_device *vdev,
 #	define VERITE_SI_PC		0x81
 #	define VERITE_SI_S1		0x82
 #define VERITE_STATEDATA	0x64
+#define VERITE_SCLKPLL		0x68
+#	define VERITE_SCLKPLL_50MHZ	0x000a4846	/* mclk 100, sclk 50 (M/N/P/P 70/5/2/4) */
 #define VERITE_MODE		0x72
+#	define VERITE_MODE_VESA		0x01
 #	define VERITE_MODE_VGA		0x02
 #	define VERITE_MODE_DMA_EN	0x08
 #define VERITE_CRTCCTL		0x84
