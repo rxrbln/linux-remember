@@ -19,10 +19,10 @@
 
 #include "glint_drv.h"
 
-/* needs hw test: the Permedia 2 Sync interrupt bit, polled until confirmed */
-static int glint_pm3_irq_bit = -1;
+/* Measured on an Oxygen VX1: as on the Permedia 2, IntFlags bit 1 */
+static int glint_pm3_irq_bit = 1;
 module_param_named(pm3_sync_irq_bit, glint_pm3_irq_bit, int, 0444);
-MODULE_PARM_DESC(pm3_sync_irq_bit, "Permedia 3: IntFlags bit of the Sync interrupt (default -1 = poll; see irq_probe)");
+MODULE_PARM_DESC(pm3_sync_irq_bit, "Permedia 3: IntFlags bit of the Sync interrupt (default 1, -1 = poll; see irq_probe)");
 
 static bool glint_pm3_reset;
 module_param_named(pm3_reset, glint_pm3_reset, bool, 0444);

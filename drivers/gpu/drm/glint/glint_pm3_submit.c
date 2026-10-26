@@ -232,7 +232,8 @@ static u32 glint_pm3_fixup(struct glint_submit *s, u8 cls, u32 val)
 	case PM3_TAG_C_FBSOURCEREADMODE:
 		return s->has_color ? val & (PM3_FBSRM_READENABLE | PM3_FBSRM_BLOCKING) : 0;
 	case PM3_TAG_C_LBWRITEMODE:
-		return s->has_depth ? (val & PM3_LBM_ENABLE) | s->pm3_lb_mode : 0;
+		return s->has_depth ? (val & (PM3_LBM_ENABLE | PM3_LBWM_BYTEENABLES)) |
+				      s->pm3_lb_mode : 0;
 	case PM3_TAG_C_LBDESTREADMODE:
 		return s->has_depth ? (val & (PM3_LBM_ENABLE | PM3_LBDRM_USERREADENABLES)) |
 				      s->pm3_lb_mode : 0;

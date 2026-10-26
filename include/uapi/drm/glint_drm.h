@@ -282,7 +282,8 @@ struct drm_glint_gem_wait {
  *                   pass with a render target
  *   FBSourceReadMode ReadEnable and Blocking pass with a render target, the
  *                   source is the color buffer itself
- *   LBWriteMode     the enable bit, with a depth buffer; width and Packed16
+ *   LBWriteMode     the enable and the byte enable bits 24-27 (all needed
+ *                   for writes), with a depth buffer; width and Packed16
  *                   follow the render target
  *   LBDestReadMode  the enable and UserReadEnables bits, with a depth
  *                   buffer; width and Packed16 follow the render target

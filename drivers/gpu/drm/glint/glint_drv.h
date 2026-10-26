@@ -659,6 +659,8 @@ void glint_flip_fini(struct glint_device *gdev);
 #	define PM3_LBDRM_USERREADENABLES	(1u << 10)
 #	define PM3_LBM_PACKED16			(1u << 11)
 #	define PM3_LBM_WIDTH_SHIFT		12
+/* LBWriteMode byte enables, all set by the Windows driver */
+#	define PM3_LBWM_BYTEENABLES		(0xfu << 24)
 #define PM3_TAG_RECTANGLEPOSITION	0x6c0
 #define PM3_TAG_CONFIG2D		0x6c3
 #	define PM3_CONFIG2D_FOREGROUNDROP(r)	((1u << 6) | ((r) << 7))
