@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Public header for the 3dfx Voodoo Banshee / Voodoo3 / Voodoo4/5 render
- * driver.
+ * Public header for the 3dfx Voodoo2 / Voodoo Banshee / Voodoo3 / Voodoo4/5
+ * render driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
@@ -44,6 +44,8 @@ extern "C" {
 #define DRM_TDFX_SUBMIT		0x04
 #define DRM_TDFX_FB_RESERVE	0x05
 #define DRM_TDFX_ENGINE		0x06
+#define DRM_TDFX_CVG_MODE	0x07
+#define DRM_TDFX_CVG_READ	0x08
 
 #define DRM_IOCTL_TDFX_GETPARAM	  DRM_IOWR(DRM_COMMAND_BASE + DRM_TDFX_GETPARAM, struct drm_tdfx_getparam)
 #define DRM_IOCTL_TDFX_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_TDFX_GEM_CREATE, struct drm_tdfx_gem_create)
@@ -52,6 +54,8 @@ extern "C" {
 #define DRM_IOCTL_TDFX_SUBMIT	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_SUBMIT, struct drm_tdfx_submit)
 #define DRM_IOCTL_TDFX_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_TDFX_FB_RESERVE, struct drm_tdfx_fb_reserve)
 #define DRM_IOCTL_TDFX_ENGINE	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_ENGINE, struct drm_tdfx_engine)
+#define DRM_IOCTL_TDFX_CVG_MODE	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_CVG_MODE, struct drm_tdfx_cvg_mode)
+#define DRM_IOCTL_TDFX_CVG_READ	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_CVG_READ, struct drm_tdfx_cvg_read)
 
 #define TDFX_PARAM_CHIP		1	/* TDFX_CHIP_* */
 #define TDFX_PARAM_DEVICE_ID	2	/* PCI device id */
@@ -63,10 +67,14 @@ extern "C" {
 #define TDFX_PARAM_MAX_SUBMIT	8	/* bytes of one command stream */
 #define TDFX_PARAM_FLIP		9	/* 1 with TDFX_PKT_FLIP and TDFX_GEM_SCANOUT */
 #define TDFX_PARAM_VRAM_AVAIL	10	/* VRAM_SIZE minus pinned buffers (display, ring) */
+#define TDFX_PARAM_TMU0_SIZE	11	/* Voodoo2: bytes of TMU0 texture memory */
+#define TDFX_PARAM_TMU1_SIZE	12	/* Voodoo2: bytes of TMU1 texture memory, 0 without */
+#define TDFX_PARAM_CVG_SCREEN	13	/* Voodoo2: width | height << 16 of the mode, 0 off */
 
 #define TDFX_CHIP_BANSHEE	1	/* Voodoo Banshee, one TMU, 16 bpp */
 #define TDFX_CHIP_VOODOO3	2	/* Avenger: Voodoo3, Velocity */
 #define TDFX_CHIP_VSA100	3	/* Napalm: Voodoo4, Voodoo5 */
+#define TDFX_CHIP_VOODOO2	4	/* CVG: Voodoo2, no 2D, separate texture memory */
 
 /*
  * Byte order of CPU accesses to video memory.
@@ -94,6 +102,8 @@ struct drm_tdfx_getparam {
 #define TDFX_GEM_SCANOUT	0x2	/* pinned in video memory for display, DRM master only */
 #define TDFX_GEM_TOPDOWN	0x4	/* placed from the top of video memory, away
 					 * from the color buffers (depth, alpha) */
+#define TDFX_GEM_DOMAIN_TMU0	0x8	/* Voodoo2: texture memory of TMU0, no CPU access */
+#define TDFX_GEM_DOMAIN_TMU1	0x10	/* Voodoo2: texture memory of TMU1, no CPU access */
 
 struct drm_tdfx_gem_create {
 	__u64 size;
@@ -150,6 +160,17 @@ struct drm_tdfx_gem_wait {
  *
  * The kernel splits the stream into separately executed batches where the
  * 2D engine (TDFX_PKT_BLIT) and the 3D engine alternate.
+ *
+ * Voodoo2 (TDFX_CHIP_VOODOO2) differences:
+ * - The color and depth buffers are the fixed front, back and aux buffers
+ *   of the mode set by DRM_TDFX_CVG_MODE; fbzMode bits 15:14 select front
+ *   (0) or back (1), the buffer address and stride registers are rejected.
+ *   The clip rectangle must lie inside the screen.  The roles of front and
+ *   back change with every TDFX_PKT_SWAP, as in Glide.
+ * - Textures live in TDFX_GEM_DOMAIN_TMU0/TMU1 buffer objects written by
+ *   TDFX_PKT_TEXLOAD; texBaseAddr must name one TMU in the chip field and
+ *   relocate to a buffer of that TMU, its offset is a multiple of 8.
+ * - TDFX_PKT_BLIT and TDFX_PKT_FLIP are rejected.
  */
 #define TDFX_PKT(type, ndw)	((type) | ((ndw) << 8))
 #define TDFX_PKT_TYPE(hdr)	((hdr) & 0xff)
@@ -158,6 +179,10 @@ struct drm_tdfx_gem_wait {
 #define TDFX_PKT_HW		0x1	/* ndw dwords of command FIFO packets */
 #define TDFX_PKT_BLIT		0x2	/* struct drm_tdfx_pkt_blit */
 #define TDFX_PKT_FLIP		0x3	/* struct drm_tdfx_pkt_flip, DRM master only */
+#define TDFX_PKT_TEXLOAD	0x4	/* Voodoo2: struct drm_tdfx_pkt_texload + data */
+#define TDFX_PKT_LFB		0x5	/* Voodoo2: struct drm_tdfx_pkt_lfb + pixels */
+#define TDFX_PKT_SWAP		0x6	/* Voodoo2: struct drm_tdfx_pkt_swap, DRM master only */
+#define TDFX_PKT_COPY		0x7	/* Voodoo2: struct drm_tdfx_pkt_copy */
 
 #define TDFX_PKT1_MAX_WORDS	64
 
@@ -229,6 +254,58 @@ struct drm_tdfx_pkt_flip {
 	__u32 pad;
 };
 
+/*
+ * Voodoo2: one mip level of a texture into texture memory of bo (a TMU
+ * buffer object).  base is the offset in bo texBaseAddr of the texture
+ * points at (the 256x256 level, Glide _grTexCalcBaseAddress), a multiple
+ * of 8; tlod gives aspect and S wider as in tLOD, format the textureMode
+ * format (8 or 16 bit texels), level the log2 of the wider side.  The level
+ * has 2^level by max(1, 2^(level - aspect)) texels; its rows follow this
+ * structure, each max(1, width * texel bytes / 4) dwords with the texels
+ * in memory order.  Texture memory holds the levels in the hardware
+ * layout, it is not linear.  The TMU state is lost: textureMode, tLOD and
+ * texBaseAddr of that TMU are written anew before texturing.
+ */
+struct drm_tdfx_pkt_texload {
+	__u32 bo;
+	__s32 base;
+	__u32 tlod;		/* bits 22:20, aspect and S wider */
+	__u32 format;		/* 0-6 8 bit, 8-14 16 bit */
+	__u32 level;		/* 0-8 */
+	__u32 pad;
+};
+
+/* Voodoo2 buffers of the mode for TDFX_PKT_LFB, TDFX_PKT_COPY and CVG_READ */
+#define TDFX_CVG_FRONT		0
+#define TDFX_CVG_BACK		1
+#define TDFX_CVG_AUX		2	/* 16 bit depth */
+
+/*
+ * Voodoo2: width x height RGB565 pixels (depth values for TDFX_CVG_AUX)
+ * into a buffer at x, y; rows of width 16 bit pixels padded to 32 bits
+ * follow this structure.  The rectangle must lie inside the screen.
+ */
+struct drm_tdfx_pkt_lfb {
+	__u32 buffer;
+	__u32 x, y;
+	__u32 width, height;
+	__u32 pad;
+};
+
+/* Voodoo2: exchange front and back at the interval-th vertical retrace */
+struct drm_tdfx_pkt_swap {
+	__u32 interval;		/* 0 swaps at once, at most 255 */
+	__u32 pad;
+};
+
+/* Voodoo2: copy a rectangle between the color buffers of the mode */
+struct drm_tdfx_pkt_copy {
+	__u32 src, dst;		/* TDFX_CVG_FRONT or TDFX_CVG_BACK */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+};
+
 #define TDFX_NO_BO		0xffffffff
 
 #define TDFX_SUBMIT_BO_READ	0x1
@@ -275,6 +352,30 @@ struct drm_tdfx_fb_reserve {
 struct drm_tdfx_engine {
 	__u32 op;
 	__u32 pad;
+};
+
+/*
+ * Voodoo2, DRM master only: video mode of the display, 16 bpp, the front,
+ * back and aux buffers laid out for it.  clock 0 blanks the display.
+ */
+#define TDFX_CVG_HSYNC_HIGH	0x1
+#define TDFX_CVG_VSYNC_HIGH	0x2
+
+struct drm_tdfx_cvg_mode {
+	__u32 clock;		/* pixel clock in kHz */
+	__u16 hdisplay, hsync_start, hsync_end, htotal;
+	__u16 vdisplay, vsync_start, vsync_end, vtotal;
+	__u32 flags;		/* TDFX_CVG_*SYNC_HIGH */
+	__u32 pad;
+};
+
+/* Voodoo2: read width x height 16 bit pixels of a buffer into data */
+struct drm_tdfx_cvg_read {
+	__u32 buffer;		/* TDFX_CVG_FRONT, _BACK or _AUX */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 pitch;		/* bytes between rows of data */
+	__u64 data;
 };
 
 #if defined(__cplusplus)

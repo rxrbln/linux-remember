@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Command stream validation and submission of the 3dfx Banshee/Voodoo3/
- * Voodoo4/5 driver.
+ * Command stream validation and submission of the 3dfx Voodoo2/Banshee/
+ * Voodoo3/Voodoo4/5 driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
@@ -97,7 +97,7 @@ static const u8 tdfx_reg_kind[TDFX_3D_NREGS] = {
 struct tdfx_submit_bo {
 	struct tdfx_bo *bo;
 	u32 flags;
-	u32 addr;		/* video memory address once validated */
+	u32 addr;		/* video (Voodoo2: TMU) memory address once validated */
 	u64 size;
 };
 
@@ -276,11 +276,46 @@ static int tdfx_check_texture(struct tdfx_submit *s, u32 t)
 				   t, ifirst, ilast, base + lo * bpp,
 				   base + hi * bpp, sbo->size);
 
-	/* texBaseAddr holds 26 bit addresses */
+	/* texBaseAddr holds 26 bit addresses, the Voodoo2 one wraps */
 	base += sbo->addr;
+	if (tdfx_is_cvg(s->tdev))
+		return 0;
 	if (base < 0 || base > TDFX_BUFFER_ADDR_MASK)
 		return TDFX_REJECT(s, "TMU%u texture base 0x%llx not addressable", t,
 				   base);
+	return 0;
+}
+
+/* Voodoo2: the fixed buffers of the mode, the clip rectangle on screen */
+static int tdfx_cvg_check_draw(struct tdfx_submit *s, bool fastfill)
+{
+	const u32 need = S_FBZCOLORPATH | S_FBZMODE | S_CLIPLR | S_CLIPBT;
+	struct tdfx_cvg *cvg = &s->tdev->cvg;
+	u32 x1 = s->cliplr & 0xfff, y1 = s->clipbt & 0xfff;
+	int ret;
+	u32 t;
+
+	if ((s->set & need) != need)
+		return TDFX_REJECT(s, "drawing without state, have 0x%x need 0x%x",
+				   s->set, need);
+	if (!cvg->width)
+		return TDFX_REJECT(s, "drawing without a video mode");
+	if (x1 > cvg->width || y1 > cvg->height)
+		return TDFX_REJECT(s, "clip to %u,%u outside the %ux%u screen", x1, y1,
+				   cvg->width, cvg->height);
+	if (fastfill)
+		return 0;
+	/* TMU memory holds only textures: an unset TMU reads harmless texels */
+	if (s->fbzcolorpath & TDFX_FBZCP_TEXTUREMAP) {
+		for (t = 0; t < s->tdev->num_tmus; t++) {
+			if ((s->tmu[t].set & T_ALL) != T_ALL)
+				continue;
+			ret = tdfx_check_texture(s, t);
+			if (ret)
+				return ret;
+		}
+	}
+	s->draw_ok = true;
 	return 0;
 }
 
@@ -294,6 +329,8 @@ static int tdfx_check_draw(struct tdfx_submit *s, bool fastfill)
 
 	if (s->draw_ok && !fastfill)
 		return 0;
+	if (tdfx_is_cvg(tdev))
+		return tdfx_cvg_check_draw(s, fastfill);
 
 	if ((s->set & need) != need)
 		return TDFX_REJECT(s, "drawing without state, have 0x%x need 0x%x",
@@ -359,6 +396,12 @@ static int tdfx_reg_write(struct tdfx_submit *s, u32 reg, u32 chip, u32 pos,
 	if ((kind & R_KIND_MASK) == R_NONE ||
 	    ((kind & R_NAPALM) && !tdfx_is_napalm(tdev)))
 		return TDFX_REJECT(s, "register 0x%x", reg);
+	/* The Voodoo2 draws into the fixed buffers of the mode */
+	if (tdfx_is_cvg(tdev) && ((kind & R_KIND_MASK) == R_COLADDR ||
+				  (kind & R_KIND_MASK) == R_COLSTRIDE ||
+				  (kind & R_KIND_MASK) == R_AUXADDR ||
+				  (kind & R_KIND_MASK) == R_AUXSTRIDE))
+		return TDFX_REJECT(s, "buffer register 0x%x on the Voodoo2", reg);
 
 	if (kind & R_TMU) {
 		tmus = chip ? chip >> 1 : (1 << tdev->num_tmus) - 1;
@@ -401,6 +444,8 @@ static int tdfx_reg_write(struct tdfx_submit *s, u32 reg, u32 chip, u32 pos,
 		s->set |= S_FBZCOLORPATH;
 		break;
 	case R_FBZMODE:
+		if (tdfx_is_cvg(tdev) && (v & CVG_FBZ_DRAWBUFFER) > CVG_FBZ_DRAW_BACK)
+			return TDFX_REJECT(s, "fbzMode draw buffer 0x%x", v);
 		v = (v | TDFX_FBZ_RECTCLIP) & ~TDFX_FBZ_YORIGIN;
 		s->fbzmode = v;
 		s->set |= S_FBZMODE;
@@ -491,6 +536,26 @@ static int tdfx_reg_write(struct tdfx_submit *s, u32 reg, u32 chip, u32 pos,
 	case R_TEXBASE: {
 		s64 abs = (s64)(s32)v + s->bos[bo].addr;
 
+		if (tdfx_is_cvg(tdev)) {
+			/* A texture lives in the memory of the TMU sampling it */
+			for (t = 0; t < 2; t++) {
+				if ((tmus & (1 << t)) && s->bos[bo].bo->domain !=
+				    (t ? TDFX_GEM_DOMAIN_TMU1 : TDFX_GEM_DOMAIN_TMU0))
+					return TDFX_REJECT(s, "TMU%u texture in bo %u of domain 0x%x",
+							   t, bo, s->bos[bo].bo->domain);
+			}
+			if (v % 8)
+				return TDFX_REJECT(s, "texture base offset 0x%x", v);
+			for (t = 0; t < 2; t++) {
+				if (tmus & (1 << t)) {
+					s->tmu[t].bo = bo;
+					s->tmu[t].offset = (s32)v;
+					s->tmu[t].set |= T_BASE;
+				}
+			}
+			v = (u32)(abs >> 3) & CVG_TEXBASE_MASK;
+			break;
+		}
 		if (v % 16)
 			return TDFX_REJECT(s, "texture base offset 0x%x", v);
 		for (t = 0; t < 2; t++) {
@@ -700,6 +765,111 @@ static int tdfx_check_flip(struct tdfx_submit *s, u32 pos, u32 *addr)
 }
 
 /* ================================================================
+ * Voodoo2 packets
+ */
+
+/* Geometry of a texload level: texels per row and rows, dwords per row */
+static void tdfx_texload_size(const struct drm_tdfx_pkt_texload *pkt, u32 *w, u32 *h,
+			      u32 *words)
+{
+	u32 aspect = TDFX_TLOD_ASPECT(pkt->tlod), big = 1 << pkt->level;
+	u32 small = max(1u, big >> aspect);
+	u32 bpp = pkt->format < 8 ? 1 : 2;
+
+	*w = (pkt->tlod & TDFX_TLOD_S_WIDER) ? big : small;
+	*h = (pkt->tlod & TDFX_TLOD_S_WIDER) ? small : big;
+	*words = max(1u, *w * bpp / 4);
+}
+
+static int tdfx_check_texload(struct tdfx_submit *s, u32 pos, u32 len)
+{
+	const struct drm_tdfx_pkt_texload *pkt = (void *)&s->cmds[pos];
+	const u32 hdr = sizeof(*pkt) / 4;
+	struct tdfx_submit_bo *sbo;
+	u32 w, h, words, t, bpp;
+	s64 lo, hi;
+
+	if (len < hdr || pkt->pad || pkt->level > 8 || pkt->format == 7 ||
+	    pkt->format > 14 || pkt->base % 8 || pkt->bo >= s->nr_bos ||
+	    (pkt->tlod & ~(TDFX_TLOD_S_WIDER | (3 << 21))))
+		return TDFX_REJECT(s, "texload bo %u base %d tlod 0x%x format %u level %u",
+				   pkt->bo, pkt->base, pkt->tlod, pkt->format, pkt->level);
+	tdfx_texload_size(pkt, &w, &h, &words);
+	if (len - hdr != h * words)
+		return TDFX_REJECT(s, "texload of %ux%u in %u dwords", w, h, len - hdr);
+
+	/* The level lies inside the buffer object */
+	sbo = &s->bos[pkt->bo];
+	bpp = pkt->format < 8 ? 1 : 2;
+	lo = pkt->base + tdfx_level_offset(pkt->level, TDFX_TLOD_ASPECT(pkt->tlod), false) * bpp;
+	hi = lo + tdfx_level_texels(pkt->level, TDFX_TLOD_ASPECT(pkt->tlod)) * bpp;
+	if (!(sbo->flags & TDFX_SUBMIT_BO_WRITE) ||
+	    (sbo->bo->domain != TDFX_GEM_DOMAIN_TMU0 &&
+	     sbo->bo->domain != TDFX_GEM_DOMAIN_TMU1) || lo < 0 || hi > (s64)sbo->size)
+		return TDFX_REJECT(s, "texload into bo %u flags 0x%x domain 0x%x at %lld..%lld of 0x%llx",
+				   pkt->bo, sbo->flags, sbo->bo->domain, lo, hi, sbo->size);
+
+	/* The download state replaces the texture state of the TMU */
+	t = sbo->bo->domain == TDFX_GEM_DOMAIN_TMU1;
+	s->tmu[t].set = 0;
+	s->draw_ok = false;
+	return 0;
+}
+
+static int tdfx_check_cvg_rect(struct tdfx_submit *s, u32 x, u32 y, u32 w, u32 h)
+{
+	struct tdfx_cvg *cvg = &s->tdev->cvg;
+
+	if (!w || !h || (u64)x + w > cvg->width || (u64)y + h > cvg->height)
+		return TDFX_REJECT(s, "rectangle %u,%u %ux%u outside the %ux%u screen",
+				   x, y, w, h, cvg->width, cvg->height);
+	return 0;
+}
+
+static int tdfx_check_lfb(struct tdfx_submit *s, u32 pos, u32 len)
+{
+	const struct drm_tdfx_pkt_lfb *pkt = (void *)&s->cmds[pos];
+	const u32 hdr = sizeof(*pkt) / 4;
+
+	if (len < hdr || pkt->pad || pkt->buffer > TDFX_CVG_AUX || pkt->x % 2 ||
+	    pkt->width % 2)
+		return TDFX_REJECT(s, "lfb write buffer %u at %u width %u", pkt->buffer,
+				   pkt->x, pkt->width);
+	if (tdfx_check_cvg_rect(s, pkt->x, pkt->y, pkt->width, pkt->height))
+		return -EINVAL;
+	if (len - hdr != pkt->height * (pkt->width / 2))
+		return TDFX_REJECT(s, "lfb write of %ux%u in %u dwords", pkt->width,
+				   pkt->height, len - hdr);
+	return 0;
+}
+
+static int tdfx_check_swap(struct tdfx_submit *s, u32 pos, u32 len)
+{
+	const struct drm_tdfx_pkt_swap *pkt = (void *)&s->cmds[pos];
+
+	if (!s->master)
+		return TDFX_REJECT(s, "swap without DRM master");
+	if (len != sizeof(*pkt) / 4 || pkt->pad || pkt->interval > 255)
+		return TDFX_REJECT(s, "swap interval %u", pkt->interval);
+	if (!s->tdev->cvg.width)
+		return TDFX_REJECT(s, "swap without a video mode");
+	return 0;
+}
+
+static int tdfx_check_copy(struct tdfx_submit *s, u32 pos, u32 len)
+{
+	const struct drm_tdfx_pkt_copy *pkt = (void *)&s->cmds[pos];
+
+	if (len != sizeof(*pkt) / 4 || pkt->src > TDFX_CVG_BACK ||
+	    pkt->dst > TDFX_CVG_BACK || pkt->src == pkt->dst)
+		return TDFX_REJECT(s, "copy from buffer %u to %u", pkt->src, pkt->dst);
+	if (tdfx_check_cvg_rect(s, pkt->src_x, pkt->src_y, pkt->width, pkt->height) ||
+	    tdfx_check_cvg_rect(s, pkt->dst_x, pkt->dst_y, pkt->width, pkt->height))
+		return -EINVAL;
+	return 0;
+}
+
+/* ================================================================
  * Emission
  */
 
@@ -886,6 +1056,124 @@ static int tdfx_emit_blit(struct tdfx_submit *s, u32 pos, bool same_bo)
 	return ret;
 }
 
+/*
+ * Glide grTexDownloadMipMapLevelPartial: the texture's own textureMode,
+ * tLOD and texBaseAddr, one packet 5 per row addressed by LOD and T; 8 bit
+ * texels download sequentially (SST_SEQ_8_DOWNLD)
+ */
+#define CVG_TM_SEQ_8_DOWNLD	(1u << 31)
+
+static int tdfx_emit_texload(struct tdfx_submit *s, u32 pos)
+{
+	const struct drm_tdfx_pkt_texload *pkt = (void *)&s->cmds[pos];
+	const u32 *data = &s->cmds[pos + sizeof(*pkt) / 4];
+	struct tdfx_submit_bo *sbo = &s->bos[pkt->bo];
+	u32 t = sbo->bo->domain == TDFX_GEM_DOMAIN_TMU1;
+	u32 lod = 8 - pkt->level, w, h, words, row;
+	const u32 state[4] = {
+		TDFX_CP_PKT4 | (0xb << 15) | ((CVG_CHIP_TMU(t) >> 10) << 11) |
+		(CVG_TEXTUREMODE / 4) << 3,
+		pkt->format << TDFX_TM_FORMAT_SHIFT |
+		(pkt->format < 8 ? CVG_TM_SEQ_8_DOWNLD : 0),
+		(lod << 2) | (8 << 8) | pkt->tlod,
+		(u32)(((s64)sbo->addr + pkt->base) >> 3) & CVG_TEXBASE_MASK,
+	};
+	int ret;
+
+	tdfx_texload_size(pkt, &w, &h, &words);
+	ret = tdfx_emit(s->tdev, state, ARRAY_SIZE(state));
+	for (row = 0; !ret && row < h; row++) {
+		const u32 hdr[2] = {
+			CVG_PKT5_TEXTURE | (words << CVG_PKT5_NWORDS_SHIFT) | CVG_PKT5,
+			(t << 21) | (lod << 17) | (row << 9),
+		};
+
+		ret = tdfx_ring_begin(s->tdev, 2 + words);
+		if (ret)
+			break;
+		tdfx_ring_write(s->tdev, hdr, 2);
+		tdfx_ring_write(s->tdev, data + row * words, words);
+	}
+	return ret;
+}
+
+/* Pixel rows by packet 5 into the LFB space, lfbMode set before */
+static int tdfx_emit_lfb(struct tdfx_submit *s, u32 pos)
+{
+	const struct drm_tdfx_pkt_lfb *pkt = (void *)&s->cmds[pos];
+	const u32 *data = &s->cmds[pos + sizeof(*pkt) / 4];
+	u32 n = pkt->width / 2, y;
+	u32 mode = pkt->buffer == TDFX_CVG_AUX ? CVG_LFB_ZZ :
+		   CVG_LFB_565 | (pkt->buffer << CVG_LFB_WRBUF_SHIFT);
+	const u32 cmd[2] = {
+		TDFX_CP_PKT1 | (1 << 16) | CVG_PKT_FBI | (CVG_LFBMODE / 4) << 3, mode,
+	};
+	int ret;
+
+	ret = tdfx_emit(s->tdev, cmd, ARRAY_SIZE(cmd));
+	if (ret)
+		return ret;
+	s->tdev->cvg.lfbmode = mode;
+	for (y = 0; y < pkt->height; y++) {
+		const u32 hdr[2] = {
+			CVG_PKT5_LFB | (n << CVG_PKT5_NWORDS_SHIFT) | CVG_PKT5,
+			(pkt->y + y) * CVG_LFB_STRIDE + pkt->x * 2,
+		};
+
+		ret = tdfx_ring_begin(s->tdev, 2 + n);
+		if (ret)
+			return ret;
+		tdfx_ring_write(s->tdev, hdr, 2);
+		tdfx_ring_write(s->tdev, data + y * n, n);
+	}
+	return 0;
+}
+
+/* swapbufferCMD exchanges the roles of the two color buffers */
+static int tdfx_emit_swap(struct tdfx_submit *s, u32 pos)
+{
+	const struct drm_tdfx_pkt_swap *pkt = (void *)&s->cmds[pos];
+	const u32 cmd[2] = {
+		TDFX_CP_PKT1 | (1 << 16) | CVG_PKT_FBI | (TDFX_REG_SWAPBUFFERCMD << 3),
+		pkt->interval ? TDFX_SWAP_VSYNC |
+				((pkt->interval - 1) << TDFX_SWAP_INTERVAL_SHIFT) : 0,
+	};
+	int ret = tdfx_emit(s->tdev, cmd, ARRAY_SIZE(cmd));
+
+	if (!ret)
+		s->tdev->cvg.front ^= 1;
+	return ret;
+}
+
+/* Screen to screen blit between the tiled color buffers */
+static int tdfx_emit_copy(struct tdfx_submit *s, u32 pos)
+{
+	const struct drm_tdfx_pkt_copy *pkt = (void *)&s->cmds[pos];
+	struct tdfx_cvg *cvg = &s->tdev->cvg;
+	u32 src = (pkt->src == TDFX_CVG_FRONT ? cvg->front : cvg->front ^ 1) * cvg->mem_offset;
+	u32 dst = (pkt->dst == TDFX_CVG_FRONT ? cvg->front : cvg->front ^ 1) * cvg->mem_offset;
+	const u32 cmd[9] = {
+		TDFX_CP_PKT1 | (3 << 16) | TDFX_PKT1_INC | CVG_PKT_FBI |
+		(CVG_BLTSRCBASEADDR / 4) << 3,
+		src, dst, cvg->tiles | cvg->tiles << 16,
+		TDFX_CP_PKT1 | (4 << 16) | TDFX_PKT1_INC | CVG_PKT_FBI |
+		(CVG_BLTSRCXY / 4) << 3,
+		pkt->src_y << 16 | pkt->src_x,
+		pkt->dst_y << 16 | pkt->dst_x,
+		(pkt->height - 1) << 16 | (pkt->width - 1),
+		CVG_BLTROP_COPY,
+	};
+	const u32 go[2] = {
+		TDFX_CP_PKT1 | (1 << 16) | CVG_PKT_FBI | (CVG_BLTCOMMAND / 4) << 3,
+		CVG_BLT_SCR2SCR | CVG_BLT_SRC_TILED | CVG_BLT_DST_TILED | CVG_BLT_GO,
+	};
+	int ret = tdfx_emit(s->tdev, cmd, ARRAY_SIZE(cmd));
+
+	if (!ret)
+		ret = tdfx_emit(s->tdev, go, ARRAY_SIZE(go));
+	return ret;
+}
+
 static int tdfx_emit_flip(struct tdfx_submit *s, u32 pos)
 {
 	const struct drm_tdfx_pkt_flip *pkt = (void *)&s->cmds[pos];
@@ -937,6 +1225,10 @@ static int tdfx_submit_parse(struct tdfx_submit *s, bool emit)
 
 		switch (type) {
 		case TDFX_PKT_HW:
+			if (emit && tdfx_is_cvg(tdev)) {
+				ret = tdfx_emit_hw(s, data, len);
+				break;
+			}
 			if (emit) {
 				if (!mode) {
 					mode = TDFX_MODE_3D;
@@ -964,7 +1256,7 @@ static int tdfx_submit_parse(struct tdfx_submit *s, bool emit)
 			break;
 
 		case TDFX_PKT_BLIT:
-			if (len != sizeof(struct drm_tdfx_pkt_blit) / 4)
+			if (len != sizeof(struct drm_tdfx_pkt_blit) / 4 || tdfx_is_cvg(tdev))
 				return TDFX_REJECT(s, "blit packet of %u dwords", len);
 			if (emit) {
 				const struct drm_tdfx_pkt_blit *pkt =
@@ -983,7 +1275,7 @@ static int tdfx_submit_parse(struct tdfx_submit *s, bool emit)
 			break;
 
 		case TDFX_PKT_FLIP:
-			if (len != sizeof(struct drm_tdfx_pkt_flip) / 4)
+			if (len != sizeof(struct drm_tdfx_pkt_flip) / 4 || tdfx_is_cvg(tdev))
 				return TDFX_REJECT(s, "flip packet of %u dwords", len);
 			if (emit) {
 				ret = tdfx_engine_mode(tdev, &mode, TDFX_MODE_3D);
@@ -995,6 +1287,28 @@ static int tdfx_submit_parse(struct tdfx_submit *s, bool emit)
 			    s->relocs[s->reloc_pos].offset < data + len)
 				return TDFX_REJECT(s, "relocation in flip packet");
 			ret = tdfx_check_flip(s, data, &s->cmds[data + 1]);
+			break;
+
+		case TDFX_PKT_TEXLOAD:
+		case TDFX_PKT_LFB:
+		case TDFX_PKT_SWAP:
+		case TDFX_PKT_COPY:
+			if (!tdfx_is_cvg(tdev))
+				return TDFX_REJECT(s, "packet 0x%x at %u", hdr, pos);
+			if (emit) {
+				ret = type == TDFX_PKT_TEXLOAD ? tdfx_emit_texload(s, data) :
+				      type == TDFX_PKT_LFB ? tdfx_emit_lfb(s, data) :
+				      type == TDFX_PKT_SWAP ? tdfx_emit_swap(s, data) :
+				      tdfx_emit_copy(s, data);
+				break;
+			}
+			if (s->reloc_pos < s->nr_relocs &&
+			    s->relocs[s->reloc_pos].offset < data + len)
+				return TDFX_REJECT(s, "relocation in packet 0x%x", hdr);
+			ret = type == TDFX_PKT_TEXLOAD ? tdfx_check_texload(s, data, len) :
+			      type == TDFX_PKT_LFB ? tdfx_check_lfb(s, data, len) :
+			      type == TDFX_PKT_SWAP ? tdfx_check_swap(s, data, len) :
+			      tdfx_check_copy(s, data, len);
 			break;
 
 		default:
@@ -1108,8 +1422,11 @@ int tdfx_submit_ioctl(struct drm_device *dev, void *data,
 		s.bos[s.nr_bos].flags = ubos[i].flags;
 		s.bos[s.nr_bos].size = gem->size;
 		s.nr_bos++;
-		if (to_tdfx_bo(gem)->domain != TDFX_GEM_DOMAIN_VRAM) {
-			ret = TDFX_REJECT(&s, "bo %u is a system memory bo", i);
+		if (tdfx_is_cvg(tdev) ? (to_tdfx_bo(gem)->domain != TDFX_GEM_DOMAIN_TMU0 &&
+					 to_tdfx_bo(gem)->domain != TDFX_GEM_DOMAIN_TMU1) :
+		    to_tdfx_bo(gem)->domain != TDFX_GEM_DOMAIN_VRAM) {
+			ret = TDFX_REJECT(&s, "bo %u of domain 0x%x not usable by the engine",
+					  i, to_tdfx_bo(gem)->domain);
 			goto out_put;
 		}
 	}
@@ -1135,7 +1452,8 @@ int tdfx_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s.nr_bos; i++) {
 		struct tdfx_bo *bo = s.bos[i].bo;
 
-		tdfx_bo_placement(bo, TDFX_GEM_DOMAIN_VRAM);
+		/* Voodoo2 textures stay where they were created */
+		tdfx_bo_placement(bo, tdfx_is_cvg(tdev) ? bo->domain : TDFX_GEM_DOMAIN_VRAM);
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 		if (ret) {
 			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Command FIFO, batch queue and fences of the 3dfx Banshee/Voodoo3/
- * Voodoo4/5 driver.
+ * Command FIFO, batch queue and fences of the 3dfx Voodoo2/Banshee/
+ * Voodoo3/Voodoo4/5 driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
@@ -47,7 +47,12 @@ MODULE_PARM_DESC(irq, "Batch completion by user interrupt when it works (1 = def
 
 u32 tdfx_aperture_swizzle(struct tdfx_device *tdev)
 {
-	u32 misc0 = TDFX_READ(TDFX_MISCINIT0);
+	u32 misc0;
+
+	/* The Voodoo2 ring is written through the FIFO window, unswizzled */
+	if (tdfx_is_cvg(tdev))
+		return 0;
+	misc0 = TDFX_READ(TDFX_MISCINIT0);
 
 	return ((misc0 & TDFX_MISC0_LFB_BYTE_SWIZZLE) ? TDFX_SWIZZLE_BYTE : 0) |
 	       ((misc0 & TDFX_MISC0_LFB_WORD_SWIZZLE) ? TDFX_SWIZZLE_WORD : 0);
@@ -56,8 +61,13 @@ u32 tdfx_aperture_swizzle(struct tdfx_device *tdev)
 /* A tiled region of the linear aperture garbles CPU access to buffers */
 void tdfx_check_lfb_tiling(struct tdfx_device *tdev)
 {
-	u32 cfg = TDFX_READ(TDFX_LFBMEMORYCONFIG);
-	u64 begin = cfg & TDFX_LFB_TILE_BEGIN_LO;
+	u32 cfg;
+	u64 begin;
+
+	if (tdfx_is_cvg(tdev))
+		return;
+	cfg = TDFX_READ(TDFX_LFBMEMORYCONFIG);
+	begin = cfg & TDFX_LFB_TILE_BEGIN_LO;
 
 	if (tdfx_is_napalm(tdev))
 		begin |= ((cfg >> TDFX_LFB_TILE_BEGIN_HI_SHIFT) & 3) << 13;
@@ -72,6 +82,9 @@ void tdfx_check_lfb_tiling(struct tdfx_device *tdev)
 static bool tdfx_hw_idle(struct tdfx_device *tdev)
 {
 	int i;
+
+	if (tdfx_is_cvg(tdev))
+		return tdfx_cvg_idle(tdev);
 
 	if (TDFX_READ(FIFO_REG(TDFX_FIFO_DEPTH)))
 		return false;
@@ -98,6 +111,11 @@ static void tdfx_fifo_install(struct tdfx_device *tdev, u32 start)
 {
 	u32 base = tdev->ring_gpu + start * 4;
 	u32 size = ((tdev->ring_dw * 4) >> 12) - 1;
+
+	if (tdfx_is_cvg(tdev)) {
+		tdfx_cvg_fifo_install(tdev, start);
+		return;
+	}
 
 	TDFX_WRITE(FIFO_REG(TDFX_FIFO_BASESIZE), 0);
 	TDFX_WRITE(FIFO_REG(TDFX_FIFO_BASEADDR), tdev->ring_gpu >> 12);
@@ -131,12 +149,28 @@ void tdfx_engine_reset(struct tdfx_device *tdev)
 	unsigned long flags;
 	int i;
 
-	drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u)\n",
-		TDFX_READ(TDFX_STATUS), TDFX_READ(FIFO_REG(TDFX_FIFO_RDPTRL)),
-		TDFX_READ(FIFO_REG(TDFX_FIFO_DEPTH)));
+	if (tdfx_is_cvg(tdev))
+		drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u, holes %u)\n",
+			TDFX_READ(CVG_STATUS), TDFX_READ(CVG_FIFO_RDPTR),
+			TDFX_READ(CVG_FIFO_DEPTH) & 0xffff, TDFX_READ(CVG_FIFO_HOLES) & 0xffff);
+	else
+		drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u)\n",
+			TDFX_READ(TDFX_STATUS), TDFX_READ(FIFO_REG(TDFX_FIFO_RDPTRL)),
+			TDFX_READ(FIFO_REG(TDFX_FIFO_DEPTH)));
 	atomic64_inc(&tdev->stats.resets);
 
 	hrtimer_cancel(&tdev->poll_timer);
+
+	if (tdfx_is_cvg(tdev)) {
+		spin_lock_irqsave(&tdev->fence_lock, flags);
+		tdfx_cvg_reset(tdev);
+		tdev->seq_emitted = tdev->seq_queued;
+		spin_unlock_irqrestore(&tdev->fence_lock, flags);
+		tdev->wptr = 0;
+		tdev->batch_start = 0;
+		tdev->batch_ndw = 0;
+		return;
+	}
 
 	spin_lock_irqsave(&tdev->fence_lock, flags);
 	TDFX_WRITE(FIFO_REG(TDFX_FIFO_BASESIZE), 0);
@@ -210,6 +244,17 @@ static void tdfx_start_pending(struct tdfx_device *tdev)
 
 	lockdep_assert_held(&tdev->fence_lock);
 
+	/* Voodoo2 hole counting executes batches as they are written */
+	if (tdfx_is_cvg(tdev)) {
+		if (tdev->seq_queued == tdev->seq_emitted)
+			return;
+		atomic64_add(tdev->seq_queued - tdev->seq_emitted, &tdev->stats.batches);
+		tdev->seq_emitted = tdev->seq_queued;
+		tdev->last_progress = jiffies;
+		mod_timer(&tdev->fence_timer, jiffies + msecs_to_jiffies(10));
+		return;
+	}
+
 	if (tdev->seq_queued == tdev->seq_emitted ||
 	    tdev->seq_retired != tdev->seq_emitted)
 		return;
@@ -239,7 +284,8 @@ static bool tdfx_fence_process(struct tdfx_device *tdev)
 	if (tdev->seq_retired != tdev->seq_emitted && tdev->fifo_installed) {
 		struct tdfx_batch *b =
 			&tdev->batch[tdev->seq_emitted % tdev->nr_batches];
-		u32 rdptr = TDFX_READ(FIFO_REG(TDFX_FIFO_RDPTRL));
+		u32 rdptr = TDFX_READ(tdfx_is_cvg(tdev) ? CVG_FIFO_RDPTR :
+				      FIFO_REG(TDFX_FIFO_RDPTRL));
 
 		if (rdptr != tdev->last_rdptr) {
 			tdev->last_rdptr = rdptr;
@@ -497,6 +543,10 @@ int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw)
 	if (WARN_ON(ndw + TDFX_JMP_DW + 1 > tdev->ring_dw / 2))
 		return -EINVAL;
 
+	/* The Voodoo2 counts only the words written with its FIFO enabled */
+	if (tdfx_is_cvg(tdev) && !tdev->fifo_installed)
+		tdfx_cvg_fifo_install(tdev, tdev->wptr);
+
 	if (tdev->batch_ndw + ndw > TDFX_MAX_BATCH_DW) {
 		ret = tdfx_ring_kick(tdev);
 		if (ret)
@@ -584,9 +634,13 @@ int tdfx_ring_kick(struct tdfx_device *tdev)
 	b->end = tdev->wptr;
 	b->ndw = tdev->batch_ndw;
 
-	/* Make the batch visible before the engine fetches it */
+	/* Make the batch visible before the engine fetches it; the Voodoo2
+	 * FIFO window reads undefined data, its status read posts the writes
+	 */
 	wmb();
-	if (!tdev->ring_agp)
+	if (tdfx_is_cvg(tdev))
+		TDFX_READ(CVG_STATUS);
+	else if (!tdev->ring_agp)
 		ioread32(tdev->ring_io + b->start * 4);
 
 	spin_lock_irqsave(&tdev->fence_lock, flags);
@@ -727,6 +781,8 @@ int tdfx_fifo_init(struct tdfx_device *tdev)
 	int ret;
 
 	size = rounddown_pow_of_two(size);
+	if (tdfx_is_cvg(tdev))
+		size = min_t(u32, size, CVG_FIFO_MAX);
 	tdev->ring_dw = size / 4;
 
 	/* At most one batch per 256 bytes of ring can be queued */
@@ -747,7 +803,12 @@ int tdfx_fifo_init(struct tdfx_device *tdev)
 		if (ret)
 			goto err_batch;
 		tdev->ring_gpu = tdfx_bo_vram_offset(tdev->ring_bo);
-		tdev->ring_io = ioremap_wc(tdev->fb_base + tdev->ring_gpu, size);
+		/* The Voodoo2 ring is written through its FIFO window */
+		if (tdfx_is_cvg(tdev))
+			tdev->ring_io = ioremap_wc(pci_resource_start(to_pci_dev(tdev->drm.dev), 0) +
+						   CVG_FIFO_WINDOW, size);
+		else
+			tdev->ring_io = ioremap_wc(tdev->fb_base + tdev->ring_gpu, size);
 		if (!tdev->ring_io) {
 			ret = -ENOMEM;
 			goto err_bo;
@@ -778,7 +839,9 @@ void tdfx_fifo_fini(struct tdfx_device *tdev)
 		tdfx_fence_fail_all(tdev);
 	}
 	/* Leave the FIFO to a display driver loaded later */
-	if (tdev->fifo_installed)
+	if (tdfx_is_cvg(tdev))
+		tdfx_cvg_fifo_off(tdev);
+	else if (tdev->fifo_installed)
 		TDFX_WRITE(FIFO_REG(TDFX_FIFO_BASESIZE), 0);
 	tdev->fifo_installed = false;
 	mutex_unlock(&tdev->submit_lock);
@@ -805,6 +868,22 @@ static int tdfx_stats_show(struct seq_file *m, void *data)
 
 	seq_printf(m, "seq_queued %llu\nseq_emitted %llu\nseq_retired %llu\n",
 		   tdev->seq_queued, tdev->seq_emitted, tdev->seq_retired);
+	if (tdfx_is_cvg(tdev)) {
+		seq_printf(m, "status 0x%08x\nfifo_base 0x%08x\nfifo_rdptr 0x%08x\nfifo_depth %u\nfifo_holes %u\nfbiinit7 0x%08x\n",
+			   TDFX_READ(CVG_STATUS), TDFX_READ(CVG_FIFO_BASEADDR),
+			   TDFX_READ(CVG_FIFO_RDPTR), TDFX_READ(CVG_FIFO_DEPTH) & 0xffff,
+			   TDFX_READ(CVG_FIFO_HOLES) & 0xffff, TDFX_READ(CVG_FBIINIT7));
+		seq_printf(m, "ring_gpu 0x%08x\nring_dw %u\nwptr %u\nfifo_installed %d\n",
+			   tdev->ring_gpu, tdev->ring_dw, tdev->wptr, tdev->fifo_installed);
+		seq_printf(m, "submits %lld\nbatches %lld\ncmd_bytes %lld\nring_bytes %lld\n",
+			   atomic64_read(&st->submits), atomic64_read(&st->batches),
+			   atomic64_read(&st->cmd_bytes), atomic64_read(&st->ring_bytes));
+		seq_printf(m, "submit_ns %lld\nvalidate_ns %lld\nspace_wait_ns %lld\nidle_wait_ns %lld\nresets %lld\n",
+			   atomic64_read(&st->submit_ns), atomic64_read(&st->validate_ns),
+			   atomic64_read(&st->space_wait_ns), atomic64_read(&st->idle_wait_ns),
+			   atomic64_read(&st->resets));
+		return 0;
+	}
 	seq_printf(m, "status 0x%08x\nfifo_basesize 0x%08x\nfifo_rdptr 0x%08x\nfifo_depth %u\n",
 		   TDFX_READ(TDFX_STATUS), TDFX_READ(FIFO_REG(TDFX_FIFO_BASESIZE)),
 		   TDFX_READ(FIFO_REG(TDFX_FIFO_RDPTRL)),
@@ -905,7 +984,7 @@ void tdfx_irq_init(struct tdfx_device *tdev)
 	struct pci_dev *pdev = to_pci_dev(tdev->drm.dev);
 	int ret;
 
-	if (!tdfx_use_irq || !pdev->irq)
+	if (!tdfx_use_irq || !pdev->irq || tdfx_is_cvg(tdev))
 		return;
 
 	mutex_lock(&tdev->submit_lock);

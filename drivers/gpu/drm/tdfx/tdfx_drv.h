@@ -33,13 +33,14 @@
 
 #define DRIVER_AUTHOR		"René Rebe"
 #define DRIVER_NAME		"tdfx"
-#define DRIVER_DESC		"3dfx Banshee/Voodoo3/Voodoo4/5"
+#define DRIVER_DESC		"3dfx Voodoo2/Banshee/Voodoo3/Voodoo4/5"
 
 #define DRIVER_MAJOR		2
 #define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 /* PCI device ids, as used by the X driver */
+#define TDFX_PCI_VOODOO2	0x0002
 #define TDFX_PCI_BANSHEE	0x0003
 #define TDFX_PCI_VELOCITY	0x0004
 #define TDFX_PCI_VOODOO3	0x0005
@@ -80,6 +81,21 @@ struct tdfx_stats {
 	atomic64_t move_bytes;
 	atomic64_t evictions;
 	atomic64_t irqs;
+};
+
+/* Voodoo2 chip state, see tdfx_cvg.c */
+struct tdfx_cvg {
+	u8 dac;			/* TDFX_CVG_DAC_* */
+	u32 grxclk;		/* MHz */
+	u32 fbiinit6;		/* write only bits, shadowed */
+	u32 tmuinit0[2], tmuinit1[2];
+	u32 tmu_config;
+	/* Display mode, width 0 without one */
+	u32 width, height;
+	u32 mem_offset;		/* pages per buffer (fbiInit2 video buffer offset) */
+	u32 tiles;		/* 32x32 tiles in x */
+	u32 front;		/* physical color buffer in the front role */
+	u32 lfbmode;		/* last lfbMode emitted by the kernel, ~0 unknown */
 };
 
 struct tdfx_device {
@@ -149,12 +165,18 @@ struct tdfx_device {
 	/* AGP command FIFO */
 	struct agp_bridge_data *agp_bridge;
 	struct agp_memory *agp_mem;
+
+	/* Voodoo2: one 16 MB BAR, texture memory per TMU */
+	void __iomem *lfb;	/* uncached linear frame buffer view */
+	void __iomem *texport;	/* texture port, written during init only */
+	u32 tmu_size[2];
+	struct tdfx_cvg cvg;
 };
 
 struct tdfx_bo {
 	struct ttm_buffer_object tbo;
 	struct ttm_placement placement;
-	struct ttm_place place;
+	struct ttm_place place[2];	/* Voodoo2 TMUs: one per 2 MB bank */
 	u32 domain;
 	u32 submit_flags;	/* scratch of the submission holding the lock */
 	bool scanout;		/* pinned, may be shown by TDFX_PKT_FLIP */
@@ -197,6 +219,15 @@ static inline bool tdfx_is_napalm(struct tdfx_device *tdev)
 	return tdev->chip == TDFX_CHIP_VSA100;
 }
 
+static inline bool tdfx_is_cvg(struct tdfx_device *tdev)
+{
+	return tdev->chip == TDFX_CHIP_VOODOO2;
+}
+
+/* Voodoo2 texture memory of the TMUs */
+#define TDFX_PL_TMU0		TTM_PL_PRIV
+#define TDFX_PL_TMU1		(TTM_PL_PRIV + 1)
+
 				/* tdfx_fifo.c */
 int tdfx_fifo_init(struct tdfx_device *tdev);
 void tdfx_fifo_fini(struct tdfx_device *tdev);
@@ -236,6 +267,17 @@ int tdfx_reserve_console(struct tdfx_device *tdev);
 void tdfx_reserve_file_close(struct tdfx_device *tdev,
 			     struct drm_file *file_priv);
 
+				/* tdfx_cvg.c */
+int tdfx_cvg_init(struct tdfx_device *tdev);
+void tdfx_cvg_fini(struct tdfx_device *tdev);
+void tdfx_cvg_fifo_install(struct tdfx_device *tdev, u32 start);
+void tdfx_cvg_fifo_off(struct tdfx_device *tdev);
+void tdfx_cvg_reset(struct tdfx_device *tdev);
+bool tdfx_cvg_idle(struct tdfx_device *tdev);
+int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv);
+int tdfx_cvg_read_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv);
 				/* tdfx_submit.c */
 int tdfx_submit_ioctl(struct drm_device *dev, void *data,
 		      struct drm_file *file_priv);
@@ -433,5 +475,163 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #define TDFX_TEXBASE_HI		(1 << 1)	/* address bit 25 */
 
 #define TDFX_FASTFILL_NODITHER	(1 << 0)
+
+/* ================================================================
+ * Voodoo2 (CVG): registers at byte offsets of BAR 0, the 3D register file
+ * starts at 0 instead of 0x200000; chip field TMU0 at 0x800, TMU1 at 0x1000
+ */
+#define CVG_REG(r)		((r) * 4)
+#define CVG_CHIP_TMU(t)		(0x800 << (t))
+#define CVG_STATUS		0x000
+#	define CVG_ST_FBI_BUSY		(1 << 7)
+#	define CVG_ST_TMU_BUSY		(1 << 8)
+#	define CVG_ST_BUSY		(1 << 9)
+#	define CVG_ST_DISPLAYED_SHIFT	10
+#define CVG_FBZCOLORPATH	0x104
+#define CVG_FOGMODE		0x108
+#define CVG_FBZMODE		0x110
+#	define CVG_FBZ_DITHER		(1 << 8)
+#	define CVG_FBZ_DRAWBUFFER	(3 << 14)
+#	define CVG_FBZ_DRAW_BACK	(1 << 14)
+#define CVG_LFBMODE		0x114
+#	define CVG_LFB_565		0
+#	define CVG_LFB_ZZ		15
+#	define CVG_LFB_WRBUF_SHIFT	4
+#	define CVG_LFB_RDBUF_SHIFT	6
+#define CVG_CLIPLEFTRIGHT	0x118
+#define CVG_CLIPLOWYHIGHY	0x11c
+#define CVG_NOPCMD		0x120
+#define CVG_FASTFILLCMD		0x124
+#define CVG_SWAPBUFFERCMD	0x128
+#define CVG_ZACOLOR		0x130
+#define CVG_COLOR0		0x144
+#define CVG_COLOR1		0x148
+#define CVG_FIFO_BASEADDR	0x1e0	/* start page | end page << 16 */
+#define CVG_FIFO_BUMP		0x1e4
+#define CVG_FIFO_RDPTR		0x1e8
+#define CVG_FIFO_AMIN		0x1ec
+#define CVG_FIFO_AMAX		0x1f0
+#define CVG_FIFO_DEPTH		0x1f4
+#define CVG_FIFO_HOLES		0x1f8
+#define CVG_FBIINIT4		0x200
+#define CVG_VRETRACE		0x204
+#define CVG_BACKPORCH		0x208
+#define CVG_VIDEODIMENSIONS	0x20c
+#define CVG_FBIINIT0		0x210
+#	define CVG_I0_GRX_RESET		(1 << 1)
+#	define CVG_I0_FIFO_RESET	(1 << 2)
+#	define CVG_I0_ENDIAN_SWAP	(1 << 3)
+#	define CVG_I0_PCI_LWM_SHIFT	6
+#	define CVG_I0_PCI_LWM		(0x1f << 6)
+#	define CVG_I0_LFB_MEMFIFO	(1 << 11)
+#	define CVG_I0_TEX_MEMFIFO	(1 << 12)
+#	define CVG_I0_MEMFIFO		(1 << 13)
+#define CVG_FBIINIT1		0x214
+#	define CVG_I1_PCI_WRWS		(1 << 1)
+#	define CVG_I1_LFB_READ		(1 << 3)
+#	define CVG_I1_TILES_SHIFT	4
+#	define CVG_I1_TILES_MASK	0x010000f0
+#	define CVG_I1_VIDEO_RESET	(1 << 8)
+#	define CVG_I1_VIDEO_MASK	0x7e7ffe00
+#	define CVG_I1_DATA_OE		(1 << 13)
+#	define CVG_I1_BLANK_OE		(1 << 14)
+#	define CVG_I1_HVSYNC_OE		(1 << 15)
+#	define CVG_I1_DCLK_OE		(1 << 16)
+#	define CVG_I1_VCLK_SEL		(3 << 20)
+#	define CVG_I1_TILES_MSB_SHIFT	24
+#	define CVG_I1_VCLK_IN_DEL_SHIFT	29
+#define CVG_FBIINIT2		0x218
+#	define CVG_I2_BANKING_CFG	(1 << 1)
+#	define CVG_I2_FAST_RDAHEAD_WR	(1 << 7)
+#	define CVG_I2_SWAP_ALG		(3 << 9)
+#	define CVG_I2_BUFOFFSET_SHIFT	11
+#	define CVG_I2_BUFOFFSET		(0x1ff << 11)
+#	define CVG_I2_DRAM_BANKED	(1 << 20)
+#	define CVG_I2_RDAHEAD_FIFO	(1 << 21)
+#	define CVG_I2_REFRESH		(1 << 22)
+#	define CVG_I2_REFRESH_CNTR	(0x1ffu << 23)
+#	define CVG_I2_REFRESH_16MS	(0x30u << 23)
+#define CVG_DACREAD		CVG_FBIINIT2	/* with the fbiInit2/3 remap */
+#define CVG_FBIINIT3		0x21c
+#	define CVG_I3_ALT_REGMAP	(1 << 0)
+#	define CVG_I3_VFIFO_SHIFT	1
+#	define CVG_I3_VFIFO		(0x1f << 1)
+#	define CVG_I3_TEXMAP_DISABLE	(1 << 6)
+#	define CVG_I3_FT_CLKDEL_SHIFT	13
+#	define CVG_I3_FT_CLKDEL		(0xf << 13)
+#	define CVG_I3_TF_FIFO_SHIFT	17
+#	define CVG_I3_TF_FIFO		(0x1f << 17)
+#	define CVG_I3_YORIGIN_SHIFT	22
+#	define CVG_I3_YORIGIN		(0x3ffu << 22)
+#define CVG_HSYNC		0x220
+#define CVG_VSYNC		0x224
+#define CVG_DACDATA		0x22c
+#	define CVG_DAC_RD		(1 << 11)
+#define CVG_FBIINIT5		0x244
+#	define CVG_I5_BUFALLOC		(3 << 9)
+#	define CVG_I5_HVRETRACE_SYNC	(1 << 15)
+#	define CVG_I5_GAMMA_16BPP	(1 << 22)
+#	define CVG_I5_HSYNC_HIGH	(1 << 23)
+#	define CVG_I5_VSYNC_HIGH	(1 << 24)
+#	define CVG_I5_GPIO_1_SEL	(1 << 27)
+#define CVG_FBIINIT6		0x248
+#	define CVG_I6_TILES_LSB_SHIFT	30
+#define CVG_FBIINIT7		0x24c
+#	define CVG_I7_CMDFIFO		(1 << 8)
+#	define CVG_I7_CMDFIFO_OFFSCREEN	(1 << 9)
+#	define CVG_I7_DISABLE_HOLES	(1 << 10)
+#	define CVG_I7_RDFETCH_SHIFT	11
+#	define CVG_I7_RDFETCH		(0x1f << 11)
+#	define CVG_I7_SYNC_WRITES	(1 << 16)
+#	define CVG_I7_SYNC_READS	(1 << 17)
+#	define CVG_I7_TMU_CHROMA	(1 << 19)
+#	define CVG_I7_PCI_TIMEOUT_SHIFT	20
+#	define CVG_I7_PCI_TIMEOUT	(0x7fu << 20)
+#	define CVG_I7_TEXBURST		(1 << 27)
+#define CVG_BLTSRCBASEADDR	0x2c0
+#define CVG_BLTDSTBASEADDR	0x2c4
+#define CVG_BLTXYSTRIDES	0x2c8
+#define CVG_BLTCLIPX		0x2d4
+#define CVG_BLTCLIPY		0x2d8
+#define CVG_BLTSRCXY		0x2e0
+#define CVG_BLTDSTXY		0x2e4
+#define CVG_BLTSIZE		0x2e8
+#define CVG_BLTROP		0x2ec
+#	define CVG_BLTROP_COPY		0xcccc
+#define CVG_BLTCOLOR		0x2f0
+#define CVG_BLTCOMMAND		0x2f8
+#	define CVG_BLT_SCR2SCR		0
+#	define CVG_BLT_SGRAMFILL	3
+#	define CVG_BLT_SRC_TILED	(1 << 14)
+#	define CVG_BLT_DST_TILED	(1 << 15)
+#	define CVG_BLT_CLIP		(1 << 16)
+#	define CVG_BLT_GO		(1u << 31)
+#define CVG_TEXTUREMODE		0x300
+#define CVG_TLOD		0x304
+#define CVG_TEXBASEADDR		0x30c
+#	define CVG_TEXBASE_MASK		0x7ffff	/* 8 byte units */
+#define CVG_TREXINIT0		0x31c
+#define CVG_TREXINIT1		0x320
+
+/* Address map of BAR 0 with the command FIFO enabled */
+#define CVG_FIFO_WINDOW		0x200000
+#define CVG_FIFO_MAX		SZ_256K
+#define CVG_LFB			0x400000
+#define CVG_LFB_SIZE		SZ_4M
+#define CVG_LFB_STRIDE		2048	/* bytes, 1024 pixels of 16 bit */
+#define CVG_TEXMEM		0x800000
+#define CVG_TEXMEM_SIZE		SZ_8M
+#define CVG_REGS_SIZE		SZ_2M	/* uncached; window and LFB mapped apart */
+
+/* Packet 1/4 chip field addressing the FBI only */
+#define CVG_PKT_FBI		(1 << 11)
+
+/* Command FIFO packet 5: LFB or texture port writes */
+#define CVG_PKT5		5
+#define CVG_PKT5_NWORDS_SHIFT	3
+#define CVG_PKT5_LFB		(2u << 30)
+#define CVG_PKT5_TEXTURE	(3u << 30)
+
+#define CVG_BANK_SIZE		SZ_2M	/* a mip level stays inside one bank */
 
 #endif

@@ -75,13 +75,22 @@ static int tdfx_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = tdev->ring_agp;
 		break;
 	case TDFX_PARAM_FLIP:
-		args->value = 1;
+		args->value = !tdfx_is_cvg(tdev);
 		break;
 	case TDFX_PARAM_MAX_SUBMIT:
 		args->value = TDFX_MAX_SUBMIT_SIZE;
 		break;
 	case TDFX_PARAM_VRAM_AVAIL:
 		args->value = tdev->vram_size - atomic64_read(&tdev->pinned_size);
+		break;
+	case TDFX_PARAM_TMU0_SIZE:
+		args->value = tdev->tmu_size[0];
+		break;
+	case TDFX_PARAM_TMU1_SIZE:
+		args->value = tdev->tmu_size[1];
+		break;
+	case TDFX_PARAM_CVG_SCREEN:
+		args->value = tdev->cvg.width | tdev->cvg.height << 16;
 		break;
 	default:
 		return -EINVAL;
@@ -97,6 +106,8 @@ static const struct drm_ioctl_desc tdfx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(TDFX_SUBMIT, tdfx_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(TDFX_FB_RESERVE, tdfx_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(TDFX_ENGINE, tdfx_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(TDFX_CVG_MODE, tdfx_cvg_mode_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(TDFX_CVG_READ, tdfx_cvg_read_ioctl, DRM_RENDER_ALLOW),
 };
 
 static void tdfx_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -196,14 +207,23 @@ static int tdfx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	pci_set_master(pdev);
 
-	/* BAR 0 holds the registers, BAR 1 the linear frame buffer */
+	/* BAR 0 holds the registers, BAR 1 the linear frame buffer; the
+	 * Voodoo2 has registers, FIFO window, LFB and texture port in BAR 0
+	 */
 	ret = pcim_request_region(pdev, 0, "tdfx-mmio");
 	if (ret)
 		return ret;
 	tdev->mmio = devm_ioremap(&pdev->dev, pci_resource_start(pdev, 0),
-				  TDFX_MMIO_SIZE);
+				  tdfx_is_cvg(tdev) ? CVG_REGS_SIZE : TDFX_MMIO_SIZE);
 	if (!tdev->mmio)
 		return -ENOMEM;
+
+	if (tdfx_is_cvg(tdev)) {
+		ret = tdfx_cvg_init(tdev);
+		if (ret)
+			return ret;
+		goto memory;
+	}
 
 	tdev->fb_base = pci_resource_start(pdev, 1);
 	fb_len = pci_resource_len(pdev, 1);
@@ -222,24 +242,32 @@ static int tdfx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	else
 		tdev->num_tmus = 2;
 
+memory:
 	tdfx_fence_init(tdev);
 
 	ret = tdfx_ttm_init(tdev);
-	if (ret)
+	if (ret) {
+		drm_err(dev, "memory manager setup failed: %d\n", ret);
 		goto err_fence;
+	}
 
 	/* Buffer objects may outlive the device until the last file closes */
 	ret = drmm_add_action_or_reset(dev, tdfx_ttm_release, tdev);
 	if (ret)
 		goto err_fence;
 
-	ret = tdfx_reserve_console(tdev);
-	if (ret)
-		goto err_fence;
+	/* The Voodoo2 display buffers are laid out by the mode */
+	if (!tdfx_is_cvg(tdev)) {
+		ret = tdfx_reserve_console(tdev);
+		if (ret)
+			goto err_fence;
+	}
 
 	ret = tdfx_fifo_init(tdev);
-	if (ret)
+	if (ret) {
+		drm_err(dev, "command FIFO setup failed: %d\n", ret);
 		goto err_reserve;
+	}
 
 	tdfx_check_lfb_tiling(tdev);
 	tdfx_stats_init(tdev);
@@ -250,6 +278,7 @@ static int tdfx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_fifo;
 
 	drm_info(dev, "%s, %llu KiB, %u TMU%s, %u chip%s, %s command FIFO\n",
+		 tdev->chip == TDFX_CHIP_VOODOO2 ? "Voodoo2" :
 		 tdev->chip == TDFX_CHIP_BANSHEE ? "Voodoo Banshee" :
 		 tdev->chip == TDFX_CHIP_VOODOO3 ? "Voodoo3" : "VSA-100",
 		 (u64)tdev->vram_size >> 10, tdev->num_tmus,
@@ -266,6 +295,8 @@ err_reserve:
 	tdev->reserve_bo = NULL;
 err_fence:
 	tdfx_fence_fini(tdev);
+	if (tdfx_is_cvg(tdev))
+		tdfx_cvg_fini(tdev);
 	return ret;
 }
 
@@ -282,9 +313,12 @@ static void tdfx_pci_remove(struct pci_dev *pdev)
 		tdev->reserve_bo = NULL;
 	}
 	tdfx_fence_fini(tdev);
+	if (tdfx_is_cvg(tdev))
+		tdfx_cvg_fini(tdev);
 }
 
 static const struct pci_device_id tdfx_pciidlist[] = {
+	{ PCI_VDEVICE(3DFX, TDFX_PCI_VOODOO2), TDFX_CHIP_VOODOO2 },
 	{ PCI_VDEVICE(3DFX, TDFX_PCI_BANSHEE), TDFX_CHIP_BANSHEE },
 	{ PCI_VDEVICE(3DFX, TDFX_PCI_VELOCITY), TDFX_CHIP_VOODOO3 },
 	{ PCI_VDEVICE(3DFX, TDFX_PCI_VOODOO3), TDFX_CHIP_VOODOO3 },

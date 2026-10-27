@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Video memory management of the 3dfx Banshee/Voodoo3/Voodoo4/5 driver.
+ * Video memory management of the 3dfx Voodoo2/Banshee/Voodoo3/Voodoo4/5
+ * driver; the Voodoo2 texture memory of each TMU is a separate domain.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -50,6 +51,20 @@ static void tdfx_evict_flags(struct ttm_buffer_object *bo,
 	placement->placement = &sys;
 }
 
+static bool tdfx_is_tmu_mem(u32 mem_type)
+{
+	return mem_type == TDFX_PL_TMU0 || mem_type == TDFX_PL_TMU1;
+}
+
+/* Voodoo2 texture memory is write only, its buffers are never evicted */
+static bool tdfx_eviction_valuable(struct ttm_buffer_object *bo,
+				   const struct ttm_place *place)
+{
+	if (tdfx_is_tmu_mem(bo->resource->mem_type))
+		return false;
+	return ttm_bo_eviction_valuable(bo, place);
+}
+
 /* The engine cannot reach system memory, buffers are copied by the CPU */
 static int tdfx_bo_move(struct ttm_buffer_object *bo, bool evict,
 			struct ttm_operation_ctx *ctx,
@@ -60,6 +75,16 @@ static int tdfx_bo_move(struct ttm_buffer_object *bo, bool evict,
 	struct ttm_resource *old_mem = bo->resource;
 	ktime_t t0 = ktime_get();
 	int ret;
+
+	/* Texture memory is filled by TDFX_PKT_TEXLOAD, nothing to copy; the
+	 * Voodoo2 frame buffer has no linear CPU view, it only holds the ring
+	 */
+	if (tdfx_is_tmu_mem(new_mem->mem_type) ||
+	    (old_mem && tdfx_is_tmu_mem(old_mem->mem_type)) ||
+	    tdfx_is_cvg(bdev_to_tdfx(bo->bdev))) {
+		ttm_bo_move_null(bo, new_mem);
+		return 0;
+	}
 
 	if (!old_mem) {
 		if (new_mem->mem_type != TTM_PL_SYSTEM) {
@@ -99,6 +124,8 @@ static int tdfx_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem
 	case TTM_PL_SYSTEM:
 		break;
 	case TTM_PL_VRAM:
+		if (tdfx_is_cvg(tdev))
+			return -EINVAL;
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + tdev->fb_base;
 		mem->bus.is_iomem = true;
 		mem->bus.caching = ttm_write_combined;
@@ -112,7 +139,7 @@ static int tdfx_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem
 static const struct ttm_device_funcs tdfx_ttm_funcs = {
 	.ttm_tt_create = tdfx_ttm_tt_create,
 	.ttm_tt_destroy = tdfx_ttm_tt_destroy,
-	.eviction_valuable = ttm_bo_eviction_valuable,
+	.eviction_valuable = tdfx_eviction_valuable,
 	.evict_flags = tdfx_evict_flags,
 	.move = tdfx_bo_move,
 	.io_mem_reserve = tdfx_io_mem_reserve,
@@ -132,12 +159,37 @@ int tdfx_ttm_init(struct tdfx_device *tdev)
 	ret = ttm_range_man_init(&tdev->bdev, TTM_PL_VRAM, false,
 				 tdev->vram_size >> PAGE_SHIFT);
 	if (ret)
-		ttm_device_fini(&tdev->bdev);
+		goto err_dev;
+	if (tdev->tmu_size[0]) {
+		ret = ttm_range_man_init(&tdev->bdev, TDFX_PL_TMU0, false,
+					 tdev->tmu_size[0] >> PAGE_SHIFT);
+		if (ret)
+			goto err_vram;
+	}
+	if (tdev->tmu_size[1]) {
+		ret = ttm_range_man_init(&tdev->bdev, TDFX_PL_TMU1, false,
+					 tdev->tmu_size[1] >> PAGE_SHIFT);
+		if (ret)
+			goto err_tmu0;
+	}
+	return 0;
+
+err_tmu0:
+	if (tdev->tmu_size[0])
+		ttm_range_man_fini(&tdev->bdev, TDFX_PL_TMU0);
+err_vram:
+	ttm_range_man_fini(&tdev->bdev, TTM_PL_VRAM);
+err_dev:
+	ttm_device_fini(&tdev->bdev);
 	return ret;
 }
 
 void tdfx_ttm_fini(struct tdfx_device *tdev)
 {
+	if (tdev->tmu_size[1])
+		ttm_range_man_fini(&tdev->bdev, TDFX_PL_TMU1);
+	if (tdev->tmu_size[0])
+		ttm_range_man_fini(&tdev->bdev, TDFX_PL_TMU0);
 	ttm_range_man_fini(&tdev->bdev, TTM_PL_VRAM);
 	ttm_device_fini(&tdev->bdev);
 }
@@ -180,13 +232,31 @@ static void tdfx_bo_destroy(struct ttm_buffer_object *tbo)
 
 void tdfx_bo_placement(struct tdfx_bo *bo, u32 domain)
 {
-	memset(&bo->place, 0, sizeof(bo->place));
-	bo->place.mem_type = domain == TDFX_GEM_DOMAIN_VRAM ?
+	struct tdfx_device *tdev = bdev_to_tdfx(bo->tbo.bdev);
+
+	memset(bo->place, 0, sizeof(bo->place));
+	bo->placement.num_placement = 1;
+	bo->placement.placement = bo->place;
+
+	/* A Voodoo2 texture stays inside one 2 MB bank of its TMU */
+	if (domain == TDFX_GEM_DOMAIN_TMU0 || domain == TDFX_GEM_DOMAIN_TMU1) {
+		u32 t = domain == TDFX_GEM_DOMAIN_TMU1;
+		u32 banks = DIV_ROUND_UP(tdev->tmu_size[t], CVG_BANK_SIZE), i;
+
+		for (i = 0; i < banks; i++) {
+			bo->place[i].mem_type = t ? TDFX_PL_TMU1 : TDFX_PL_TMU0;
+			bo->place[i].fpfn = i * (CVG_BANK_SIZE >> PAGE_SHIFT);
+			bo->place[i].lpfn = min(tdev->tmu_size[t], (i + 1) * CVG_BANK_SIZE) >>
+					    PAGE_SHIFT;
+		}
+		bo->placement.num_placement = banks;
+		return;
+	}
+
+	bo->place[0].mem_type = domain == TDFX_GEM_DOMAIN_VRAM ?
 		TTM_PL_VRAM : TTM_PL_SYSTEM;
 	if (domain == TDFX_GEM_DOMAIN_VRAM && bo->topdown)
-		bo->place.flags = TTM_PL_FLAG_TOPDOWN;
-	bo->placement.num_placement = 1;
-	bo->placement.placement = &bo->place;
+		bo->place[0].flags = TTM_PL_FLAG_TOPDOWN;
 }
 
 int tdfx_bo_create(struct tdfx_device *tdev, u64 size, u32 domain,
@@ -197,8 +267,14 @@ int tdfx_bo_create(struct tdfx_device *tdev, u64 size, u32 domain,
 	int ret;
 
 	size = PAGE_ALIGN(size);
-	if (!size || size > tdev->vram_size)
+	if (domain == TDFX_GEM_DOMAIN_TMU0 || domain == TDFX_GEM_DOMAIN_TMU1) {
+		u32 t = domain == TDFX_GEM_DOMAIN_TMU1;
+
+		if (!size || size > min_t(u64, tdev->tmu_size[t], CVG_BANK_SIZE))
+			return -EINVAL;
+	} else if (!size || size > tdev->vram_size) {
 		return -EINVAL;
+	}
 
 	bo = kzalloc_obj(*bo);
 	if (!bo)
@@ -212,10 +288,14 @@ int tdfx_bo_create(struct tdfx_device *tdev, u64 size, u32 domain,
 		return ret;
 	}
 
-	/* Created in system memory, moved into VRAM on first GPU use */
+	/* Created in system memory, moved into VRAM on first GPU use; Voodoo2
+	 * textures are placed in their TMU at once, a full one fails here
+	 */
 	bo->domain = domain;
 	bo->tbo.bdev = &tdev->bdev;
-	tdfx_bo_placement(bo, TDFX_GEM_DOMAIN_SYSTEM);
+	tdfx_bo_placement(bo, (domain == TDFX_GEM_DOMAIN_TMU0 ||
+			       domain == TDFX_GEM_DOMAIN_TMU1) ? domain :
+			  TDFX_GEM_DOMAIN_SYSTEM);
 
 	/* On failure tdfx_bo_destroy() releases the object */
 	ret = ttm_bo_init_validate(&tdev->bdev, &bo->tbo, ttm_bo_type_device,
@@ -246,10 +326,10 @@ int tdfx_bo_create_pinned(struct tdfx_device *tdev, u64 size, bool top,
 
 	tdfx_bo_placement(bo, TDFX_GEM_DOMAIN_VRAM);
 	if (top) {
-		bo->place.flags = TTM_PL_FLAG_TOPDOWN;
+		bo->place[0].flags = TTM_PL_FLAG_TOPDOWN;
 	} else {
-		bo->place.fpfn = 0;
-		bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+		bo->place[0].fpfn = 0;
+		bo->place[0].lpfn = bo->tbo.base.size >> PAGE_SHIFT;
 	}
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret) {
@@ -403,7 +483,26 @@ int tdfx_gem_create_ioctl(struct drm_device *dev, void *data,
 	int ret;
 
 	if (args->flags & ~(TDFX_GEM_DOMAIN_SYSTEM | TDFX_GEM_SCANOUT |
-			    TDFX_GEM_TOPDOWN))
+			    TDFX_GEM_TOPDOWN | TDFX_GEM_DOMAIN_TMU0 |
+			    TDFX_GEM_DOMAIN_TMU1))
+		return -EINVAL;
+
+	/* Voodoo2: system staging memory or the texture memory of one TMU */
+	if (tdfx_is_cvg(tdev)) {
+		u32 domain = args->flags;
+
+		if ((domain != TDFX_GEM_DOMAIN_SYSTEM && domain != TDFX_GEM_DOMAIN_TMU0 &&
+		     domain != TDFX_GEM_DOMAIN_TMU1) ||
+		    (domain == TDFX_GEM_DOMAIN_TMU1 && !tdev->tmu_size[1]))
+			return -EINVAL;
+		ret = tdfx_bo_create(tdev, args->size, domain, &bo);
+		if (ret)
+			return ret;
+		ret = drm_gem_handle_create(file_priv, &bo->tbo.base, &args->handle);
+		drm_gem_object_put(&bo->tbo.base);
+		return ret;
+	}
+	if (args->flags & (TDFX_GEM_DOMAIN_TMU0 | TDFX_GEM_DOMAIN_TMU1))
 		return -EINVAL;
 
 	/* Images the display driver shows stay in video memory */
