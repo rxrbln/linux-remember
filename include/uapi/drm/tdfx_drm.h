@@ -46,6 +46,7 @@ extern "C" {
 #define DRM_TDFX_ENGINE		0x06
 #define DRM_TDFX_CVG_MODE	0x07
 #define DRM_TDFX_CVG_READ	0x08
+#define DRM_TDFX_CVG_GAMMA	0x09
 
 #define DRM_IOCTL_TDFX_GETPARAM	  DRM_IOWR(DRM_COMMAND_BASE + DRM_TDFX_GETPARAM, struct drm_tdfx_getparam)
 #define DRM_IOCTL_TDFX_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_TDFX_GEM_CREATE, struct drm_tdfx_gem_create)
@@ -56,6 +57,7 @@ extern "C" {
 #define DRM_IOCTL_TDFX_ENGINE	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_ENGINE, struct drm_tdfx_engine)
 #define DRM_IOCTL_TDFX_CVG_MODE	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_CVG_MODE, struct drm_tdfx_cvg_mode)
 #define DRM_IOCTL_TDFX_CVG_READ	  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_CVG_READ, struct drm_tdfx_cvg_read)
+#define DRM_IOCTL_TDFX_CVG_GAMMA  DRM_IOW(DRM_COMMAND_BASE + DRM_TDFX_CVG_GAMMA, struct drm_tdfx_cvg_gamma)
 
 #define TDFX_PARAM_CHIP		1	/* TDFX_CHIP_* */
 #define TDFX_PARAM_DEVICE_ID	2	/* PCI device id */
@@ -376,6 +378,18 @@ struct drm_tdfx_cvg_read {
 	__u32 width, height;
 	__u32 pitch;		/* bytes between rows of data */
 	__u64 data;
+};
+
+/*
+ * Voodoo2, DRM master only: the video gamma table, 0x00RRGGBB outputs for
+ * the 8 bit channel values 0, 8, ... 248 and 256, interpolated between;
+ * it stays loaded across mode sets.
+ */
+#define TDFX_CVG_GAMMA_SIZE	33
+
+struct drm_tdfx_cvg_gamma {
+	__u32 entry[TDFX_CVG_GAMMA_SIZE];
+	__u32 pad;
 };
 
 #if defined(__cplusplus)

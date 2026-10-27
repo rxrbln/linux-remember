@@ -97,6 +97,7 @@ struct tdfx_cvg {
 	u32 front;		/* physical color buffer in the front role */
 	u32 lfbmode;		/* last lfbMode emitted by the kernel, ~0 unknown */
 	struct drm_tdfx_cvg_mode mode;	/* set by DRM_TDFX_CVG_MODE, for resets */
+	u32 gamma[TDFX_CVG_GAMMA_SIZE];	/* clutData entries, 0x00RRGGBB */
 };
 
 struct tdfx_device {
@@ -277,6 +278,8 @@ void tdfx_cvg_reset(struct tdfx_device *tdev);
 bool tdfx_cvg_idle(struct tdfx_device *tdev);
 int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv);
+int tdfx_cvg_gamma_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
 int tdfx_cvg_read_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv);
 				/* tdfx_submit.c */
@@ -568,6 +571,8 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #	define CVG_I3_YORIGIN		(0x3ffu << 22)
 #define CVG_HSYNC		0x220
 #define CVG_VSYNC		0x224
+#define CVG_CLUTDATA		0x228
+#	define CVG_CLUT_INDEX_SHIFT	24
 #define CVG_DACDATA		0x22c
 #	define CVG_DAC_RD		(1 << 11)
 #define CVG_FBIINIT5		0x244

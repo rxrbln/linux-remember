@@ -108,6 +108,7 @@ static const struct drm_ioctl_desc tdfx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(TDFX_ENGINE, tdfx_engine_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(TDFX_CVG_MODE, tdfx_cvg_mode_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(TDFX_CVG_READ, tdfx_cvg_read_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(TDFX_CVG_GAMMA, tdfx_cvg_gamma_ioctl, DRM_MASTER),
 };
 
 static void tdfx_postclose(struct drm_device *dev, struct drm_file *file_priv)

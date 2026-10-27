@@ -866,6 +866,7 @@ static int cvg_fill_device_info(struct tdfx_device *tdev)
 int tdfx_cvg_init(struct tdfx_device *tdev)
 {
 	struct pci_dev *pdev = to_pci_dev(tdev->drm.dev);
+	u32 i;
 	int ret;
 
 	tdev->lfb = devm_ioremap(&pdev->dev, pci_resource_start(pdev, 0) + CVG_LFB,
@@ -874,6 +875,10 @@ int tdfx_cvg_init(struct tdfx_device *tdev)
 				     CVG_TEXMEM_SIZE);
 	if (!tdev->lfb || !tdev->texport)
 		return -ENOMEM;
+
+	/* Linear gamma; entry 32 ends the interpolation of the top values */
+	for (i = 0; i < TDFX_CVG_GAMMA_SIZE; i++)
+		tdev->cvg.gamma[i] = min(i * 8, 255u) * 0x010101;
 
 	ret = cvg_init_registers(tdev);
 	if (!ret)
@@ -1018,7 +1023,7 @@ static int cvg_apply_mode(struct tdfx_device *tdev, const struct drm_tdfx_cvg_mo
 	u32 vsync = m->vsync_end - m->vsync_start;
 	u32 tiles = DIV_ROUND_UP(m->hdisplay, 64) * 2;
 	u32 mem_offset = tiles * DIV_ROUND_UP(m->vdisplay, 32) / 2;
-	u32 i1, i5;
+	u32 i1, i5, i;
 	int ret = 0;
 
 	tdfx_cvg_fifo_off(tdev);
@@ -1112,6 +1117,11 @@ static int cvg_apply_mode(struct tdfx_device *tdev, const struct drm_tdfx_cvg_mo
 	cvg_cfg_wr(tdev, CVG_CFG_VCLK_ENABLE, 0);
 	cvg_vga_pass(tdev, false);
 
+	/* Glide sst1InitGammaRGB: with the video unit running */
+	for (i = 0; i < TDFX_CVG_GAMMA_SIZE; i++)
+		TDFX_WRITE(CVG_CLUTDATA, (i << CVG_CLUT_INDEX_SHIFT) | cvg->gamma[i]);
+	cvg_idle_fbi(tdev);
+
 	/* Clear the buffers, the ring at the top stays */
 	TDFX_WRITE(CVG_BLTCOLOR, 0);
 	TDFX_WRITE(CVG_BLTDSTXY, 0);
@@ -1163,6 +1173,42 @@ int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 		ret = cvg_apply_mode(tdev, m);
 	if (!ret)
 		tdev->cvg.mode = *m;
+	mutex_unlock(&tdev->submit_lock);
+	return ret;
+}
+
+/*
+ * The gamma table of the running video unit; with the command FIFO in use
+ * clutData is only written through it (spec 11.2)
+ */
+int tdfx_cvg_gamma_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv)
+{
+	struct tdfx_device *tdev = to_tdfx_device(dev);
+	struct drm_tdfx_cvg_gamma *g = data;
+	u32 cmd[1 + TDFX_CVG_GAMMA_SIZE], i;
+	int ret = 0;
+
+	if (!tdfx_is_cvg(tdev) || g->pad)
+		return -EINVAL;
+	for (i = 0; i < TDFX_CVG_GAMMA_SIZE; i++)
+		if (g->entry[i] > 0xffffff)
+			return -EINVAL;
+
+	cmd[0] = TDFX_CP_PKT1 | (TDFX_CVG_GAMMA_SIZE << 16) | CVG_PKT_FBI |
+		 (CVG_CLUTDATA / 4) << 3;
+	for (i = 0; i < TDFX_CVG_GAMMA_SIZE; i++)
+		cmd[1 + i] = (i << CVG_CLUT_INDEX_SHIFT) | g->entry[i];
+
+	mutex_lock(&tdev->submit_lock);
+	memcpy(tdev->cvg.gamma, g->entry, sizeof(tdev->cvg.gamma));
+	if (tdev->cvg.width) {
+		ret = tdfx_ring_begin(tdev, ARRAY_SIZE(cmd));
+		if (!ret) {
+			tdfx_ring_write(tdev, cmd, ARRAY_SIZE(cmd));
+			ret = tdfx_ring_kick(tdev);
+		}
+	}
 	mutex_unlock(&tdev->submit_lock);
 	return ret;
 }
