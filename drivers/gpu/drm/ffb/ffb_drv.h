@@ -143,6 +143,7 @@
 
 #define FFB_FBCFG0_RES_MASK	0x00000030
 #define FFB_FBCFG0_RES_HIGH	0x00000030
+#define FFB_FBCFG0_RES_STD	0x00000020
 
 /* Register file shadowed per context: the FBC page, Elite3D floats above 0x1000 */
 #define FFB_NREGS		(0x2000 / 4)
@@ -189,6 +190,7 @@ struct ffb_view {
 	u32 wid;
 	s32 x, y;
 	u32 width, height;
+	u32 flags;		/* FFB_VIEW_* */
 	u32 seq;
 };
 
@@ -206,6 +208,7 @@ struct ffb_binding {
 	u8 plane[FFB_BIND_SLOTS];
 	u32 wid;
 	s32 x1, y1, x2, y2;	/* clip, exclusive */
+	bool unobscured;	/* all bound views FFB_VIEW_UNOBSCURED */
 };
 
 struct ffb_float_shadow;
@@ -249,6 +252,8 @@ static inline void ffb_wreg(struct ffb_device *fdev, u32 off, u32 val)
 int ffb_wait_raster_idle(struct ffb_device *fdev);
 int ffb_wait_idle(struct ffb_device *fdev);
 void ffb_ctx_init_regs(struct ffb_device *fdev, struct ffb_ctx *ctx);
+int ffb_hw_fill(struct ffb_device *fdev, struct ffb_ctx *ctx,
+		const struct drm_ffb_pkt_fill *pkt);
 int ffb_ctx_restore(struct ffb_device *fdev, struct ffb_ctx *ctx);
 int ffb_apply_binding(struct ffb_device *fdev, struct ffb_ctx *ctx);
 u32 ffb_effective_fbc(const struct ffb_ctx *ctx);

@@ -11,6 +11,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/minmax.h>
+#include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -31,6 +32,7 @@
 				 FFB_FBC_YE_OFF | FFB_FBC_XE_OFF)
 #define FFB_ROP_ALL_NEW		((FFB_ROP_NEW << 16) | (FFB_ROP_NEW << 8) | \
 				 FFB_ROP_NEW)
+#define FFB_CMP_ALL_ALWAYS	0x80808080
 #define FFB_CMP_WID		((FFB_CMP_MATCH_ALWAYS << 24) | \
 				 (FFB_CMP_MAGN_ALWAYS << 16) | \
 				 (FFB_CMP_MATCH_EQ << FFB_CMP_MATCHAB_SHIFT) | \
@@ -459,6 +461,281 @@ static void ffb_sfb_write_row(void __iomem *d, const u32 *buf, s32 w)
 	if (i < w)
 		__raw_writel(buf[i], d + 4 * i);
 }
+
+/*
+ * Fast fills, Sun's afb_fast_fill with the standard resolution parameters
+ * of the X driver's ffb_fastfill_parms (see tools/afb-poke.c zfill): the
+ * block fill writes the enabled planes, the page fill all of every plane
+ * in WB including X, which then takes the window's WID.  Neither honors
+ * the plane masks, the WID test or the clips.
+ */
+#define FFB_DRAWOP_FASTFILL	0x09
+#define FFB_BY_PAGE		1
+#define FFB_BY_BLOCK		2
+#define FFB_BY_COLOR_BLK	3
+#define FFB_BY_COLOR_PAGE	4
+#define FFB_FF_SMALL		0xc0	/* fewer pixels: rectangle */
+#define FFB_PF_SMALL		0x1400	/* fewer page aligned pixels: block */
+#define FFB_PF_W		80
+#define FFB_PF_H		16
+/* Sun's clear PPC 0x699ff with X from the WID register */
+#define FFB_PPC_FILL		0x699f7
+#define FFB_FBC_RGB_WRITE	0x2a	/* upper bit of each RGBE field */
+
+enum { FFB_FILL_RECT, FFB_FILL_BLOCK, FFB_FILL_PAGE };
+
+static int ffb_fastfill = FFB_FILL_PAGE;
+module_param_named(fastfill, ffb_fastfill, int, 0644);
+MODULE_PARM_DESC(fastfill, "Elite3D clears: 0 rectangles, 1 block fills, 2 also page fills (default 2)");
+
+#define CR(off)	ctx->regs[FFB_REG_IDX(off)]
+
+/* A fill equals the rectangle when it overwrites with constants */
+static int ffb_fill_mode(const struct ffb_device *fdev, const struct ffb_ctx *ctx)
+{
+	const u32 fbc = CR(FFB_REG_FBC), ppc = CR(FFB_REG_PPC);
+	const bool rgb = fbc & FFB_FBC_RGB_WRITE, z = fbc & FFB_FBC_ZE_ON;
+	const bool y = fbc & FFB_FBC_YE_ON;
+	u32 wb = fbc & FFB_FBC_WB_MASK;
+
+	if (!(fdev->caps & FFB_CAP_FAST_FILL) || !ctx->bind.unobscured ||
+	    (fbc & FFB_FBC_WE_MASK) != FFB_FBC_WE_FORCEON ||
+	    (ppc & FFB_PPC_ACE_MASK) != FFB_PPC_ACE_DISABLE ||
+	    (ppc & FFB_PPC_DCE_MASK) != FFB_PPC_DCE_DISABLE ||
+	    (ppc & FFB_PPC_ABE_MASK) != FFB_PPC_ABE_DISABLE ||
+	    (ppc & FFB_PPC_APE_MASK) != FFB_PPC_APE_DISABLE ||
+	    CR(FFB_REG_XCLIP) != FFB_XCLIP_TEST_ALWAYS ||
+	    (CR(FFB_REG_CMP) & ~(0xffU << FFB_CMP_MATCHAB_SHIFT)) !=
+	    (FFB_CMP_WID & ~(0xffU << FFB_CMP_MATCHAB_SHIFT)))
+		return FFB_FILL_RECT;
+	if (rgb && ((ppc & FFB_PPC_CS_CONST) != FFB_PPC_CS_CONST ||
+		    (CR(FFB_REG_ROP) & 0xffffff) != FFB_ROP_ALL_NEW ||
+		    (CR(FFB_REG_PMASK) & 0xffffff) != 0xffffff))
+		return FFB_FILL_RECT;
+	if (z && ((ppc & FFB_PPC_ZS_CONST) != FFB_PPC_ZS_CONST ||
+		  (CR(FFB_REG_ZPMASK) & 0x0fffffff) != 0x0fffffff))
+		return FFB_FILL_RECT;
+	if (y && ((ppc & FFB_PPC_YS_MASK) != FFB_PPC_YS_CONST ||
+		  (CR(FFB_REG_YPMASK) & 0xf) != 0xf))
+		return FFB_FILL_RECT;
+	/* the stencil function passes, Y is replaced where written */
+	if (fdev->caps & FFB_CAP_STENCIL) {
+		u32 sc = CR(FFB_REG_STENCILCTL) & ~FFB_STENCILCTL_RSVD;
+
+		if (sc != FFB_STENCILCTL_REPLACE &&
+		    (y || sc != FFB_STENCILCTL_OFF))
+			return FFB_FILL_RECT;
+	}
+
+	/* page fills write every bound plane completely */
+	if ((wb & (FFB_FBC_WB_A | FFB_FBC_WB_B)) &&
+	    (fbc & FFB_FBC_RGB_WRITE) != FFB_FBC_RGB_WRITE)
+		return FFB_FILL_BLOCK;
+	if ((wb & FFB_FBC_WB_C) && !(z && y))
+		return FFB_FILL_BLOCK;
+	return FFB_FILL_PAGE;
+}
+
+/* Prime the color block, with the page also the color page */
+static int ffb_fill_prime(struct ffb_device *fdev, const struct ffb_ctx *ctx,
+			  bool page)
+{
+	const u32 regs[] = {
+		FFB_REG_FG, CR(FFB_REG_FG),
+		FFB_REG_DRAWOP, FFB_DRAWOP_FASTFILL,
+		FFB_REG_BY, FFB_BY_COLOR_BLK,
+		FFB_REG_DY, 0,
+		FFB_REG_DX, 0,
+		FFB_REG_BH, 4,
+		FFB_REG_BW, 0x20,
+		FFB_REG_BY, FFB_BY_COLOR_PAGE,
+		FFB_REG_DY, 0,
+		FFB_REG_DX, 0,
+		FFB_REG_BH, FFB_PF_H,
+		FFB_REG_BW, 4 * FFB_PF_W,
+	};
+
+	return ffb_wregs(fdev, regs, page ? 12 : 7);
+}
+
+/* Block fill: DX/DY unaligned, the alignment remainder added to BH and BX */
+static int ffb_fill_block(struct ffb_device *fdev, s32 x, s32 y, s32 w, s32 h,
+			  bool go)
+{
+	const u32 regs[] = {
+		FFB_REG_BY, FFB_BY_BLOCK,
+		FFB_REG_DY, y,
+		FFB_REG_DX, x,
+		FFB_REG_BH, h + (y & 3),
+		go ? FFB_REG_BX : FFB_REG_BW, w + (x & 7),
+	};
+
+	return ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
+}
+
+/*
+ * Page fill of the page aligned part, then the border strips exactly as
+ * Sun's page_fill_std: left, right, top, bottom, the color block primed
+ * again, all but the last strip end in BW, the last one in BX.
+ */
+static int ffb_fill_page(struct ffb_device *fdev, s32 x, s32 y, s32 w, s32 h,
+			 s32 px0, s32 py0, s32 pw, s32 ph)
+{
+	const u32 page[] = {
+		FFB_REG_BY, FFB_BY_PAGE,
+		FFB_REG_DY, py0,
+		FFB_REG_DX, px0,
+		FFB_REG_BH, ph,
+		FFB_REG_BX, pw,
+	};
+	const u32 reprime[] = {
+		FFB_REG_BY, FFB_BY_COLOR_BLK,
+		FFB_REG_DY, 0,
+		FFB_REG_DX, 0,
+		FFB_REG_BH, 4,
+		FFB_REG_BW, 0x20,
+	};
+	s32 sx[4], sy[4], sw[4], sh[4];
+	int n = 0, i, ret;
+
+	ret = ffb_wregs(fdev, page, ARRAY_SIZE(page) / 2);
+	if (ret)
+		return ret;
+	if (px0 > x) {
+		sx[n] = x; sy[n] = y; sw[n] = px0 - x; sh[n++] = h;
+	}
+	if (x + w > px0 + pw) {
+		sx[n] = px0 + pw; sy[n] = y; sw[n] = x + w - px0 - pw; sh[n++] = h;
+	}
+	if (py0 > y) {
+		sx[n] = px0; sy[n] = y; sw[n] = pw; sh[n++] = py0 - y;
+	}
+	if (y + h > py0 + ph) {
+		sx[n] = px0; sy[n] = py0 + ph; sw[n] = pw; sh[n++] = y + h - py0 - ph;
+	}
+	if (!n)
+		return 0;
+	ret = ffb_wregs(fdev, reprime, ARRAY_SIZE(reprime) / 2);
+	for (i = 0; i < n && !ret; i++)
+		ret = ffb_fill_block(fdev, sx[i], sy[i], sw[i], sh[i], i + 1 == n);
+	return ret;
+}
+
+/* FFB_PKT_FILL: a rectangle, or a fast fill inside an unobscured window */
+int ffb_hw_fill(struct ffb_device *fdev, struct ffb_ctx *ctx,
+		const struct drm_ffb_pkt_fill *pkt)
+{
+	s32 x1, y1, x2, y2, w, h, px0, py0, px1, py1;
+	u32 vmin, vmax, fbc;
+	int mode, ret;
+
+	if (pkt->width > FFB_MAX_COORD || pkt->height > FFB_MAX_COORD ||
+	    abs(pkt->x) > FFB_MAX_COORD || abs(pkt->y) > FFB_MAX_COORD)
+		return -EINVAL;
+
+	/* fast fills ignore the clips: limit to the view clip */
+	ffb_clip_vclip(ctx, &vmin, &vmax);
+	x1 = max_t(s32, pkt->x, vmin & 0xffff);
+	y1 = max_t(s32, pkt->y, vmin >> 16);
+	x2 = min_t(s32, pkt->x + (s32)pkt->width, (s32)(vmax & 0xffff) + 1);
+	y2 = min_t(s32, pkt->y + (s32)pkt->height, (s32)(vmax >> 16) + 1);
+	w = x2 - x1;
+	h = y2 - y1;
+	if (w <= 0 || h <= 0)
+		return 0;
+
+	mode = min(ffb_fill_mode(fdev, ctx), ffb_fastfill);
+	if (mode != FFB_FILL_RECT && w * h < FFB_FF_SMALL)
+		mode = FFB_FILL_RECT;
+	px0 = DIV_ROUND_UP(x1, FFB_PF_W) * FFB_PF_W;
+	px1 = x2 / FFB_PF_W * FFB_PF_W;
+	py0 = ALIGN(y1, FFB_PF_H);
+	py1 = ALIGN_DOWN(y2, FFB_PF_H);
+	if (mode == FFB_FILL_PAGE &&
+	    (px1 <= px0 || py1 <= py0 || (px1 - px0) * (py1 - py0) < FFB_PF_SMALL))
+		mode = FFB_FILL_BLOCK;
+
+	if (mode == FFB_FILL_RECT) {
+		const u32 regs[] = {
+			FFB_REG_DRAWOP, FFB_DRAWOP_RECTANGLE,
+			FFB_REG_BY, y1,
+			FFB_REG_BX, x1,
+			FFB_REG_BH, h,
+			FFB_REG_BW, w,
+			FFB_REG_DRAWOP, CR(FFB_REG_DRAWOP),
+		};
+
+		return ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2);
+	}
+
+	/* Like Sun's clear: the raster idle before the fill */
+	ret = ffb_wait_idle(fdev);
+	if (ret)
+		return ret;
+
+	/* Sun's clear state: enables 10 or 01 only, no tests, full masks */
+	fbc = ffb_effective_fbc(ctx);
+	{
+		const u32 ufbc = CR(FFB_REG_FBC);
+		const bool page = mode == FFB_FILL_PAGE;
+		u32 rgbe = 0;
+		int c;
+
+		for (c = 0; c < 3; c++)
+			rgbe |= (ufbc & (2U << (2 * c)) ? 2U : 1U) << (2 * c);
+		fbc = (fbc & (FFB_FBC_WB_MASK | FFB_FBC_RB_MASK)) |
+		      FFB_FBC_WE_FORCEON | FFB_FBC_WM_COMBINED | FFB_FBC_SB_BOTH |
+		      (ufbc & FFB_FBC_ZE_ON ? FFB_FBC_ZE_ON : FFB_FBC_ZE_OFF) |
+		      (ufbc & FFB_FBC_YE_ON ? FFB_FBC_YE_ON : FFB_FBC_YE_OFF) |
+		      (page ? FFB_FBC_XE_ON : FFB_FBC_XE_OFF) | rgbe;
+	}
+	{
+		const u32 regs[] = {
+			FFB_REG_FBC, fbc,
+			FFB_REG_PPC, FFB_PPC_FILL,
+			FFB_REG_CMP, FFB_CMP_ALL_ALWAYS,
+			FFB_REG_ROP, FFB_ROP_ALL_NEW,
+			FFB_REG_PMASK, 0xffffffff,
+			FFB_REG_YPMASK, 0xf,
+			FFB_REG_ZPMASK, 0x0fffffff,
+			FFB_REG_XCLIP, FFB_XCLIP_TEST_ALWAYS,
+			FFB_REG_XPMASK, mode == FFB_FILL_PAGE ? 0xff : 0,
+			FFB_REG_STENCILCTL, fbc & FFB_FBC_YE_ON ?
+				FFB_STENCILCTL_REPLACE : FFB_STENCILCTL_OFF,
+		};
+
+		ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2 -
+				!(fdev->caps & FFB_CAP_STENCIL));
+	}
+	if (!ret)
+		ret = ffb_fill_prime(fdev, ctx, mode == FFB_FILL_PAGE);
+	if (!ret)
+		ret = mode == FFB_FILL_PAGE ?
+		      ffb_fill_page(fdev, x1, y1, w, h, px0, py0, px1 - px0,
+				    py1 - py0) :
+		      ffb_fill_block(fdev, x1, y1, w, h, true);
+	if (!ret) {
+		const u32 regs[] = {
+			FFB_REG_FBC, ffb_effective_fbc(ctx),
+			FFB_REG_PPC, CR(FFB_REG_PPC),
+			FFB_REG_CMP, CR(FFB_REG_CMP),
+			FFB_REG_ROP, CR(FFB_REG_ROP),
+			FFB_REG_PMASK, CR(FFB_REG_PMASK),
+			FFB_REG_YPMASK, CR(FFB_REG_YPMASK),
+			FFB_REG_ZPMASK, CR(FFB_REG_ZPMASK),
+			FFB_REG_XCLIP, CR(FFB_REG_XCLIP),
+			FFB_REG_XPMASK, 0,
+			FFB_REG_DRAWOP, CR(FFB_REG_DRAWOP),
+			FFB_REG_STENCILCTL, CR(FFB_REG_STENCILCTL),
+		};
+
+		ret = ffb_wregs(fdev, regs, ARRAY_SIZE(regs) / 2 -
+				!(fdev->caps & FFB_CAP_STENCIL));
+	}
+	return ret;
+}
+
+#undef CR
 
 /* SFB read-ahead along the rows, FFB2 only (the X driver; AFB locks up) */
 static int ffb_sfb_read_ahead(struct ffb_device *fdev, bool on)

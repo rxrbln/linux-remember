@@ -295,7 +295,7 @@ static int ffb_pkt_bind(struct ffb_device *fdev, struct ffb_ctx *ctx,
 	const struct drm_ffb_pkt_bind *pkt = (const void *)data;
 	const u32 idx[3] = { pkt->color[0], pkt->color[1], pkt->depth };
 	struct ffb_view *ref = NULL;
-	struct ffb_binding b = { };
+	struct ffb_binding b = { .unobscured = true };
 	int i;
 
 	for (i = 0; i < 3; i++) {
@@ -316,6 +316,8 @@ static int ffb_pkt_bind(struct ffb_device *fdev, struct ffb_ctx *ctx,
 			    v->height != ref->height))
 			return -EINVAL;
 		ref = v;
+		if (!(v->flags & FFB_VIEW_UNOBSCURED))
+			b.unobscured = false;
 		b.slots |= 1U << (FFB_FBC_WB_SHIFT + i);
 		b.plane[i] = v->plane;
 	}
@@ -392,6 +394,13 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 				break;
 			case FFB_PKT_STREAM:
 				ret = ffb_afb_stream(fdev, p, n);
+				break;
+			case FFB_PKT_FILL:
+				if (n != sizeof(struct drm_ffb_pkt_fill) / 4) {
+					ret = -EINVAL;
+					break;
+				}
+				ret = ffb_hw_fill(fdev, ctx, (const void *)p);
 				break;
 			default:
 				ret = -EINVAL;

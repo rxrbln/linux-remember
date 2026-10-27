@@ -91,6 +91,7 @@ extern "C" {
 #define FFB_CAP_STENCIL		0x4	/* 4-bit stencil test in plane C (Elite3D) */
 #define FFB_CAP_FLOATS		0x8	/* Elite3D float processors with microcode */
 #define FFB_CAP_PICK		0x10	/* pick hit detection (Elite3D) */
+#define FFB_CAP_FAST_FILL	0x20	/* FFB_PKT_FILL may use fast fills */
 
 struct drm_ffb_getparam {
 	__u32 param;
@@ -151,6 +152,15 @@ struct drm_ffb_ctx {
 #define FFB_AFB_TEX_LOAD_END	0x0c000021
 /* FFB_CAP_FLOATS: words for the float input stream port, routed by FCO */
 #define FFB_PKT_STREAM		4
+/*
+ * Fill a screen rectangle like DRAWOP RECTANGLE with the current state.
+ * With FFB_CAP_FAST_FILL the kernel uses the frame buffer's block or page
+ * fill when the state overwrites with constant color, Z and Y under full
+ * plane masks and all bound views are FFB_VIEW_UNOBSCURED.  A page fill
+ * needs every bound plane written completely: RGB of color views, Z and
+ * Y of the depth view.
+ */
+#define FFB_PKT_FILL		5	/* struct drm_ffb_pkt_fill */
 
 #define FFB_NO_BO		0xffffffff
 
@@ -158,6 +168,11 @@ struct drm_ffb_pkt_bind {
 	__u32 color[2];
 	__u32 depth;
 	__u32 pad;
+};
+
+struct drm_ffb_pkt_fill {
+	__s32 x, y;
+	__u32 width, height;
 };
 
 struct drm_ffb_pkt_copy {
@@ -227,12 +242,19 @@ struct drm_ffb_view_create {
 	__u32 pad;
 };
 
-/* DRM master only: move/resize a view, a size of zero revokes it */
+/* DRM master only: move/resize a view, a size of zero revokes it.
+ * FFB_VIEW_UNOBSCURED: the window's clip list is its whole rectangle on
+ * the screen, fast fills ignoring the window IDs stay inside it.
+ */
+#define FFB_VIEW_UNOBSCURED	0x1
+
 struct drm_ffb_view_update {
 	__u32 handle;
 	__u32 wid;
 	__s32 x, y;
 	__u32 width, height;
+	__u32 flags;
+	__u32 pad;
 };
 
 /* DRM master only: exchange the planes of two views after a buffer flip,

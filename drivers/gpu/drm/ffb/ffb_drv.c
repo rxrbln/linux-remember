@@ -122,6 +122,8 @@ static int ffb_view_update_ioctl(struct drm_device *dev, void *data,
 	struct ffb_view *view;
 	int ret;
 
+	if ((args->flags & ~FFB_VIEW_UNOBSCURED) || args->pad)
+		return -EINVAL;
 	ret = ffb_view_check(args->wid, args->x, args->y, args->width,
 			     args->height);
 	if (ret)
@@ -137,6 +139,7 @@ static int ffb_view_update_ioctl(struct drm_device *dev, void *data,
 	view->y = args->y;
 	view->width = args->width;
 	view->height = args->height;
+	view->flags = args->flags;
 	view->seq = ++fdev->view_seq;
 	mutex_unlock(&fdev->hw_lock);
 
@@ -420,6 +423,10 @@ static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
 		fdev->board = FFB_BOARD_AFB;
 		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER |
 			     FFB_CAP_STENCIL | FFB_CAP_PICK;
+		/* fast fill parameters verified for the standard resolution */
+		if ((ffb_rreg(fdev, FFB_REG_FBCFG0) & FFB_FBCFG0_RES_MASK) ==
+		    FFB_FBCFG0_RES_STD)
+			fdev->caps |= FFB_CAP_FAST_FILL;
 		return 0;
 	}
 
