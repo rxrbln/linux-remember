@@ -353,23 +353,31 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 	u32 since_resched = 0;
 	int ret = 0;
 
-	while (p < end && !ret) {
-		u32 hdr = *p++;
-		u32 n = FFB_CMD_COUNT(hdr), i;
+	u32 hdr = 0, n = 0, i = 0;
 
-		if (!n || n > end - p)
-			return -EINVAL;
+	while (p < end && !ret) {
+		hdr = *p++;
+		n = FFB_CMD_COUNT(hdr);
+
+		if (!n || n > end - p) {
+			ret = -EINVAL;
+			break;
+		}
 
 		if (FFB_CMD_IS_PKT(hdr)) {
 			switch (FFB_CMD_TYPE(hdr)) {
 			case FFB_PKT_BIND:
-				if (n != sizeof(struct drm_ffb_pkt_bind) / 4)
-					return -EINVAL;
+				if (n != sizeof(struct drm_ffb_pkt_bind) / 4) {
+					ret = -EINVAL;
+					break;
+				}
 				ret = ffb_pkt_bind(fdev, ctx, views, nr_views, p);
 				break;
 			case FFB_PKT_COPY:
-				if (n != sizeof(struct drm_ffb_pkt_copy) / 4)
-					return -EINVAL;
+				if (n != sizeof(struct drm_ffb_pkt_copy) / 4) {
+					ret = -EINVAL;
+					break;
+				}
 				ret = ffb_pkt_copy(fdev, ctx, views, nr_views, p);
 				break;
 			case FFB_PKT_FLOAT:
@@ -379,7 +387,7 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 				ret = ffb_afb_stream(fdev, p, n);
 				break;
 			default:
-				return -EINVAL;
+				ret = -EINVAL;
 			}
 		} else {
 			u32 reg = FFB_CMD_REG(hdr);
@@ -388,6 +396,8 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 				ret = ffb_write_user_reg(fdev, ctx, reg + 4 * i,
 							 p[i]);
 		}
+		if (ret)
+			break;
 		p += n;
 
 		since_resched += n + 1;
@@ -396,6 +406,12 @@ static int ffb_execute(struct ffb_device *fdev, struct ffb_ctx *ctx,
 			cond_resched();
 		}
 	}
+	if (ret && !FFB_CMD_IS_PKT(hdr) && i)
+		drm_dbg(&fdev->drm, "register 0x%x value 0x%08x rejected: %d\n",
+			FFB_CMD_REG(hdr) + 4 * (i - 1), p[i - 1], ret);
+	else if (ret)
+		drm_dbg(&fdev->drm, "command at dword %td header 0x%08x data 0x%08x: %d\n",
+			p - 1 - cmds, hdr, n && p < end ? *p : 0, ret);
 	return ret;
 }
 
