@@ -150,9 +150,11 @@ void tdfx_engine_reset(struct tdfx_device *tdev)
 	int i;
 
 	if (tdfx_is_cvg(tdev))
-		drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u, holes %u)\n",
+		drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u, holes %u, amin 0x%08x, amax 0x%08x, wptr 0x%08x)\n",
 			TDFX_READ(CVG_STATUS), TDFX_READ(CVG_FIFO_RDPTR),
-			TDFX_READ(CVG_FIFO_DEPTH) & 0xffff, TDFX_READ(CVG_FIFO_HOLES) & 0xffff);
+			TDFX_READ(CVG_FIFO_DEPTH) & 0xffff, TDFX_READ(CVG_FIFO_HOLES) & 0xffff,
+			TDFX_READ(CVG_FIFO_AMIN), TDFX_READ(CVG_FIFO_AMAX),
+			tdev->ring_gpu + tdev->wptr * 4);
 	else
 		drm_err(&tdev->drm, "engine lockup, resetting (status 0x%08x, rdptr 0x%08x, depth %u)\n",
 			TDFX_READ(TDFX_STATUS), TDFX_READ(FIFO_REG(TDFX_FIFO_RDPTRL)),
@@ -162,8 +164,8 @@ void tdfx_engine_reset(struct tdfx_device *tdev)
 	hrtimer_cancel(&tdev->poll_timer);
 
 	if (tdfx_is_cvg(tdev)) {
-		spin_lock_irqsave(&tdev->fence_lock, flags);
 		tdfx_cvg_reset(tdev);
+		spin_lock_irqsave(&tdev->fence_lock, flags);
 		tdev->seq_emitted = tdev->seq_queued;
 		spin_unlock_irqrestore(&tdev->fence_lock, flags);
 		tdev->wptr = 0;
@@ -291,7 +293,11 @@ static bool tdfx_fence_process(struct tdfx_device *tdev)
 			tdev->last_rdptr = rdptr;
 			tdev->last_progress = jiffies;
 		}
-		if (rdptr == tdev->ring_gpu + b->end * 4 && tdfx_hw_idle(tdev)) {
+		/* The Voodoo2 also runs words of the batch being built: idle
+		 * without pending words or holes ends all emitted batches
+		 */
+		if (tdfx_is_cvg(tdev) ? tdfx_hw_idle(tdev) && !(TDFX_READ(CVG_FIFO_HOLES) & 0xffff) :
+		    rdptr == tdev->ring_gpu + b->end * 4 && tdfx_hw_idle(tdev)) {
 			WRITE_ONCE(tdev->seq_retired, tdev->seq_emitted);
 			tdev->last_progress = jiffies;
 		}
@@ -529,18 +535,24 @@ static void tdfx_ring_jump(struct tdfx_device *tdev)
 		tdfx_ring_put(tdev, tdev->wptr, TDFX_PKT0_JMP_LOCAL | (addr << 4));
 		tdev->batch_ndw += 1;
 	}
+	/* The jump reaches the FIFO before the words at its start (Glide
+	 * fences it): the Voodoo2 hole counting would miss it otherwise
+	 */
+	wmb();
 	tdev->wptr = 0;
 }
 
 /* Make room for ndw contiguous dwords in the batch being built */
 int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw)
 {
+	/* Glide keeps 16 bytes at the end of the Voodoo2 FIFO unused */
+	const u32 jmp = tdfx_is_cvg(tdev) ? 4 : TDFX_JMP_DW;
 	int ret;
 
 	/* room for the end of batch marker stays reserved */
 	ndw += TDFX_MARKER_DW;
 
-	if (WARN_ON(ndw + TDFX_JMP_DW + 1 > tdev->ring_dw / 2))
+	if (WARN_ON(ndw + jmp + 1 > tdev->ring_dw / 2))
 		return -EINVAL;
 
 	/* The Voodoo2 counts only the words written with its FIFO enabled */
@@ -558,7 +570,7 @@ int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw)
 		u64 oldest;
 
 		if (tail == U32_MAX || tail <= tdev->wptr) {
-			if (tdev->wptr + ndw + TDFX_JMP_DW <= tdev->ring_dw)
+			if (tdev->wptr + ndw + jmp <= tdev->ring_dw)
 				return 0;
 			/* Wrap, the data at the start must have been read */
 			if (ndw < (tail == U32_MAX ? tdev->wptr : tail)) {

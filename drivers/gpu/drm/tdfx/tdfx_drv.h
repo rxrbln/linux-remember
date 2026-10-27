@@ -96,6 +96,7 @@ struct tdfx_cvg {
 	u32 tiles;		/* 32x32 tiles in x */
 	u32 front;		/* physical color buffer in the front role */
 	u32 lfbmode;		/* last lfbMode emitted by the kernel, ~0 unknown */
+	struct drm_tdfx_cvg_mode mode;	/* set by DRM_TDFX_CVG_MODE, for resets */
 };
 
 struct tdfx_device {
@@ -518,6 +519,7 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #define CVG_BACKPORCH		0x208
 #define CVG_VIDEODIMENSIONS	0x20c
 #define CVG_FBIINIT0		0x210
+#	define CVG_I0_VGA_PASS		(1 << 0)	/* 1: the Voodoo2 drives the monitor */
 #	define CVG_I0_GRX_RESET		(1 << 1)
 #	define CVG_I0_FIFO_RESET	(1 << 2)
 #	define CVG_I0_ENDIAN_SWAP	(1 << 3)
@@ -532,6 +534,7 @@ void tdfx_engine_release(struct tdfx_device *tdev, struct drm_file *file_priv);
 #	define CVG_I1_TILES_SHIFT	4
 #	define CVG_I1_TILES_MASK	0x010000f0
 #	define CVG_I1_VIDEO_RESET	(1 << 8)
+#	define CVG_I1_BLANK		(1 << 12)
 #	define CVG_I1_VIDEO_MASK	0x7e7ffe00
 #	define CVG_I1_DATA_OE		(1 << 13)
 #	define CVG_I1_BLANK_OE		(1 << 14)

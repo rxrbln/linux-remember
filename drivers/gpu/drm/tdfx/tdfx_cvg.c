@@ -171,7 +171,8 @@ bool tdfx_cvg_idle(struct tdfx_device *tdev)
 {
 	int i;
 
-	if (TDFX_READ(CVG_FIFO_DEPTH) & 0xffff)
+	/* The depth counts pending words of our installed FIFO only */
+	if (tdev->fifo_installed && (TDFX_READ(CVG_FIFO_DEPTH) & 0xffff))
 		return false;
 	for (i = 0; i < 3; i++)
 		if (TDFX_READ(CVG_STATUS) & CVG_ST_BUSY)
@@ -883,9 +884,13 @@ int tdfx_cvg_init(struct tdfx_device *tdev)
 		return ret;
 	}
 
-	/* The memory FIFO conflicts with the command FIFO */
+	/* The memory FIFO conflicts with the command FIFO; counters of an
+	 * earlier session are dropped
+	 */
 	TDFX_WRITE(CVG_FBIINIT0, TDFX_READ(CVG_FBIINIT0) &
 		   ~(CVG_I0_LFB_MEMFIFO | CVG_I0_TEX_MEMFIFO));
+	TDFX_WRITE(CVG_FIFO_DEPTH, 0);
+	TDFX_WRITE(CVG_FIFO_HOLES, 0);
 	TDFX_WRITE(CVG_VRETRACE, 0);
 	TDFX_WRITE(CVG_BACKPORCH, 0);
 	TDFX_WRITE(CVG_VIDEODIMENSIONS, 0);
@@ -901,9 +906,12 @@ int tdfx_cvg_init(struct tdfx_device *tdev)
 	return 0;
 }
 
+static void cvg_vga_pass(struct tdfx_device *tdev, bool vga);
+
 void tdfx_cvg_fini(struct tdfx_device *tdev)
 {
 	tdfx_cvg_fifo_off(tdev);
+	cvg_vga_pass(tdev, true);
 	TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) | CVG_I1_VIDEO_RESET);
 	cvg_cfg_wr(tdev, CVG_CFG_VCLK_DISABLE, 0);
 }
@@ -967,64 +975,72 @@ void tdfx_cvg_fifo_off(struct tdfx_device *tdev)
 	tdev->fifo_installed = false;
 }
 
-/* Lockup recovery: command FIFO off, graphics, FIFO and TMUs reset */
+static int cvg_apply_mode(struct tdfx_device *tdev, const struct drm_tdfx_cvg_mode *m);
+
+/* Lockup recovery, submit_lock held: command FIFO off, the registers and
+ * the current mode programmed anew as for a mode set
+ */
 void tdfx_cvg_reset(struct tdfx_device *tdev)
 {
+	struct drm_tdfx_cvg_mode off = { 0 };
+
 	TDFX_WRITE(CVG_FBIINIT7, TDFX_READ(CVG_FBIINIT7) & ~CVG_I7_CMDFIFO);
 	cvg_stall(tdev, 3);
-	cvg_reset_tmus(tdev);
 	tdev->fifo_installed = false;
+	if (cvg_apply_mode(tdev, tdev->cvg.width ? &tdev->cvg.mode : &off))
+		drm_err(&tdev->drm, "Voodoo2 reinitialization failed, status 0x%08x\n",
+			TDFX_READ(CVG_STATUS));
 }
 
 /* ================================================================
  * Video modes
  */
 
-int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
-			struct drm_file *file_priv)
+/* Glide sst1InitVgaPassCtrl: the pass through relay and blanking */
+static void cvg_vga_pass(struct tdfx_device *tdev, bool vga)
 {
-	struct tdfx_device *tdev = to_tdfx_device(dev);
-	struct drm_tdfx_cvg_mode *m = data;
+	if (vga) {
+		TDFX_WRITE(CVG_FBIINIT0, TDFX_READ(CVG_FBIINIT0) & ~CVG_I0_VGA_PASS);
+		TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) | CVG_I1_BLANK);
+	} else {
+		TDFX_WRITE(CVG_FBIINIT0, TDFX_READ(CVG_FBIINIT0) | CVG_I0_VGA_PASS);
+		TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) & ~CVG_I1_BLANK);
+	}
+}
+
+/* Program a mode with the engine stopped, submit_lock held: the register
+ * init of Glide, then sst1InitVideoBuffers; clock 0 blanks
+ */
+static int cvg_apply_mode(struct tdfx_device *tdev, const struct drm_tdfx_cvg_mode *m)
+{
 	struct tdfx_cvg *cvg = &tdev->cvg;
 	u32 hsync = m->hsync_end - m->hsync_start;
 	u32 vsync = m->vsync_end - m->vsync_start;
-	u32 tiles, mem_offset, pages, i1, i5;
-	int ret;
+	u32 tiles = DIV_ROUND_UP(m->hdisplay, 64) * 2;
+	u32 mem_offset = tiles * DIV_ROUND_UP(m->vdisplay, 32) / 2;
+	u32 i1, i5;
+	int ret = 0;
 
-	if (!tdfx_is_cvg(tdev) || m->pad || (m->flags & ~(TDFX_CVG_HSYNC_HIGH |
-							   TDFX_CVG_VSYNC_HIGH)))
-		return -EINVAL;
-	if (m->clock && (m->hdisplay < 64 || m->hdisplay > 2048 || m->vdisplay < 32 ||
-			 m->vdisplay >= 1024 || m->hsync_start < m->hdisplay ||
-			 m->hsync_end <= m->hsync_start || m->htotal <= m->hsync_end + 2 ||
-			 m->vsync_start < m->vdisplay || m->vsync_end <= m->vsync_start ||
-			 m->vtotal <= m->vsync_end || hsync > 256 || m->htotal > 2048 ||
-			 m->vtotal >= 4096 || m->htotal - m->hsync_end - 2 >= 512 ||
-			 m->vtotal - m->vsync_end >= 512 || m->clock > 135000))
-		return -EINVAL;
-
-	/* Glide: 32x32 tiles, an even number in x, one buffer per offset */
-	tiles = DIV_ROUND_UP(m->hdisplay, 64) * 2;
-	mem_offset = tiles * DIV_ROUND_UP(m->vdisplay, 32) / 2;
-	pages = (tdev->vram_size - CVG_RING_RESERVE) >> 12;
-	if (m->clock && 3 * mem_offset > pages)
-		return -ENOSPC;
-
-	mutex_lock(&tdev->submit_lock);
-	ret = tdfx_wait_idle_locked(tdev);
-	if (ret)
-		goto out;
 	tdfx_cvg_fifo_off(tdev);
-	/* Our ring is installed anew from its start */
-	tdev->wptr = 0;
-	tdev->batch_start = 0;
-	tdev->batch_ndw = 0;
 
+	cvg_vga_pass(tdev, true);
 	TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) | CVG_I1_VIDEO_RESET);
 	cvg_cfg_wr(tdev, CVG_CFG_VCLK_DISABLE, 0);
 	cvg->width = 0;
 	if (!m->clock)
-		goto out;
+		return 0;
+
+	/* Glide re-initializes all registers before the video buffers of a
+	 * new mode (grSstWinOpen: sst1InitRegisters, sst1InitVideoBuffers)
+	 */
+	ret = cvg_init_registers(tdev);
+	if (ret)
+		return ret;
+	TDFX_WRITE(CVG_FBIINIT0, TDFX_READ(CVG_FBIINIT0) &
+		   ~(CVG_I0_LFB_MEMFIFO | CVG_I0_TEX_MEMFIFO));
+	TDFX_WRITE(CVG_FIFO_DEPTH, 0);
+	TDFX_WRITE(CVG_FIFO_HOLES, 0);
+	TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) | CVG_I1_VIDEO_RESET);
 
 	/* Glide sst1InitVideoBuffers, 2 color + 1 aux buffer, 16 bpp video */
 	TDFX_WRITE(CVG_HSYNC, (m->htotal - hsync - 1) << 16 | (hsync - 1));
@@ -1070,8 +1086,8 @@ int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 	cvg->tmuinit1[0] = (cvg->tmuinit1[0] & ~CVG_T1_TF_CLKDEL) | (6 << CVG_T1_TF_CLKDEL_SHIFT);
 	cvg->tmuinit1[1] = (cvg->tmuinit1[1] & ~CVG_T1_TF_CLKDEL) | (6 << CVG_T1_TF_CLKDEL_SHIFT);
 	ret = cvg_reset_tmus(tdev);
-	if (!ret && !cvg->grxclk) {
-		/* Glide sst1InitCalcGrxClk */
+	if (!ret) {
+		/* Glide sst1InitCalcGrxClk, after the 16 MHz of the register init */
 		u32 mhz = (tdev->num_tmus == 1 && tdev->vram_size == SZ_2M &&
 			   tdev->tmu_size[0] == SZ_2M) ? 83 :
 			  50 + ((TDFX_READ(CVG_FBIINIT7) >> 2) & 0x3f);
@@ -1083,17 +1099,18 @@ int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 			cvg->grxclk = mhz;
 	}
 	if (ret)
-		goto out;
+		return ret;
 	cvg_dac_16bpp(tdev);
 	ret = cvg_set_clock(tdev, CVG_CLK_VIDEO, m->clock);
 	if (ret)
-		goto out;
+		return ret;
 	cvg_stall(tdev, 200000);
 	TDFX_WRITE(CVG_FBIINIT1, TDFX_READ(CVG_FBIINIT1) & ~CVG_I1_VIDEO_RESET);
 	cvg_idle_fbi(tdev);
 	TDFX_WRITE(CVG_FBIINIT2, TDFX_READ(CVG_FBIINIT2) | CVG_I2_REFRESH);
 	cvg_idle_fbi(tdev);
 	cvg_cfg_wr(tdev, CVG_CFG_VCLK_ENABLE, 0);
+	cvg_vga_pass(tdev, false);
 
 	/* Clear the buffers, the ring at the top stays */
 	TDFX_WRITE(CVG_BLTCOLOR, 0);
@@ -1107,9 +1124,45 @@ int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 	cvg->front = 0;
 	cvg->height = m->vdisplay;
 	cvg->width = m->hdisplay;
-	drm_info(dev, "Voodoo2 mode %ux%u, %u kHz, graphics clock %u MHz\n",
+	drm_info(&tdev->drm, "Voodoo2 mode %ux%u, %u kHz, graphics clock %u MHz\n",
 		 m->hdisplay, m->vdisplay, m->clock, cvg->grxclk);
-out:
+	return ret;
+}
+
+int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
+			struct drm_file *file_priv)
+{
+	struct tdfx_device *tdev = to_tdfx_device(dev);
+	struct drm_tdfx_cvg_mode *m = data;
+	u32 hsync = m->hsync_end - m->hsync_start;
+	u32 tiles, mem_offset, pages;
+	int ret;
+
+	if (!tdfx_is_cvg(tdev) || m->pad || (m->flags & ~(TDFX_CVG_HSYNC_HIGH |
+							   TDFX_CVG_VSYNC_HIGH)))
+		return -EINVAL;
+	if (m->clock && (m->hdisplay < 64 || m->hdisplay > 2048 || m->vdisplay < 32 ||
+			 m->vdisplay >= 1024 || m->hsync_start < m->hdisplay ||
+			 m->hsync_end <= m->hsync_start || m->htotal <= m->hsync_end + 2 ||
+			 m->vsync_start < m->vdisplay || m->vsync_end <= m->vsync_start ||
+			 m->vtotal <= m->vsync_end || hsync > 256 || m->htotal > 2048 ||
+			 m->vtotal >= 4096 || m->htotal - m->hsync_end - 2 >= 512 ||
+			 m->vtotal - m->vsync_end >= 512 || m->clock > 135000))
+		return -EINVAL;
+
+	/* Glide: 32x32 tiles, an even number in x, one buffer per offset */
+	tiles = DIV_ROUND_UP(m->hdisplay, 64) * 2;
+	mem_offset = tiles * DIV_ROUND_UP(m->vdisplay, 32) / 2;
+	pages = (tdev->vram_size - CVG_RING_RESERVE) >> 12;
+	if (m->clock && 3 * mem_offset > pages)
+		return -ENOSPC;
+
+	mutex_lock(&tdev->submit_lock);
+	ret = tdfx_wait_idle_locked(tdev);
+	if (!ret)
+		ret = cvg_apply_mode(tdev, m);
+	if (!ret)
+		tdev->cvg.mode = *m;
 	mutex_unlock(&tdev->submit_lock);
 	return ret;
 }
