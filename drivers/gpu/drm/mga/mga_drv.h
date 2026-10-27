@@ -499,7 +499,6 @@ void mga_engine_release(struct mga_device *mdev, struct drm_file *file_priv);
 #	define MGA_VLINEPEN			(1 << 5)
 #	define MGA_DWGENGSTS			(1 << 16)
 #	define MGA_ENDPRDMASTS			(1 << 17)
-#	define MGA_STORM_STATUS_B5		(1 << 5)	/* HAL: append, no restart */
 #define MGA_STENCIL			0x2cc8
 #define MGA_STENCILCTL			0x2ccc
 

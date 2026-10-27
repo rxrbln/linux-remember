@@ -244,10 +244,11 @@ void mga_dma_save_swap(struct mga_device *mdev)
  * zero header, the engine executes that partial packet and reads ahead:
  * DWGCTL writes of 0 break draw packets continued across batches, so the
  * list and the space behind each batch hold pads.
- * An ended primary DMA (STATUS bit 17, bit 5 clear) restarts only through
- * PRIMADDRESS, a PRIMEND write alone is dropped then.  A running one gets
- * the entry appended, the status read behind the write tells whether the
- * DMA ended before it: no batch completes that fast.
+ * An ended primary DMA (STATUS bit 17) restarts only through PRIMADDRESS,
+ * a PRIMEND write alone is dropped then.  The HAL also requires bit 5
+ * clear, which is vlinepen: the 1064SG latches it every frame.  A running
+ * one gets the entry appended, the status read behind the write tells
+ * whether the DMA ended before it: no batch completes that fast.
  */
 #define MGA_STORM_ENTRY		32
 
@@ -266,7 +267,7 @@ static void mga_storm_pad(__le32 *p, unsigned int bytes)
 
 static bool mga_storm_ended(u32 status)
 {
-	return (status & MGA_ENDPRDMASTS) && !(status & MGA_STORM_STATUS_B5);
+	return status & MGA_ENDPRDMASTS;
 }
 
 static bool mga_storm_kick(struct mga_device *mdev, const struct mga_prim_slot *slot)
@@ -824,9 +825,7 @@ static int mga_probe_wait(struct mga_storm_probe *pr, const char *what)
 	return us < MGA_PROBE_POLL_US ? 0 : -ETIMEDOUT;
 }
 
-/* As the HAL: an ended primary DMA (STATUS bit 17, bit 5 clear) only
- * restarts through PRIMADDRESS
- */
+/* An ended primary DMA (STATUS bit 17) only restarts through PRIMADDRESS */
 static int mga_probe_kick(struct mga_storm_probe *pr, u32 len, const char *what)
 {
 	struct mga_device *mdev = pr->mdev;
@@ -835,7 +834,7 @@ static int mga_probe_kick(struct mga_storm_probe *pr, u32 len, const char *what)
 	pr->entry += len;
 	wmb();
 	st = MGA_READ(MGA_STATUS);
-	if ((st & MGA_ENDPRDMASTS) && !(st & (1 << 5))) {
+	if (mga_storm_ended(st)) {
 		MGA_WRITE(MGA_PRIMADDRESS, start | MGA_DMA_GENERAL);
 		MGA_WRITE(MGA_PRIMEND, start);
 	}
