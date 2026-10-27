@@ -42,6 +42,15 @@ MODULE_PARM_DESC(blockstore, "VIS block stores for the Elite3D float stream (def
 #define   AFB_ASCR_STOP		0x00020000
 #define   AFB_ASCR_FLOATS	0x0000003f	/* present float processors */
 #define AFB_KREG_SRAM36		0x14c0	/* SRAM write port, 64 byte blocks */
+#define AFB_KREG_KCSR		0x0900	/* interrupt control/status */
+#define   AFB_KCSR_FIELDS	0x00000555
+#define AFB_REG_CMD		0x1180
+#define AFB_REG_CMD_LAST	0x11c8
+#define AFB_REG_CMD_TEX_LAST	0x11c0	/* end of texture load packets */
+#define AFB_REG_STREAM		0x1400
+#define AFB_REG_STATUS		0x0940
+#define   AFB_STATUS_IDLE	0x00200000
+#define   AFB_STATUS_EMPTY	0x00000080
 #define AFB_FEM_BOOT		0x01	/* boot firmware only */
 
 /* afb.ucode: 8 byte ident, word count, 2 unused words, the words */
@@ -63,7 +72,8 @@ static int afb_fifo(struct ffb_device *fdev, u32 n)
 {
 	unsigned long timeout = jiffies + HZ;
 
-	while (((ffb_rreg(fdev, FFB_REG_UCSR) & FFB_UCSR_FIFO_MASK) - 8) < n) {
+	/* Sun's load_sram test: (UCSR & 0xfff) >= 16 */
+	while ((ffb_rreg(fdev, FFB_REG_UCSR) & FFB_UCSR_FIFO_MASK) < n) {
 		if (time_after(jiffies, timeout))
 			return -ETIMEDOUT;
 		udelay(1);
@@ -103,8 +113,8 @@ static void afb_sram_block(const u32 *src, void *sram)
 		  "memory");
 }
 
-static int afb_sram_load(struct ffb_device *fdev, void *sram, const u32 *ucode,
-			 u32 blocks)
+static int afb_sram_load(struct ffb_device *fdev, void __iomem *kregs,
+			 void *sram, const u32 *ucode, u32 blocks)
 {
 	int ret = 0;
 	u32 i;
@@ -117,7 +127,13 @@ static int afb_sram_load(struct ffb_device *fdev, void *sram, const u32 *ucode,
 		ret = afb_fifo(fdev, 16);
 		if (!ret)
 			afb_sram_block(ucode + 16 * i, sram);
+		if (!(i & 511))
+			drm_dbg_driver(&fdev->drm, "ucode: block %u UCSR 0x%08x KCSR 0x%08x\n", i,
+				       ffb_rreg(fdev, FFB_REG_UCSR),
+				       ioread32be(kregs + AFB_KREG_KCSR));
 	}
+	drm_dbg_driver(&fdev->drm, "ucode: %u blocks, UCSR 0x%08x KCSR 0x%08x\n", i,
+		       ffb_rreg(fdev, FFB_REG_UCSR), ioread32be(kregs + AFB_KREG_KCSR));
 	if (!ret)
 		ret = ffb_wait_raster_idle(fdev);
 	/* the read back makes sure the last block arrived */
@@ -133,10 +149,35 @@ static int afb_sram_load(struct ffb_device *fdev, void *sram, const u32 *ucode,
 	return ret;
 }
 
+/*
+ * Sun's afb_floatcmd_complete: PATTERN[0] written back once per float
+ * processor as a drain marker (3 on M3, 6 on M6), between idle waits.
+ */
+static int afb_floatcmd_complete(struct ffb_device *fdev, u32 floats)
+{
+	unsigned long timeout = jiffies + HZ;
+	u32 v, i;
+	int ret;
+
+	ret = ffb_wait_raster_idle(fdev);
+	if (ret)
+		return ret;
+	v = ffb_rreg(fdev, FFB_REG_PATTERN(0));
+	while ((ffb_rreg(fdev, AFB_REG_STATUS) & 0xfff) < 14) {
+		if (time_after(jiffies, timeout))
+			return -ETIMEDOUT;
+		udelay(1);
+	}
+	for (i = 0; i < (floats == 0x07 ? 3 : 6); i++)
+		ffb_wreg(fdev, FFB_REG_PATTERN(0), v);
+	return ffb_wait_raster_idle(fdev);
+}
+
 static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 		      const u32 *ucode, u32 blocks)
 {
 	const u32 floats = ioread32be(kregs + AFB_KREG_ASCR) & AFB_ASCR_FLOATS;
+	u32 kcsr, inmode;
 	int ret;
 
 	/* touching the enable mask while the floats run can lock up */
@@ -155,19 +196,34 @@ static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 	if (floats & ~1u) {
 		drm_dbg_driver(&fdev->drm, "ucode: SRAM of floats 0x%02x\n", floats & ~1u);
 		ffb_wreg(fdev, FFB_REG_AFB_FEM, floats & ~1u);
-		ret = afb_sram_load(fdev, sram, ucode, blocks);
+		ret = afb_sram_load(fdev, kregs, sram, ucode, blocks);
 		if (ret)
 			return ret;
 	}
 	drm_dbg_driver(&fdev->drm, "ucode: SRAM of float 0\n");
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats & 1u);
-	ret = afb_sram_load(fdev, sram, ucode, blocks);
+	ret = afb_sram_load(fdev, kregs, sram, ucode, blocks);
 	if (ret)
 		return ret;
 
-	drm_dbg_driver(&fdev->drm, "ucode: FEM 0x%02x, restart\n", floats);
+	/* Sun's afb_ucode_loaded */
+	drm_dbg_driver(&fdev->drm, "ucode: FEM 0x%02x, run\n", floats);
+	kcsr = ioread32be(kregs + AFB_KREG_KCSR);
+	iowrite32be((kcsr & ~AFB_KCSR_FIELDS) | 0x41, kregs + AFB_KREG_KCSR);
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats);
 	iowrite32be(AFB_ASCR_RESTART, kregs + AFB_KREG_ASCR);
+	ret = afb_floatcmd_complete(fdev, floats);
+	if (ret)
+		return ret;
+	drm_dbg_driver(&fdev->drm, "ucode: float command 0x05\n");
+	inmode = ffb_rreg(fdev, FFB_REG_AFB_INMODE);
+	ffb_wreg(fdev, FFB_REG_AFB_INMODE, 0x17);
+	ffb_wreg(fdev, AFB_REG_CMD, 0x05);
+	ffb_wreg(fdev, AFB_REG_CMD_LAST, 0);
+	ffb_wreg(fdev, FFB_REG_AFB_INMODE, inmode);
+	ffb_wreg(fdev, FFB_REG_UCSR, FFB_UCSR_READ_ERR);
+	kcsr = ioread32be(kregs + AFB_KREG_KCSR);
+	iowrite32be((kcsr & ~AFB_KCSR_FIELDS) | 0x40, kregs + AFB_KREG_KCSR);
 	return ffb_wait_raster_idle(fdev);
 }
 
@@ -211,6 +267,11 @@ int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
 		goto out_unmap;
 	}
 
+	/* the block store mapping must reach the same registers */
+	drm_dbg_driver(&fdev->drm, "ucode: KCSR 0x%08x mapped 0x%08x\n",
+		       ioread32be(kregs + AFB_KREG_KCSR),
+		       *(volatile u32 *)(map + offset_in_page(kregs_phys) + AFB_KREG_KCSR));
+
 	mutex_lock(&fdev->hw_lock);
 	ret = afb_upload(fdev, kregs, map + offset_in_page(kregs_phys) +
 			 AFB_KREG_SRAM36, ucode, words / 16);
@@ -250,13 +311,6 @@ int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
  * oglSUNWafb.so.8.  Light blocks and clip planes carry their slot in word
  * 0 as a multiple of slot_div.
  */
-#define AFB_REG_CMD		0x1180
-#define AFB_REG_CMD_LAST	0x11c8
-#define AFB_REG_CMD_TEX_LAST	0x11c0	/* end of texture load packets */
-#define AFB_REG_STREAM		0x1400
-#define AFB_REG_STATUS		0x0940
-#define   AFB_STATUS_IDLE	0x00200000
-#define   AFB_STATUS_EMPTY	0x00000080
 
 struct afb_float_op {
 	u8 op, words, slots, slot_div;
