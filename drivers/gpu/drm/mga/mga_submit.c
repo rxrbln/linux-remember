@@ -1120,11 +1120,11 @@ static bool mga_storm_fastblt(struct mga_device *mdev,
 	u64 s0, d0;
 
 	if (!mdev->storm_fastblt || sgn || p->planemask != 0xffffffff ||
-	    ((s64)p->src_pitch - p->dst_pitch) % align)
+	    ((p->src_pitch - p->dst_pitch) & (align - 1)))
 		return false;
 	s0 = src / p->cpp + (u64)p->src_y * p->src_pitch + p->src_x;
 	d0 = dst / p->cpp + (u64)p->dst_y * p->dst_pitch + p->dst_x;
-	if ((s0 - d0) % align)
+	if ((s0 - d0) & (align - 1))
 		return false;
 	return (s0 + (u64)(p->height - 1) * p->src_pitch + p->width) * p->cpp <=
 		mdev->storm_fastblt &&
