@@ -410,6 +410,9 @@ static int ffb_raw_setup(struct ffb_device *fdev, u32 fbc, u32 ppc, u32 wid,
 		FFB_REG_PMASK, pmask,
 		FFB_REG_XPMASK, 0,
 		FFB_REG_ZPMASK, 0x0fffffff,
+		/* the view clip limits raw rectangles despite VCE_DISABLE */
+		FFB_REG_VCLIPMIN, 0,
+		FFB_REG_VCLIPMAX, 0x7fff7fff,
 	};
 	int ret;
 
@@ -970,6 +973,9 @@ int ffb_hw_paint_wid(struct ffb_device *fdev, const struct drm_clip_rect *rects,
 			FFB_REG_ROP, FFB_ROP_ALL_NEW,
 			FFB_REG_PMASK, 0xffffffff,
 			FFB_REG_DRAWOP, FFB_DRAWOP_RECTANGLE,
+			FFB_REG_XCLIP, FFB_XCLIP_TEST_ALWAYS,
+			FFB_REG_VCLIPMIN, 0,
+			FFB_REG_VCLIPMAX, 0x7fff7fff,
 		};
 
 		fdev->hw_ctx = NULL;
