@@ -41,12 +41,13 @@ int mga_agp_init(struct mga_device *mdev)
 	unsigned long aper_pages, pg_start;
 	struct agp_kern_info info;
 	struct agp_memory *mem;
-	u32 rates, mode;
+	u32 rates, mode, devstat;
+	u8 agp;
 	int ret;
 
 	/* The 1064SG/2164W AGP boards only texture from video memory */
-	if (!mga_agpmode || !pci_find_capability(pdev, PCI_CAP_ID_AGP) ||
-	    mga_agp_blocked(pdev) || mga_is_storm(mdev))
+	agp = pci_find_capability(pdev, PCI_CAP_ID_AGP);
+	if (!mga_agpmode || !agp || mga_agp_blocked(pdev) || mga_is_storm(mdev))
 		return 0;
 
 	mdev->agp_bridge = agp_backend_acquire(pdev);
@@ -70,6 +71,17 @@ int mga_agp_init(struct mga_device *mdev)
 		goto err_release;
 	}
 	mode = (info.mode & ~0x7) | (1 << __fls(rates));
+	/* Some G550 boards hardwire the device AGP status rate to 0.  agp_enable
+	 * then negotiates no rate and the chipset cannot do AGP DMA (the standard
+	 * command register cannot force it either); fall back to PCI DMA. */
+	pci_read_config_dword(pdev, agp + PCI_AGP_STATUS, &devstat);
+	if (!(devstat & 0x7)) {
+		drm_info(&mdev->drm,
+			 "AGP device advertises no rate (status 0x%08x), using PCI DMA\n",
+			 devstat);
+		ret = -EINVAL;
+		goto err_release;
+	}
 	agp_enable(mdev->agp_bridge, mode);
 
 	/* The G200 needs the AGP mode set "manually", too */

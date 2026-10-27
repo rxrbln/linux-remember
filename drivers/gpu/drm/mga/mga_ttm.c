@@ -349,6 +349,41 @@ err_put:
 	return ret;
 }
 
+/* Pinned anywhere in video memory (e.g. the PCI-DMA WARP microcode), so it
+ * does not take the scanout/console area at the start */
+int mga_bo_create_pinned_anywhere(struct mga_device *mdev, u64 size,
+				  struct mga_bo **pbo)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct mga_bo *bo;
+	int ret;
+
+	ret = mga_bo_create(mdev, size, MGA_GEM_DOMAIN_VRAM, &bo);
+	if (ret)
+		return ret;
+
+	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	if (ret)
+		goto err_put;
+
+	mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+	/* Top of VRAM, away from the scanout/console at the start */
+	bo->places[0].flags |= TTM_PL_FLAG_TOPDOWN;
+	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+	if (!ret)
+		ttm_bo_pin(&bo->tbo);
+	ttm_bo_unreserve(&bo->tbo);
+	if (ret)
+		goto err_put;
+
+	*pbo = bo;
+	return 0;
+
+err_put:
+	drm_gem_object_put(&bo->tbo.base);
+	return ret;
+}
+
 void mga_bo_put(struct mga_bo *bo)
 {
 	if (bo->tbo.pin_count) {

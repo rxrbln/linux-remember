@@ -288,10 +288,7 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_irq;
 
-	ret = mga_dma_init(mdev);
-	if (ret)
-		goto err_agp;
-
+	/* TTM before DMA: the PCI-DMA WARP microcode lives in a VRAM buffer */
 	ret = mga_ttm_init(mdev);
 	if (ret)
 		goto err_agp;
@@ -300,6 +297,10 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	ret = drmm_add_action_or_reset(dev, mga_ttm_release, mdev);
 	if (ret)
 		goto err_irq;
+
+	ret = mga_dma_init(mdev);
+	if (ret)
+		goto err_agp;
 
 	ret = mga_reserve_console(mdev);
 	if (ret)

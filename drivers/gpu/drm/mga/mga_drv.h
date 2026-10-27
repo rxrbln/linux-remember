@@ -120,6 +120,8 @@ struct mga_device {
 	/* WARP microcode, bus addresses of the pipes */
 	void *warp_cpu;
 	u32 warp_bus;
+	struct mga_bo *warp_bo;	/* WARP microcode in VRAM for PCI DMA (no AGP) */
+	struct mga_bo *vtx_bo;	/* vertex chunks in VRAM for PCI DMA (no AGP) */
 	u32 wagp_enable;	/* MGA_WAGP_ENABLE for microcode in AGP */
 	u32 warp_pipe_phys[MGA_MAX_WARP_PIPES];
 	unsigned int warp_pipe;	/* currently loaded pipe, ~0 if unknown */
@@ -299,6 +301,8 @@ int mga_ttm_init(struct mga_device *mdev);
 void mga_ttm_fini(struct mga_device *mdev);
 int mga_bo_create(struct mga_device *mdev, u64 size, u32 domain,
 		  struct mga_bo **pbo);
+int mga_bo_create_pinned_anywhere(struct mga_device *mdev, u64 size,
+				  struct mga_bo **pbo);
 int mga_bo_create_pinned(struct mga_device *mdev, u64 size,
 			 struct mga_bo **pbo);
 void mga_bo_put(struct mga_bo *bo);

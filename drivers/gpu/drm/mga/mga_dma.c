@@ -88,6 +88,26 @@ void mga_engine_reset(struct mga_device *mdev)
 		MGA_READ(MGA_STATUS), MGA_READ(MGA_PRIMADDRESS),
 		MGA_READ(MGA_PRIMEND));
 
+	{	/* dump the primary command block at the hung fetch address */
+		u32 pa = MGA_READ(MGA_PRIMADDRESS) & ~3u;
+		int i;
+
+		for (i = 0; i < MGA_PRIM_SLOTS; i++) {
+			struct mga_prim_slot *s = &mdev->prim[i];
+			u32 off;
+
+			if (!s->cpu || pa < s->bus ||
+			    pa >= s->bus + MGA_PRIM_SLOT_SIZE)
+				continue;
+			off = (pa - s->bus) & ~63u;
+			drm_err(&mdev->drm, "hung in prim slot %d at off 0x%x:\n",
+				i, pa - s->bus);
+			print_hex_dump(KERN_ERR, "mga prim: ", DUMP_PREFIX_OFFSET,
+				       16, 4, s->cpu + off, 128, false);
+			break;
+		}
+	}
+
 	spin_lock_irqsave(&mdev->hw_lock, flags);
 	MGA_WRITE(MGA_IEN, 0);
 	MGA_WRITE(MGA_RST, MGA_SOFTRESET);
@@ -637,14 +657,30 @@ int mga_dma_init(struct mga_device *mdev)
 			mdev->prim[i].bus = bus;
 		}
 
-		for (i = 0; i < MGA_VTX_CHUNKS && !mga_is_storm(mdev); i++) {
-			mdev->vtx[i].cpu = dmam_alloc_coherent(dev,
-							       MGA_VTX_CHUNK_SIZE,
-							       &bus, GFP_KERNEL);
-			if (!mdev->vtx[i].cpu)
+		/* VERTEX-mode secondary DMA is VRAM-relative without AGP (like
+		 * the WARP), so the vertex chunks must live in video memory. */
+		if (!mga_is_storm(mdev)) {
+			u32 vtx_bytes = MGA_VTX_CHUNKS * MGA_VTX_CHUNK_SIZE;
+			void __iomem *vbase;
+			u32 voff;
+
+			ret = mga_bo_create_pinned_anywhere(mdev, vtx_bytes,
+							    &mdev->vtx_bo);
+			if (ret)
+				return ret;
+			voff = mga_bo_vram_offset(mdev->vtx_bo);
+			vbase = ioremap_wc(mdev->fb_base + voff, vtx_bytes);
+			if (!vbase) {
+				mga_bo_put(mdev->vtx_bo);
+				mdev->vtx_bo = NULL;
 				return -ENOMEM;
-			mdev->vtx[i].bus = bus;
-			mdev->vtx[i].seqno = 0;
+			}
+			for (i = 0; i < MGA_VTX_CHUNKS; i++) {
+				mdev->vtx[i].cpu = (void __force *)
+					(vbase + i * MGA_VTX_CHUNK_SIZE);
+				mdev->vtx[i].bus = voff + i * MGA_VTX_CHUNK_SIZE;
+				mdev->vtx[i].seqno = 0;
+			}
 		}
 	}
 
@@ -667,13 +703,25 @@ int mga_dma_init(struct mga_device *mdev)
 		mdev->warp_cpu = mdev->agp_dma_cpu + MGA_AGP_DMA_WARP_OFS;
 		mdev->warp_bus = mdev->agp_dma_bus + MGA_AGP_DMA_WARP_OFS;
 	} else {
-		dma_addr_t bus;
+		/* Without AGP the WARP reads its microcode from local video
+		 * memory (WMODE has no WAGP bit set), so WIADDR is a VRAM
+		 * offset: keep the microcode in a pinned VRAM buffer, not in
+		 * system memory (which the WARP cannot reach over PCI). */
+		void __iomem *vcpu;
 
-		mdev->warp_cpu = dmam_alloc_coherent(dev, MGA_WARP_UCODE_SIZE,
-						     &bus, GFP_KERNEL);
-		if (!mdev->warp_cpu)
+		ret = mga_bo_create_pinned_anywhere(mdev, MGA_WARP_UCODE_SIZE,
+						    &mdev->warp_bo);
+		if (ret)
+			return ret;
+		mdev->warp_bus = mga_bo_vram_offset(mdev->warp_bo);
+		vcpu = ioremap_wc(mdev->fb_base + mdev->warp_bus,
+				  MGA_WARP_UCODE_SIZE);
+		if (!vcpu) {
+			mga_bo_put(mdev->warp_bo);
+			mdev->warp_bo = NULL;
 			return -ENOMEM;
-		mdev->warp_bus = bus;
+		}
+		mdev->warp_cpu = (void __force *)vcpu;
 	}
 
 	ret = mga_warp_install_microcode(mdev);
@@ -716,6 +764,17 @@ void mga_dma_fini(struct mga_device *mdev)
 	if (mdev->pio_wq) {
 		destroy_workqueue(mdev->pio_wq);
 		mdev->pio_wq = NULL;
+	}
+	if (mdev->warp_bo) {
+		iounmap((void __iomem *)mdev->warp_cpu);
+		mdev->warp_cpu = NULL;
+		mga_bo_put(mdev->warp_bo);
+		mdev->warp_bo = NULL;
+	}
+	if (mdev->vtx_bo) {
+		iounmap((void __iomem *)mdev->vtx[0].cpu);
+		mga_bo_put(mdev->vtx_bo);
+		mdev->vtx_bo = NULL;
 	}
 }
 
