@@ -14,6 +14,7 @@
 
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/module.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/preempt.h>
@@ -26,6 +27,14 @@
 #include "ffb_drv.h"
 
 #define AFB_UCODE_FILE		"afb.ucode"
+
+static bool afb_load_ucode;
+module_param_named(ucode, afb_load_ucode, bool, 0444);
+MODULE_PARM_DESC(ucode, "Load the Elite3D float microcode from afb.ucode (default 0)");
+
+static bool afb_blockstore;
+module_param_named(blockstore, afb_blockstore, bool, 0644);
+MODULE_PARM_DESC(blockstore, "VIS block stores for the Elite3D float stream (default 0)");
 
 #define AFB_REG_SRAMAR		0x1550	/* float SRAM address, user regs */
 #define AFB_KREG_ASCR		0x0800	/* float control, kernel regs */
@@ -131,9 +140,11 @@ static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 	int ret;
 
 	/* touching the enable mask while the floats run can lock up */
+	drm_dbg_driver(&fdev->drm, "ucode: floats 0x%02x, idle\n", floats);
 	ret = ffb_wait_raster_idle(fdev);
 	if (ret)
 		return ret;
+	drm_dbg_driver(&fdev->drm, "ucode: FEM 0x%02x, stop\n", floats);
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats);
 	iowrite32be(AFB_ASCR_STOP, kregs + AFB_KREG_ASCR);
 	ret = ffb_wait_raster_idle(fdev);
@@ -142,16 +153,19 @@ static int afb_upload(struct ffb_device *fdev, void __iomem *kregs, void *sram,
 
 	/* floats 1..n first, float 0 on its own */
 	if (floats & ~1u) {
+		drm_dbg_driver(&fdev->drm, "ucode: SRAM of floats 0x%02x\n", floats & ~1u);
 		ffb_wreg(fdev, FFB_REG_AFB_FEM, floats & ~1u);
 		ret = afb_sram_load(fdev, sram, ucode, blocks);
 		if (ret)
 			return ret;
 	}
+	drm_dbg_driver(&fdev->drm, "ucode: SRAM of float 0\n");
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats & 1u);
 	ret = afb_sram_load(fdev, sram, ucode, blocks);
 	if (ret)
 		return ret;
 
+	drm_dbg_driver(&fdev->drm, "ucode: FEM 0x%02x, restart\n", floats);
 	ffb_wreg(fdev, FFB_REG_AFB_FEM, floats);
 	iowrite32be(AFB_ASCR_RESTART, kregs + AFB_KREG_ASCR);
 	return ffb_wait_raster_idle(fdev);
@@ -171,6 +185,8 @@ int ffb_afb_load_ucode(struct ffb_device *fdev, phys_addr_t board_base)
 
 	if (!ffb_afb_ucode_missing(fdev))
 		return 0;
+	if (!afb_load_ucode)
+		return -EPERM;
 
 	ret = request_firmware(&fw, AFB_UCODE_FILE, fdev->drm.dev);
 	if (ret)
@@ -470,7 +486,7 @@ int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n)
 
 	if (!ffb_afb_floats(fdev))
 		return -EINVAL;
-	if (fdev->afb_stream_va) {
+	if (fdev->afb_stream_va && afb_blockstore) {
 		ret = afb_stream_blocks(fdev, &data, &n);
 		if (ret)
 			return ret;

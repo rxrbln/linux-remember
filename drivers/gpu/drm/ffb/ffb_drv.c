@@ -510,7 +510,7 @@ static int ffb_drm_probe(struct platform_device *pdev)
 	fdev->afb_no_ucode = ffb_afb_ucode_missing(fdev);
 	if (fdev->afb_no_ucode)
 		drm_warn(&fdev->drm, "Elite3D float microcode not loaded (%d), "
-			 "no acceleration until afbinit loads afb.ucode\n", ret);
+			 "no float acceleration (ucode=1 loads afb.ucode)\n", ret);
 
 	ret = drm_dev_register(&fdev->drm, 0);
 	if (ret)
