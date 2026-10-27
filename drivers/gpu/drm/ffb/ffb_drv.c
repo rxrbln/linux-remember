@@ -423,7 +423,6 @@ static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
 		fdev->board = FFB_BOARD_AFB;
 		fdev->caps = FFB_CAP_DOUBLE_BUFFER | FFB_CAP_Z_BUFFER |
 			     FFB_CAP_STENCIL | FFB_CAP_PICK;
-		/* fast fill parameters verified for the standard resolution */
 		if ((ffb_rreg(fdev, FFB_REG_FBCFG0) & FFB_FBCFG0_RES_MASK) ==
 		    FFB_FBCFG0_RES_STD)
 			fdev->caps |= FFB_CAP_FAST_FILL;
@@ -455,6 +454,12 @@ static int ffb_probe_board(struct ffb_device *fdev, struct platform_device *op)
 
 	if (sbits & (1 << 1))
 		fdev->caps |= FFB_CAP_Z_BUFFER;
+	/* 3D-RAM fast fills with the standard resolution parameters, as the
+	 * X driver uses them on every FFB (verified on the Elite3D M3)
+	 */
+	if ((ffb_rreg(fdev, FFB_REG_FBCFG0) & FFB_FBCFG0_RES_MASK) ==
+	    FFB_FBCFG0_RES_STD)
+		fdev->caps |= FFB_CAP_FAST_FILL;
 	/* In high resolution the two buffers form one large frame buffer */
 	if ((sbits & (1 << 0)) &&
 	    (ffb_rreg(fdev, FFB_REG_FBCFG0) & FFB_FBCFG0_RES_MASK) !=
