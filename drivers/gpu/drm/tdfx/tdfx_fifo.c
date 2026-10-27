@@ -274,6 +274,37 @@ static void tdfx_start_pending(struct tdfx_device *tdev)
 	mod_timer(&tdev->fence_timer, jiffies + msecs_to_jiffies(10));
 }
 
+/*
+ * Voodoo2, fence_lock held: the engine runs all emitted batches as written
+ * and touches texture memory only through the FIFO, in stream order.  A
+ * batch is done for its users once the read pointer passed its end
+ * (DRM_TDFX_CVG_READ and mode sets wait for the idle engine themselves),
+ * so CPU and engine overlap and freed space needs no drained pipeline.
+ */
+static void tdfx_cvg_retire(struct tdfx_device *tdev, u32 rdptr)
+{
+	u64 seq = tdev->seq_retired + 1;
+	u32 start, done;
+
+	if (tdfx_hw_idle(tdev) && !(TDFX_READ(CVG_FIFO_HOLES) & 0xffff)) {
+		WRITE_ONCE(tdev->seq_retired, tdev->seq_emitted);
+		tdev->last_progress = jiffies;
+		return;
+	}
+
+	/* Ring distances from the start of the oldest pending batch */
+	start = tdev->batch[seq % tdev->nr_batches].start;
+	done = ((rdptr - tdev->ring_gpu) / 4 + tdev->ring_dw - start) % tdev->ring_dw;
+	for (; seq <= tdev->seq_emitted; seq++) {
+		const struct tdfx_batch *b = &tdev->batch[seq % tdev->nr_batches];
+
+		if ((b->end + tdev->ring_dw - start) % tdev->ring_dw > done)
+			break;
+		WRITE_ONCE(tdev->seq_retired, seq);
+		tdev->last_progress = jiffies;
+	}
+}
+
 /* Retire the running batch once the FIFO is drained and the engine idle */
 static bool tdfx_fence_process(struct tdfx_device *tdev)
 {
@@ -294,11 +325,9 @@ static bool tdfx_fence_process(struct tdfx_device *tdev)
 			tdev->last_rdptr = rdptr;
 			tdev->last_progress = jiffies;
 		}
-		/* The Voodoo2 also runs words of the batch being built: idle
-		 * without pending words or holes ends all emitted batches
-		 */
-		if (tdfx_is_cvg(tdev) ? tdfx_hw_idle(tdev) && !(TDFX_READ(CVG_FIFO_HOLES) & 0xffff) :
-		    rdptr == tdev->ring_gpu + b->end * 4 && tdfx_hw_idle(tdev)) {
+		if (tdfx_is_cvg(tdev))
+			tdfx_cvg_retire(tdev, rdptr);
+		else if (rdptr == tdev->ring_gpu + b->end * 4 && tdfx_hw_idle(tdev)) {
 			WRITE_ONCE(tdev->seq_retired, tdev->seq_emitted);
 			tdev->last_progress = jiffies;
 		}
