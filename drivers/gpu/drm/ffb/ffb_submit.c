@@ -260,10 +260,17 @@ static int ffb_write_user_reg(struct ffb_device *fdev, struct ffb_ctx *ctx,
 		ctx->regs[idx] = val;
 		break;
 	case FFB_RC_VCLIP:
+		/* Both limits depend on each other's user value: an empty
+		 * intersection with the stale other half leaves the empty marker
+		 */
 		ctx->regs[idx] = val;
 		ffb_clip_vclip(ctx, &vmin, &vmax);
-		val = off == FFB_REG_VCLIPMIN ? vmin : vmax;
-		break;
+		ret = ffb_fifo_reserve(fdev, 2);
+		if (ret)
+			return ret;
+		ffb_wreg(fdev, FFB_REG_VCLIPMIN, vmin);
+		ffb_wreg(fdev, FFB_REG_VCLIPMAX, vmax);
+		return 0;
 	default:
 		return -EINVAL;
 	}
