@@ -157,6 +157,7 @@ struct ffb_device {
 	void __iomem *fbc;
 	void __iomem *sfb32;
 	void __iomem *afb_tex;		/* Elite3D texture memory, read only */
+	void *afb_stream_va;		/* stream port for block stores, or NULL */
 	u32 board;			/* FFB_BOARD_* */
 	u32 caps;			/* FFB_CAP_* */
 	u32 width, height;		/* screen */
@@ -227,6 +228,7 @@ bool ffb_afb_floats(struct ffb_device *fdev);
 int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
 		      const u32 *data, u32 n);
 int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n);
+void ffb_afb_map_stream(struct ffb_device *fdev, phys_addr_t fbc_phys);
 int ffb_afb_restore(struct ffb_device *fdev, struct ffb_ctx *ctx);
 int ffb_afb_drain(struct ffb_device *fdev);
 void ffb_afb_ctx_fini(struct ffb_ctx *ctx);

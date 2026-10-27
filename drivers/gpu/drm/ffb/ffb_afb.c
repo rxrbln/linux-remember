@@ -386,6 +386,83 @@ int ffb_afb_float_pkt(struct ffb_device *fdev, struct ffb_ctx *ctx,
 	return afb_float_write(fdev, data[0], data + 1, fop->words);
 }
 
+#if IS_ENABLED(CONFIG_VMAP_PFN)
+static void afb_unmap_stream(void *map)
+{
+	vunmap(map);
+}
+
+/* Block stores need a virtual mapping of the stream port */
+void ffb_afb_map_stream(struct ffb_device *fdev, phys_addr_t fbc_phys)
+{
+	phys_addr_t phys = fbc_phys + AFB_REG_STREAM;
+	unsigned long pfn = phys >> PAGE_SHIFT;
+	void *map = vmap_pfn(&pfn, 1, pgprot_noncached(PAGE_KERNEL));
+
+	if (!map || devm_add_action_or_reset(fdev->drm.dev, afb_unmap_stream, map))
+		return;
+	fdev->afb_stream_va = map + offset_in_page(phys);
+}
+
+/* 16 words in one 64 byte block store, like Sun's tile writer; FPU enabled */
+static void afb_stream_block(const u32 *src, void *dst)
+{
+	__asm__ __volatile__(
+		"ld	[%0 + 0x00], %%f0\n\t"
+		"ld	[%0 + 0x04], %%f1\n\t"
+		"ld	[%0 + 0x08], %%f2\n\t"
+		"ld	[%0 + 0x0c], %%f3\n\t"
+		"ld	[%0 + 0x10], %%f4\n\t"
+		"ld	[%0 + 0x14], %%f5\n\t"
+		"ld	[%0 + 0x18], %%f6\n\t"
+		"ld	[%0 + 0x1c], %%f7\n\t"
+		"ld	[%0 + 0x20], %%f8\n\t"
+		"ld	[%0 + 0x24], %%f9\n\t"
+		"ld	[%0 + 0x28], %%f10\n\t"
+		"ld	[%0 + 0x2c], %%f11\n\t"
+		"ld	[%0 + 0x30], %%f12\n\t"
+		"ld	[%0 + 0x34], %%f13\n\t"
+		"ld	[%0 + 0x38], %%f14\n\t"
+		"ld	[%0 + 0x3c], %%f15\n\t"
+		"stda	%%f0, [%1] %2\n\t"
+		"membar	#Sync"
+		: : "r" (src), "r" (dst), "i" (ASI_BLK_P)
+		: "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+		  "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+		  "memory");
+}
+
+static int afb_stream_blocks(struct ffb_device *fdev, const u32 **data, u32 *n)
+{
+	int ret = 0;
+
+	preempt_disable();
+	save_and_clear_fpu();
+	__asm__ __volatile__("wr %%g0, %0, %%fprs\n\tmembar #Sync" : : "i" (FPRS_FEF));
+	while (*n >= 16) {
+		ret = ffb_fifo_reserve(fdev, 16);
+		if (ret)
+			break;
+		afb_stream_block(*data, fdev->afb_stream_va);
+		*data += 16;
+		*n -= 16;
+	}
+	__asm__ __volatile__("wr %%g0, 0, %%fprs" : : : "memory");
+	preempt_enable();
+	return ret;
+}
+#else
+void ffb_afb_map_stream(struct ffb_device *fdev, phys_addr_t fbc_phys)
+{
+}
+
+static int afb_stream_blocks(struct ffb_device *fdev, const u32 **data, u32 *n)
+{
+	return 0;
+}
+#endif
+
+/* Block stores when mapped, else two words per 64-bit store */
 int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n)
 {
 	u32 i, chunk;
@@ -393,12 +470,20 @@ int ffb_afb_stream(struct ffb_device *fdev, const u32 *data, u32 n)
 
 	if (!ffb_afb_floats(fdev))
 		return -EINVAL;
+	if (fdev->afb_stream_va) {
+		ret = afb_stream_blocks(fdev, &data, &n);
+		if (ret)
+			return ret;
+	}
 	while (n) {
 		chunk = min_t(u32, n, 64);
 		ret = ffb_fifo_reserve(fdev, chunk);
 		if (ret)
 			return ret;
-		for (i = 0; i < chunk; i++)
+		for (i = 0; i + 1 < chunk; i += 2)
+			__raw_writeq((u64)data[i] << 32 | data[i + 1],
+				     fdev->fbc + AFB_REG_STREAM);
+		if (i < chunk)
 			ffb_wreg(fdev, AFB_REG_STREAM, data[i]);
 		data += chunk;
 		n -= chunk;

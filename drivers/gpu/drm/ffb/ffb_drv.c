@@ -497,6 +497,8 @@ static int ffb_drm_probe(struct platform_device *pdev)
 					     FFB_AFB_TEX_OFF, FFB_AFB_TEX_SIZE);
 		if (!fdev->afb_tex)
 			ret = -ENOMEM;
+		else
+			ffb_afb_map_stream(fdev, op->resource[2].start);
 	}
 	if (ret)
 		return ret;
