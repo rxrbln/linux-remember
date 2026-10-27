@@ -277,6 +277,7 @@ memory:
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_fifo;
+	tdfx_debugfs_register(tdev);
 
 	drm_info(dev, "%s, %llu KiB, %u TMU%s, %u chip%s, %s command FIFO\n",
 		 tdev->chip == TDFX_CHIP_VOODOO2 ? "Voodoo2" :

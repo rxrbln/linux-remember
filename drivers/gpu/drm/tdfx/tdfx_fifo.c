@@ -18,6 +18,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
+#include <linux/debugfs.h>
 #include <drm/drm_debugfs.h>
 
 #include "tdfx_drv.h"
@@ -941,6 +942,30 @@ static int tdfx_stats_show(struct seq_file *m, void *data)
 void tdfx_stats_init(struct tdfx_device *tdev)
 {
 	drm_debugfs_add_file(&tdev->drm, "tdfx_stats", tdfx_stats_show, NULL);
+}
+
+/* Writing tdfx_reset runs the lockup recovery, to test it */
+static ssize_t tdfx_reset_write(struct file *f, const char __user *buf,
+				size_t len, loff_t *pos)
+{
+	struct tdfx_device *tdev = file_inode(f)->i_private;
+
+	mutex_lock(&tdev->submit_lock);
+	tdfx_engine_reset(tdev);
+	tdfx_fence_fail_all(tdev);
+	mutex_unlock(&tdev->submit_lock);
+	return len;
+}
+
+static const struct file_operations tdfx_reset_fops = {
+	.owner = THIS_MODULE,
+	.write = tdfx_reset_write,
+};
+
+void tdfx_debugfs_register(struct tdfx_device *tdev)
+{
+	debugfs_create_file("tdfx_reset", 0200, tdev->drm.debugfs_root, tdev,
+			    &tdfx_reset_fops);
 }
 
 /* ================================================================

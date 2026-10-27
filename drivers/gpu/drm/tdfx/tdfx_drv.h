@@ -278,6 +278,7 @@ void tdfx_cvg_reset(struct tdfx_device *tdev);
 bool tdfx_cvg_idle(struct tdfx_device *tdev);
 int tdfx_cvg_mode_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv);
+void tdfx_debugfs_register(struct tdfx_device *tdev);
 int tdfx_cvg_gamma_ioctl(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv);
 int tdfx_cvg_read_ioctl(struct drm_device *dev, void *data,
