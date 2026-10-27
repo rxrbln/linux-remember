@@ -581,9 +581,11 @@ int tdfx_ring_begin(struct tdfx_device *tdev, u32 ndw)
 			return 0;
 		}
 
-		/* Wait for the oldest batch, kicking the one being built */
+		/* Wait for the oldest batch, kicking the one being built; the
+		 * Voodoo2 already runs it and idles only after its nopCMD
+		 */
 		oldest = tdev->seq_retired + 1;
-		if (oldest > tdev->seq_queued) {
+		if (oldest > tdev->seq_queued || tdfx_is_cvg(tdev)) {
 			ret = tdfx_ring_kick(tdev);
 			if (ret)
 				return ret;
@@ -622,6 +624,19 @@ int tdfx_ring_kick(struct tdfx_device *tdev)
 		return 0;
 
 	seq = tdev->seq_queued + 1;
+
+	/* The Voodoo2 stays busy after triangles until the next command, the
+	 * nopCMD of Glide sst1InitIdle lets it go idle; it runs the words as
+	 * written, so before waiting for the descriptor below
+	 */
+	if (tdfx_is_cvg(tdev)) {
+		const u32 nop[2] = {
+			TDFX_CP_PKT1 | (1 << 16) | (TDFX_REG_NOPCMD << 3), 0,
+		};
+
+		tdfx_ring_write(tdev, nop, ARRAY_SIZE(nop));
+		wmb();
+	}
 
 	/* The descriptor may still describe an older batch */
 	if (seq > tdev->nr_batches && !tdfx_seq_retired(tdev, seq - tdev->nr_batches)) {
