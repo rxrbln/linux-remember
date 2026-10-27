@@ -789,14 +789,16 @@ static int tdfx_check_texload(struct tdfx_submit *s, u32 pos, u32 len)
 	u32 w, h, words, t, bpp;
 	s64 lo, hi;
 
-	if (len < hdr || pkt->pad || pkt->level > 8 || pkt->format == 7 ||
+	if (len < hdr || pkt->level > 8 || pkt->format == 7 ||
 	    pkt->format > 14 || pkt->base % 8 || pkt->bo >= s->nr_bos ||
 	    (pkt->tlod & ~(TDFX_TLOD_S_WIDER | (3 << 21))))
 		return TDFX_REJECT(s, "texload bo %u base %d tlod 0x%x format %u level %u",
 				   pkt->bo, pkt->base, pkt->tlod, pkt->format, pkt->level);
 	tdfx_texload_size(pkt, &w, &h, &words);
-	if (len - hdr != h * words)
-		return TDFX_REJECT(s, "texload of %ux%u in %u dwords", w, h, len - hdr);
+	if (len == hdr || (len - hdr) % words || pkt->row >= h ||
+	    (len - hdr) / words > h - pkt->row)
+		return TDFX_REJECT(s, "texload of %ux%u from row %u in %u dwords", w, h,
+				   pkt->row, len - hdr);
 
 	/* The level lies inside the buffer object */
 	sbo = &s->bos[pkt->bo];
@@ -1081,11 +1083,13 @@ static int tdfx_emit_texload(struct tdfx_submit *s, u32 pos)
 	int ret;
 
 	tdfx_texload_size(pkt, &w, &h, &words);
+	/* the rows from pkt->row, as many as the packet carries */
+	h = (TDFX_PKT_NDW(s->cmds[pos - 1]) - sizeof(*pkt) / 4) / words;
 	ret = tdfx_emit(s->tdev, state, ARRAY_SIZE(state));
 	for (row = 0; !ret && row < h; row++) {
 		const u32 hdr[2] = {
 			CVG_PKT5_TEXTURE | (words << CVG_PKT5_NWORDS_SHIFT) | CVG_PKT5,
-			(t << 21) | (lod << 17) | (row << 9),
+			(t << 21) | (lod << 17) | ((pkt->row + row) << 9),
 		};
 
 		ret = tdfx_ring_begin(s->tdev, 2 + words);

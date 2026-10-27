@@ -264,7 +264,8 @@ struct drm_tdfx_pkt_flip {
  * format (8 or 16 bit texels), level the log2 of the wider side.  The level
  * has 2^level by max(1, 2^(level - aspect)) texels; its rows follow this
  * structure, each max(1, width * texel bytes / 4) dwords with the texels
- * in memory order.  Texture memory holds the levels in the hardware
+ * in memory order; from DRM 2.2 they may start at row and end early
+ * (partial updates).  Texture memory holds the levels in the hardware
  * layout, it is not linear.  The TMU state is lost: textureMode, tLOD and
  * texBaseAddr of that TMU are written anew before texturing.
  */
@@ -274,7 +275,7 @@ struct drm_tdfx_pkt_texload {
 	__u32 tlod;		/* bits 22:20, aspect and S wider */
 	__u32 format;		/* 0-6 8 bit, 8-14 16 bit */
 	__u32 level;		/* 0-8 */
-	__u32 pad;
+	__u32 row;		/* first row (DRM 2.2, 0 before) */
 };
 
 /* Voodoo2 buffers of the mode for TDFX_PKT_LFB, TDFX_PKT_COPY and CVG_READ */
