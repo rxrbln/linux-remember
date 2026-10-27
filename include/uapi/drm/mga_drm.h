@@ -317,9 +317,17 @@ struct drm_mga_scanout {
 
 /* DRM master only: exclusive MMIO engine access for the 2D display driver,
  * command submission is stalled until released or the file is closed.
+ *
+ * MGA_ENGINE_GRAPHIC_MODE / MGA_ENGINE_VGA_MODE: the display driver reports
+ * that it set the 1064SG/2164W to MGA (power graphic) mode, or is about to
+ * restore VGA emulation (queued drawing is finished first).  The drawing
+ * engine of these chips is only right in MGA mode: submissions fail with
+ * -EBUSY in VGA emulation.  The state starts as found at driver load.
  */
 #define MGA_ENGINE_ACQUIRE	1
 #define MGA_ENGINE_RELEASE	2
+#define MGA_ENGINE_GRAPHIC_MODE	3
+#define MGA_ENGINE_VGA_MODE	4
 
 struct drm_mga_engine {
 	__u32 op;

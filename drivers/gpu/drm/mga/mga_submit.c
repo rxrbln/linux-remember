@@ -1405,6 +1405,14 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_put;
 
+	/* In VGA emulation blits, fills and triangles go wrong (measured) */
+	if (mga_is_storm(mdev) && mdev->storm_vga_mode) {
+		mutex_unlock(&mdev->submit_lock);
+		drm_dbg_driver(dev, "submit rejected: display in VGA emulation mode\n");
+		ret = -EBUSY;
+		goto out_put;
+	}
+
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
 		      DRM_EXEC_IGNORE_DUPLICATES, s.nr_bos);
 	drm_exec_until_all_locked(&exec) {
@@ -1550,6 +1558,15 @@ int mga_engine_ioctl(struct drm_device *dev, void *data,
 			return -EINVAL;
 		mga_engine_release(mdev, file_priv);
 		return 0;
+	case MGA_ENGINE_GRAPHIC_MODE:
+	case MGA_ENGINE_VGA_MODE:
+		/* queued drawing finishes before the display returns to VGA */
+		mutex_lock(&mdev->submit_lock);
+		if (args->op == MGA_ENGINE_VGA_MODE && !mdev->storm_vga_mode)
+			ret = mga_wait_idle_locked(mdev);
+		mdev->storm_vga_mode = args->op == MGA_ENGINE_VGA_MODE;
+		mutex_unlock(&mdev->submit_lock);
+		return ret;
 	default:
 		return -EINVAL;
 	}

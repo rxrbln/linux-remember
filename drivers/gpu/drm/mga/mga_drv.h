@@ -131,6 +131,7 @@ struct mga_device {
 	bool pio;		/* batches written to DMAWIN by the CPU */
 	bool storm_flush;	/* 051a/051b: 8 MACCESS writes before idle waits */
 	u32 storm_fastblt;	/* 2164W WRAM fast bitblt below this, 0: none */
+	bool storm_vga_mode;	/* display in VGA emulation: no drawing (MGA_ENGINE) */
 	u32 storm_maccess;	/* last MACCESS of the stream */
 
 	/* 1064SG/2164W batch completion without DWGSYNC: the last batch of a

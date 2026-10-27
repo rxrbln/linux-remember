@@ -244,6 +244,13 @@ static int mga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 					      fb_len) :
 				      mga_probe_vram(mdev, fb, fb_len);
 	iounmap(fb);
+	/* The storm drawing engine is only right in MGA mode, which the display
+	 * driver sets (CRTCEXT3 mgamode) and reports through MGA_ENGINE
+	 */
+	if (mga_is_storm(mdev)) {
+		MGA_WRITE8(MGA_CRTCEXT_INDEX, 3);
+		mdev->storm_vga_mode = !(MGA_READ8(MGA_CRTCEXT_DATA) & MGA_CRTCEXT3_MGAMODE);
+	}
 	/* The storm family's batch completion marker, outside of TTM */
 	if (mga_is_storm(mdev) && mdev->vram_size >= SZ_2M) {
 		mdev->vram_size -= PAGE_SIZE;
