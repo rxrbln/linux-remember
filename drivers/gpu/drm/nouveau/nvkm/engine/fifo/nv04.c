@@ -106,8 +106,13 @@ nv04_chan_start(struct nvkm_chan *chan)
 	 * frame|access, a valid NV3 PTE for the page-aligned pushbuffer. */
 	if (device->card_type == NV_03 && chan->push) {
 		nv3_dmapt = (u32)chan->push->addr + 8;
-		if (chan->push->memory &&
-		    nvkm_memory_target(chan->push->memory) != NVKM_MEM_TARGET_VRAM)
+		/* DMA_TARGET must match the pushbuffer DMA object's aperture; read it
+		 * back from the object's dword0[31:24] (0x02 VRAM, 0x03 AGP/PCI) that
+		 * nv04_dmaobj_bind wrote, so an AGP pushbuffer gets target 3 not 2. */
+		nvkm_kmap(chan->push);
+		nv3_target = (nvkm_ro32(chan->push, 0x00) >> 24) & 0x7;
+		nvkm_done(chan->push);
+		if (nv3_target != 2 && nv3_target != 3)
 			nv3_target = 3;
 	}
 

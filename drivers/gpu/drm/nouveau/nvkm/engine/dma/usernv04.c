@@ -70,11 +70,15 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 	 * NV04 in dword0 (no class/flags, bit16 set, adjust in [11:0] not [31:20])
 	 * and in the frame dwords (no flags2 access bits dirtying the address). */
 	if (device->card_type == NV_03) {
+		/* dword0[31:24] = aperture target (0x02 VRAM, 0x03 AGP/PCI-system),
+		 * matching the CACHE1 DMA_TARGET the pusher is programmed with. */
+		u32 tgt = (dmaobj->base.target == NV_MEM_TARGET_VRAM) ? 2 : 3;
+
 		ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
 		if (ret)
 			return ret;
 		nvkm_kmap(*pgpuobj);
-		nvkm_wo32(*pgpuobj, 0x00, 0x00010000 | (u32)adjust);
+		nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
 		nvkm_wo32(*pgpuobj, 0x04, length);
 		nvkm_wo32(*pgpuobj, 0x08, (u32)offset);
 		nvkm_wo32(*pgpuobj, 0x0c, (u32)offset);
