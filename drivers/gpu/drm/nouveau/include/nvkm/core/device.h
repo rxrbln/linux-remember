@@ -33,6 +33,7 @@ struct nvkm_device {
 
 	const struct nvkm_device_chip *chip;
 	enum {
+		NV_03    = 0x03,
 		NV_04    = 0x04,
 		NV_10    = 0x10,
 		NV_11    = 0x11,

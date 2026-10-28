@@ -134,6 +134,7 @@ nvkm_udevice_info(struct nvkm_udevice *udev, void *data, u32 size)
 	}
 
 	switch (device->card_type) {
+	case NV_03:
 	case NV_04: args->v0.family = NV_DEVICE_INFO_V0_TNT; break;
 	case NV_10:
 	case NV_11: args->v0.family = NV_DEVICE_INFO_V0_CELSIUS; break;

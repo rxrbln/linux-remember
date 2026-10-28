@@ -27,9 +27,13 @@
 #include <core/ramht.h>
 #include <subdev/bar.h>
 
+/* NV03 reaches RAMIN through a BAR1 aperture, not the BAR0 0x700000 window */
+#define NV03_PRAMIN_BAR1 0x00c00000
+
 struct nv04_instmem {
 	struct nvkm_instmem base;
 	struct nvkm_mm heap;
+	void __iomem *iomem;
 };
 
 /******************************************************************************
@@ -48,7 +52,10 @@ nv04_instobj_wr32(struct nvkm_memory *memory, u64 offset, u32 data)
 {
 	struct nv04_instobj *iobj = nv04_instobj(memory);
 	struct nvkm_device *device = iobj->imem->base.subdev.device;
-	nvkm_wr32(device, 0x700000 + iobj->node->offset + offset, data);
+	if (iobj->imem->iomem)
+		iowrite32_native(data, iobj->imem->iomem + iobj->node->offset + offset);
+	else
+		nvkm_wr32(device, 0x700000 + iobj->node->offset + offset, data);
 }
 
 static u32
@@ -56,6 +63,8 @@ nv04_instobj_rd32(struct nvkm_memory *memory, u64 offset)
 {
 	struct nv04_instobj *iobj = nv04_instobj(memory);
 	struct nvkm_device *device = iobj->imem->base.subdev.device;
+	if (iobj->imem->iomem)
+		return ioread32_native(iobj->imem->iomem + iobj->node->offset + offset);
 	return nvkm_rd32(device, 0x700000 + iobj->node->offset + offset);
 }
 
@@ -75,6 +84,8 @@ nv04_instobj_acquire(struct nvkm_memory *memory)
 {
 	struct nv04_instobj *iobj = nv04_instobj(memory);
 	struct nvkm_device *device = iobj->imem->base.subdev.device;
+	if (iobj->imem->iomem)
+		return iobj->imem->iomem + iobj->node->offset;
 	return device->pri + 0x700000 + iobj->node->offset;
 }
 
@@ -144,15 +155,22 @@ nv04_instobj_new(struct nvkm_instmem *base, u32 size, u32 align, bool zero,
  *****************************************************************************/
 
 static u32
-nv04_instmem_rd32(struct nvkm_instmem *imem, u32 addr)
+nv04_instmem_rd32(struct nvkm_instmem *base, u32 addr)
 {
-	return nvkm_rd32(imem->subdev.device, 0x700000 + addr);
+	struct nv04_instmem *imem = nv04_instmem(base);
+	if (imem->iomem)
+		return ioread32_native(imem->iomem + addr);
+	return nvkm_rd32(base->subdev.device, 0x700000 + addr);
 }
 
 static void
-nv04_instmem_wr32(struct nvkm_instmem *imem, u32 addr, u32 data)
+nv04_instmem_wr32(struct nvkm_instmem *base, u32 addr, u32 data)
 {
-	nvkm_wr32(imem->subdev.device, 0x700000 + addr, data);
+	struct nv04_instmem *imem = nv04_instmem(base);
+	if (imem->iomem)
+		iowrite32_native(data, imem->iomem + addr);
+	else
+		nvkm_wr32(base->subdev.device, 0x700000 + addr, data);
 }
 
 void
@@ -246,6 +264,8 @@ nv04_instmem_dtor(struct nvkm_instmem *base)
 	nvkm_ramht_del(&imem->base.ramht);
 	nvkm_memory_unref(&imem->base.vbios);
 	nvkm_mm_fini(&imem->heap);
+	if (imem->iomem)
+		iounmap(imem->iomem);
 	return imem;
 }
 
@@ -271,5 +291,16 @@ nv04_instmem_new(struct nvkm_device *device, enum nvkm_subdev_type type, int ins
 		return -ENOMEM;
 	nvkm_instmem_ctor(&nv04_instmem, device, type, inst, &imem->base);
 	*pimem = &imem->base;
+
+	/* NV03 RAMIN is not in the BAR0 register window; map its BAR1 aperture */
+	if (device->card_type == NV_03) {
+		imem->iomem = ioremap_wc(device->func->resource_addr(device, NVKM_BAR1_FB) +
+					 NV03_PRAMIN_BAR1, imem->base.reserved ?
+					 imem->base.reserved : 512 * 1024);
+		if (!imem->iomem) {
+			nvkm_error(&imem->base.subdev, "unable to map NV03 PRAMIN BAR\n");
+			return -EFAULT;
+		}
+	}
 	return 0;
 }

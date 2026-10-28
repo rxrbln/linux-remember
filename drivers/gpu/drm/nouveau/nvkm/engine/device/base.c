@@ -54,6 +54,27 @@ nvkm_device_find(u64 handle)
 }
 
 static const struct nvkm_device_chip
+nv3_chipset = {
+	.name = "NV03",
+	.bios     = { 0x00000001, nvkm_bios_new },
+	.bus      = { 0x00000001, nv04_bus_new },
+	.clk      = { 0x00000001, nv04_clk_new },
+	.devinit  = { 0x00000001, nv04_devinit_new },
+	.fb       = { 0x00000001, nv04_fb_new },
+	.i2c      = { 0x00000001, nv04_i2c_new },
+	.imem     = { 0x00000001, nv04_instmem_new },
+	.mc       = { 0x00000001, nv04_mc_new },
+	.mmu      = { 0x00000001, nv04_mmu_new },
+	.pci      = { 0x00000001, nv04_pci_new },
+	.timer    = { 0x00000001, nv04_timer_new },
+	.disp     = { 0x00000001, nv04_disp_new },
+	.dma      = { 0x00000001, nv04_dma_new },
+	.fifo     = { 0x00000001, nv04_fifo_new },
+	.gr       = { 0x00000001, nv04_gr_new },
+	.sw       = { 0x00000001, nv04_sw_new },
+};
+
+static const struct nvkm_device_chip
 nv4_chipset = {
 	.name = "NV04",
 	.bios     = { 0x00000001, nvkm_bios_new },
@@ -3255,9 +3276,16 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
 		else
 			device->chipset = 0x04;
 		device->card_type = NV_04;
+	} else
+	if ((boot0 & 0xffff0000) == 0x00030000) {
+		/* NV03 (RIVA 128/128ZX): arch nibble 3 in PMC_BOOT_0 */
+		device->chipset = 0x03;
+		device->chiprev = boot0 & 0x000000ff;
+		device->card_type = NV_03;
 	}
 
 	switch (device->chipset) {
+	case 0x003: device->chip = &nv3_chipset; break;
 	case 0x004: device->chip = &nv4_chipset; break;
 	case 0x005: device->chip = &nv5_chipset; break;
 	case 0x010: device->chip = &nv10_chipset; break;
