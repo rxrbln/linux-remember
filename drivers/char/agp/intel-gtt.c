@@ -725,10 +725,21 @@ static void i830_cleanup(void)
  * Gen2 chipset flush: write back and invalidate all CPU caches first (as
  * since 2010), or only drain this CPU's write combining buffers; i915
  * clflushes objects written through cached CPU mappings before GPU use.
+ * Without the wbinvd only the 865G is verified (piglit, Quake 1-3).
  */
-static bool gen2_wbinvd = true;
-module_param(gen2_wbinvd, bool, 0644);
-MODULE_PARM_DESC(gen2_wbinvd, "Gen2 chipset flush writes back all CPU caches (default true)");
+static int gen2_wbinvd = -1;
+module_param(gen2_wbinvd, int, 0644);
+MODULE_PARM_DESC(gen2_wbinvd, "Gen2 chipset flush writes back all CPU caches (-1 = auto: not on the 865G, 0 = no, 1 = yes)");
+
+static bool i830_flush_wbinvd(void)
+{
+	int v = READ_ONCE(gen2_wbinvd);
+
+	if (v >= 0)
+		return v;
+	return !intel_private.pcidev ||
+	       intel_private.pcidev->device != PCI_DEVICE_ID_INTEL_82865_IG;
+}
 
 static void i830_chipset_flush(void)
 {
@@ -737,7 +748,7 @@ static void i830_chipset_flush(void)
 	/* Forcibly evict everything from the CPU write buffers.
 	 * clflush appears to be insufficient.
 	 */
-	if (READ_ONCE(gen2_wbinvd))
+	if (i830_flush_wbinvd())
 		wbinvd_on_all_cpus();
 	else
 		wmb();
