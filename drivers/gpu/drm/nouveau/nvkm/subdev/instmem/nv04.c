@@ -229,6 +229,27 @@ nv04_instmem_oneinit(struct nvkm_instmem *base)
 	if (ret)
 		return ret;
 
+	/* NV03 addresses RAMHT/RAMFC/RAMRO by narrow fields into the low 64 KiB
+	 * of RAMIN (RAMHT 0x1000-aligned, RAM{FC,RO} 0x200), so allocate them
+	 * first and keep them small; the vbios shadow follows above them.
+	 */
+	if (device->card_type == NV_03) {
+		ret = nvkm_ramht_new(device, 0x01000, 0, NULL, &imem->base.ramht);
+		if (ret)
+			return ret;
+		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST, 0x00200, 0, false,
+				      &imem->base.ramro);
+		if (ret)
+			return ret;
+		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST, 0x00200, 0, true,
+				      &imem->base.ramfc);
+		if (ret)
+			return ret;
+		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST, 0x10000, 0, false,
+				      &imem->base.vbios);
+		return ret;
+	}
+
 	/* 0x00000-0x10000: reserve for probable vbios image */
 	ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST, 0x10000, 0, false,
 			      &imem->base.vbios);

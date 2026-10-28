@@ -474,11 +474,22 @@ nv04_fifo_init(struct nvkm_fifo *fifo)
 	nvkm_wr32(device, NV04_PFIFO_DELAY_0, 0x000000ff);
 	nvkm_wr32(device, NV04_PFIFO_DMA_TIMESLICE, 0x0101ffff);
 
-	nvkm_wr32(device, NV03_PFIFO_RAMHT, (0x03 << 24) /* search 128 */ |
-					    ((ramht->bits - 9) << 16) |
-					    (ramht->gpuobj->addr >> 8));
-	nvkm_wr32(device, NV03_PFIFO_RAMRO, nvkm_memory_addr(ramro) >> 8);
-	nvkm_wr32(device, NV03_PFIFO_RAMFC, nvkm_memory_addr(ramfc) >> 8);
+	if (device->card_type == NV_03) {
+		/* NV3: these registers hold the RAMIN byte address directly (low
+		 * 64 KiB), with RAMHT size in bits[16:17] (0=4K,1=8K,2=16K,3=32K);
+		 * the NV04 encoding below (addr>>8, size<<16, search<<24) differs. */
+		nvkm_wr32(device, NV03_PFIFO_RAMHT,
+			  (ramht->gpuobj->addr & 0x0000f000) |
+			  ((ramht->bits - 9) << 16));
+		nvkm_wr32(device, NV03_PFIFO_RAMRO, nvkm_memory_addr(ramro) & 0x0000fe00);
+		nvkm_wr32(device, NV03_PFIFO_RAMFC, nvkm_memory_addr(ramfc) & 0x0000fe00);
+	} else {
+		nvkm_wr32(device, NV03_PFIFO_RAMHT, (0x03 << 24) /* search 128 */ |
+						    ((ramht->bits - 9) << 16) |
+						    (ramht->gpuobj->addr >> 8));
+		nvkm_wr32(device, NV03_PFIFO_RAMRO, nvkm_memory_addr(ramro) >> 8);
+		nvkm_wr32(device, NV03_PFIFO_RAMFC, nvkm_memory_addr(ramfc) >> 8);
+	}
 
 	nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH1, fifo->chid->mask);
 
