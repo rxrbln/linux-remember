@@ -121,14 +121,6 @@ nvkm_agp_ctor(struct nvkm_pci *pci)
 #endif
 	mode = nvkm_longopt(device->cfgopt, "NvAGP", mode);
 
-	/* NV03 is an AGP 1.0, 1x-only card.  Some AGP 2.0+ host bridges (e.g. SiS
-	 * 735) mis-negotiate it to a higher rate while leaving the card's AGP
-	 * COMMAND at rate 0, so AGP transfers fail; the resulting failed writeback
-	 * raises a bus-error interrupt that storms and hard-locks the machine.
-	 * Force 1x, which is all the card supports.  NvAGP=<mode> still overrides. */
-	if (device->card_type == NV_03 && mode < 0)
-		mode = 1;
-
 	/* acquire bridge temporarily, so that we can copy its info */
 	if (!(pci->agp.bridge = agp_backend_acquire(pci->pdev))) {
 		nvkm_warn(subdev, "failed to acquire agp\n");
@@ -170,6 +162,26 @@ nvkm_agp_ctor(struct nvkm_pci *pci)
 	if (mode == 0) {
 		pci->agp.bridge = NULL;
 		return;
+	} else {
+		/* No rate requested: we pass the bridge's capability mask, but the
+		 * AGP2 negotiation (agp_v2_parse_one) collapses a multi-rate request
+		 * to its single highest bit and then cannot fall back to a lower
+		 * common rate, so a card slower than the bridge's top rate ends up at
+		 * rate 0 (AGP broken) - e.g. an AGP1.0 x1-only NV03 behind a SiS 735
+		 * that offers x1/x2/x4.  On NV03 the resulting failed AGP transfers
+		 * raise a bus-error interrupt that storms and hard-locks the machine.
+		 * Clamp the requested rate to the rate the card actually advertises so
+		 * the correct common rate is chosen (AGP2 only; AGP3 rate bits differ). */
+		if (!(pci->agp.mode & 0x00000008)) {
+			u8 cap = pci_find_capability(pci->pdev, PCI_CAP_ID_AGP);
+			u32 vga = 0;
+
+			if (cap)
+				pci_read_config_dword(pci->pdev, cap + PCI_AGP_STATUS, &vga);
+			if (vga & 0x00000007)
+				pci->agp.mode = (pci->agp.mode & ~0x00000007) |
+						(pci->agp.mode & vga & 0x00000007);
+		}
 	}
 
 	/* fast writes appear to be broken on nv18, they make the card
