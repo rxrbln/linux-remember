@@ -136,8 +136,7 @@ static void mga_ttm_release(struct drm_device *dev, void *data)
 static resource_size_t mga_probe_vram(struct mga_device *mdev,
 				      void __iomem *mem, resource_size_t size)
 {
-	resource_size_t offset;
-	u16 orig, orig1, orig2, test1, test2;
+	resource_size_t offset, ram = 0;
 	u8 crtcext3;
 
 	/* The linear aperture needs MGA mode */
@@ -145,36 +144,25 @@ static resource_size_t mga_probe_vram(struct mga_device *mdev,
 	crtcext3 = MGA_READ8(MGA_CRTCEXT_DATA);
 	MGA_WRITE8(MGA_CRTCEXT_DATA, crtcext3 | MGA_CRTCEXT3_MGAMODE);
 
-	orig = ioread16(mem);
-	iowrite16(0, mem);
-
-	for (offset = SZ_1M; offset < size; offset += SZ_16K) {
-		orig1 = ioread16(mem + offset);
-		orig2 = ioread16(mem + offset + 0x100);
-
-		iowrite16(0xaa55, mem + offset);
-		iowrite16(0xaa55, mem + offset + 0x100);
-
-		/* The X driver gives up on the 2164W, host reads may hit the
-		 * read cache instead of the memory just written
-		 */
-		mga_flush_host_read_cache(mdev);
-		test1 = ioread16(mem + offset);
-		test2 = ioread16(mem);
-
-		iowrite16(orig1, mem + offset);
-		iowrite16(orig2, mem + offset + 0x100);
-
-		if (test1 != 0xaa55 || test2)
+	/* Write a unique marker every 64 KiB across the aperture, then read
+	 * them back after a single cache flush.  On the 2164W the read cache
+	 * makes a readback right after each write unreliable, which ended an
+	 * earlier per-write walk at 8 MiB on a 4+8 MiB (12 MiB) board.  Absent
+	 * memory reads 0xffffffff, so the result is the contiguous RAM from 0.
+	 */
+	for (offset = 0; offset < size; offset += SZ_64K)
+		iowrite32((u32)offset ^ 0xa5a5a5a5u, mem + offset);
+	mga_flush_host_read_cache(mdev);
+	for (offset = 0; offset < size; offset += SZ_64K) {
+		if (ioread32(mem + offset) != ((u32)offset ^ 0xa5a5a5a5u))
 			break;
+		ram = offset + SZ_64K;
 	}
-
-	iowrite16(orig, mem);
 
 	MGA_WRITE8(MGA_CRTCEXT_INDEX, 3);
 	MGA_WRITE8(MGA_CRTCEXT_DATA, crtcext3);
 
-	return offset;
+	return ram;
 }
 
 static const char *mga_chip_name(struct mga_device *mdev)
