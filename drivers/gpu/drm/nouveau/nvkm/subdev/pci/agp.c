@@ -121,6 +121,14 @@ nvkm_agp_ctor(struct nvkm_pci *pci)
 #endif
 	mode = nvkm_longopt(device->cfgopt, "NvAGP", mode);
 
+	/* NV03 is an AGP 1.0, 1x-only card.  Some AGP 2.0+ host bridges (e.g. SiS
+	 * 735) mis-negotiate it to a higher rate while leaving the card's AGP
+	 * COMMAND at rate 0, so AGP transfers fail; the resulting failed writeback
+	 * raises a bus-error interrupt that storms and hard-locks the machine.
+	 * Force 1x, which is all the card supports.  NvAGP=<mode> still overrides. */
+	if (device->card_type == NV_03 && mode < 0)
+		mode = 1;
+
 	/* acquire bridge temporarily, so that we can copy its info */
 	if (!(pci->agp.bridge = agp_backend_acquire(pci->pdev))) {
 		nvkm_warn(subdev, "failed to acquire agp\n");
