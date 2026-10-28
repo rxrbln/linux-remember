@@ -59,6 +59,29 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 		nvkm_done(pgt);
 	}
 
+	/* NV03 DMA objects use the NV1 instance layout (NV1-HW-REF 6.1, confirmed
+	 * against nv3rm.vxd + rivafb nv3TablePRAMIN): dword0 = 0x00010000 |
+	 * adjust (the "always set" bit16 + the sub-page byte offset in [11:0]),
+	 * dword1 = limit, dword2 = frame0.  VRAM and the AGP aperture are linear
+	 * from frame0 (rivafb's all-VRAM object is a single frame covering 8 MiB),
+	 * so one clean page-aligned frame suffices; the DMA target/access come
+	 * from the CACHE1 DMA_TARGET register, not from object flag bits.  The
+	 * pusher dereferences DMA_PT = object + 8 = &frame0.  This differs from
+	 * NV04 in dword0 (no class/flags, bit16 set, adjust in [11:0] not [31:20])
+	 * and in the frame dwords (no flags2 access bits dirtying the address). */
+	if (device->card_type == NV_03) {
+		ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
+		if (ret)
+			return ret;
+		nvkm_kmap(*pgpuobj);
+		nvkm_wo32(*pgpuobj, 0x00, 0x00010000 | (u32)adjust);
+		nvkm_wo32(*pgpuobj, 0x04, length);
+		nvkm_wo32(*pgpuobj, 0x08, (u32)offset);
+		nvkm_wo32(*pgpuobj, 0x0c, (u32)offset);
+		nvkm_done(*pgpuobj);
+		return 0;
+	}
+
 	ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
 	if (ret == 0) {
 		nvkm_kmap(*pgpuobj);

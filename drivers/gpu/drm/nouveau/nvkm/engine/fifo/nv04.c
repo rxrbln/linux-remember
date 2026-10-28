@@ -96,17 +96,16 @@ nv04_chan_start(struct nvkm_chan *chan)
 	unsigned long flags;
 	u32 nv3_dmapt = 0, nv3_target = 2;
 
-	/* NV03 fetches the pushbuffer through a one-entry CACHE1 DMA TLB, not
-	 * the NV04 linear DMA instance; replicate the vendor RM channel-bind
-	 * (NV3RM ~0xb060).  DMA_PT points at the pushbuffer base (DMA_PUT in
-	 * RAMFC).  Read it before taking the fifo lock (nvkm_kmap may sleep).
-	 */
+	/* NV03 fetches the pushbuffer through the CACHE1 DMA TLB, not the NV04
+	 * linear DMA instance.  Replicate the vendor RM DMA-channel bind
+	 * (nv3rm.vxd fcn 0x153b1): DMA_PT is a RAMIN pointer to the pushbuffer
+	 * DMA object's PTE array (object dword2), which the hw dereferences to
+	 * translate the pushbuffer - NOT the pushbuffer data base.  chan->push->
+	 * addr is that object's RAMIN byte address (RAMFC+0x08 holds addr>>4), so
+	 * DMA_PT = push->addr + 8.  The object (nv04 dmaobj) dword2 already holds
+	 * frame|access, a valid NV3 PTE for the page-aligned pushbuffer. */
 	if (device->card_type == NV_03 && chan->push) {
-		struct nvkm_memory *ramfc = device->imem->ramfc;
-
-		nvkm_kmap(ramfc);
-		nv3_dmapt = nvkm_ro32(ramfc, chan->ramfc_offset + 0x00);
-		nvkm_done(ramfc);
+		nv3_dmapt = (u32)chan->push->addr + 8;
 		if (chan->push->memory &&
 		    nvkm_memory_target(chan->push->memory) != NVKM_MEM_TARGET_VRAM)
 			nv3_target = 3;
@@ -114,13 +113,21 @@ nv04_chan_start(struct nvkm_chan *chan)
 
 	spin_lock_irqsave(&fifo->lock, flags);
 	if (device->card_type == NV_03 && chan->push) {
-		nvkm_wr32(device, 0x00003204, chan->id);    /* CACHE1 DMA push1: chid */
-		nvkm_wr32(device, 0x00003200, 0x00080300);  /* CACHE1 DMA push state */
-		nvkm_wr32(device, 0x00003238, nv3_dmapt);   /* DMA_PT: pushbuffer base */
-		nvkm_wr32(device, 0x00003230, 0xffffffff);  /* DMA_TLB_TAG: invalidate */
-		nvkm_wr32(device, 0x0000322c, nv3_target);  /* DMA_TARGET: aperture */
-		nvkm_wr32(device, 0x00003234, 0x00000001);  /* DMA_TLB_PTE: valid */
-		nvkm_wr32(device, 0x00003218, 0x00000000);  /* DMA get/state reset */
+		nvkm_wr32(device, NV03_PFIFO_CACHES, 0);        /* quiesce FIFO */
+		nvkm_wr32(device, 0x00003240, 0x00000000);      /* NV3 DMA engine off */
+		nvkm_wr32(device, NV03_PFIFO_CACHE0_PUSH0, 0);  /* PIO cache push off */
+		nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH1, chan->id); /* select channel */
+		nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH0, 1);  /* CACHE1 push on */
+		nvkm_wr32(device, 0x00003238, nv3_dmapt);       /* DMA_PT: obj PTE array */
+		nvkm_wr32(device, 0x00003230, 0xffffffff);      /* DMA_TLB_TAG: invalidate */
+		nvkm_wr32(device, 0x00003234, 0x00000001);      /* DMA_TLB_PTE: valid */
+		nvkm_wr32(device, 0x0000322c, nv3_target);      /* DMA_TARGET: 2=VRAM 3=AGP */
+		nvkm_wr32(device, 0x00003228, 0x00000000);      /* DMA_GET (offset+adjust=0) */
+		nvkm_wr32(device, 0x00003224, 0x00000000);      /* DMA_PUT (empty ring) */
+		nvkm_wr32(device, 0x00003218, 0x00000000);      /* DMA state reset */
+		nvkm_wr32(device, 0x00003240, 0x00000001);      /* NV3 DMA engine on */
+		nvkm_wr32(device, NV03_PFIFO_CACHES, 1);        /* FIFO on */
+		nvkm_wr32(device, NV04_PFIFO_CACHE1_DMA_PUSH, 1); /* pusher on */
 	}
 	nvkm_mask(device, NV04_PFIFO_MODE, BIT(chan->id), BIT(chan->id));
 	spin_unlock_irqrestore(&fifo->lock, flags);
