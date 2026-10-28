@@ -507,7 +507,7 @@ nv04_gr_set_ctx_val(struct nvkm_device *device, u32 inst, u32 mask, u32 value)
 static bool
 nv04_gr_mthd_set_operation(struct nvkm_device *device, u32 inst, u32 data)
 {
-	u8 class = nvkm_rd32(device, 0x700000) & 0x000000ff;
+	u8 class = nvkm_rd32(device, 0x700000 + inst) & 0x000000ff;
 	if (data > 5)
 		return false;
 	/* Old versions of the objects only accept first three operations. */
@@ -1294,7 +1294,7 @@ nv04_gr_intr(struct nvkm_gr *base)
 
 	if (stat & NV_PGRAPH_INTR_NOTIFY) {
 		if (chan && (nsource & NV03_PGRAPH_NSOURCE_ILLEGAL_MTHD)) {
-			if (!nv04_gr_mthd(device, inst, mthd, data))
+			if (nv04_gr_mthd(device, inst, mthd, data))
 				show &= ~NV_PGRAPH_INTR_NOTIFY;
 		}
 	}
