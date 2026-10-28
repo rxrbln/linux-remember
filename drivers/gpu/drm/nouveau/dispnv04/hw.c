@@ -315,6 +315,11 @@ nouveau_hw_save_vga_fonts(struct drm_device *dev, bool save)
 	unsigned plane;
 	void __iomem *iovram;
 
+	/* NV03 wedges reading the VGA planes through the BAR1 fb aperture;
+	 * the console-font save/restore is non-essential, so skip it. */
+	if (drm->client.device.info.chipset < 0x04)
+		return;
+
 	if (nv_two_heads(dev))
 		NVSetOwner(dev, 0);
 
