@@ -13,6 +13,8 @@
  * here.
  *
  * /fairy-tale-mode off
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/module.h>
@@ -719,6 +721,15 @@ static void i830_cleanup(void)
  * that buffer out, we just fill 1KB and clflush it out, on the assumption
  * that it'll push whatever was in there out.  It appears to work.
  */
+/*
+ * Gen2 chipset flush: write back and invalidate all CPU caches first (as
+ * since 2010), or only drain this CPU's write combining buffers; i915
+ * clflushes objects written through cached CPU mappings before GPU use.
+ */
+static bool gen2_wbinvd = true;
+module_param(gen2_wbinvd, bool, 0644);
+MODULE_PARM_DESC(gen2_wbinvd, "Gen2 chipset flush writes back all CPU caches (default true)");
+
 static void i830_chipset_flush(void)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
@@ -726,7 +737,10 @@ static void i830_chipset_flush(void)
 	/* Forcibly evict everything from the CPU write buffers.
 	 * clflush appears to be insufficient.
 	 */
-	wbinvd_on_all_cpus();
+	if (READ_ONCE(gen2_wbinvd))
+		wbinvd_on_all_cpus();
+	else
+		wmb();
 
 	/* Now we've only seen documents for this magic bit on 855GM,
 	 * we hope it exists for the other gen2 chipsets...
