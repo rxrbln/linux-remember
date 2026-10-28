@@ -92,10 +92,30 @@ void
 nv04_chan_start(struct nvkm_chan *chan)
 {
 	struct nvkm_fifo *fifo = chan->cgrp->runl->fifo;
+	struct nvkm_device *device = fifo->engine.subdev.device;
 	unsigned long flags;
 
 	spin_lock_irqsave(&fifo->lock, flags);
-	nvkm_mask(fifo->engine.subdev.device, NV04_PFIFO_MODE, BIT(chan->id), BIT(chan->id));
+	/* NV03 fetches the pushbuffer through a one-entry CACHE1 DMA TLB rather
+	 * than the NV04 linear DMA instance; load it from the channel's push
+	 * buffer object (vendor RM NV3RM ~0xb060).  Without this the pusher has
+	 * no translation and never advances.
+	 */
+	if (device->card_type == NV_03 && chan->push) {
+		/* VRAM (2) unless the pushbuffer is in a host aperture (3).
+		 * chan->push->memory can be NULL (wrapped gpuobj), so default. */
+		u32 target = 2;
+
+		if (chan->push->memory &&
+		    nvkm_memory_target(chan->push->memory) != NVKM_MEM_TARGET_VRAM)
+			target = 3;
+
+		nvkm_wr32(device, 0x00003238, chan->push->addr >> 4); /* DMA_PT: pushbuffer */
+		nvkm_wr32(device, 0x0000322c, target);      /* DMA_TARGET: aperture */
+		nvkm_wr32(device, 0x00003230, 0xffffffff);  /* DMA_TLB_TAG: invalidate */
+		nvkm_wr32(device, 0x00003234, 0x00000001);  /* DMA_TLB_PTE: valid */
+	}
+	nvkm_mask(device, NV04_PFIFO_MODE, BIT(chan->id), BIT(chan->id));
 	spin_unlock_irqrestore(&fifo->lock, flags);
 }
 
