@@ -94,7 +94,7 @@ void tr_enc_lines(struct tr_enc *e, const struct tr_enc_state *s,
 		  const u32 *w, u32 n, bool point);
 int tr_enc_multi_check(const struct tr_enc_state *s, const u32 *w1, u32 n1,
 		       const u32 *ws, u32 ns, const u32 *wf, u32 nf);
-void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,
+void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s, u32 count,
 		  const u32 *w1, u32 n1, const u32 *ws, u32 ns,
 		  const u32 *wf, u32 nf);
 int tr_enc_strip_check(const struct tr_enc_state *s,

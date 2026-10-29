@@ -39,6 +39,7 @@ struct trident_submit {
 	u32 nr_bos;
 	bool emit;
 	int err;		/* first engine error while emitting */
+	u32 fifo_writes;	/* since the last FIFO room check */
 
 	struct tr_enc_state st;
 	bool ctx_valid;
@@ -78,6 +79,12 @@ int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
 				  (*status & mask) == want, 100, timeout_us);
 }
 
+/*
+ * The room bit stands for 8 writes: the vendor HAL checks it before every
+ * 8th engine write (counter 0xB0108964, on by default via 0xB0108960).
+ */
+#define TRIDENT_FIFO_BURST		8
+
 static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 {
 	struct trident_submit *s = container_of(e, struct trident_submit, enc);
@@ -91,11 +98,15 @@ static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 		s->err = trident_cmd_out(tdev, reg, val);
 		return;
 	}
-	if (trident_wait_status(tdev, TGE_STATUS, TGE_STATUS_FIFO, room,
-				TRIDENT_FIFO_TIMEOUT_US, &status)) {
-		s->err = -EIO;
-		return;
+	if (s->fifo_writes >= TRIDENT_FIFO_BURST) {
+		if (trident_wait_status(tdev, TGE_STATUS, TGE_STATUS_FIFO, room,
+					TRIDENT_FIFO_TIMEOUT_US, &status)) {
+			s->err = -EIO;
+			return;
+		}
+		s->fifo_writes = 0;
 	}
+	s->fifo_writes++;
 	TR_WRITE(reg, val);
 }
 
@@ -444,6 +455,7 @@ static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
 	const u32 head = sizeof(struct drm_trident_pkt_multi_tri) / 4;
 	struct drm_trident_pkt_multi_tri pkt;
 	const u32 *w1, *ws, *wf;
+	int count;
 
 	if (ndw < head)
 		return TR_REJECT(s, "multi pass packet of %u dwords", ndw);
@@ -459,8 +471,9 @@ static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
 	w1 = &data[head];
 	ws = &w1[pkt.tri_dwords];
 	wf = &ws[pkt.specular_dwords];
-	if (tr_enc_multi_check(&s->st, w1, pkt.tri_dwords, ws,
-			       pkt.specular_dwords, wf, pkt.fog_dwords))
+	count = tr_enc_multi_check(&s->st, w1, pkt.tri_dwords, ws,
+				   pkt.specular_dwords, wf, pkt.fog_dwords);
+	if (count < 0)
 		return TR_REJECT(s, "multi pass triangle setups");
 	if (!s->emit)
 		return 0;
@@ -470,7 +483,7 @@ static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
 		tr_end_3d(s);
 		tr_enc_3d_state(&s->enc, &s->st);
 	}
-	tr_enc_multi(&s->enc, &s->st, w1, pkt.tri_dwords, ws,
+	tr_enc_multi(&s->enc, &s->st, count, w1, pkt.tri_dwords, ws,
 		     pkt.specular_dwords, wf, pkt.fog_dwords);
 	s->st_dirty = true;
 	s->strip_ready = true;
@@ -809,6 +822,7 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 		goto out_unlock;
 
 	s.emit = true;
+	s.fifo_writes = TRIDENT_FIFO_BURST;
 	ret = tr_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (!ret)
 		ret = trident_cmd_flush(tdev);

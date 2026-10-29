@@ -242,19 +242,21 @@ struct drm_trident_pkt_strip_tri {
  * fog factor f in the alpha of the colour attribute, 1.0 = no fog):
  * untextured, TRIDENT_CTX_FOG makes TRIDENT_PKT_TRI blend the colour with
  * fog_color by f (no blending or alpha test then).  Textured triangles with
- * specular or fog take TRIDENT_PKT_MULTI_TRI: the textured triangle with Z
- * writes off, then optionally the specular colour added (Z and the colour
- * attribute without the alpha word, TRIDENT_SETUP_COLOR_RGB), then
- * optionally the fog pass (Z and colour, its alpha the fog factor; needs
- * TRIDENT_CTX_FOG).  Only the last pass writes Z, a fog pass after a
- * specular one tests for equal Z.  No blending, alpha test or texture key.
+ * specular or fog take TRIDENT_PKT_MULTI_TRI: the textured triangles, then
+ * optionally their specular colours added (Z and the colour attribute
+ * without the alpha word, TRIDENT_SETUP_COLOR_RGB), then optionally their
+ * fog passes (Z and colour, its alpha the fog factor; needs
+ * TRIDENT_CTX_FOG), each region with the same triangles in the same order.
+ * With Z written and several triangles, the textured pass writes Z and the
+ * later passes test for equal Z; otherwise each triangle is drawn on its
+ * own, only its last pass writing Z.  No blending, alpha test or texture key.
  */
 #define TRIDENT_SETUP_COLOR_RGB		0x00400000	/* 4 words: start, R, G, B */
 
 struct drm_trident_pkt_multi_tri {
-	__u32 tri_dwords;	/* the textured triangle, TRIDENT_PKT_TRI form */
-	__u32 specular_dwords;	/* 0 or the specular pass */
-	__u32 fog_dwords;	/* 0 or the fog pass */
+	__u32 tri_dwords;	/* the textured triangles, TRIDENT_PKT_TRI form */
+	__u32 specular_dwords;	/* 0 or the specular passes */
+	__u32 fog_dwords;	/* 0 or the fog passes */
 };
 
 /*

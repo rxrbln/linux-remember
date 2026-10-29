@@ -470,61 +470,135 @@ static void tr_enc_pass_state(struct tr_enc_state *st,
 	st->color_rgb = rgb;
 }
 
+/* The triangles of a pass region, each checked, or -1 */
+static int tr_enc_tri_count(const struct tr_enc_state *s, const u32 *w, u32 n)
+{
+	u32 pos = 0;
+	int len, count = 0;
+
+	while (pos < n) {
+		len = tr_enc_tri_check(s, &w[pos], n - pos);
+		if (len < 0)
+			return -1;
+		pos += len;
+		count++;
+	}
+	return count;
+}
+
 /*
  * Textured triangles with specular or fog (docs/trident-3d/FOGSPEC-NOTES.md):
- * the textured triangle, the specular colour (Z and colour without alpha)
- * and the fog pass (Z and colour, alpha the fog factor), each checked.
+ * the textured triangles, their specular colours (Z and colour without
+ * alpha) and fog passes (Z and colour, alpha the fog factor), each pass
+ * region with the same number of triangles.  Returns that number or -1.
  */
 int tr_enc_multi_check(const struct tr_enc_state *s, const u32 *w1, u32 n1,
 		       const u32 *ws, u32 ns, const u32 *wf, u32 nf)
 {
 	struct tr_enc_state st;
+	int count;
 
 	if (!s->tex || s->blend || s->alpha_test || s->tex_key || (nf && !s->fog) ||
-	    (!ns && !nf) || tr_enc_tri_check(s, w1, n1) != (int)n1)
+	    (!ns && !nf))
+		return -1;
+	count = tr_enc_tri_count(s, w1, n1);
+	if (count <= 0)
 		return -1;
 	tr_enc_pass_state(&st, s, true);
-	if (ns && tr_enc_tri_check(&st, ws, ns) != (int)ns)
+	if (ns && tr_enc_tri_count(&st, ws, ns) != count)
 		return -1;
 	tr_enc_pass_state(&st, s, false);
-	if (nf && tr_enc_tri_check(&st, wf, nf) != (int)nf)
+	if (nf && tr_enc_tri_count(&st, wf, nf) != count)
 		return -1;
-	return 0;
+	return count;
+}
+
+/* The later passes: specular adds, the fog pass lerps to TGE_COLOR_FG */
+static void tr_enc_pass_head(struct tr_enc *e, const struct tr_enc_state *s,
+			     bool specular, u32 z)
+{
+	tr_enc_prelude(e);
+	if (specular) {
+		OUT(TGE_CMD, TGE_OP_PIXEL_ADD);
+	} else {
+		OUT(TGE_COLOR_FG, s->fog_color);
+		OUT(TGE_CMD, TGE_OP_PIXEL_FOG_PASS);
+	}
+	OUT(TGE_CMD, z);
+}
+
+/* Fire and blocks of every triangle of a later pass region */
+static void tr_enc_pass_tris(struct tr_enc *e, const struct tr_enc_state *st,
+			     const u32 *w, u32 n)
+{
+	u32 pos;
+	int len;
+
+	for (pos = 0; pos < n; pos += len) {
+		len = tr_enc_tri_check(st, &w[pos], n - pos);
+		OUT(TGE_FIRE, tr_enc_fire(st));
+		tr_enc_blocks_end(e, st, &w[pos], len);
+	}
 }
 
 /*
- * As the vendor HAL draws them per triangle (0xB00CE310): only the last pass
- * writes Z, the earlier ones test it; a fog pass after a specular pass
- * tests for equal Z.
+ * Several triangles with Z written: pass 1 of all of them resolves the
+ * visibility and each later pass adds where Z is equal, the state words
+ * once per pass, as the vendor's equal Z fog pass after a specular pass.
+ * Otherwise per triangle as the vendor HAL draws them (0xB00CE310): only
+ * the last pass writes Z, the earlier ones test it.
  */
-void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,
+void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s, u32 count,
 		  const u32 *w1, u32 n1, const u32 *ws, u32 ns,
 		  const u32 *wf, u32 nf)
 {
 	const u32 z = tr_enc_zstate(s);
-	struct tr_enc_state st;
+	const u32 equal = (z & ~5u) | TGE_OP_ZFUNC_EQUAL;
+	const u32 pixel = s->modulate ? TGE_OP_PIXEL_MODULATE : tr_enc_pixel(s);
+	struct tr_enc_state sts, stf;
+	u32 p1 = 0, ps = 0, pf = 0, l1, ls, lf;
 
-	tr_enc_prelude(e);
-	OUT(TGE_CMD, s->modulate ? TGE_OP_PIXEL_MODULATE : tr_enc_pixel(s));
-	OUT(TGE_CMD, z | TGE_OP_ZWRITE_OFF);
-	tr_enc_tri(e, s, w1, n1);
+	tr_enc_pass_state(&sts, s, true);
+	tr_enc_pass_state(&stf, s, false);
 
-	if (ns) {
-		tr_enc_pass_state(&st, s, true);
+	if (count > 1 && s->depth && s->zwrite) {
 		tr_enc_prelude(e);
-		OUT(TGE_CMD, TGE_OP_PIXEL_ADD);
+		OUT(TGE_CMD, pixel);
 		OUT(TGE_CMD, z);
-		OUT(TGE_FIRE, tr_enc_fire(&st));
-		tr_enc_blocks_end(e, &st, ws, ns);
+		for (; p1 < n1; p1 += l1) {
+			l1 = tr_enc_tri_check(s, &w1[p1], n1 - p1);
+			tr_enc_tri(e, s, &w1[p1], l1);
+		}
+		if (ns) {
+			tr_enc_pass_head(e, s, true, equal);
+			tr_enc_pass_tris(e, &sts, ws, ns);
+		}
+		if (nf) {
+			tr_enc_pass_head(e, s, false, equal);
+			tr_enc_pass_tris(e, &stf, wf, nf);
+		}
+		return;
 	}
-	if (nf) {
-		tr_enc_pass_state(&st, s, false);
+
+	for (; p1 < n1; p1 += l1, ps += ls, pf += lf) {
+		l1 = tr_enc_tri_check(s, &w1[p1], n1 - p1);
+		ls = ns ? tr_enc_tri_check(&sts, &ws[ps], ns - ps) : 0;
+		lf = nf ? tr_enc_tri_check(&stf, &wf[pf], nf - pf) : 0;
+
 		tr_enc_prelude(e);
-		OUT(TGE_COLOR_FG, s->fog_color);
-		OUT(TGE_CMD, TGE_OP_PIXEL_FOG_PASS);
-		OUT(TGE_CMD, ns ? (z & ~5u) | TGE_OP_ZFUNC_EQUAL : z);
-		OUT(TGE_FIRE, tr_enc_fire(&st));
-		tr_enc_blocks_end(e, &st, wf, nf);
+		OUT(TGE_CMD, pixel);
+		OUT(TGE_CMD, z | TGE_OP_ZWRITE_OFF);
+		tr_enc_tri(e, s, &w1[p1], l1);
+		if (ns) {
+			tr_enc_pass_head(e, s, true, z);
+			OUT(TGE_FIRE, tr_enc_fire(&sts));
+			tr_enc_blocks_end(e, &sts, &ws[ps], ls);
+		}
+		if (nf) {
+			tr_enc_pass_head(e, s, false, ns ? equal : z);
+			OUT(TGE_FIRE, tr_enc_fire(&stf));
+			tr_enc_blocks_end(e, &stf, &wf[pf], lf);
+		}
 	}
 }
 
