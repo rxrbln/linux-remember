@@ -166,8 +166,8 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 
 	/* allocate memory for dma push buffer */
 	target = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT;
-	if (nouveau_vram_pushbuf)
-		target = NOUVEAU_GEM_DOMAIN_VRAM;
+	if (nouveau_vram_pushbuf || drm->client.device.info.chipset < 0x04)
+		target = NOUVEAU_GEM_DOMAIN_VRAM;	/* NV03: contiguous VRAM pushbuffer */
 
 	ret = nouveau_bo_new_map(cli, target, size, &chan->push.buffer);
 	if (ret) {
@@ -209,7 +209,8 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 		args.limit = chan->vmm->vmm.limit - 1;
 	} else
 	if (chan->push.buffer->bo.resource->mem_type == TTM_PL_VRAM) {
-		if (device->info.family == NV_DEVICE_INFO_V0_TNT) {
+		if (device->info.family == NV_DEVICE_INFO_V0_TNT &&
+		    device->info.chipset >= 0x04) {
 			struct nvkm_device *nvkm_device = nvxx_device(drm);
 
 			/* nv04 vram pushbuf hack, retarget to its location in
