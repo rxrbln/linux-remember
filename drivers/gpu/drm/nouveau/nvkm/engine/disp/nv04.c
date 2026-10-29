@@ -26,19 +26,20 @@
 
 #include <nvif/class.h>
 
-/* The PCRTC vblank interrupt bit (PCRTC_INTR/INTR_EN 0x600100/0x600140) is bit
- * 8 on NV03 but bit 0 on NV04+.  Arming the wrong bit leaves NV3's vblank
- * unarmed, so drm_crtc_wait_one_vblank() times out forever (WARN flood). */
-static inline u32
-nv04_disp_vblank_bit(struct nvkm_device *device)
-{
-	return device->card_type == NV_03 ? 0x00000100 : 0x00000001;
-}
+/* NV03 has no PCRTC at 0x600000: its vblank status/enable is bit 8 of the
+ * PGRAPH INTR/INTR_EN registers (rivafb maps PCRTC onto PGRAPH, VBlankBit
+ * 0x100), still raised on the PMC PCRTC bit 24 (hw verified) */
+#define NV03_PGRAPH_VBLANK 0x00000100
 
 static void
 nv04_head_vblank_put(struct nvkm_head *head)
 {
 	struct nvkm_device *device = head->disp->engine.subdev.device;
+
+	if (device->card_type == NV_03) {
+		nvkm_mask(device, 0x400140, NV03_PGRAPH_VBLANK, 0);
+		return;
+	}
 	nvkm_wr32(device, 0x600140 + (head->id * 0x2000) , 0x00000000);
 }
 
@@ -46,7 +47,13 @@ static void
 nv04_head_vblank_get(struct nvkm_head *head)
 {
 	struct nvkm_device *device = head->disp->engine.subdev.device;
-	nvkm_wr32(device, 0x600140 + (head->id * 0x2000), nv04_disp_vblank_bit(device));
+
+	if (device->card_type == NV_03) {
+		nvkm_wr32(device, 0x400100, NV03_PGRAPH_VBLANK);
+		nvkm_mask(device, 0x400140, NV03_PGRAPH_VBLANK, NV03_PGRAPH_VBLANK);
+		return;
+	}
+	nvkm_wr32(device, 0x600140 + (head->id * 0x2000) , 0x00000001);
 }
 
 static void
@@ -90,19 +97,28 @@ nv04_disp_intr(struct nvkm_disp *disp)
 {
 	struct nvkm_subdev *subdev = &disp->engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 crtc0 = nvkm_rd32(device, 0x600100);
-	u32 crtc1 = nvkm_rd32(device, 0x602100);
-	u32 vbit = nv04_disp_vblank_bit(device);
-	u32 pvideo;
+	u32 crtc0, crtc1, pvideo;
 
-	if (crtc0 & vbit) {
-		nvkm_disp_vblank(disp, 0);
-		nvkm_wr32(device, 0x600100, vbit);
+	if (device->card_type == NV_03) {
+		if (nvkm_rd32(device, 0x400100) & nvkm_rd32(device, 0x400140) &
+		    NV03_PGRAPH_VBLANK) {
+			nvkm_wr32(device, 0x400100, NV03_PGRAPH_VBLANK);
+			nvkm_disp_vblank(disp, 0);
+		}
+		return;
 	}
 
-	if (crtc1 & vbit) {
+	crtc0 = nvkm_rd32(device, 0x600100);
+	crtc1 = nvkm_rd32(device, 0x602100);
+
+	if (crtc0 & 0x00000001) {
+		nvkm_disp_vblank(disp, 0);
+		nvkm_wr32(device, 0x600100, 0x00000001);
+	}
+
+	if (crtc1 & 0x00000001) {
 		nvkm_disp_vblank(disp, 1);
-		nvkm_wr32(device, 0x602100, vbit);
+		nvkm_wr32(device, 0x602100, 0x00000001);
 	}
 
 	if (device->chipset >= 0x10 && device->chipset <= 0x40) {

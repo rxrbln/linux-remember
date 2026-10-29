@@ -1274,7 +1274,9 @@ nv04_gr_intr(struct nvkm_gr *base)
 	struct nv04_gr *gr = nv04_gr(base);
 	struct nvkm_subdev *subdev = &gr->base.engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 stat = nvkm_rd32(device, NV03_PGRAPH_INTR);
+	/* NV03 bit 8 is vblank, serviced by disp */
+	u32 stat = nvkm_rd32(device, NV03_PGRAPH_INTR) &
+		   (device->card_type == NV_03 ? ~0x00000100 : ~0);
 	u32 nsource = nvkm_rd32(device, NV03_PGRAPH_NSOURCE);
 	u32 nstatus = nvkm_rd32(device, NV03_PGRAPH_NSTATUS);
 	u32 addr = nvkm_rd32(device, NV04_PGRAPH_TRAPPED_ADDR);
@@ -1288,6 +1290,9 @@ nv04_gr_intr(struct nvkm_gr *base)
 	char msg[128], src[128], sta[128];
 	struct nv04_gr_chan *chan;
 	unsigned long flags;
+
+	if (device->card_type == NV_03 && !stat)
+		return;
 
 	spin_lock_irqsave(&gr->lock, flags);
 	chan = gr->chan[chid];
@@ -1443,6 +1448,18 @@ nv04_gr = {
 	}
 };
 
+/* NV03 objects use NV3 RAMHT tags and instance words, only the classes
+ * implemented for NV3 are exposed */
+static const struct nvkm_gr_func
+nv03_gr = {
+	.init = nv04_gr_init,
+	.intr = nv04_gr_intr,
+	.chan_new = nv04_gr_chan_new,
+	.sclass = {
+		{}
+	}
+};
+
 int
 nv04_gr_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst, struct nvkm_gr **pgr)
 {
@@ -1453,5 +1470,6 @@ nv04_gr_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst, st
 	spin_lock_init(&gr->lock);
 	*pgr = &gr->base;
 
-	return nvkm_gr_ctor(&nv04_gr, device, type, inst, true, &gr->base);
+	return nvkm_gr_ctor(device->card_type == NV_03 ? &nv03_gr : &nv04_gr,
+			    device, type, inst, true, &gr->base);
 }
