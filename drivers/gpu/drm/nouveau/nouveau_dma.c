@@ -73,8 +73,12 @@ READ_GET(struct nouveau_channel *chan, uint64_t *prev_get, int *timeout)
 	return (val - chan->push.addr) >> 2;
 }
 
-/* NV03 has no DMA pusher, the kernel feeds CACHE1 by PIO (nvkm fifo/nv04.c);
- * a put behind the current one is a wrap, submit up to the jump */
+MODULE_PARM_DESC(nv03dma, "NV03: DMA pusher for GART push buffers (default 0 = PIO)");
+static int nouveau_nv03dma;
+module_param_named(nv03dma, nouveau_nv03dma, int, 0400);
+
+/* NV03: the kernel feeds CACHE1 by PIO (nvkm fifo/nv04.c), its own ring is
+ * always PIO; a put behind the current one is a wrap, submit up to the jump */
 void
 nv03_dma_put(struct nouveau_channel *chan, int put)
 {
@@ -84,7 +88,7 @@ nv03_dma_put(struct nouveau_channel *chan, int put)
 	if (end > chan->dma.put)
 		nv03_fifo_pio_submit(device->fifo, chan->chid,
 				     (u32 *)chan->push.buffer->kmap.virtual +
-				     chan->dma.put, end - chan->dma.put);
+				     chan->dma.put, end - chan->dma.put, 0, 0);
 }
 
 int
@@ -116,7 +120,16 @@ nv03_dma_submit(struct nouveau_channel *chan, struct nouveau_bo *nvbo,
 		ptr = tmp;
 	}
 
-	ret = nv03_fifo_pio_submit(device->fifo, chan->chid, ptr, length / 4);
+	/* GART push buffers optionally through the DMA pusher: nvbo->offset is
+	 * the offset in the channel's GART ctxdma (PCI VM or AGP aperture) */
+	if (nouveau_nv03dma && !is_iomem && nvif_object_constructed(&chan->gart) &&
+	    nvbo->bo.resource->mem_type == TTM_PL_TT)
+		ret = nv03_fifo_pio_submit(device->fifo, chan->chid, ptr,
+					   length / 4, chan->gart.handle,
+					   nvbo->offset + offset);
+	else
+		ret = nv03_fifo_pio_submit(device->fifo, chan->chid, ptr,
+					   length / 4, 0, 0);
 	kvfree(tmp);
 	return ret;
 }

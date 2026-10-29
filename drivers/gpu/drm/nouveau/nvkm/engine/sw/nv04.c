@@ -43,7 +43,10 @@ struct nv04_sw_chan {
 static bool
 nv03_sw_idle(struct nvkm_device *device)
 {
-	return (nvkm_rd32(device, 0x003214) & 0x00000010) &&
+	/* DMA pusher done (count 0, not busy), CACHE1 empty, PGRAPH idle */
+	return !(nvkm_rd32(device, 0x003224) & 0x00fffffc) &&
+	       !(nvkm_rd32(device, 0x003220) & 0x00000010) &&
+	       (nvkm_rd32(device, 0x003214) & 0x00000010) &&
 	       !(nvkm_rd32(device, 0x4006b0) & 0x00000001);
 }
 

@@ -53,10 +53,17 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 	 * 0x00010000 | adjust, dword1 = limit, then one frame|3 PTE per page and
 	 * a 0xffffffff terminator.  Targets (RM memtype classifier fcn 0xb8a5):
 	 * 0 VRAM with VRAM offsets (rivafb's PRAMIN 0x500 object), 2 PCI system
-	 * memory, 3 AGP, both with bus addresses. */
+	 * memory, 3 AGP, both with bus addresses.  rivafb's VRAM object has no
+	 * terminator either. */
 	if (device->card_type == NV_03) {
 		u32 tgt, npages = (u32)((adjust + length) >> 12) + 1;
 		u32 i;
+
+		/* the whole PCI GART: the live VM page table (NV03 header), the
+		 * copied PTEs below would go stale on later GART mappings */
+		if (dmaobj->clone && !dmaobj->base.start)
+			return nvkm_gpuobj_wrap(device->mmu->vmm->pd->pt[0]->memory,
+						pgpuobj);
 
 		switch (dmaobj->base.target) {
 		case NV_MEM_TARGET_VRAM:

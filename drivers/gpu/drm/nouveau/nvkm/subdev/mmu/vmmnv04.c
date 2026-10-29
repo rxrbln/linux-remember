@@ -153,7 +153,11 @@ nv04_vmm_new(struct nvkm_mmu *mmu, bool managed, u64 addr, u64 size,
 
 	mem = vmm->pd->pt[0]->memory;
 	nvkm_kmap(mem);
-	nvkm_wo32(mem, 0x00000, 0x0002103d); /* PCI, RW, PT, !LN */
+	/* NV03: the page table is an NV1 style DMA object, PCI target 2 */
+	if (mmu->subdev.device->card_type == NV_03)
+		nvkm_wo32(mem, 0x00000, 0x02010000);
+	else
+		nvkm_wo32(mem, 0x00000, 0x0002103d); /* PCI, RW, PT, !LN */
 	nvkm_wo32(mem, 0x00004, vmm->limit - 1);
 	nvkm_done(mem);
 	return 0;

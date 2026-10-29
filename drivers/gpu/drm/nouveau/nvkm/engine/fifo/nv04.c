@@ -51,10 +51,15 @@ nv04_chan_stop(struct nvkm_chan *chan)
 	u32 data = chan->ramfc_offset;
 	u32 chid;
 
-	/* NV03: PIO only, a channel runs only while the kernel submits for it;
-	 * a reused chid reloads its contexts (nv04_chan_ramfc_write) */
-	if (device->card_type == NV_03)
+	/* NV03: a channel runs only while the kernel submits for it, a reused
+	 * chid reloads its contexts (nv04_chan_ramfc_write); let a DMA
+	 * transfer of it finish before its ctxdma goes away */
+	if (device->card_type == NV_03) {
+		if ((nvkm_rd32(device, NV03_PFIFO_CACHE1_PUSH1) &
+		     fifo->chid->mask) == chan->id)
+			nv03_fifo_dma_wait(device);
 		return;
+	}
 
 	/* prevent fifo context switches */
 	spin_lock_irqsave(&fifo->lock, flags);
@@ -161,6 +166,72 @@ nv03_fifo_pio_idle(struct nvkm_device *device)
 			break;
 	) < 0)
 		return -ETIMEDOUT;
+	return 0;
+}
+
+/* NV03 DMA pusher (nv3rm.vxd 0x15928/0x15bab, nv3ogl.dll 0x6958db73,
+ * docs/nv03/agent-nv3-dma.md): no ring, one transfer of COUNT bytes from
+ * byte offset GET of a system memory ctxdma at a time */
+#define NV03_PFIFO_CONFIG_0		0x00002200
+#define NV03_PFIFO_CACHE1_DMA_RESET	0x00003218
+#define NV03_PFIFO_CACHE1_DMA_PUSH	0x00003220
+#define NV03_PFIFO_CACHE1_DMA_COUNT	0x00003224
+#define NV03_PFIFO_CACHE1_DMA_GET	0x00003228
+#define NV03_PFIFO_CACHE1_DMA_TARGET	0x0000322c
+#define NV03_PFIFO_CACHE1_DMA_TLB_TAG	0x00003230
+#define NV03_PFIFO_CACHE1_DMA_TLB_PTE	0x00003234
+#define NV03_PFIFO_CACHE1_DMA_PT	0x00003238
+
+/* shorter hw runs are cheaper by PIO than a kick */
+#define NV03_DMA_MIN_DWORDS		32
+
+/* count 0 (RM idle test 0x1a9a1) and not busy (bit 4, ICD 0x6958dca7) */
+int
+nv03_fifo_dma_wait(struct nvkm_device *device)
+{
+	if (nvkm_msec(device, 2000,
+		if (!(nvkm_rd32(device, NV03_PFIFO_CACHE1_DMA_COUNT) & 0x00fffffc) &&
+		    !(nvkm_rd32(device, NV03_PFIFO_CACHE1_DMA_PUSH) & 0x00000010))
+			break;
+	) < 0)
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/* RM kick 0x15bab on the channel already current in CACHE1 and PGRAPH; the
+ * vendor starts a transfer only with CACHE1 drained and PGRAPH idle */
+static int
+nv03_fifo_dma_kick(struct nvkm_device *device, int chid, u32 inst, u32 target,
+		   u32 get, u32 bytes)
+{
+	int ret;
+
+	ret = nv03_fifo_dma_wait(device);
+	if (ret)
+		return ret;
+	ret = nv03_fifo_pio_idle(device);
+	if (ret)
+		return ret;
+
+	/* push data written through write-combined mappings */
+	wmb();
+	nvkm_wr32(device, NV03_PFIFO_CACHES, 0);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 0);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH0, 0);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_PUSH, 0);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH1, chid);
+	nvkm_wr32(device, NV03_PFIFO_CONFIG_0, 0x007c0300);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_PT, inst + 8);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_TLB_TAG, 0xffffffff);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_TLB_PTE, 0x00000001);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_TARGET, target);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_RESET, 0);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_GET, get);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_COUNT, bytes);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 1);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_PUSH0, 1);
+	nvkm_wr32(device, NV03_PFIFO_CACHES, 1);
+	nvkm_wr32(device, NV03_PFIFO_CACHE1_DMA_PUSH, 1);
 	return 0;
 }
 
@@ -316,50 +387,29 @@ nv03_fifo_sw_exec(struct nvkm_fifo *fifo, int chid, u32 ctx, u32 mthd, u32 data,
 	return 0;
 }
 
-/* Submit a nouveau (NV04 header format) command stream by PIO.  Methods of
- * software objects (NV_SW: fences) and the RM software methods of hw objects
- * are executed here, everything else goes to the hw. */
-int
-nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
-		     u32 dwords)
-{
-	struct nvkm_device *device = fifo->engine.subdev.device;
-	struct nvkm_ramht *ramht = device->imem->ramht;
-	u32 user = NV03_USER(chid), free = 0, i = 0, cur, subc_ctx[8];
+struct nv03_submit {
+	struct nvkm_fifo *fifo;
+	int chid;
+	const u32 *push;
+	u32 subc_ctx[8];
 	u16 m2mf[3];
-	struct nvkm_chan *chan;
-	unsigned long flags;
-	bool reload;
+	u32 free;
+	bool dma;	/* a transfer may be in flight */
+};
+
+/* Feed push[from..to) to CACHE1 by PIO.  Methods of software objects
+ * (NV_SW: fences) and the RM software methods of hw objects are executed
+ * here, everything else goes to the hw. */
+static int
+nv03_fifo_pio_range(struct nv03_submit *sub, u32 i, u32 to)
+{
+	struct nvkm_device *device = sub->fifo->engine.subdev.device;
+	struct nvkm_ramht *ramht = device->imem->ramht;
+	u32 user = NV03_USER(sub->chid);
 	int ret = 0;
 
-	chan = nvkm_chan_get_chid(&fifo->engine, chid, &flags);
-	if (!chan)
-		return -ENODEV;
-	memcpy(subc_ctx, chan->nv03_subc, sizeof(subc_ctx));
-	memcpy(m2mf, chan->nv03_m2mf, sizeof(m2mf));
-	reload = chan->nv03_reload;
-	chan->nv03_reload = false;
-	nvkm_chan_put(&chan, flags);
-
-	mutex_lock(&fifo->mutex);
-	cur = nvkm_rd32(device, NV03_PFIFO_CACHE1_PUSH1) & fifo->chid->mask;
-	if (cur != chid || reload)
-		nv03_fifo_switch(fifo, cur, chid);
-
-	/* PGRAPH has its own current channel (CTX_USER, 0x7f none), it is reset
-	 * by a gr (re)init independently of PFIFO */
-	cur = (nvkm_rd32(device, 0x400194) >> 24) & 0x7f;
-	if (cur != chid || reload) {
-		nvkm_wr32(device, NV03_PFIFO_CACHES, 0);
-		nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 0);
-		if (nv03_gr_chan_switch(device->gr, cur, chid))
-			nvkm_warn(&fifo->engine.subdev, "PGRAPH not idle\n");
-		nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 1);
-		nvkm_wr32(device, NV03_PFIFO_CACHES, 1);
-	}
-
-	while (i < dwords && !ret) {
-		u32 hdr  = push[i++];
+	while (i < to && !ret) {
+		u32 hdr  = sub->push[i++];
 		u32 op   = hdr >> 29;
 		u32 subc = (hdr >> 13) & 7;
 		u32 mthd = hdr & 0x00001ffc;
@@ -367,26 +417,38 @@ nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
 
 		if (op == 1)	/* no jumps: streams are submitted directly */
 			continue;
-		for (; cnt && i < dwords; cnt--, i++) {
-			u32 data = push[i], ctx = subc_ctx[subc];
+		for (; cnt && i < to; cnt--, i++) {
+			u32 data = sub->push[i], ctx = sub->subc_ctx[subc];
 
 			if (!mthd) {
-				ctx = subc_ctx[subc] = nvkm_ramht_ctx(ramht, chid, data);
+				ctx = sub->subc_ctx[subc] =
+					nvkm_ramht_ctx(ramht, sub->chid, data);
 				if (ctx & 0x80000000)
 					goto next;
 			} else
 			if (ctx & 0x80000000) {
 				/* fences only record, sw/nv04 completes them once
 				 * the hw is idle */
-				nvkm_sw_mthd(device->sw, chid, subc, mthd, data);
-				goto next;
-			} else
-			if (nv03_fifo_sw_mthd((ctx >> 16) & 0x7f, mthd)) {
-				ret = nv03_fifo_sw_exec(fifo, chid, ctx, mthd, data, m2mf);
+				nvkm_sw_mthd(device->sw, sub->chid, subc, mthd, data);
 				goto next;
 			}
 
-			ret = nv03_fifo_pio_wait(device, user, &free);
+			/* PIO and software methods follow a DMA transfer */
+			if (sub->dma) {
+				ret = nv03_fifo_dma_wait(device);
+				if (ret)
+					break;
+				sub->dma = false;
+				sub->free = 0;
+			}
+
+			if (mthd && nv03_fifo_sw_mthd((ctx >> 16) & 0x7f, mthd)) {
+				ret = nv03_fifo_sw_exec(sub->fifo, sub->chid, ctx,
+							mthd, data, sub->m2mf);
+				goto next;
+			}
+
+			ret = nv03_fifo_pio_wait(device, user, &sub->free);
 			if (ret)
 				break;
 			nvkm_wr32(device, user + NV03_USER_SUBC(subc) + mthd, data);
@@ -395,22 +457,158 @@ next:
 				mthd += 4;
 		}
 	}
+	return ret;
+}
+
+/* Length of the packet at push[i] if the DMA pusher may carry it: plain
+ * incrementing, complete, only hw objects and no RM software methods;
+ * else 0.  Hw SET_OBJECTs are tracked for the following packets. */
+static u32
+nv03_fifo_dma_packet(struct nv03_submit *sub, u32 i, u32 to)
+{
+	struct nvkm_ramht *ramht = sub->fifo->engine.subdev.device->imem->ramht;
+	u32 hdr  = sub->push[i];
+	u32 subc = (hdr >> 13) & 7;
+	u32 mthd = hdr & 0x00001ffc;
+	u32 cnt  = (hdr >> 18) & 0x000007ff;
+	u32 ctx  = sub->subc_ctx[subc], k;
+
+	if ((hdr >> 29) || !cnt || i + 1 + cnt > to)
+		return 0;
+	for (k = 0; k < cnt; k++, mthd += 4) {
+		if (!mthd)
+			ctx = nvkm_ramht_ctx(ramht, sub->chid, sub->push[i + 1 + k]);
+		if ((ctx & 0x80000000) ||
+		    (mthd && nv03_fifo_sw_mthd((ctx >> 16) & 0x7f, mthd)))
+			return 0;
+	}
+	sub->subc_ctx[subc] = ctx;
+	return 1 + cnt;
+}
+
+/* hw run push[from..to): kicked from the ctxdma, short runs by PIO */
+static int
+nv03_fifo_dma_run(struct nv03_submit *sub, u32 from, u32 to, u32 inst,
+		  u32 target, u32 base, const u32 *ctx_from)
+{
+	struct nvkm_device *device = sub->fifo->engine.subdev.device;
+	int ret;
+
+	if (from == to)
+		return 0;
+	if (to - from < NV03_DMA_MIN_DWORDS) {
+		/* PIO replays the run's SET_OBJECTs from its start context */
+		memcpy(sub->subc_ctx, ctx_from, sizeof(sub->subc_ctx));
+		return nv03_fifo_pio_range(sub, from, to);
+	}
+	ret = nv03_fifo_dma_kick(device, sub->chid, inst, target,
+				 base + from * 4, (to - from) * 4);
+	sub->dma = !ret;
+	return ret;
+}
+
+/* Submit a nouveau (NV04 header format) command stream.  dma_handle != 0
+ * names the system memory ctxdma holding it at byte offset dma_offset: runs
+ * of hw-only packets then go through the DMA pusher, the rest by PIO. */
+int
+nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
+		     u32 dwords, u32 dma_handle, u32 dma_offset)
+{
+	struct nvkm_device *device = fifo->engine.subdev.device;
+	struct nv03_submit sub = { .fifo = fifo, .chid = chid, .push = push };
+	u32 inst = 0, target = 0, run_ctx[8], i, rs, n;
+	struct nvkm_chan *chan;
+	unsigned long flags;
+	bool reload;
+	int ret = 0;
+
+	chan = nvkm_chan_get_chid(&fifo->engine, chid, &flags);
+	if (!chan)
+		return -ENODEV;
+	memcpy(sub.subc_ctx, chan->nv03_subc, sizeof(sub.subc_ctx));
+	memcpy(sub.m2mf, chan->nv03_m2mf, sizeof(sub.m2mf));
+	reload = chan->nv03_reload;
+	chan->nv03_reload = false;
+	nvkm_chan_put(&chan, flags);
+
+	mutex_lock(&fifo->mutex);
+	/* a transfer of the last submit may still run */
+	sub.dma = true;
+
+	if (dma_handle) {
+		u32 ctx = nvkm_ramht_ctx(device->imem->ramht, chid, dma_handle);
+
+		inst = (ctx & 0xffff) << 4;
+		target = nvkm_instmem_rd32(device->imem, inst) >> 24;
+		if (!ctx || (target != 2 && target != 3))
+			dma_handle = 0;
+	}
+
+	n = nvkm_rd32(device, NV03_PFIFO_CACHE1_PUSH1) & fifo->chid->mask;
+	if (n != chid || reload) {
+		ret = nv03_fifo_dma_wait(device);
+		sub.dma = false;
+		if (!ret)
+			nv03_fifo_switch(fifo, n, chid);
+	}
+
+	/* PGRAPH has its own current channel (CTX_USER, 0x7f none), it is reset
+	 * by a gr (re)init independently of PFIFO */
+	n = (nvkm_rd32(device, 0x400194) >> 24) & 0x7f;
+	if (!ret && (n != chid || reload)) {
+		if (sub.dma)
+			ret = nv03_fifo_dma_wait(device);
+		sub.dma = false;
+		nvkm_wr32(device, NV03_PFIFO_CACHES, 0);
+		nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 0);
+		if (nv03_gr_chan_switch(device->gr, n, chid))
+			nvkm_warn(&fifo->engine.subdev, "PGRAPH not idle\n");
+		nvkm_wr32(device, NV03_PFIFO_CACHE1_PULL0, 1);
+		nvkm_wr32(device, NV03_PFIFO_CACHES, 1);
+	}
+
+	if (!ret && !dma_handle)
+		ret = nv03_fifo_pio_range(&sub, 0, dwords);
+
+	for (i = rs = 0; !ret && dma_handle && i < dwords; ) {
+		if (i == rs)
+			memcpy(run_ctx, sub.subc_ctx, sizeof(run_ctx));
+		n = nv03_fifo_dma_packet(&sub, i, dwords);
+		if (n) {
+			i += n;
+			continue;
+		}
+		ret = nv03_fifo_dma_run(&sub, rs, i, inst, target, dma_offset,
+					run_ctx);
+		if (ret)
+			break;
+		n = (push[i] >> 29) == 1 ? i + 1 :
+		    min_t(u32, i + 1 + ((push[i] >> 18) & 0x7ff), dwords);
+		ret = nv03_fifo_pio_range(&sub, i, n);
+		rs = i = n;
+	}
+	if (!ret && dma_handle)
+		ret = nv03_fifo_dma_run(&sub, rs, dwords, inst, target,
+					dma_offset, run_ctx);
 	mutex_unlock(&fifo->mutex);
 
 	chan = nvkm_chan_get_chid(&fifo->engine, chid, &flags);
 	if (chan) {
-		memcpy(chan->nv03_subc, subc_ctx, sizeof(subc_ctx));
-		memcpy(chan->nv03_m2mf, m2mf, sizeof(m2mf));
+		memcpy(chan->nv03_subc, sub.subc_ctx, sizeof(sub.subc_ctx));
+		memcpy(chan->nv03_m2mf, sub.m2mf, sizeof(sub.m2mf));
 		nvkm_chan_put(&chan, flags);
 	}
 	if (ret)
-		nvkm_error(&fifo->engine.subdev, "ch %d PIO submit: %d "
+		nvkm_error(&fifo->engine.subdev, "ch %d submit: %d "
 			   "(pgraph intr %08x/%08x trap %08x %08x user %08x "
-			   "ctrl %08x fe %08x switch %08x)\n", chid, ret,
+			   "ctrl %08x fe %08x switch %08x dma %08x %08x)\n",
+			   chid, ret,
 			   nvkm_rd32(device, 0x400100), nvkm_rd32(device, 0x400104),
 			   nvkm_rd32(device, 0x4006b4), nvkm_rd32(device, 0x4006b8),
 			   nvkm_rd32(device, 0x400194), nvkm_rd32(device, 0x400190),
-			   nvkm_rd32(device, 0x4006a4), nvkm_rd32(device, 0x400180));
+			   nvkm_rd32(device, 0x4006a4), nvkm_rd32(device, 0x400180),
+			   nvkm_rd32(device, NV03_PFIFO_CACHE1_DMA_PUSH),
+			   nvkm_rd32(device, NV03_PFIFO_CACHE1_DMA_COUNT));
 	return ret;
 }
 

@@ -53,7 +53,9 @@ struct nvkm_chan {
 };
 
 struct nvkm_chan *nvkm_chan_get_chid(struct nvkm_engine *, int id, unsigned long *irqflags);
-int nv03_fifo_pio_submit(struct nvkm_fifo *, int chid, const u32 *push, u32 dwords);
+int nv03_fifo_pio_submit(struct nvkm_fifo *, int chid, const u32 *push, u32 dwords,
+			 u32 dma_handle, u32 dma_offset);
+int nv03_fifo_dma_wait(struct nvkm_device *);
 struct nvkm_chan *nvkm_chan_get_inst(struct nvkm_engine *, u64 inst, unsigned long *irqflags);
 void nvkm_chan_put(struct nvkm_chan **, unsigned long irqflags);
 
