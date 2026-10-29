@@ -292,7 +292,9 @@ struct drm_trident_pkt_multi_tri {
  * pixels apart; the order bits (top, middle, bottom vertex, the rows they
  * share) as the positions give them.  Z with a depth buffer (z * 2^20),
  * colour without a texture or with TRIDENT_CTX_MODULATE, texture
- * coordinates 12.4 texels, W with TRIDENT_CTX_PERSPECTIVE.
+ * coordinates 12.4 texels, W with TRIDENT_CTX_PERSPECTIVE.  Any texture
+ * filter and mipmapping; not with the texture key, constant alpha or
+ * modulate under blending.
  */
 #define TRIDENT_VTX_FULL		0x8000
 #define TRIDENT_VTX_Z			0x1000

@@ -502,7 +502,7 @@ static int tr_pkt_vtx(struct trident_submit *s, const u32 *data, u32 ndw)
 	if (!s->ctx_valid)
 		return TR_REJECT(s, "vertices without context");
 	if (TR_ENC_CONST_ALPHA(&s->st) || (s->st.modulate && s->st.blend) ||
-	    (s->st.tex && (s->st.tex_key || s->st.bilinear || s->st.mipmap)))
+	    (s->st.tex && s->st.tex_key))
 		return TR_REJECT(s, "vertex setup in this state");
 	for (pos = 0; pos < ndw; pos += len) {
 		len = tr_enc_vtx_check(&s->st, &data[pos], ndw - pos);
