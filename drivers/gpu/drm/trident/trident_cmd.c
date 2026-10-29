@@ -10,7 +10,8 @@
  * consecutive registers in one record, kicked through 0x2348..0x2368 and
  * polled through 0x2370 bit 8.  The vendor uses AGP memory; this driver
  * uses a coherent PCI buffer, read with plain PCI cycles (0x2368 bit 0
- * clear), which is not verified on a card yet: opt in with cmd_dma=1.
+ * clear), which is not verified on a card yet: opt in with cmd_dma=1.  A
+ * 9750 rev f3 (PCI, no AGP capability) reads the whole block as all ones.
  */
 
 #include <linux/dma-mapping.h>
@@ -72,6 +73,11 @@ int trident_cmd_init(struct trident_device *tdev)
 
 	if (!trident_cmd_dma)
 		return 0;
+	/* a 9750 rev f3 without AGP capability does not decode the block */
+	if (trident_cmd_status(tdev) == 0xffffffff) {
+		drm_info(&tdev->drm, "no command list DMA, using MMIO\n");
+		return 0;
+	}
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
