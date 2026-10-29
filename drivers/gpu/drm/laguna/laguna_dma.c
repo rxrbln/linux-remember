@@ -31,6 +31,7 @@ MODULE_PARM_DESC(dlist, "Use bus master display lists, otherwise program the eng
 
 /* Room for the list end: wait idle, fence, 0x6c800000, halt */
 #define LG_DL_TAIL_DWORDS	4
+#define LG_DL_HEAD_DWORDS	1
 #define LG_SLOT_USABLE		(LG_SLOT_SIZE - LG_DL_TAIL_DWORDS * sizeof(u32))
 #define LG_DL_POOL_HEAD		8
 
@@ -715,7 +716,8 @@ int lg_emit(struct lg_device *ldev, const u32 *dw, u32 n)
 	__le32 *p;
 	int ret;
 
-	if (WARN_ON(!n || need > LG_SLOT_USABLE))
+	if (WARN_ON(!n || need > LG_SLOT_USABLE -
+				   LG_DL_HEAD_DWORDS * sizeof(u32)))
 		return -EINVAL;
 
 	if (ldev->tail + need > LG_SLOT_USABLE) {
@@ -725,6 +727,15 @@ int lg_emit(struct lg_device *ldev, const u32 *dw, u32 n)
 	}
 
 	p = ldev->slot[(ldev->seq_queued + 1) % LG_SLOTS].cpu + ldev->tail / 4;
+	/* Every vendor list starts with its fence, never with a primitive
+	 * after the previous list's 0x6c800000 and branch: the tag of the
+	 * previous batch, written already
+	 */
+	if (!ldev->tail && ldev->use_dl) {
+		*p++ = cpu_to_le32(LG_DL_FENCE | LG_DL_CONTROL_INIT |
+				   (lg_tag(ldev, ldev->seq_queued) << 8));
+		ldev->tail = LG_DL_HEAD_DWORDS * sizeof(u32);
+	}
 	/* The list processor fetches little-endian, independent of the host */
 	for (i = 0; i < n; i++)
 		p[i] = cpu_to_le32(dw[i]);

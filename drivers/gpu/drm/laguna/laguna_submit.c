@@ -91,6 +91,8 @@ struct lg_submit {
 	u32 tex_filter;		/* 0x412c top byte of the texture's filter */
 	u32 ckey_high;		/* colour key high RGB888 */
 	u32 blend_src, blend_dst;	/* 0x40c4 / 0x40c8 as last written */
+	bool dl_waited;		/* lists: texture waits since the last draw */
+	bool dl_flushed;	/* lists: cache flush draw since the last wait */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -230,6 +232,8 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	s->ckey_high = 0;
 	s->blend_src = LG_BLEND_OFF_SRC;
 	s->blend_dst = LG_BLEND_OFF_DST;
+	s->dl_waited = false;
+	s->dl_flushed = false;
 
 	/* The HAL's state upload blocks (CLVMD3D, run-tri.py --dlist) */
 	dw[0] = LG_DL_WRITE3D(0x4100, 1);
@@ -341,6 +345,16 @@ static u32 lg_texel_bits(u32 control)
 	}
 }
 
+/* The HAL's waits at the start of a batch with an AGP texture */
+static int lg_tex_wait(struct lg_submit *s)
+{
+	u32 dw[2] = { LG_DL_WAIT | LG_ES_TEX_BUSY, LG_DL_WAIT | LG_ES_TEX_BUSY };
+
+	s->dl_waited = true;
+	s->dl_flushed = false;
+	return lg_out(s, dw, 2);
+}
+
 static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 {
 	struct drm_laguna_pkt_texture pkt;
@@ -387,6 +401,17 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 	 * their bus address (0xb00b88fb); the colour key high byte follows
 	 * the bilinear filter (412c = 0x03000000)
 	 */
+	/* A HAL batch starts with the waits, its slot follows them: the slot
+	 * must not change the texture while a flush draw or a draw from a
+	 * linear texture still runs (run-tri.py --tex --agp --mips 3)
+	 */
+	if (s->emit && s->ldev->use_dl && (linear || s->dl_flushed) &&
+	    !s->dl_waited) {
+		ret = lg_tex_wait(s);
+		if (ret)
+			return ret;
+	}
+
 	dw[0] = LG_DL_SLOT;
 	dw[1] = LG_DL_WRITE3D(LG_3D_TEX_CONTROL, 2);
 	dw[2] = pkt.control | LG_TEX_ENABLE;
@@ -618,13 +643,6 @@ static int lg_batch_cost(struct lg_submit *s, u64 pixels)
  * flushes by MMIO (0xb00b2387).  The flush draw uses 0x40c4 / 0x40c8, the
  * HAL restores its blend factors (ctx+0x8c / 0x90, 0xb00b7b42 when off).
  */
-static int lg_tex_wait(struct lg_submit *s)
-{
-	u32 dw[2] = { LG_DL_WAIT | LG_ES_TEX_BUSY, LG_DL_WAIT | LG_ES_TEX_BUSY };
-
-	return lg_out(s, dw, 2);
-}
-
 static int lg_tex_flush(struct lg_submit *s)
 {
 	u32 rc = lg_render(s), dw[25];
@@ -663,6 +681,8 @@ static int lg_tex_flush(struct lg_submit *s)
 	dw[19] = s->blend_dst;
 	dw[20] = LG_DL_WRITE3D(LG_3D_LINE_STEPS, 1);
 	dw[21] = 0;
+	s->dl_waited = false;
+	s->dl_flushed = true;
 	return lg_out(s, dw, 22);
 }
 
@@ -701,7 +721,7 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			u32 bit26 = 0;
 
 			if (tex && s->tex_linear) {
-				if (!flush && s->ldev->use_dl) {
+				if (!flush && s->ldev->use_dl && !s->dl_waited) {
 					ret = lg_tex_wait(s);
 					if (ret)
 						return ret;
@@ -721,6 +741,7 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			data[pos] |= bit26;
 			ret = lg_out(s, &data[pos], n + 1);
 			data[pos] &= ~bit26;
+			s->dl_waited = false;
 			if (!ret)
 				ret = lg_batch_cost(s, s->prim_cost);
 			if (ret)
@@ -887,6 +908,8 @@ static int lg_submit_parse(struct lg_submit *s, u32 *cmds, u32 ndw)
 	s->ckey_high = 0;
 	s->blend_src = LG_BLEND_OFF_SRC;
 	s->blend_dst = LG_BLEND_OFF_DST;
+	s->dl_waited = false;
+	s->dl_flushed = false;
 
 	while (pos < ndw) {
 		u32 hdr = cmds[pos++];
