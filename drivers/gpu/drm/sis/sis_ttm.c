@@ -108,7 +108,9 @@ static int sis_bo_move(struct ttm_buffer_object *bo, bool evict,
 	}
 #endif
 
-	if (old_mem->mem_type == TTM_PL_SYSTEM && !bo->ttm) {
+	/* Never populated: nothing to copy, but into VRAM the copy clears */
+	if (old_mem->mem_type == TTM_PL_SYSTEM && !bo->ttm &&
+	    new_mem->mem_type != TTM_PL_VRAM) {
 		ttm_bo_move_null(bo, new_mem);
 		return 0;
 	}
