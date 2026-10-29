@@ -85,6 +85,8 @@ struct lg_submit {
 	u32 render;		/* user bits of LG_3D_RENDER */
 	bool tex_valid;
 	bool tex_linear;	/* AGP texture: cache flush after primitives */
+	u64 cost;		/* pixels queued in the display list batch */
+	u64 prim_cost;		/* pixels of the primitive being checked */
 	u32 tex_control;	/* pending palette load bit clear */
 	u32 tex_filter;		/* 0x412c top byte of the texture's filter */
 	u32 ckey_high;		/* colour key high RGB888 */
@@ -337,7 +339,8 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 	wcode = (pkt.control >> LAGUNA_TEX_WIDTH_SHIFT) & 0x7;
 	hcode = (pkt.control >> LAGUNA_TEX_HEIGHT_SHIFT) & 0x7;
 	bits = lg_texel_bits(pkt.control);
-	if (pkt.pad || (pkt.control & ~LG_TEX_USER_MASK) || !bits ||
+	if ((pkt.flags & ~LAGUNA_TEXPKT_MIPMAP) ||
+	    (pkt.control & ~LG_TEX_USER_MASK) || !bits ||
 	    wcode > LG_TEX_MAX_CODE || hcode > LG_TEX_MAX_CODE)
 		return LG_REJECT(s, "texture control 0x%x", pkt.control);
 
@@ -382,7 +385,18 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 	dw[11] = linear ? x & ~0xfff : 0;
 	dw[12] = LG_DL_WRITE3D(LAGUNA_REG_COLORKEY_HIGH, 1);
 	dw[13] = s->ckey_high | s->tex_filter;
-	return lg_out(s, dw, 14);
+	ret = lg_out(s, dw, 14);
+
+	/* The HAL's port copy loops (CLVMD3D 0xb00b8b10): with an AGP or a
+	 * mipmapped (DDSCAPS_MIPMAP) texture it waits after every packet
+	 */
+	if (!ret && !s->ldev->use_dl) {
+		dw[0] = LG_PIO_SYNC | (linear ? LG_PIO_SYNC_LINEAR :
+				       (pkt.flags & LAGUNA_TEXPKT_MIPMAP) ?
+				       LG_PIO_SYNC_MIPMAP : LG_PIO_SYNC_BEFORE);
+		ret = lg_out(s, dw, 1);
+	}
+	return ret;
 }
 
 /* 0x9C texture palette load (CLVMD3D 0xb00b2ba1..2c4d) */
@@ -507,6 +521,7 @@ static int lg_check_tri(struct lg_submit *s, const u32 *w)
 		wd[3] = wd[2] + (s64)(lower - 1) * (s32)w[LG_TRI_DW_LO];
 		n = 4;
 	}
+	s->prim_cost = 0;
 	for (i = 0; i < n; i++) {
 		/* Rounding leaves spans that end in a vertex slightly negative */
 		if (wd[i] < -0x10000)
@@ -515,7 +530,9 @@ static int lg_check_tri(struct lg_submit *s, const u32 *w)
 		if (lo < 0 || hi > maxx)
 			return LG_REJECT(s, "triangle row %lld pixels %lld..%lld",
 					 r[i], lo, hi);
+		s->prim_cost = max_t(u64, s->prim_cost, hi - lo + 1);
 	}
+	s->prim_cost *= upper + 1 + lower;
 	return 0;
 }
 
@@ -546,6 +563,7 @@ static int lg_check_line(struct lg_submit *s, const u32 *w)
 		return LG_REJECT(s, "line of %u steps", n);
 	x1 = x0 + (s64)n * (s32)w[LG_LINE_DX];
 	y1 = y0 + (s64)n * (s32)w[LG_LINE_DY];
+	s->prim_cost = n + 1;
 	return lg_check_extent(s, "line", min(x0, x1), max(x0, x1),
 			       min(y0, y1), max(y0, y1));
 }
@@ -557,14 +575,32 @@ static int lg_check_point(struct lg_submit *s, const u32 *w)
 {
 	const s64 x = (s32)w[LG_POINT_X], y = (s32)w[LG_POINT_Y];
 
+	s->prim_cost = 1;
 	return lg_check_extent(s, "point", x, x, y, y);
+}
+
+/*
+ * The lockup detection sees progress at batch fences only: display list
+ * batches end once they hold LG_BATCH_PIXELS of drawing (a batch of 200
+ * full screen bilinear quads runs for seconds).
+ */
+static int lg_batch_cost(struct lg_submit *s, u64 pixels)
+{
+	if (!s->emit || !s->ldev->use_dl)
+		return 0;
+	s->cost += pixels;
+	if (s->cost < LG_BATCH_PIXELS)
+		return 0;
+	s->cost = 0;
+	return lg_kick(s->ldev);
 }
 
 /*
  * The HAL flushes the texture cache after each primitive batch while an AGP
  * texture is bound (CLVMD3D 0xb00b8ec9, 0xb00b2352), waits before it and
- * sets header bit 26 in lists; the register path flushes by MMIO
- * (0xb00b2387).
+ * sets header bit 26 in lists (list form 0xb00b2130); the register path
+ * flushes by MMIO (0xb00b2387).  0x40c4 / 0x40c8 are restored to the
+ * blend off values (0xb00b7b42), the accepted blend modes do not use them.
  */
 static int lg_tex_wait(struct lg_submit *s)
 {
@@ -586,8 +622,11 @@ static int lg_tex_flush(struct lg_submit *s)
 	ret = lg_tex_wait(s);
 	if (ret)
 		return ret;
+	/* Constant blend of the 0x40c4 factors, no blend mode bits 11-14
+	 * (0xb00b2196): the dummy draw must not sample the texture alpha
+	 */
 	dw[0] = LG_DL_WRITE3D(LG_3D_RENDER, 1);
-	dw[1] = rc | 0x8000;
+	dw[1] = (rc & 0xffff87ff) | 0x8000;
 	dw[2] = LG_DL_WRITE3D(0x40c4, 2);
 	dw[3] = 0;
 	dw[4] = 0x01000000;
@@ -666,6 +705,8 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			data[pos] |= bit26;
 			ret = lg_out(s, &data[pos], n + 1);
 			data[pos] &= ~bit26;
+			if (!ret)
+				ret = lg_batch_cost(s, s->prim_cost);
 			if (ret)
 				return ret;
 			/* The palette load bit is one shot (CLVMD3D 0xb00b234a) */
@@ -712,8 +753,9 @@ static int lg_2d_run(struct lg_submit *s, u32 dx, u32 dy, u32 w, u32 h)
 		      LG_DL2D_PAIR(LG_OP0_MRDRAM + 2, dy),
 		      LG_DL2D(LG_MBLTEXT_EX), (h << 16) | w,
 		      LG_DL_WAIT | 0x3e0 };
+	int ret = lg_out(s, dw, 6);
 
-	return lg_out(s, dw, 6);
+	return ret ? ret : lg_batch_cost(s, (u64)w * h);
 }
 
 static int lg_pkt_fill(struct lg_submit *s, const u32 *data)

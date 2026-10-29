@@ -196,8 +196,11 @@ struct drm_laguna_pkt_texture {
 	__u32 bo;
 	__u32 offset;		/* video memory: 16 line, 32 byte aligned */
 	__u32 control;		/* LAGUNA_TEX_* */
-	__u32 pad;
+	__u32 flags;		/* LAGUNA_TEXPKT_* */
 };
+
+/* The texture has mip levels (the register path waits like the vendor's) */
+#define LAGUNA_TEXPKT_MIPMAP		0x1
 
 /*
  * Hardware primitive packets (triangle 0x11, line 0x08, point 0x00), each a

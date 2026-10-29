@@ -50,6 +50,7 @@
 #define LG_MAX_SUBMIT_BOS	65536
 #define LG_MAX_SUBMIT_SIZE	(4 * 1024 * 1024)
 #define LG_LOCKUP_TIMEOUT	(2 * HZ)
+#define LG_BATCH_PIXELS		(1024 * 1024)	/* ~0.2 s at the slowest fill */
 
 #define LG_MAX_COORD		2048
 #define LG_MAX_PITCH		8192	/* texture base X field 0x1fe0 */
@@ -92,6 +93,7 @@ struct lg_device {
 	u64 dl_started;		/* batch the list processor was last started at */
 	bool dl_paused;
 	u32 pio_render;		/* LG_3D_RENDER of the register path */
+	u32 pio_sync;		/* LG_PIO_SYNC_* of the running slot */
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
 	 * built, emitted ones handed to the engine
@@ -290,5 +292,10 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv);
 #define LG_PRIM_TEX_INVALIDATE	0x04000000	/* header bit 26, lists with AGP textures */
 /* Register path only, never reaches the engine: AGP texture cache flush */
 #define LG_PIO_TEX_FLUSH	0x7f000000
+/* Register path only: port wait mode of the bound texture (LG_PIO_SYNC_*) */
+#define LG_PIO_SYNC		0x7e000000
+#define LG_PIO_SYNC_BEFORE	0	/* port drained before each packet */
+#define LG_PIO_SYNC_MIPMAP	1	/* after each packet: port, then engine */
+#define LG_PIO_SYNC_LINEAR	2	/* after each packet: engine, twice */
 
 #endif

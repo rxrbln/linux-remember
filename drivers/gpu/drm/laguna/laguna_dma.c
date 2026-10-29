@@ -206,6 +206,18 @@ static int lg_port_write(struct lg_device *ldev, const __le32 *p, u32 n,
 	LG_WRITE(LG_3D_PORT, hdr);
 	for (i = 0; i < n; i++)
 		LG_WRITE(LG_3D_PORT, le32_to_cpu(p[i]));
+
+	/* CLVMD3D 0xb00b8c4e / 0xb00b8d0c: wait for the packet to finish */
+	switch (ldev->pio_sync) {
+	case LG_PIO_SYNC_MIPMAP:
+		if (lg_wait_es(ldev, LG_ES_PORT_BUSY))
+			return -EBUSY;
+		return lg_wait_es(ldev, LG_ES_TEX_BUSY);
+	case LG_PIO_SYNC_LINEAR:
+		if (lg_wait_es(ldev, LG_ES_TEX_BUSY))
+			return -EBUSY;
+		return lg_wait_es(ldev, LG_ES_TEX_BUSY);
+	}
 	return 0;
 }
 
@@ -258,6 +270,7 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 	const __le32 *p = slot->cpu;
 	int ret;
 
+	ldev->pio_sync = LG_PIO_SYNC_BEFORE;
 	while (pos < ndw) {
 		u32 hdr = le32_to_cpu(p[pos++]);
 		u32 op = hdr >> 24, n, i;
@@ -302,6 +315,10 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 		} else if (hdr == LG_DL_SLOT) {
 			n = 0;		/* the vendor's port path skips it */
 			ret = 0;
+		} else if ((hdr & 0xff000000) == LG_PIO_SYNC) {
+			n = 0;
+			ret = 0;
+			ldev->pio_sync = hdr & 0xff;
 		} else if (hdr == LG_PIO_TEX_FLUSH) {
 			n = 0;
 			ret = lg_pio_tex_flush(ldev, ldev->pio_render);
