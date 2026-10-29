@@ -70,18 +70,42 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 	 * NV04 in dword0 (no class/flags, bit16 set, adjust in [11:0] not [31:20])
 	 * and in the frame dwords (no flags2 access bits dirtying the address). */
 	if (device->card_type == NV_03) {
-		/* dword0[31:24] = aperture target (0x02 VRAM, 0x03 AGP/PCI-system),
-		 * matching the CACHE1 DMA_TARGET the pusher is programmed with. */
+		/* NV1-style DMA object: dword0 = target<<24 | 0x00010000 | adjust,
+		 * dword1 = limit, then a page table of frame|0x03 PTEs (rivafb
+		 * PRAMIN[0x502+i] = (i<<12)|0x03), 0xffffffff terminator.  DMA_PT (the
+		 * pusher TLB) points at the PTE array (object+8).  dword0[31:24] =
+		 * aperture (0x02 VRAM, 0x03 AGP/PCI) matching CACHE1 DMA_TARGET.  A
+		 * single frame without per-page PTEs + valid bits faults the TLB. */
 		u32 tgt = (dmaobj->base.target == NV_MEM_TARGET_VRAM) ? 2 : 3;
+		u32 npages = (u32)((adjust + length) >> 12) + 1;
+		u32 i;
 
-		ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
+		/* Keep the per-page table within a sane instance footprint; the huge
+		 * whole-VRAM/GART PGRAPH ctxdmas (not pusher targets) stay linear. */
+		if (npages > 0x40) {
+			ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
+			if (ret)
+				return ret;
+			nvkm_kmap(*pgpuobj);
+			nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
+			nvkm_wo32(*pgpuobj, 0x04, length);
+			nvkm_wo32(*pgpuobj, 0x08, (u32)offset | 0x00000003);
+			nvkm_wo32(*pgpuobj, 0x0c, (u32)offset | 0x00000003);
+			nvkm_done(*pgpuobj);
+			return 0;
+		}
+
+		ret = nvkm_gpuobj_new(device, (2 + npages + 1) * 4, align, false,
+				      parent, pgpuobj);
 		if (ret)
 			return ret;
 		nvkm_kmap(*pgpuobj);
 		nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
 		nvkm_wo32(*pgpuobj, 0x04, length);
-		nvkm_wo32(*pgpuobj, 0x08, (u32)offset);
-		nvkm_wo32(*pgpuobj, 0x0c, (u32)offset);
+		for (i = 0; i < npages; i++)	/* contiguous frames + valid bits */
+			nvkm_wo32(*pgpuobj, 0x08 + i * 4,
+				  ((u32)offset + i * 0x1000) | 0x00000003);
+		nvkm_wo32(*pgpuobj, 0x08 + npages * 4, 0xffffffff);
 		nvkm_done(*pgpuobj);
 		return 0;
 	}
