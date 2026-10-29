@@ -519,3 +519,87 @@ void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,
 		tr_enc_blocks_end(e, &st, wf, nf);
 	}
 }
+
+/* Attribute flags and words of a line or point: no W, no LOD */
+static u32 tr_enc_line_attrs(const struct tr_enc_state *s, u32 *words)
+{
+	struct tr_enc_state st = *s;
+
+	st.perspective = false;
+	return tr_enc_attrs(&st, words);
+}
+
+/*
+ * One line or point block (docs/trident-3d/LINE-POINT-NOTES.md) against the
+ * state and the target: the Bresenham words in the vendor's form, so the
+ * drawn pixels are known, all inside.  Returns the block length or -1.
+ */
+int tr_enc_line_check(const struct tr_enc_state *s, const u32 *w, u32 n,
+		      bool point)
+{
+	u32 attrs, flags = tr_enc_line_attrs(s, &attrs);
+	u32 len = 4 + attrs, hdr = w[0];
+	u32 maj0, min0, hi, lo, dmaj, dmin, end, err, majlim, minlim;
+	bool xmaj, majdec, mindec;
+
+	if (n < len || s->mipmap ||
+	    (hdr & ~(TGE_SETUP_ATTRS | TGE_SETUP_LAST_ROW)) !=
+	    (point ? TGE_SETUP_KIND_POINT : TGE_SETUP_KIND_LINE) ||
+	    (hdr & TGE_SETUP_ATTRS) != flags)
+		return -1;
+
+	if (point) {
+		u32 x = w[1] & 0xfff, y = (w[1] >> 16) & 0xfff;
+
+		if ((w[1] & 0xf000f000) || w[2] || w[3] ||
+		    (hdr & TGE_SETUP_LAST_ROW) != y || x >= s->width ||
+		    y >= s->height)
+			return -1;
+		return len;
+	}
+
+	xmaj = w[1] & TGE_LINE_XMAJOR;
+	maj0 = (w[1] >> 16) & 0xfff;
+	min0 = w[1] & 0xfff;
+	majdec = w[2] & 0x80000000;
+	mindec = w[2] & 0x40000000;
+	hi = (w[2] >> 16) & 0xfff;
+	lo = w[2] & 0xfff;
+	if ((w[1] & 0xb000f000) || (w[2] & 0x3000f000) || (hi & 1) || (lo & 1))
+		return -1;
+	dmin = ((0x1000 - lo) & 0xfff) / 2;
+	dmaj = hi / 2 + dmin;
+	err = mindec ? 2 * (dmaj - dmin) - 1 : 1 - 2 * dmin;
+	if (!dmaj || dmaj > TGE_LINE_MAX || w[3] != (err & 0xfff) << 16)
+		return -1;
+
+	/* the major steps to the last pixel drawn, the minor at most dmin */
+	end = hdr & TGE_SETUP_LAST_ROW;
+	if (end != (majdec ? maj0 - (dmaj - 1) : maj0 + (dmaj - 1)))
+		return -1;
+	majlim = xmaj ? s->width : s->height;
+	minlim = xmaj ? s->height : s->width;
+	if ((majdec ? maj0 : end) >= majlim || (majdec && maj0 < dmaj - 1) ||
+	    (mindec ? min0 : min0 + dmin) >= minlim || (mindec && min0 < dmin))
+		return -1;
+	return len;
+}
+
+/* Lines fire before each block, points once; the close word after all */
+void tr_enc_lines(struct tr_enc *e, const struct tr_enc_state *s,
+		  const u32 *w, u32 n, bool point)
+{
+	const u32 fire = tr_enc_fire(s) & TGE_FIRE_LINE_MASK;
+	u32 attrs, pos, i;
+
+	tr_enc_line_attrs(s, &attrs);
+	OUT(TGE_FIRE, fire);
+	for (pos = 0; pos + 4 + attrs <= n; pos += 4 + attrs) {
+		if (!point)
+			OUT(TGE_FIRE, fire);
+		OUT(TGE_SETUP, w[pos]);
+		for (i = 1; i < 4 + attrs; i++)
+			OUT(TGE_SETUP_DATA + 4 * (i - 1), w[pos + i]);
+	}
+	OUT(TGE_SETUP, TGE_SETUP_CLOSE);
+}

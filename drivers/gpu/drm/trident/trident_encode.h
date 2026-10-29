@@ -83,6 +83,10 @@ int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
 void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 		u32 n);
 void tr_enc_tri_end(struct tr_enc *e, const struct tr_enc_state *s);
+int tr_enc_line_check(const struct tr_enc_state *s, const u32 *w, u32 n,
+		      bool point);
+void tr_enc_lines(struct tr_enc *e, const struct tr_enc_state *s,
+		  const u32 *w, u32 n, bool point);
 int tr_enc_multi_check(const struct tr_enc_state *s, const u32 *w1, u32 n1,
 		       const u32 *ws, u32 ns, const u32 *wf, u32 nf);
 void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,

@@ -99,6 +99,7 @@
 #define TGE_FIRE_TRI_Z			0x00000800u
 #define TGE_FIRE_TRI_ROP		0x00000400u	/* logic op of the ROP word */
 #define TGE_FIRE_3D_INIT		0x20C00000u
+#define TGE_FIRE_LINE_MASK		0x3FFFFFFFu	/* lines fire without bits 31:30 */
 
 /* 3D state prelude: a one pixel line through the setup registers */
 #define TGE_SETUP_PRELUDE		0x280A0064u
@@ -120,6 +121,10 @@
 #define TGE_SETUP_MINOR			0x00020000u
 #define TGE_SETUP_LAST_ROW		0x00000FFFu
 #define TGE_SETUP_CLOSE			0x000A0000u
+#define TGE_SETUP_KIND_LINE		0x280A0000u
+#define TGE_SETUP_KIND_POINT		0x28020000u
+#define TGE_LINE_XMAJOR			0x40000000u
+#define TGE_LINE_MAX			1023
 #define TGE_EDGE_LEFT			0x40000000u	/* x decreases */
 #define TGE_EDGE_BASE			0x08000000u
 

@@ -107,6 +107,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_BLIT		0x4	/* struct drm_trident_pkt_blit */
 #define TRIDENT_PKT_STRIP_TRI		0x5	/* struct drm_trident_pkt_strip_tri + setups */
 #define TRIDENT_PKT_MULTI_TRI		0x6	/* struct drm_trident_pkt_multi_tri + setups */
+#define TRIDENT_PKT_LINES		0x7	/* TRIDENT_LINES_* then line or point blocks */
 
 #define TRIDENT_NO_BO			0xffffffff
 
@@ -254,6 +255,27 @@ struct drm_trident_pkt_multi_tri {
 	__u32 specular_dwords;	/* 0 or the specular pass */
 	__u32 fog_dwords;	/* 0 or the fog pass */
 };
+
+/*
+ * Lines and points in the engine's 3D Bresenham mode, as the vendor driver
+ * draws them (docs/trident-3d/LINE-POINT-NOTES.md), one block each:
+ *
+ *   TRIDENT_SETUP_LINE | attribute flags | last major coordinate drawn
+ *   (x major << 30) | major start << 16 | minor start
+ *   (major decreasing << 31) | (minor decreasing << 30) |
+ *	(2 * (dmajor - dminor) & 0xfff) << 16 | (-2 * dminor & 0xfff)
+ *   error << 16: 2 * (dmajor - dminor) - 1 with the minor decreasing,
+ *	else 1 - 2 * dminor
+ *   attribute words: Z, texture, colour, gradients per major step
+ *
+ * a point: TRIDENT_SETUP_POINT | attribute flags | y, y << 16 | x, 0, 0,
+ * the attribute start words.  The attribute flags are the triangles'
+ * without W; no mipmapping.  Lines up to 1023 pixels, all pixels drawn and
+ * the line's box inside the render target.
+ */
+#define TRIDENT_LINES_POINTS		0x1	/* points, else lines */
+#define TRIDENT_SETUP_LINE		0x280a0000
+#define TRIDENT_SETUP_POINT		0x28020000
 
 /* Solid fill of a rectangle */
 struct drm_trident_pkt_fill {

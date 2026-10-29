@@ -451,6 +451,37 @@ static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+static int tr_pkt_lines(struct trident_submit *s, const u32 *data, u32 ndw)
+{
+	bool point;
+	u32 pos;
+	int len;
+
+	if (ndw < 2 || (data[0] & ~TRIDENT_LINES_POINTS))
+		return TR_REJECT(s, "line packet of %u dwords", ndw);
+	if (!s->ctx_valid)
+		return TR_REJECT(s, "lines without context");
+	point = data[0] & TRIDENT_LINES_POINTS;
+	for (pos = 1; pos < ndw; pos += len) {
+		len = tr_enc_line_check(&s->st, &data[pos], ndw - pos, point);
+		if (len < 0)
+			return TR_REJECT(s, "%s at dword %u", point ? "point" : "line",
+					 pos);
+	}
+	if (!s->emit)
+		return 0;
+
+	if (s->st_dirty) {
+		tr_end_3d(s);
+		tr_enc_3d_state(&s->enc, &s->st);
+		s->key_on |= s->st.tex && s->st.tex_key;
+		s->st_dirty = false;
+	}
+	tr_enc_lines(&s->enc, &s->st, &data[1], ndw - 1, point);
+	s->batch = true;
+	return 0;
+}
+
 static int tr_pkt_fill(struct trident_submit *s, const u32 *data)
 {
 	struct drm_trident_pkt_fill pkt;
@@ -533,7 +564,7 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		}
 		if (type != TRIDENT_PKT_TRI && type != TRIDENT_PKT_STRIP_TRI &&
-		    type != TRIDENT_PKT_MULTI_TRI &&
+		    type != TRIDENT_PKT_MULTI_TRI && type != TRIDENT_PKT_LINES &&
 		    (type >= ARRAY_SIZE(tr_pkt_size) || !tr_pkt_size[type] ||
 		     len != tr_pkt_size[type])) {
 			ret = TR_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -558,6 +589,9 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case TRIDENT_PKT_MULTI_TRI:
 			ret = tr_pkt_multi(s, data, len);
+			break;
+		case TRIDENT_PKT_LINES:
+			ret = tr_pkt_lines(s, data, len);
 			break;
 		}
 		if (ret)
