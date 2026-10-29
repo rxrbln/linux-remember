@@ -61,12 +61,13 @@ static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 {
 	struct trident_submit *s = container_of(e, struct trident_submit, enc);
 	struct trident_device *tdev = s->tdev;
+	const u32 room = tdev->chip == TRIDENT_DEV_IMAGE975 ? TGE_STATUS_FIFO : 0;
 	u32 status;
 
 	if (s->err)
 		return;
 	if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
-			       !(status & TGE_STATUS_FIFO_FULL), 1,
+			       (status & TGE_STATUS_FIFO) == room, 1,
 			       TRIDENT_FIFO_TIMEOUT_US)) {
 		s->err = -EIO;
 		return;

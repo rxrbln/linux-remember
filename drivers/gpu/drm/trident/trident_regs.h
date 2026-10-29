@@ -45,7 +45,8 @@
 
 /* TGE_STATUS */
 #define TGE_STATUS_BUSY_MASK		0xF0000000	/* sub-engines busy */
-#define TGE_STATUS_FIFO_FULL		0x00800000
+/* command FIFO: room on the 9750, full on the 9850 (vendor fn 0xB00D3900) */
+#define TGE_STATUS_FIFO			0x00800000
 
 /* TGE_CMD opcodes */
 #define TGE_OP_COMMIT			0x10000000u	/* clip top left (y << 16 | x) */
