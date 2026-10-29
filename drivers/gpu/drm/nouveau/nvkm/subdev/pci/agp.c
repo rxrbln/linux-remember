@@ -1,5 +1,6 @@
 /*
  * Copyright 2015 Nouveau Project
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -89,8 +90,24 @@ nvkm_agp_init(struct nvkm_pci *pci)
 		return -ENODEV;
 	}
 
+	/* NV03 RM PMC init (nv3rm.vxd 0x1eb10): raise the advertised RQ depth
+	 * to at least 4 through the BAR0 config mirror before the bridge
+	 * negotiates (docs/nv03/agent-nv3-agp.md) */
+	if (pci->subdev.device->card_type == NV_03) {
+		u32 stat = nvkm_pci_rd32(pci, 0x0048);
+
+		if ((stat >> 24) <= 3)
+			nvkm_pci_wr32(pci, 0x0048, (stat & 0x00ffffff) |
+				      ((stat >> 24) + 1) << 24);
+	}
+
 	agp_enable(pci->agp.bridge, pci->agp.mode);
 	pci->agp.acquired = true;
+
+	/* the vendor clears PBUS_DEBUG_1 bits 3,4 right after enabling AGP
+	 * (nv3rm.vxd 0xe1b2) */
+	if (pci->subdev.device->card_type == NV_03)
+		nvkm_mask(pci->subdev.device, 0x001084, 0x00000018, 0x00000000);
 	return 0;
 }
 
@@ -183,6 +200,10 @@ nvkm_agp_ctor(struct nvkm_pci *pci)
 						(pci->agp.mode & vga & 0x00000007);
 		}
 	}
+
+	/* NV03: the vendor command is 1x without sideband or fast writes */
+	if (device->card_type == NV_03)
+		pci->agp.mode &= ~(PCI_AGP_COMMAND_SBA | PCI_AGP_COMMAND_FW);
 
 	/* fast writes appear to be broken on nv18, they make the card
 	 * lock up randomly.
