@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_LAGUNA
+	tristate "Cirrus Logic CL-GD5465 (Laguna3D) 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the 3D and 2D engines of the Cirrus Logic
+	  CL-GD5465 (Laguna3D AGP), used by the Mesa laguna DRI2 driver.
+	  Display is left to the X driver.
+
+	  The same PCI ID is claimed by cirrusfb, only one of the two
+	  drivers can bind to a card.
+
+	  If M is selected, the module will be called laguna.
