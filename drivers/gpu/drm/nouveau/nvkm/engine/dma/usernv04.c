@@ -62,10 +62,10 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 		case NV_MEM_TARGET_VRAM:
 			tgt = 0;
 			break;
-		case NV_MEM_TARGET_PCI_NOSNOOP:	/* the AGP aperture */
+		case NV_MEM_TARGET_AGP:
 			tgt = 3;
 			break;
-		default:
+		default:	/* PCI, cached or not, and the nv04 VM */
 			tgt = 2;
 			break;
 		}
@@ -154,6 +154,10 @@ nv04_dmaobj_new(struct nvkm_dma *dma, const struct nvkm_oclass *oclass,
 		dmaobj->base.target = NV_MEM_TARGET_PCI;
 		dmaobj->base.access = NV_MEM_ACCESS_RW;
 	}
+
+	/* NV03 encodes its own targets in nv04_dmaobj_bind */
+	if (device->card_type == NV_03)
+		return 0;
 
 	dmaobj->flags0 = oclass->base.oclass;
 	switch (dmaobj->base.target) {

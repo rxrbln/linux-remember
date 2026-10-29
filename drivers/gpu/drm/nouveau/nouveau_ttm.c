@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * Copyright (c) 2007-2008 Tungsten Graphics, Inc., Cedar Park, TX., USA,
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * Copyright (c) 2009 VMware, Inc., Palo Alto, CA., USA,
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -340,6 +341,11 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	} else {
 		drm->gem.gart_available = drm->agp.size;
 	}
+
+	/* NV03 system memory ctxdmas carry a PTE per page in its 512 KiB of
+	 * instance memory, AGP and PCI alike: 16 MiB as the PCI VM */
+	if (drm->client.device.info.chipset < 0x04)
+		drm->gem.gart_available = min_t(u64, drm->gem.gart_available, SZ_16M);
 
 	ret = nouveau_ttm_init_gtt(drm);
 	if (ret) {

@@ -18,6 +18,7 @@
 #define NV_MEM_TARGET_PCI_NOSNOOP 2
 #define NV_MEM_TARGET_VM          3
 #define NV_MEM_TARGET_GART        4
+#define NV_MEM_TARGET_AGP         5	/* NV03 only, other chips use PCI_NOSNOOP */
 
 #define NVKM_RAM_TYPE_VM 0x7f
 #define NV_MEM_COMP_VM 0x03

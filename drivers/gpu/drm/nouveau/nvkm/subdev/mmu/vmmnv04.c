@@ -1,5 +1,6 @@
 /*
  * Copyright 2017 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -76,6 +77,14 @@ nv04_vmm_desc_12[] = {
 	{}
 };
 
+/* NV03 copies the PCI GART page table into every system memory ctxdma and
+ * has only 512 KiB of instance memory: 16 MiB */
+static const struct nvkm_vmm_desc
+nv03_vmm_desc_12[] = {
+	{ PGT, 12, 4, 0x1000, &nv04_vmm_desc_pgt },
+	{}
+};
+
 int
 nv04_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
 	       struct nvkm_vmm_map *map)
@@ -94,6 +103,15 @@ nv04_vmm = {
 	.valid = nv04_vmm_valid,
 	.page = {
 		{ 12, &nv04_vmm_desc_12[0], NVKM_VMM_PAGE_HOST },
+		{}
+	}
+};
+
+static const struct nvkm_vmm_func
+nv03_vmm = {
+	.valid = nv04_vmm_valid,
+	.page = {
+		{ 12, &nv03_vmm_desc_12[0], NVKM_VMM_PAGE_HOST },
 		{}
 	}
 };
@@ -126,7 +144,8 @@ nv04_vmm_new(struct nvkm_mmu *mmu, bool managed, u64 addr, u64 size,
 	struct nvkm_vmm *vmm;
 	int ret;
 
-	ret = nv04_vmm_new_(&nv04_vmm, mmu, 8, managed, addr, size,
+	ret = nv04_vmm_new_(mmu->subdev.device->card_type == NV_03 ?
+			    &nv03_vmm : &nv04_vmm, mmu, 8, managed, addr, size,
 			    argv, argc, key, name, &vmm);
 	*pvmm = vmm;
 	if (ret)

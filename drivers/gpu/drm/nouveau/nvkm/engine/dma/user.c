@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -110,8 +111,14 @@ nvkm_dmaobj_ctor(const struct nvkm_dmaobj_func *func, struct nvkm_dma *dma,
 		dmaobj->target = NV_MEM_TARGET_PCI;
 		break;
 	case NV_DMA_V0_TARGET_PCI_US:
-	case NV_DMA_V0_TARGET_AGP:
 		dmaobj->target = NV_MEM_TARGET_PCI_NOSNOOP;
+		break;
+	case NV_DMA_V0_TARGET_AGP:
+		/* NV03 DMA objects distinguish AGP from PCI system memory */
+		if (dma->engine.subdev.device->card_type == NV_03)
+			dmaobj->target = NV_MEM_TARGET_AGP;
+		else
+			dmaobj->target = NV_MEM_TARGET_PCI_NOSNOOP;
 		break;
 	default:
 		return -EINVAL;
