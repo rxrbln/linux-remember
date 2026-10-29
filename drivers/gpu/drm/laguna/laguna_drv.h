@@ -94,6 +94,11 @@ struct lg_device {
 	bool dl_paused;
 	u32 pio_render;		/* LG_3D_RENDER of the register path */
 	u32 pio_sync;		/* LG_PIO_SYNC_* of the running slot */
+	u32 pio_blend_src, pio_blend_dst;	/* 0x40c4 / 0x40c8 of the slot */
+	/* Copy of the display list batch running at the last lockup */
+	__le32 *hang_list;
+	u32 hang_len, hang_word;
+	u64 hang_seq;
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
 	 * built, emitted ones handed to the engine
@@ -292,6 +297,9 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv);
 #define LG_PRIM_TEX_INVALIDATE	0x04000000	/* header bit 26, lists with AGP textures */
 /* Register path only, never reaches the engine: AGP texture cache flush */
 #define LG_PIO_TEX_FLUSH	0x7f000000
+/* 0x40c4 / 0x40c8 of the HAL with blending off (CLVMD3D 0xb00b7b42) */
+#define LG_BLEND_OFF_SRC	0xdeadbeaf
+#define LG_BLEND_OFF_DST	0xbeafdead
 /* Register path only: port wait mode of the bound texture (LG_PIO_SYNC_*) */
 #define LG_PIO_SYNC		0x7e000000
 #define LG_PIO_SYNC_BEFORE	0	/* port drained before each packet */

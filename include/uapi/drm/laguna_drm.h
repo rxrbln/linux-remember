@@ -148,12 +148,13 @@ struct drm_laguna_pkt_context {
  * depth field of RENDER, the clip, surface and texture address registers
  * and the top byte of COLORKEY_HIGH (it follows the texture's bilinear
  * filter, the value written takes RGB only).  RENDER takes the blend modes
- * of the vendor driver only.
+ * of the vendor driver only, BLEND_SRC / BLEND_DST RGB only.
  */
 #define LAGUNA_REG_RENDER		0x4104
 #	define LAGUNA_RENDER_BLEND_SRCALPHA	0x00009000	/* src alpha, 1 - src alpha */
 #	define LAGUNA_RENDER_BLEND_TEXALPHA	0x00008800	/* the same, alpha of 4444 / 8888 textures */
 #	define LAGUNA_RENDER_FOG		0x0000b000
+#	define LAGUNA_RENDER_BLEND_CONST	0x00008000	/* src * BLEND_SRC + dst * BLEND_DST */
 #	define LAGUNA_RENDER_BLEND_MASK		0x0000f800
 #	define LAGUNA_RENDER_ZFUNC_SHIFT	20
 #	define LAGUNA_RENDER_ZFUNC_MASK		(0x7 << 20)
@@ -169,6 +170,11 @@ struct drm_laguna_pkt_context {
 #define LAGUNA_REG_COLORKEY_HIGH	0x412c	/* RGB888; 31:24 filter tuning (kernel) */
 #define LAGUNA_REG_FOG_COLOR		0x4130	/* RGB888 */
 #define LAGUNA_REG_DITHER		0x4140	/* 8 registers, 4x4 matrix */
+/* Factors of LAGUNA_RENDER_BLEND_CONST, RGB888: the vendor uses 0 and
+ * 0xffffff (ZERO / ONE)
+ */
+#define LAGUNA_REG_BLEND_SRC		0x40c4
+#define LAGUNA_REG_BLEND_DST		0x40c8
 
 /*
  * Texture of the following primitives, a tiled rectangle at the global

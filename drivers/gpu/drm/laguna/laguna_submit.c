@@ -90,6 +90,7 @@ struct lg_submit {
 	u32 tex_control;	/* pending palette load bit clear */
 	u32 tex_filter;		/* 0x412c top byte of the texture's filter */
 	u32 ckey_high;		/* colour key high RGB888 */
+	u32 blend_src, blend_dst;	/* 0x40c4 / 0x40c8 as last written */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -227,6 +228,8 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	s->tex_control = 0;
 	s->tex_filter = 0;
 	s->ckey_high = 0;
+	s->blend_src = LG_BLEND_OFF_SRC;
+	s->blend_dst = LG_BLEND_OFF_DST;
 
 	/* The HAL's state upload blocks (CLVMD3D, run-tri.py --dlist) */
 	dw[0] = LG_DL_WRITE3D(0x4100, 1);
@@ -257,6 +260,7 @@ static bool lg_state_reg_ok(u32 reg)
 {
 	return reg == LAGUNA_REG_RENDER || reg == LAGUNA_REG_COLORKEY_LOW ||
 	       reg == LAGUNA_REG_COLORKEY_HIGH || reg == LAGUNA_REG_FOG_COLOR ||
+	       reg == LAGUNA_REG_BLEND_SRC || reg == LAGUNA_REG_BLEND_DST ||
 	       (reg >= LAGUNA_REG_DITHER && reg < LAGUNA_REG_DITHER + 32 &&
 		!(reg & 3));
 }
@@ -278,11 +282,12 @@ static int lg_pkt_state(struct lg_submit *s, const u32 *data, u32 ndw)
 			u32 blend = val & LAGUNA_RENDER_BLEND_MASK;
 
 			/* Blend modes of the HAL: alpha blend by the iterated or
-			 * the texture alpha, fog
+			 * the texture alpha, constant factors, fog
 			 */
 			if ((val & ~LG_RENDER_USER_MASK) ||
 			    (blend && blend != LAGUNA_RENDER_BLEND_SRCALPHA &&
 			     blend != LAGUNA_RENDER_BLEND_TEXALPHA &&
+			     blend != LAGUNA_RENDER_BLEND_CONST &&
 			     blend != LAGUNA_RENDER_FOG))
 				return LG_REJECT(s, "render 0x%x", val);
 			s->render = val;
@@ -294,6 +299,17 @@ static int lg_pkt_state(struct lg_submit *s, const u32 *data, u32 ndw)
 			if (val & 0xff000000)
 				return LG_REJECT(s, "colour key high 0x%x", val);
 			s->ckey_high = val;
+			ret = lg_out(s, dw, 2);
+		} else if (reg == LAGUNA_REG_BLEND_SRC ||
+			   reg == LAGUNA_REG_BLEND_DST) {
+			u32 dw[2] = { LG_DL_WRITE3D(reg, 1), val };
+
+			if (val & 0xff000000)
+				return LG_REJECT(s, "blend factor 0x%x", val);
+			if (reg == LAGUNA_REG_BLEND_SRC)
+				s->blend_src = val;
+			else
+				s->blend_dst = val;
 			ret = lg_out(s, dw, 2);
 		} else {
 			u32 dw[2] = { LG_DL_WRITE3D(reg, 1), val };
@@ -599,8 +615,8 @@ static int lg_batch_cost(struct lg_submit *s, u64 pixels)
  * The HAL flushes the texture cache after each primitive batch while an AGP
  * texture is bound (CLVMD3D 0xb00b8ec9, 0xb00b2352), waits before it and
  * sets header bit 26 in lists (list form 0xb00b2130); the register path
- * flushes by MMIO (0xb00b2387).  0x40c4 / 0x40c8 are restored to the
- * blend off values (0xb00b7b42), the accepted blend modes do not use them.
+ * flushes by MMIO (0xb00b2387).  The flush draw uses 0x40c4 / 0x40c8, the
+ * HAL restores its blend factors (ctx+0x8c / 0x90, 0xb00b7b42 when off).
  */
 static int lg_tex_wait(struct lg_submit *s)
 {
@@ -643,8 +659,8 @@ static int lg_tex_flush(struct lg_submit *s)
 	dw[15] = LG_DL_WRITE3D(LG_3D_RENDER, 1);
 	dw[16] = rc;
 	dw[17] = LG_DL_WRITE3D(0x40c4, 2);
-	dw[18] = 0xdeadbeaf;
-	dw[19] = 0xbeafdead;
+	dw[18] = s->blend_src;
+	dw[19] = s->blend_dst;
 	dw[20] = LG_DL_WRITE3D(LG_3D_LINE_STEPS, 1);
 	dw[21] = 0;
 	return lg_out(s, dw, 22);
@@ -869,6 +885,8 @@ static int lg_submit_parse(struct lg_submit *s, u32 *cmds, u32 ndw)
 	s->tex_control = 0;
 	s->tex_filter = 0;
 	s->ckey_high = 0;
+	s->blend_src = LG_BLEND_OFF_SRC;
+	s->blend_dst = LG_BLEND_OFF_DST;
 
 	while (pos < ndw) {
 		u32 hdr = cmds[pos++];

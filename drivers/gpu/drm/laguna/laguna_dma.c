@@ -161,9 +161,21 @@ void lg_engine_reset(struct lg_device *ldev)
 	unsigned long flags;
 	int ms;
 
+	if (!ldev->locked_up && ldev->use_dl &&
+	    ldev->seq_retired != ldev->seq_emitted) {
+		const struct lg_slot *slot =
+			&ldev->slot[(ldev->seq_retired + 1) % LG_SLOTS];
+
+		kfree(ldev->hang_list);
+		ldev->hang_list = kmemdup(slot->cpu, slot->len, GFP_ATOMIC);
+		ldev->hang_len = ldev->hang_list ? slot->len : 0;
+		ldev->hang_word = LG_READ(LG_DL_START);
+		ldev->hang_seq = ldev->seq_retired + 1;
+	}
 	if (!ldev->locked_up)
-		drm_err(&ldev->drm, "engine lockup (status 0x%08x, 2D 0x%04x)\n",
-			lg_es(ldev), LG_READ16(LG_STATUS));
+		drm_err(&ldev->drm, "engine lockup (status 0x%08x, 2D 0x%04x, list 0x%08x, batch %llu)\n",
+			lg_es(ldev), LG_READ16(LG_STATUS), LG_READ(LG_DL_START),
+			ldev->seq_retired + 1);
 
 	timer_delete_sync(&ldev->fence_timer);
 	hrtimer_cancel(&ldev->poll_timer);
@@ -246,8 +258,8 @@ static int lg_pio_tex_flush(struct lg_device *ldev, u32 render)
 	if (lg_wait_es(ldev, 0x60))
 		return -EBUSY;
 	LG_WRITE(LG_3D_RENDER, render);
-	LG_WRITE(0x40c4, 0xdeadbeaf);
-	LG_WRITE(0x40c8, 0xbeafdead);
+	LG_WRITE(LAGUNA_REG_BLEND_SRC, ldev->pio_blend_src);
+	LG_WRITE(LAGUNA_REG_BLEND_DST, ldev->pio_blend_dst);
 	LG_WRITE(0x4018, 0);
 	return 0;
 }
@@ -271,6 +283,8 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 	int ret;
 
 	ldev->pio_sync = LG_PIO_SYNC_BEFORE;
+	ldev->pio_blend_src = LG_BLEND_OFF_SRC;
+	ldev->pio_blend_dst = LG_BLEND_OFF_DST;
 	while (pos < ndw) {
 		u32 hdr = le32_to_cpu(p[pos++]);
 		u32 op = hdr >> 24, n, i;
@@ -281,6 +295,12 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 			n = hdr & 0xf;
 			if (reg <= LG_3D_RENDER && reg + 4 * n > LG_3D_RENDER)
 				ldev->pio_render = le32_to_cpu(p[pos + (LG_3D_RENDER - reg) / 4]);
+			if (reg <= LAGUNA_REG_BLEND_SRC &&
+			    reg + 4 * n > LAGUNA_REG_BLEND_SRC)
+				ldev->pio_blend_src = le32_to_cpu(p[pos + (LAGUNA_REG_BLEND_SRC - reg) / 4]);
+			if (reg <= LAGUNA_REG_BLEND_DST &&
+			    reg + 4 * n > LAGUNA_REG_BLEND_DST)
+				ldev->pio_blend_dst = le32_to_cpu(p[pos + (LAGUNA_REG_BLEND_DST - reg) / 4]);
 			ret = lg_port_write(ldev, &p[pos], n, hdr);
 		} else if (op == 0x00 || op == 0x04 || op == 0x08 || op == 0x0c ||
 			   op == 0x11 || op == 0x15) {
@@ -778,6 +798,9 @@ void lg_dma_fini(struct lg_device *ldev)
 		LG_WRITE(LG_DL_START, LG_DL_HALT);
 		LG_WRITE(LG_DL_BASE, 0);
 	}
+	kfree(ldev->hang_list);
+	ldev->hang_list = NULL;
+	ldev->hang_len = 0;
 	mutex_unlock(&ldev->submit_lock);
 }
 
@@ -802,7 +825,49 @@ static int lg_regs_show(struct seq_file *m, void *data)
 	return 0;
 }
 
+/* The display list batches not retired yet, '*' marks the 0x4480 word */
+static int lg_dl_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct lg_device *ldev = to_lg_device(entry->dev);
+	u32 cur, i;
+	u64 seq;
+
+	mutex_lock(&ldev->submit_lock);
+	if (ldev->hang_len) {
+		seq_printf(m, "lockup batch %llu at list word 0x%08x, %u dwords",
+			   ldev->hang_seq, ldev->hang_word, ldev->hang_len / 4);
+		for (i = 0; i < ldev->hang_len / 4; i++) {
+			u32 w = le32_to_cpu(ldev->hang_list[i]);
+
+			seq_printf(m, "%s%08x%s", (i & 7) ? " " : "\n ", w,
+				   w == ldev->hang_word ? "*" : "");
+		}
+		seq_puts(m, "\n");
+	}
+	cur = LG_READ(LG_DL_START);
+	seq_printf(m, "4480 0x%08x 4404 0x%08x 4424 0x%08x\n", cur,
+		   LG_READ(LG_DL_CONTROL), lg_es(ldev));
+	for (seq = ldev->seq_retired + 1; ldev->use_dl &&
+	     seq <= ldev->seq_emitted && seq + LG_SLOTS > ldev->seq_emitted; seq++) {
+		const struct lg_slot *slot = &ldev->slot[seq % LG_SLOTS];
+
+		seq_printf(m, "batch %llu tag 0x%02x at 0x%x, %u dwords", seq,
+			   lg_tag(ldev, seq), slot->offset, slot->len / 4);
+		for (i = 0; i < slot->len / 4; i++) {
+			u32 w = le32_to_cpu(slot->cpu[i]);
+
+			seq_printf(m, "%s%08x%s", (i & 7) ? " " : "\n ", w,
+				   w == cur ? "*" : "");
+		}
+		seq_puts(m, "\n");
+	}
+	mutex_unlock(&ldev->submit_lock);
+	return 0;
+}
+
 void lg_debugfs_init(struct lg_device *ldev)
 {
 	drm_debugfs_add_file(&ldev->drm, "laguna_regs", lg_regs_show, NULL);
+	drm_debugfs_add_file(&ldev->drm, "laguna_dl", lg_dl_show, NULL);
 }
