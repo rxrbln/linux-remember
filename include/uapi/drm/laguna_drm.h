@@ -145,8 +145,9 @@ struct drm_laguna_pkt_context {
 /*
  * 3D registers accepted in LAGUNA_PKT_STATE.  The kernel owns the colour
  * depth field of RENDER, the clip, surface and texture address registers
- * and COLORKEY_HIGH (written with the texture: its top byte follows the
- * bilinear filter).  RENDER takes the blend modes of the vendor driver only.
+ * and the top byte of COLORKEY_HIGH (it follows the texture's bilinear
+ * filter, the value written takes RGB only).  RENDER takes the blend modes
+ * of the vendor driver only.
  */
 #define LAGUNA_REG_RENDER		0x4104
 #	define LAGUNA_RENDER_BLEND_SRCALPHA	0x00009000	/* src alpha, 1 - src alpha */
@@ -162,8 +163,8 @@ struct drm_laguna_pkt_context {
 #	define LAGUNA_RENDER_ZFUNC_EQUAL	(0x5 << 20)
 #	define LAGUNA_RENDER_ZWRITE_DISABLE	0x10000000
 #	define LAGUNA_RENDER_ZALWAYS		0x20000000
-#define LAGUNA_REG_COLORKEY_LOW		0x4128	/* enables 27:24, RGB888 */
-#define LAGUNA_REG_COLORKEY_HIGH	0x412c	/* RGB888, 31:24 filter tuning (kernel) */
+#define LAGUNA_REG_COLORKEY_LOW		0x4128	/* enables 27:24 (0xf), RGB888 */
+#define LAGUNA_REG_COLORKEY_HIGH	0x412c	/* RGB888; 31:24 filter tuning (kernel) */
 #define LAGUNA_REG_FOG_COLOR		0x4130	/* RGB888 */
 #define LAGUNA_REG_DITHER		0x4140	/* 8 registers, 4x4 matrix */
 

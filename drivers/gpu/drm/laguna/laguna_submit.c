@@ -86,6 +86,8 @@ struct lg_submit {
 	bool tex_valid;
 	bool tex_linear;	/* AGP texture: cache flush after primitives */
 	u32 tex_control;	/* pending palette load bit clear */
+	u32 tex_filter;		/* 0x412c top byte of the texture's filter */
+	u32 ckey_high;		/* colour key high RGB888 */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -221,6 +223,8 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	s->tex_valid = false;
 	s->tex_linear = false;
 	s->tex_control = 0;
+	s->tex_filter = 0;
+	s->ckey_high = 0;
 
 	/* The HAL's state upload blocks (CLVMD3D, run-tri.py --dlist) */
 	dw[0] = LG_DL_WRITE3D(0x4100, 1);
@@ -250,7 +254,7 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 static bool lg_state_reg_ok(u32 reg)
 {
 	return reg == LAGUNA_REG_RENDER || reg == LAGUNA_REG_COLORKEY_LOW ||
-	       reg == LAGUNA_REG_FOG_COLOR ||
+	       reg == LAGUNA_REG_COLORKEY_HIGH || reg == LAGUNA_REG_FOG_COLOR ||
 	       (reg >= LAGUNA_REG_DITHER && reg < LAGUNA_REG_DITHER + 32 &&
 		!(reg & 3));
 }
@@ -278,6 +282,14 @@ static int lg_pkt_state(struct lg_submit *s, const u32 *data, u32 ndw)
 				return LG_REJECT(s, "render 0x%x", val);
 			s->render = val;
 			ret = lg_emit_render(s);
+		} else if (reg == LAGUNA_REG_COLORKEY_HIGH) {
+			u32 dw[2] = { LG_DL_WRITE3D(reg, 1), val | s->tex_filter };
+
+			/* The top byte follows the texture filter */
+			if (val & 0xff000000)
+				return LG_REJECT(s, "colour key high 0x%x", val);
+			s->ckey_high = val;
+			ret = lg_out(s, dw, 2);
 		} else {
 			u32 dw[2] = { LG_DL_WRITE3D(reg, 1), val };
 
@@ -344,6 +356,7 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 
 	s->tex_valid = true;
 	s->tex_linear = linear;
+	s->tex_filter = (pkt.control & LAGUNA_TEX_BILINEAR) ? 0x03000000 : 0;
 	s->tex_control = pkt.control & LAGUNA_TEX_PALETTE_LOAD;
 	if (s->tex_control)
 		s->tex_control = pkt.control | LG_TEX_ENABLE;
@@ -365,7 +378,7 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 	dw[10] = LG_DL_4000(LG_3D_TEX_LIN_BASE);
 	dw[11] = linear ? x & ~0xfff : 0;
 	dw[12] = LG_DL_WRITE3D(LAGUNA_REG_COLORKEY_HIGH, 1);
-	dw[13] = (pkt.control & LAGUNA_TEX_BILINEAR) ? 0x03000000 : 0;
+	dw[13] = s->ckey_high | s->tex_filter;
 	return lg_out(s, dw, 14);
 }
 
@@ -809,6 +822,8 @@ static int lg_submit_parse(struct lg_submit *s, u32 *cmds, u32 ndw)
 	s->tex_valid = false;
 	s->tex_linear = false;
 	s->tex_control = 0;
+	s->tex_filter = 0;
+	s->ckey_high = 0;
 
 	while (pos < ndw) {
 		u32 hdr = cmds[pos++];
