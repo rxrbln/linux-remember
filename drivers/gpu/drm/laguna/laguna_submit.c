@@ -746,10 +746,12 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			data[pos] &= ~bit26;
 			s->dl_waited = false;
 			/* The port path's wait after every packet with a
-			 * mipmapped texture (CLVMD3D 0xb00b8c71) in list form:
-			 * the engine stalled on back to back mipmapped blends
+			 * mipmapped or a linear (AGP / pool) texture (CLVMD3D
+			 * 0xb00b8c71, 0xb00b8d0c) in list form: the engine
+			 * stalled on back to back texture alpha blends of both
 			 */
-			if (!ret && tex && s->tex_mipmap && s->ldev->use_dl) {
+			if (!ret && tex && (s->tex_mipmap || s->tex_linear) &&
+			    s->ldev->use_dl) {
 				u32 w = LG_DL_WAIT | LG_ES_TEX_BUSY;
 
 				ret = lg_out(s, &w, 1);
