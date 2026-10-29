@@ -80,29 +80,18 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 		u32 npages = (u32)((adjust + length) >> 12) + 1;
 		u32 i;
 
-		/* Keep the per-page table within a sane instance footprint; the huge
-		 * whole-VRAM/GART PGRAPH ctxdmas (not pusher targets) stay linear. */
-		if (npages > 0x40) {
-			ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
-			if (ret)
-				return ret;
-			nvkm_kmap(*pgpuobj);
-			nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
-			nvkm_wo32(*pgpuobj, 0x04, length);
-			nvkm_wo32(*pgpuobj, 0x08, (u32)offset | 0x00000003);
-			nvkm_wo32(*pgpuobj, 0x0c, (u32)offset | 0x00000003);
-			nvkm_done(*pgpuobj);
-			return 0;
-		}
-
-		ret = nvkm_gpuobj_new(device, (2 + npages + 1) * 4, align, false,
-				      parent, pgpuobj);
+		/* Always build the full per-page table (rivafb builds the whole-VRAM
+		 * table at PRAMIN[0x502+i]); the NV3 pusher TLB does per-page lookups,
+		 * so a single frame mistranslates once the pushbuffer crosses a page.
+		 * A whole-VRAM object is large, so allocate from general instance
+		 * memory (parent=NULL), not the 16-byte channel-inst tail. */
+		ret = nvkm_gpuobj_new(device, (2 + npages + 1) * 4, 16, false, NULL, pgpuobj);
 		if (ret)
 			return ret;
 		nvkm_kmap(*pgpuobj);
 		nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
 		nvkm_wo32(*pgpuobj, 0x04, length);
-		for (i = 0; i < npages; i++)	/* contiguous frames + valid bits */
+		for (i = 0; i < npages; i++)	/* contiguous frames + 0x03 valid bits */
 			nvkm_wo32(*pgpuobj, 0x08 + i * 4,
 				  ((u32)offset + i * 0x1000) | 0x00000003);
 		nvkm_wo32(*pgpuobj, 0x08 + npages * 4, 0xffffffff);
