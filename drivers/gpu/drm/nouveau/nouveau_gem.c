@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2008 Ben Skeggs.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining

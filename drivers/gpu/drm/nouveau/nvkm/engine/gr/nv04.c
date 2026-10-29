@@ -1,5 +1,6 @@
 /*
  * Copyright 2007 Stephane Marchesin
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a

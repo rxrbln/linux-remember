@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -225,12 +226,18 @@ nv03_fifo_sw_exec(struct nvkm_fifo *fifo, int chid, u32 ctx, u32 mthd, u32 data)
 	int ret;
 
 	if (hwclass == 0x5c && mthd == 0x0308) {
-		/* surface pitch: PGRAPH pitch register of the surface's slot */
+		/* surface pitch: PGRAPH pitch register of the surface's slot,
+		 * only drain the engine when it changes */
+		u32 reg;
+
+		ctx0 = nvkm_instmem_rd32(device->imem, inst);
+		reg = 0x400650 + ((ctx0 >> 16) & 3) * 4;
+		if (nvkm_rd32(device, reg) == data)
+			return 0;
 		ret = nv03_fifo_pio_idle(device);
 		if (ret)
 			return ret;
-		ctx0 = nvkm_instmem_rd32(device->imem, inst);
-		nvkm_wr32(device, 0x400650 + ((ctx0 >> 16) & 3) * 4, data);
+		nvkm_wr32(device, reg, data);
 		return 0;
 	}
 
