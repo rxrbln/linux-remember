@@ -51,7 +51,8 @@
 #define LG_LOCKUP_TIMEOUT	(2 * HZ)
 
 #define LG_MAX_COORD		2048
-#define LG_MAX_PITCH		8184	/* 63 tiles of 128 bytes, CR13 */
+#define LG_MAX_PITCH		8192	/* texture base X field 0x1fe0 */
+#define LG_MAX_TEX_LINE		8191	/* texture base Y field, 16 line units */
 
 struct lg_slot {
 	__le32 *cpu;
@@ -77,6 +78,9 @@ struct lg_device {
 	struct lg_slot slot[LG_SLOTS];
 	u32 tail;		/* fill of the slot being built */
 	u64 tag_base;		/* sequence number of fence tag 0 */
+	u64 dl_started;		/* batch the list processor was last started at */
+	bool dl_paused;
+	u32 pio_render;		/* LG_3D_RENDER of the register path */
 
 	/* Batch sequence numbers, also the dma_fence seqno: queued batches are
 	 * built, emitted ones handed to the engine

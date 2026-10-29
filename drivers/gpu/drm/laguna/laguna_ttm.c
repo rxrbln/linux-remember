@@ -155,9 +155,17 @@ static void lg_bo_destroy(struct ttm_buffer_object *tbo)
 
 void lg_bo_placement(struct lg_bo *bo, u32 domain)
 {
+	struct lg_device *ldev = to_lg_device(bo->tbo.base.dev);
+	u64 lines;
+
 	memset(&bo->place, 0, sizeof(bo->place));
 	bo->place.mem_type = domain == LAGUNA_GEM_DOMAIN_VRAM ?
 		TTM_PL_VRAM : TTM_PL_SYSTEM;
+	/* Texture bases address the first 8192 lines (small pitches) */
+	lines = ((u64)(LG_MAX_TEX_LINE + 1) * lg_pitch(ldev)) >> PAGE_SHIFT;
+	if (domain == LAGUNA_GEM_DOMAIN_VRAM && lines &&
+	    lines < ldev->managed_size >> PAGE_SHIFT)
+		bo->place.lpfn = lines;
 	bo->placement.num_placement = 1;
 	bo->placement.placement = &bo->place;
 }
@@ -430,9 +438,21 @@ int lg_gem_wait_ioctl(struct drm_device *dev, void *data,
 	usage = (args->flags & LAGUNA_GEM_WAIT_READ) ? DMA_RESV_USAGE_WRITE :
 						       DMA_RESV_USAGE_READ;
 
+	/* A submission adds its fences under the reservation lock, after
+	 * its first batches may already run
+	 */
 	if (args->flags & LAGUNA_GEM_WAIT_NOWAIT) {
+		if (!dma_resv_trylock(gem->resv)) {
+			ret = -EBUSY;
+			goto out;
+		}
+		dma_resv_unlock(gem->resv);
 		ret = dma_resv_test_signaled(gem->resv, usage) ? 0 : -EBUSY;
 	} else {
+		ret = dma_resv_lock_interruptible(gem->resv, NULL);
+		if (ret)
+			goto out;
+		dma_resv_unlock(gem->resv);
 		timeout = args->timeout_ns > 0 ?
 			nsecs_to_jiffies(args->timeout_ns) : MAX_SCHEDULE_TIMEOUT;
 		ret = dma_resv_wait_timeout(gem->resv, usage, true, timeout);
@@ -441,7 +461,7 @@ int lg_gem_wait_ioctl(struct drm_device *dev, void *data,
 		else if (ret > 0)
 			ret = 0;
 	}
-
+out:
 	drm_gem_object_put(gem);
 	return ret;
 }

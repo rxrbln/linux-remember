@@ -29,6 +29,7 @@ MODULE_PARM_DESC(dlist, "Use bus master display lists, otherwise program the eng
 /* Room for the list end: wait idle, fence, texture cache invalidate, halt */
 #define LG_DL_TAIL_DWORDS	4
 #define LG_SLOT_USABLE		(LG_SLOT_SIZE - LG_DL_TAIL_DWORDS * sizeof(u32))
+#define LG_DL_POOL_HEAD		8
 
 /* ================================================================
  * Engine access
@@ -106,6 +107,8 @@ static void lg_dl_setup(struct lg_device *ldev)
 	LG_WRITE(LG_DL_CONTROL, LG_DL_CONTROL_INIT);
 	LG_WRITE(LG_DL_BASE, ldev->dl_bus);
 	ldev->tag_base = ldev->seq_retired;
+	ldev->dl_started = ldev->seq_retired;
+	ldev->dl_paused = false;
 }
 
 /* Called with the engine idle, after the X driver had it */
@@ -116,7 +119,10 @@ void lg_engine_setup(struct lg_device *ldev)
 		lg_dl_setup(ldev);
 }
 
-/* Pause the list processor like the VxD (546X.VX 0x44d0) */
+/*
+ * Pause the list processor like the VxD (546X.VX 0x44d0); it stays paused
+ * until lg_dl_setup() or lg_dl_start() program it again
+ */
 static void lg_dl_pause(struct lg_device *ldev)
 {
 	int i;
@@ -125,12 +131,12 @@ static void lg_dl_pause(struct lg_device *ldev)
 	    (LG_READ(LG_DL_CONTROL) & LG_DL_CONTROL_PAUSE))
 		return;
 	LG_WRITE(LG_DL_CONTROL, LG_READ(LG_DL_CONTROL) | LG_DL_CONTROL_PAUSE);
+	ldev->dl_paused = true;
 	for (i = 0; i < LG_USEC_TIMEOUT; i++) {
 		if ((lg_es(ldev) & LG_ES_DL_STOPPED) || !(lg_es(ldev) & LG_ES_BUSY))
 			break;
 		udelay(1);
 	}
-	LG_WRITE(LG_DL_CONTROL, LG_READ(LG_DL_CONTROL) & ~LG_DL_CONTROL_PAUSE);
 }
 
 /*
@@ -144,9 +150,12 @@ void lg_engine_reset(struct lg_device *ldev)
 	drm_err(&ldev->drm, "engine lockup (status 0x%08x, 2D 0x%04x)\n",
 		lg_es(ldev), LG_READ16(LG_STATUS));
 
+	timer_delete_sync(&ldev->fence_timer);
 	hrtimer_cancel(&ldev->poll_timer);
-	if (ldev->use_dl)
+	if (ldev->use_dl) {
 		lg_dl_pause(ldev);
+		LG_WRITE(LG_DL_START, LG_DL_HALT);
+	}
 	ldev->tail = 0;
 
 	spin_lock_irqsave(&ldev->fence_lock, flags);
@@ -219,7 +228,7 @@ static u32 lg_dl_write_base(u32 hdr)
 
 static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 {
-	u32 pos = 0, ndw = slot->len / sizeof(u32), render = 0;
+	u32 pos = 0, ndw = slot->len / sizeof(u32);
 	const __le32 *p = slot->cpu;
 	int ret;
 
@@ -232,7 +241,7 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 
 			n = hdr & 0xf;
 			if (reg <= LG_3D_RENDER && reg + 4 * n > LG_3D_RENDER)
-				render = le32_to_cpu(p[pos + (LG_3D_RENDER - reg) / 4]);
+				ldev->pio_render = le32_to_cpu(p[pos + (LG_3D_RENDER - reg) / 4]);
 			ret = lg_port_write(ldev, &p[pos], n, hdr);
 		} else if (op == 0x00 || op == 0x08 || op == 0x11 || op == 0x15) {
 			n = hdr & LAGUNA_PRIM_COUNT_MASK;
@@ -265,7 +274,7 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 			ret = lg_wait_es(ldev, hdr & 0xffff);
 		} else if (hdr == LG_DL_TEX_INVALIDATE) {
 			n = 0;
-			ret = lg_pio_tex_flush(ldev, render);
+			ret = lg_pio_tex_flush(ldev, ldev->pio_render);
 		} else if ((hdr & 0xff800000) == LG_DL_SKIP) {
 			n = hdr & 0xff;
 			ret = 0;
@@ -300,14 +309,20 @@ static u64 lg_dl_seq_done(struct lg_device *ldev)
 		((lg_tag(ldev, ldev->seq_emitted) - tag) & 0xff);
 }
 
-static void lg_dl_start(struct lg_device *ldev, struct lg_slot *slot)
+/* Start at batch done + 1, fence_lock held: short bounded waits only */
+static void lg_dl_start(struct lg_device *ldev, u64 done)
 {
+	struct lg_slot *slot = &ldev->slot[(done + 1) % LG_SLOTS];
+	int i;
+
 	/* qmExecuteDisplayList restart path (CLGDD32 0xb00b791c..79ba) */
-	LG_WRITE(LG_DL_CONTROL, LG_DL_CONTROL_INIT |
-		 (lg_tag(ldev, ldev->seq_retired) << 8));
-	lg_wait_es(ldev, LG_ES_BUSY);
+	LG_WRITE(LG_DL_CONTROL, LG_DL_CONTROL_INIT | (lg_tag(ldev, done) << 8));
+	for (i = 0; i < 1000 && (lg_es(ldev) & LG_ES_BUSY); i++)
+		udelay(1);
 	LG_WRITE(LG_DL_START, LG_DL_BRANCH | slot->offset);
 	LG_WRITE(LG_DL_TAIL, LG_DL_BRANCH | slot->offset);
+	ldev->dl_started = done + 1;
+	ldev->dl_paused = false;
 }
 
 /* Hand batch seq to the list processor, fence_lock held */
@@ -331,9 +346,9 @@ static void lg_dl_emit(struct lg_device *ldev, u64 seq)
 		int i;
 
 		/* The last list may still run its tail after the fence */
-		for (i = 0; i < 1000 && !lg_dl_stopped(ldev); i++)
+		for (i = 0; i < 1000 && !ldev->dl_paused && !lg_dl_stopped(ldev); i++)
 			udelay(1);
-		lg_dl_start(ldev, slot);
+		lg_dl_start(ldev, seq - 1);
 	} else {
 		struct lg_slot *prev = &ldev->slot[(seq - 1) % LG_SLOTS];
 
@@ -390,11 +405,13 @@ static bool lg_fence_process(struct lg_device *ldev)
 			/* The last list also needs the engine done */
 			if (seq == ldev->seq_emitted && !lg_engine_idle(ldev))
 				seq--;
-			/* Stopped at a halt before the chain branch was set */
-			if (seq < ldev->seq_emitted && lg_dl_stopped(ldev) &&
-			    lg_engine_idle(ldev) &&
-			    lg_dl_seq_done(ldev) == seq)
-				lg_dl_start(ldev, &ldev->slot[(seq + 1) % LG_SLOTS]);
+			/* Stopped at a halt before the chain branch was set,
+			 * restarted once per batch
+			 */
+			if (seq < ldev->seq_emitted && seq >= ldev->seq_retired &&
+			    seq + 1 != ldev->dl_started && lg_dl_stopped(ldev) &&
+			    lg_engine_idle(ldev) && lg_dl_seq_done(ldev) == seq)
+				lg_dl_start(ldev, seq);
 		} else if (!lg_engine_idle(ldev)) {
 			seq = ldev->seq_retired;
 		}
@@ -671,14 +688,17 @@ int lg_dma_init(struct lg_device *ldev)
 	if (ret)
 		return ret;
 
-	/* One buffer: list branches are 24 bit offsets from its base */
-	ldev->dl_cpu = dmam_alloc_coherent(dev, LG_SLOTS * LG_SLOT_SIZE,
+	/* One buffer: list branches are 24 bit offsets from its base; lists
+	 * start behind the 8 byte pool preamble like the vendor's
+	 */
+	ldev->dl_cpu = dmam_alloc_coherent(dev, LG_DL_POOL_HEAD +
+					   LG_SLOTS * LG_SLOT_SIZE,
 					   &ldev->dl_bus, GFP_KERNEL);
 	if (!ldev->dl_cpu)
 		return -ENOMEM;
 	for (i = 0; i < LG_SLOTS; i++) {
-		ldev->slot[i].cpu = ldev->dl_cpu + i * LG_SLOT_SIZE / 4;
-		ldev->slot[i].offset = i * LG_SLOT_SIZE;
+		ldev->slot[i].offset = LG_DL_POOL_HEAD + i * LG_SLOT_SIZE;
+		ldev->slot[i].cpu = ldev->dl_cpu + ldev->slot[i].offset / 4;
 	}
 	ldev->tail = 0;
 

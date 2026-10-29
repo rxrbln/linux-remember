@@ -27,10 +27,20 @@
 				 LAGUNA_TEX_BILINEAR)
 #define LG_TEX_MAX_CODE		5	/* 512 texels */
 
-/* Header flags seen per primitive in the vendor packets */
+/* Header flags seen on triangles in the vendor packets; line and point
+ * packets are not accepted until their lengths are hardware verified
+ */
 #define LG_TRI_FLAGS		0x00ff7000
-#define LG_LINE_FLAGS		0x00e07000
-#define LG_POINT_FLAGS		0x00e06000
+
+/* Triangle setup words (lg_setup.c), all 16.16 */
+#define LG_TRI_X		0	/* 28 bit long edge x + 0xffff, bit 31 right major */
+#define LG_TRI_Y		1	/* first row << 16 */
+#define LG_TRI_SLOPE		5
+#define LG_TRI_ROWS		6	/* lower << 16 | upper (rows - 1) */
+#define LG_TRI_W0		7
+#define LG_TRI_WM		8
+#define LG_TRI_DW_UP		9
+#define LG_TRI_DW_LO		10
 
 /* 2D register writes in display lists, (reg - 0x400) / 4 << 8 | count */
 #define LG_DL2D(reg)		(LG_DL_WRITE_400 | (((reg) - 0x400) / 4) << 8 | 1)
@@ -129,8 +139,10 @@ static u32 lg_depth_code(u32 cpp)
 
 static int lg_emit_render(struct lg_submit *s)
 {
+	/* Without a depth buffer Z addresses the colour rows: never write */
+	u32 z = s->depth ? 0 : LAGUNA_RENDER_ZWRITE_DISABLE | LAGUNA_RENDER_ZALWAYS;
 	u32 dw[2] = { LG_DL_WRITE3D(LG_3D_RENDER, 1),
-		      s->render | lg_depth_code(s->cpp) };
+		      s->render | z | lg_depth_code(s->cpp) };
 
 	return lg_out(s, dw, 2);
 }
@@ -149,15 +161,16 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 		return LG_REJECT(s, "context %ux%u cpp %u", ctx.width,
 				 ctx.height, ctx.cpp);
 
+	/* Whole rows of the pitch: triangles are bounded by the pitch */
 	ret = lg_check_rect(s, "color", ctx.color_bo, ctx.color_offset,
-			    ctx.width * ctx.cpp, ctx.height,
-			    LAGUNA_SUBMIT_BO_WRITE, &cx, &cy);
+			    s->pitch, ctx.height, LAGUNA_SUBMIT_BO_WRITE,
+			    &cx, &cy);
 	if (ret)
 		return ret;
 	zy = cy;
 	if (ctx.depth_bo != LAGUNA_NO_BO) {
 		ret = lg_check_rect(s, "depth", ctx.depth_bo, ctx.depth_offset,
-				    ctx.width * 2, ctx.height,
+				    s->pitch, ctx.height,
 				    LAGUNA_SUBMIT_BO_WRITE, &zx, &zy);
 		if (ret)
 			return ret;
@@ -165,7 +178,8 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	/* Render target and depth start at x = 0 on 32 line boundaries,
 	 * the depth x offset is not programmable
 	 */
-	if (cx || zx || cy % 32 || zy % 32 || cy > 0xffff || zy > 0xffff)
+	if (cx || zx || cy % 32 || zy % 32 || cy > 0xffff || zy > 0xffff ||
+	    ctx.width * max(ctx.cpp, 2u) > s->pitch)
 		return LG_REJECT(s, "context color %u,%u depth %u,%u", cx, cy,
 				 zx, zy);
 
@@ -274,7 +288,7 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 			    16 << hcode, LAGUNA_SUBMIT_BO_READ, &x, &y);
 	if (ret)
 		return ret;
-	if (x % 32 || y % 16 || (y >> 4) > 0x1ff)
+	if (x % 32 || y % 16 || x > 0x1fe0 || y > LG_MAX_TEX_LINE)
 		return LG_REJECT(s, "texture at %u,%u", x, y);
 
 	s->tex_valid = true;
@@ -346,19 +360,68 @@ static int lg_prim_words(struct lg_submit *s, u32 hdr)
 		return 11 + 6 * g + 3 * z + 3 * alpha + spec +
 			((hdr & LAGUNA_PRIM_TEXTURE) ?
 			 ((hdr & LAGUNA_PRIM_PERSPECTIVE) ? 12 : 6) : 0);
-	case LAGUNA_PRIM_LINE:
-		if (hdr & ~(LAGUNA_PRIM_OPCODE_MASK | LG_LINE_FLAGS |
-			    LAGUNA_PRIM_COUNT_MASK))
-			return -1;
-		return 8 + 3 * g + 2 * z + 3 * alpha + spec;
-	case LAGUNA_PRIM_POINT:
-		if (hdr & ~(LAGUNA_PRIM_OPCODE_MASK | LG_POINT_FLAGS |
-			    LAGUNA_PRIM_COUNT_MASK))
-			return -1;
-		return 5 + z + 3 * alpha + spec;
 	default:
 		return -1;
 	}
+}
+
+/* Pixels [*lo, *hi] of a row: long edge x word and span width, 16.16 */
+static void lg_tri_span(s64 x, s64 width, bool right, s64 *lo, s64 *hi)
+{
+	s64 first = x >> 16, n = max_t(s64, width >> 16, 1);
+
+	if (right) {
+		*lo = first - n + 1;
+		*hi = first;
+	} else {
+		*lo = first;
+		*hi = first + n - 1;
+	}
+}
+
+/*
+ * The engine's clip minimum is not known, so every row and pixel a triangle
+ * covers must lie inside the render target: rows below its height, x inside
+ * the pitch of the colour and depth rows.  Edges and widths are linear per
+ * part, their extremes are at the first and last row.
+ */
+static int lg_check_tri(struct lg_submit *s, const u32 *w)
+{
+	const s64 xs = (s32)(w[LG_TRI_X] << 4) >> 4;
+	const s64 slope = (s32)w[LG_TRI_SLOPE];
+	const s32 ys = (s32)w[LG_TRI_Y] >> 16;
+	const u32 upper = w[LG_TRI_ROWS] & 0xffff, lower = w[LG_TRI_ROWS] >> 16;
+	const bool right = w[LG_TRI_X] & 0x80000000;
+	const s64 maxx = s->pitch / max(s->cpp, 2u) - 1;
+	s64 r[4], wd[4], lo, hi;
+	int i, n = 2;
+
+	if ((w[LG_TRI_Y] & 0xffff) || ys < 0 ||
+	    (u64)ys + upper + 1 + lower > s->height)
+		return LG_REJECT(s, "triangle rows %d + %u + %u of %u", ys,
+				 upper + 1, lower, s->height);
+
+	r[0] = 0;
+	wd[0] = (s32)w[LG_TRI_W0];
+	r[1] = upper;
+	wd[1] = wd[0] + (s64)upper * (s32)w[LG_TRI_DW_UP];
+	if (lower) {
+		r[2] = upper + 1;
+		wd[2] = (s32)w[LG_TRI_WM];
+		r[3] = upper + lower;
+		wd[3] = wd[2] + (s64)(lower - 1) * (s32)w[LG_TRI_DW_LO];
+		n = 4;
+	}
+	for (i = 0; i < n; i++) {
+		/* Rounding leaves spans that end in a vertex slightly negative */
+		if (wd[i] < -0x10000)
+			return LG_REJECT(s, "triangle width 0x%llx", wd[i]);
+		lg_tri_span(xs + r[i] * slope, wd[i], right, &lo, &hi);
+		if (lo < 0 || hi > maxx)
+			return LG_REJECT(s, "triangle row %lld pixels %lld..%lld",
+					 r[i], lo, hi);
+	}
+	return 0;
 }
 
 static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
@@ -381,6 +444,9 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			return LG_REJECT(s, "textured primitive without texture");
 		if ((hdr & LAGUNA_PRIM_Z) && !s->depth)
 			return LG_REJECT(s, "depth primitive without depth buffer");
+		ret = lg_check_tri(s, &data[pos + 1]);
+		if (ret)
+			return ret;
 
 		if (s->emit) {
 			if (op == LAGUNA_PRIM_TRIANGLE && s->tex_dirty) {
@@ -392,13 +458,6 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 					return ret;
 				data[pos] |= LG_PRIM_TEX_INVALIDATE;
 				s->tex_dirty = false;
-			}
-			if (op == LAGUNA_PRIM_POINT) {
-				u32 w[2] = { LG_DL_WRITE3D(0x4018, 1), 0 };
-
-				ret = lg_out(s, w, 2);
-				if (ret)
-					return ret;
 			}
 			ret = lg_out(s, &data[pos], n + 1);
 			if (ret)
@@ -511,10 +570,11 @@ static int lg_pkt_blit(struct lg_submit *s, const u32 *data)
 	if (ret)
 		return ret;
 
-	/* No right to left mode: same rows moving right in stripes of the
-	 * move distance from the right (DD 0xb00b65fa)
+	/* No right to left mode: moving right in stripes of the move
+	 * distance from the right (DD 0xb00b65fa), also across rows as the
+	 * engine may walk tile columns
 	 */
-	if (overlap && dy == sy && dx > sx) {
+	if (overlap && dx > sx) {
 		u32 step = dx - sx, end = pkt.width;
 
 		while (!ret && end) {
@@ -605,14 +665,16 @@ static int lg_engine_wait(struct lg_device *ldev, struct drm_file *file_priv)
 	int ret;
 
 	for (;;) {
+		/* The owner programs the engine by MMIO meanwhile */
+		if (ldev->engine_owner == file_priv)
+			return -EBUSY;
 		ret = wait_event_interruptible(ldev->engine_queue,
-				!ldev->engine_owner ||
-				ldev->engine_owner == file_priv);
+				!ldev->engine_owner);
 		if (ret)
 			return ret;
 
 		mutex_lock(&ldev->submit_lock);
-		if (!ldev->engine_owner || ldev->engine_owner == file_priv)
+		if (!ldev->engine_owner)
 			return 0;
 		mutex_unlock(&ldev->submit_lock);
 	}
@@ -682,8 +744,8 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 
 	/* Surfaces are laid out at the pitch of the current display mode */
 	s.pitch = lg_pitch(ldev);
-	if (!s.pitch) {
-		ret = LG_REJECT(&s, "no tiled display mode set");
+	if (!s.pitch || s.pitch > LG_MAX_PITCH) {
+		ret = LG_REJECT(&s, "pitch %u: no tiled mode for 3D", s.pitch);
 		goto out_unlock_engine;
 	}
 
@@ -790,11 +852,10 @@ int lg_engine_ioctl(struct drm_device *dev, void *data,
 		if (ldev->engine_owner && ldev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			ret = lg_kick(ldev);
-			if (!ret)
-				ret = lg_wait_idle_locked(ldev);
-			if (!ret)
-				ldev->engine_owner = file_priv;
+			/* A lockup was reset, the engine is idle either way */
+			if (!lg_kick(ldev))
+				lg_wait_idle_locked(ldev);
+			ldev->engine_owner = file_priv;
 		}
 		mutex_unlock(&ldev->submit_lock);
 		return ret;
@@ -815,6 +876,7 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv)
 		ldev->engine_owner = NULL;
 		/* The X driver may have set a mode or reset the chip */
 		lg_engine_setup(ldev);
+		ldev->pio_render = 0;
 	}
 	mutex_unlock(&ldev->submit_lock);
 	wake_up_all(&ldev->engine_queue);
