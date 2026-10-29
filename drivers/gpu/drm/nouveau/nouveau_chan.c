@@ -439,8 +439,15 @@ nouveau_channel_init(struct nouveau_channel *chan, u32 vram, u32 gart)
 
 	/* initialise dma tracking parameters */
 	if (chan->user.oclass < NV50_CHANNEL_GPFIFO) {
-		chan->user_put = 0x40;
-		chan->user_get = 0x44;
+		if (device->info.chipset < 0x04) {
+			/* NV03: PUT/GET are the global CACHE1 regs (userd mapped at the
+			 * CACHE1 region 0x3000): map+0x224=0x3224 PUT, +0x228=0x3228 GET. */
+			chan->user_put = 0x224;
+			chan->user_get = 0x228;
+		} else {
+			chan->user_put = 0x40;
+			chan->user_get = 0x44;
+		}
 		chan->dma.max = (0x10000 / 4) - 2;
 	} else
 	if (chan->user.oclass < FERMI_CHANNEL_GPFIFO) {

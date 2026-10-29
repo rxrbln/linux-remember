@@ -262,6 +262,15 @@ nvkm_uchan_map(struct nvkm_object *object, void *argv, u32 argc,
 		return -ENOSYS;
 
 	*type = NVKM_OBJECT_MAP_IO;
+	/* NV03 has no per-channel USERD page; its DMA PUT/GET are the global CACHE1
+	 * registers (PUT 0x3224, GET 0x3228).  Map the CACHE1 region so the drm's
+	 * user_put/user_get (0x224/0x228) land on them.  Single channel. */
+	if (device->card_type == NV_03) {
+		*addr = device->func->resource_addr(device, chan->func->userd->bar) +
+			0x00003000;
+		*size = 0x00001000;
+		return 0;
+	}
 	*addr = device->func->resource_addr(device, chan->func->userd->bar) +
 		chan->func->userd->base + chan->userd.base;
 	*size = chan->func->userd->size;
