@@ -50,6 +50,7 @@ struct trident_device {
 
 	/* Serialises engine access, the reservation and the engine owner */
 	struct mutex submit_lock;
+	struct mutex access_lock;	/* VGA port sequence of enable_mmio */
 	bool dead;			/* the engine did not recover */
 
 	/* DRM master owning the MMIO engine */
@@ -99,6 +100,7 @@ static inline u32 trident_bo_vram_offset(struct trident_bo *bo)
 
 				/* trident_drv.c */
 void trident_enable_mmio(struct trident_device *tdev);
+int trident_check_mmio(struct trident_device *tdev);
 
 				/* trident_ttm.c */
 int trident_ttm_init(struct trident_device *tdev);

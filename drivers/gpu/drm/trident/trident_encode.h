@@ -47,6 +47,8 @@ struct tr_enc_state {
 	u32 blend_src, blend_dst;
 	bool alpha_test;
 	u32 alpha_func, alpha_ref;
+	bool tex_key;
+	u32 tex_key_color;
 };
 
 /* The engine blends untextured SRC_ALPHA, INV_SRC_ALPHA with a constant */
@@ -67,5 +69,6 @@ int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
 void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 		u32 n);
 void tr_enc_tri_end(struct tr_enc *e);
+void tr_enc_key_off(struct tr_enc *e);
 
 #endif /* __TRIDENT_ENCODE_H__ */

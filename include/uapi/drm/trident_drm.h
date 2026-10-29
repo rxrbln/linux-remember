@@ -140,7 +140,8 @@ struct drm_trident_gem_wait {
 #define TRIDENT_CTX_MIPMAP		0x040	/* tex_levels levels, with PERSPECTIVE */
 #define TRIDENT_CTX_CLAMP		0x080	/* clamp texture coordinates, else wrap */
 #define TRIDENT_CTX_DITHER		0x100
-#define TRIDENT_CTX_FLAGS		0x1ff
+#define TRIDENT_CTX_TEX_KEY		0x200	/* texels equal to tex_key are not drawn, 16 bpp */
+#define TRIDENT_CTX_FLAGS		0x3ff
 
 /*
  * Render target, depth buffer, texture and fragment state of the following
@@ -150,7 +151,11 @@ struct drm_trident_gem_wait {
  * cpp bytes per line).  Textures are 2^log2_width x 2^log2_height texels in
  * the colour buffer's format (the engine reads texels in the render target
  * format), stored without padding; with TRIDENT_CTX_MIPMAP the tex_levels
- * levels follow each other, each half the size of the previous one.
+ * levels follow each other, each half the size of the previous one.  The
+ * larger side of a texture is at least 16 texels (the vendor driver enlarges
+ * smaller ones).  TRIDENT_CTX_TEX_KEY drops texels of the colour tex_key,
+ * how the vendor driver does alpha test and alpha blending of one bit alpha
+ * textures at 16 bpp.
  */
 struct drm_trident_pkt_context {
 	__u32 color_bo;
@@ -172,6 +177,7 @@ struct drm_trident_pkt_context {
 	__u32 alpha_func;	/* TRIDENT_ZCMP_* */
 	__u32 alpha_ref;	/* 0..255 */
 	__u32 flags;		/* TRIDENT_CTX_* */
+	__u32 tex_key;		/* 0..0xffff, texel value */
 };
 
 /*

@@ -44,6 +44,7 @@ struct trident_submit {
 	bool ctx_valid;
 	bool st_dirty;		/* 3D state lost to a 2D operation */
 	bool batch;		/* triangles sent since the last list end */
+	bool key_on;		/* texture key enabled in the engine */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -75,30 +76,31 @@ static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 	TR_WRITE(reg, val);
 }
 
-/* Called with submit_lock held */
+/*
+ * Idle reads can be transient: before CPU accesses to video memory the
+ * vendor HAL waits for the busy bits to clear six times in a row
+ * (TRID_D3D.dll 0xB00C5B4F, texel conversion).  Called with submit_lock held.
+ */
+#define TRIDENT_IDLE_CONFIRM		6
+
 int trident_wait_idle_locked(struct trident_device *tdev)
 {
 	u32 status;
+	int i;
 
 	if (tdev->dead)
 		return -EIO;
-	if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
-			       !(status & TGE_STATUS_BUSY_MASK), 10,
-			       TRIDENT_IDLE_TIMEOUT_US)) {
-		drm_err(&tdev->drm, "engine lockup (status 0x%08x)\n", status);
-		tdev->dead = true;
-		return -EIO;
+	for (i = 0; i < TRIDENT_IDLE_CONFIRM; i++) {
+		if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
+				       !(status & TGE_STATUS_BUSY_MASK), 10,
+				       TRIDENT_IDLE_TIMEOUT_US)) {
+			drm_err(&tdev->drm, "engine lockup (status 0x%08x)\n",
+				status);
+			tdev->dead = true;
+			return -EIO;
+		}
 	}
 	return 0;
-}
-
-/* The display driver may switch the register window off, see enable_mmio */
-static int trident_check_mmio(struct trident_device *tdev)
-{
-	if (TR_READ(TGE_STATUS) != 0xffffffff)
-		return 0;
-	trident_enable_mmio(tdev);
-	return TR_READ(TGE_STATUS) == 0xffffffff ? -EIO : 0;
 }
 
 /* ================================================================
@@ -156,6 +158,16 @@ static void tr_batch_close(struct trident_submit *s)
 	if (s->batch) {
 		tr_enc_tri_end(&s->enc);
 		s->batch = false;
+	}
+}
+
+/* Close the triangle list and switch the texture key off */
+static void tr_end_3d(struct trident_submit *s)
+{
+	tr_batch_close(s);
+	if (s->key_on) {
+		tr_enc_key_off(&s->enc);
+		s->key_on = false;
 	}
 }
 
@@ -234,8 +246,9 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 
 		st.mipmap = pkt.flags & TRIDENT_CTX_MIPMAP;
 		st.tex_levels = st.mipmap ? pkt.tex_levels : 1;
+		/* the vendor driver enlarges textures below 16 texels */
 		if (lw > TRIDENT_MAX_TEX_LOG2 || lh > TRIDENT_MAX_TEX_LOG2 ||
-		    pkt.tex_offset % 8 || !st.tex_levels ||
+		    max(lw, lh) < 4 || pkt.tex_offset % 8 || !st.tex_levels ||
 		    st.tex_levels > max(lw, lh) + 1 ||
 		    (st.mipmap && !(pkt.flags & TRIDENT_CTX_PERSPECTIVE)))
 			return TR_REJECT(s, "texture 2^%u x 2^%u, %u levels at 0x%x",
@@ -262,7 +275,13 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 		st.modulate = pkt.flags & TRIDENT_CTX_MODULATE;
 		st.bilinear = pkt.flags & TRIDENT_CTX_BILINEAR;
 		st.clamp = pkt.flags & TRIDENT_CTX_CLAMP;
+		st.tex_key = pkt.flags & TRIDENT_CTX_TEX_KEY;
+		st.tex_key_color = pkt.tex_key;
 	}
+
+	if ((pkt.flags & TRIDENT_CTX_TEX_KEY) &&
+	    (!st.tex || pkt.cpp != 2 || pkt.tex_key > 0xffff))
+		return TR_REJECT(s, "texture key 0x%x at cpp %u", pkt.tex_key, pkt.cpp);
 
 	/* the texture combine replaces the blend and alpha test word */
 	if (st.modulate && (st.blend || st.alpha_test))
@@ -296,8 +315,12 @@ static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 		return 0;
 
 	if (s->st_dirty) {
-		tr_batch_close(s);
+		if (s->st.tex && s->st.tex_key)
+			tr_batch_close(s);
+		else
+			tr_end_3d(s);
 		tr_enc_3d_state(&s->enc, &s->st);
+		s->key_on |= s->st.tex && s->st.tex_key;
 		s->st_dirty = false;
 	}
 	for (pos = 0; pos < ndw; pos += len) {
@@ -322,7 +345,7 @@ static int tr_pkt_fill(struct trident_submit *s, const u32 *data)
 	if (ret || !s->emit)
 		return ret;
 
-	tr_batch_close(s);
+	tr_end_3d(s);
 	tr_enc_surface_2d(&s->enc, dst, pkt.pitch / pkt.cpp, dst,
 			  pkt.pitch / pkt.cpp, pkt.cpp);
 	tr_enc_fill(&s->enc, pkt.x, pkt.y, pkt.width, pkt.height, pkt.color,
@@ -350,7 +373,7 @@ static int tr_pkt_blit(struct trident_submit *s, const u32 *data)
 	if (ret || !s->emit)
 		return ret;
 
-	tr_batch_close(s);
+	tr_end_3d(s);
 	tr_enc_surface_2d(&s->enc, src, pkt.src_pitch / pkt.cpp, dst,
 			  pkt.dst_pitch / pkt.cpp, pkt.cpp);
 	tr_enc_copy(&s->enc, pkt.src_x, pkt.src_y, pkt.dst_x, pkt.dst_y,
@@ -423,7 +446,7 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 	}
 
 	if (s->emit)
-		tr_batch_close(s);
+		tr_end_3d(s);
 	return ret;
 }
 
@@ -517,6 +540,11 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_put;
 
+	/* placing buffers copies through the aperture */
+	ret = tdev->dead ? -EIO : trident_check_mmio(tdev);
+	if (ret)
+		goto out_engine;
+
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
 		      DRM_EXEC_IGNORE_DUPLICATES, s.nr_bos);
 	drm_exec_until_all_locked(&exec) {
@@ -550,10 +578,6 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_unlock;
 
-	ret = tdev->dead ? -EIO : trident_check_mmio(tdev);
-	if (ret)
-		goto out_unlock;
-
 	s.emit = true;
 	ret = tr_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (ret == -EIO)
@@ -567,6 +591,7 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 
 out_unlock:
 	drm_exec_fini(&exec);
+out_engine:
 	mutex_unlock(&tdev->submit_lock);
 out_put:
 	for (i = 0; i < s.nr_bos; i++)

@@ -29,7 +29,7 @@
 #define TGE_FIRE			0x2124	/* starts 2D ops, 3D batch mode */
 #define TGE_TEXCTRL			0x2128	/* palette control, 0 for RGB */
 #define TGE_EXTENT			0x2130	/* clip bottom right (y << 16 | x) */
-#define TGE_COLOR_FG			0x2144	/* fill colour, replicated */
+#define TGE_COLOR_FG			0x2144	/* fill colour, texture key, replicated */
 #define TGE_COLOR_BG			0x2148
 #define TGE_PAT0			0x2150
 #define TGE_PAT1			0x2154
@@ -75,6 +75,8 @@
 #define TGE_OP_TEXMODE			0x20000000u	/* E4 */
 #define TGE_TEXMODE_MIPMAP		0x04000000u
 #define TGE_TEXMODE_PERSPECTIVE		0x08000000u
+#define TGE_OP_TEXKEY			0x70000000u	/* texture colour key, in TGE_COLOR_FG */
+#define TGE_TEXKEY_ON			0x03000000u
 #define TGE_OP_INIT			0xF0000000u	/* opens a surface setup */
 #define TGE_OP_INIT_3D			0xF00000FFu	/* opens the 3D state */
 
@@ -120,6 +122,8 @@
 #define TVGA_SR_NEWMODE1		0x0E
 #define TVGA_SR_PROTECTION		0x11
 #define TVGA_CR_SPR			0x1F	/* video memory size code */
+#define TVGA_CR_LINEAR			0x21	/* 0x20: linear aperture on */
 #define TVGA_CR_PCIREG			0x39	/* bit 0: MMIO enable */
+#define TVGA_CR_DRAMCTL			0x3A	/* 0x10: linear enable (9388 on) */
 
 #endif /* __TRIDENT_REGS_H__ */

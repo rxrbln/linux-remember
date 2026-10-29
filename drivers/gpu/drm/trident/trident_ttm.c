@@ -73,6 +73,13 @@ static int trident_bo_move(struct ttm_buffer_object *bo, bool evict,
 	if (ret)
 		return ret;
 
+	/* the copies below go through the aperture */
+	if (old_mem->mem_type == TTM_PL_VRAM || new_mem->mem_type == TTM_PL_VRAM) {
+		ret = trident_check_mmio(bdev_to_trident(bo->bdev));
+		if (ret)
+			return ret;
+	}
+
 	/* Never populated: system to system is free, into VRAM the copy
 	 * clears the range, so no previous owner's pixels show through
 	 */
@@ -145,9 +152,37 @@ static void trident_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_trident_bo(gem)->tbo);
 }
 
+/* CPU mappings of VRAM need the aperture, see trident_check_mmio() */
+static vm_fault_t trident_bo_vm_fault(struct vm_fault *vmf)
+{
+	struct ttm_buffer_object *tbo = vmf->vma->vm_private_data;
+
+	if (tbo->resource && tbo->resource->mem_type == TTM_PL_VRAM &&
+	    trident_check_mmio(bdev_to_trident(tbo->bdev)))
+		return VM_FAULT_SIGBUS;
+	return ttm_bo_vm_fault(vmf);
+}
+
+static const struct vm_operations_struct trident_bo_vm_ops = {
+	.fault = trident_bo_vm_fault,
+	.open = ttm_bo_vm_open,
+	.close = ttm_bo_vm_close,
+	.access = ttm_bo_vm_access,
+};
+
+static int trident_gem_mmap(struct drm_gem_object *gem,
+			    struct vm_area_struct *vma)
+{
+	int ret = drm_gem_ttm_mmap(gem, vma);
+
+	if (!ret)
+		vma->vm_ops = &trident_bo_vm_ops;
+	return ret;
+}
+
 static const struct drm_gem_object_funcs trident_gem_funcs = {
 	.free = trident_gem_free,
-	.mmap = drm_gem_ttm_mmap,
+	.mmap = trident_gem_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };
 

@@ -95,7 +95,10 @@ static void trident_ttm_release(struct drm_device *dev, void *data)
 /*
  * Enable the MMIO window through the legacy VGA ports like tridentfb's
  * enable_mmio(): select new mode by reading SR0B, unprotect, set CR39 bit 0.
- * The X driver switches MMIO off at LeaveVT, so submission re-runs this.
+ * The linear aperture is set as both display drivers' mode setting does
+ * (CR21 = 0x20, CR3A |= 0x10): VGA text mode has it off, and CPU accesses
+ * to BAR0 then take the machine down.  The X driver restores both at
+ * LeaveVT and exit, so every VRAM access re-runs this (trident_check_mmio).
  */
 void trident_enable_mmio(struct trident_device *tdev)
 {
@@ -116,10 +119,29 @@ void trident_enable_mmio(struct trident_device *tdev)
 	iowrite8(0x92, vga + 0x05);
 	iowrite8(TVGA_CR_PCIREG, vga + 0x14);
 	iowrite8(ioread8(vga + 0x15) | 0x01, vga + 0x15);
+	iowrite8(TVGA_CR_LINEAR, vga + 0x14);
+	iowrite8(0x20, vga + 0x15);
+	iowrite8(TVGA_CR_DRAMCTL, vga + 0x14);
+	iowrite8(ioread8(vga + 0x15) | 0x10, vga + 0x15);
 	vga_put(pdev, VGA_RSRC_LEGACY_IO);
 
 	ioport_unmap(vga);
 #endif
+}
+
+/*
+ * The display driver switched the register window and the aperture off when
+ * the register window reads all ones.  Called before CPU or engine accesses.
+ */
+int trident_check_mmio(struct trident_device *tdev)
+{
+	if (TR_READ(TGE_STATUS) != 0xffffffff)
+		return 0;
+	mutex_lock(&tdev->access_lock);
+	if (TR_READ(TGE_STATUS) == 0xffffffff)
+		trident_enable_mmio(tdev);
+	mutex_unlock(&tdev->access_lock);
+	return TR_READ(TGE_STATUS) == 0xffffffff ? -EIO : 0;
 }
 
 static u8 trident_crtc_read(struct trident_device *tdev, u8 reg)
@@ -170,6 +192,7 @@ static int trident_pci_probe(struct pci_dev *pdev,
 
 	tdev->chip = pdev->device;
 	mutex_init(&tdev->submit_lock);
+	mutex_init(&tdev->access_lock);
 	init_waitqueue_head(&tdev->engine_queue);
 
 	/* The engine takes no bus master DMA in this driver */

@@ -130,6 +130,12 @@ void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
 	OUT(TGE_CMD, TGE_OP_STATE | 0x200);
 	OUT(TGE_CMD, TGE_OP_ROP(TGE_ROP_SRCCOPY));
 
+	/* the next prelude switches the key off again */
+	if (s->tex && s->tex_key) {
+		OUT(TGE_COLOR_FG, tr_enc_replicate(s->tex_key_color, 2));
+		OUT(TGE_CMD, TGE_OP_TEXKEY | TGE_TEXKEY_ON);
+	}
+
 	/* blending and alpha test share their word with the texture combine */
 	OUT(TGE_CMD, s->tex && s->modulate ? TGE_OP_PIXEL_MODULATE :
 					     tr_enc_pixel(s));
@@ -303,6 +309,14 @@ void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 }
 
 /* After the last triangle: the fog colour six times pushes the pipeline */
+/* The key stays on for 2D too, where TGE_COLOR_FG is the fill colour; the
+ * X driver's ImageSync switches it off the same way
+ */
+void tr_enc_key_off(struct tr_enc *e)
+{
+	OUT(TGE_CMD, TGE_OP_TEXKEY);
+}
+
 void tr_enc_tri_end(struct tr_enc *e)
 {
 	int i;
