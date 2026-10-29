@@ -37,6 +37,17 @@
 #define TRIDENT_MAX_PITCH_PX		4096
 #define TRIDENT_MAX_TEX_LOG2		10
 
+/* Command list in bus memory, see trident_cmd.c */
+struct trident_cmd {
+	__le32 *cpu;			/* NULL: direct MMIO writes */
+	dma_addr_t bus;
+	u32 size;			/* dwords */
+	u32 pos;			/* dwords written */
+	u32 hdr;			/* open record, U32_MAX if none */
+	u32 count;			/* data dwords of the open record */
+	u32 next;			/* register index continuing it */
+};
+
 struct trident_device {
 	struct drm_device drm;
 	struct ttm_device bdev;
@@ -56,6 +67,8 @@ struct trident_device {
 	/* DRM master owning the MMIO engine */
 	struct drm_file *engine_owner;
 	wait_queue_head_t engine_queue;
+
+	struct trident_cmd cmd;
 
 	/* Scanout or console area pinned at the start of video memory */
 	struct trident_bo *reserve_bo;
@@ -129,5 +142,8 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 void trident_engine_release(struct trident_device *tdev,
 			    struct drm_file *file_priv);
 int trident_wait_idle_locked(struct trident_device *tdev);
+int trident_cmd_init(struct trident_device *tdev);
+int trident_cmd_out(struct trident_device *tdev, u32 reg, u32 val);
+int trident_cmd_flush(struct trident_device *tdev);
 
 #endif /* __TRIDENT_DRV_H__ */

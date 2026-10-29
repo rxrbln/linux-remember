@@ -68,6 +68,10 @@ static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 
 	if (s->err)
 		return;
+	if (tdev->cmd.cpu) {
+		s->err = trident_cmd_out(tdev, reg, val);
+		return;
+	}
 	if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
 			       (status & TGE_STATUS_FIFO) == room, 1,
 			       TRIDENT_FIFO_TIMEOUT_US)) {
@@ -779,6 +783,8 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 
 	s.emit = true;
 	ret = tr_submit_parse(&s, cmds, args->cmds_size / 4);
+	if (!ret)
+		ret = trident_cmd_flush(tdev);
 	if (ret == -EIO)
 		drm_err(dev, "command FIFO stalled\n");
 	if (!ret || ret == -EINTR) {

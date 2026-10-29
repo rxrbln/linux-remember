@@ -195,7 +195,7 @@ static int trident_pci_probe(struct pci_dev *pdev,
 	mutex_init(&tdev->access_lock);
 	init_waitqueue_head(&tdev->engine_queue);
 
-	/* The engine takes no bus master DMA in this driver */
+	/* Bus mastering only for the optional command list */
 	pci_clear_master(pdev);
 
 	tdev->mmio = pcim_iomap(pdev, 1, 0);
@@ -210,6 +210,10 @@ static int trident_pci_probe(struct pci_dev *pdev,
 
 	/* Pentium class CPUs have no PAT, write-combine through an MTRR */
 	tdev->wc_cookie = arch_phys_wc_add(tdev->fb_base, tdev->vram_size);
+
+	ret = trident_cmd_init(tdev);
+	if (ret)
+		goto err_wc;
 
 	ret = trident_ttm_init(tdev);
 	if (ret)
