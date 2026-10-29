@@ -58,7 +58,7 @@ extern "C" {
 #define LAGUNA_PARAM_VRAM_AVAIL		4	/* VRAM_SIZE minus the pinned scanout */
 #define LAGUNA_PARAM_PITCH		5	/* bytes, 0 while no tiled mode is set */
 #define LAGUNA_PARAM_DISPLAY_LIST	6	/* 1 with bus master display lists */
-#define LAGUNA_PARAM_GTT_SIZE		7	/* bytes of AGP memory for textures, 0 without */
+#define LAGUNA_PARAM_GTT_SIZE		7	/* bytes of AGP / PCI pool memory for textures */
 
 struct drm_laguna_getparam {
 	__u32 param;
@@ -78,12 +78,13 @@ struct drm_laguna_getparam {
  * multiple of 16 lines and 32 bytes; LAGUNA_GEM_CREATE_ALIGN32 places a
  * buffer object on a 32 line boundary.
  *
- * AGP memory (LAGUNA_PARAM_GTT_SIZE non-zero) holds linear textures only.
+ * AGP memory or, without AGP, a contiguous PCI memory pool
+ * (LAGUNA_PARAM_GTT_SIZE non-zero) holds linear textures only.
  */
 #define LAGUNA_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
 #define LAGUNA_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
 #define LAGUNA_GEM_CREATE_ALIGN32	0x2	/* start on a 32 line boundary */
-#define LAGUNA_GEM_DOMAIN_GTT		0x4	/* AGP aperture, textures */
+#define LAGUNA_GEM_DOMAIN_GTT		0x4	/* AGP aperture or PCI pool, textures */
 
 struct drm_laguna_gem_create {
 	__u64 size;
@@ -170,7 +171,7 @@ struct drm_laguna_pkt_context {
 
 /*
  * Texture of the following primitives, a tiled rectangle at the global
- * pitch in video memory, or in an AGP memory buffer object linear with
+ * pitch in video memory, or in an AGP / pool buffer object linear with
  * rows of the stored width packed (offset 4 byte aligned).  Widths and
  * heights below 16 texels occupy 16 (store replicated).
  */

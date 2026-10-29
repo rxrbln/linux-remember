@@ -73,10 +73,15 @@ struct lg_device {
 	u8 rev;
 	bool use_dl;
 
-	/* AGP aperture for linear textures, gtt_size 0 without */
+	/* Linear textures in the AGP aperture or, without AGP, a contiguous
+	 * PCI memory pool; gtt_size 0 without either
+	 */
 	struct agp_bridge_data *agp_bridge;
 	u32 agp_base;
+	void *pool_cpu;
+	dma_addr_t pool_bus;
 	u64 gtt_size;
+	u32 gtt_type;		/* TTM_PL_TT (AGP) or TTM_PL_PRIV (pool) */
 
 	/* Display list memory, LG_SLOTS slots, batch seq lives in seq % LG_SLOTS */
 	__le32 *dl_cpu;
@@ -156,10 +161,11 @@ static inline u32 lg_bo_vram_offset(struct lg_bo *bo)
 	return bo->tbo.resource->start << PAGE_SHIFT;
 }
 
-/* AGP bus address of a buffer validated into the aperture */
+/* Bus address of a buffer validated into the AGP aperture or the pool */
 static inline u32 lg_bo_gtt_address(struct lg_device *ldev, struct lg_bo *bo)
 {
-	return ldev->agp_base + (bo->tbo.resource->start << PAGE_SHIFT);
+	return (ldev->agp_bridge ? ldev->agp_base : ldev->pool_bus) +
+	       (bo->tbo.resource->start << PAGE_SHIFT);
 }
 
 				/* laguna_dma.c */

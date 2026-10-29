@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Video and AGP memory management of the CL-GD5465 (Laguna3D) render driver.
+ * Video, AGP and PCI pool memory management of the CL-GD5465 (Laguna3D)
+ * render driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -20,6 +22,10 @@ static int lg_agpmode = 1;
 module_param_named(agpmode, lg_agpmode, int, 0444);
 MODULE_PARM_DESC(agpmode, "AGP mode for textures (0 = off, 1 = default, 2)");
 
+static int lg_pool_kb = 4096;
+module_param_named(pool_kb, lg_pool_kb, int, 0444);
+MODULE_PARM_DESC(pool_kb, "PCI memory for textures without AGP in KiB (0 = none, default 4096)");
+
 /* ================================================================
  * AGP aperture: the engine reads linear textures at a bus address
  */
@@ -33,8 +39,20 @@ static void lg_agp_init(struct lg_device *ldev)
 	u32 rates;
 	int ret;
 
-	if (!lg_agpmode || !pci_find_capability(pdev, PCI_CAP_ID_AGP))
+	u8 cap = pci_find_capability(pdev, PCI_CAP_ID_AGP);
+	u32 status = 0;
+
+	if (!lg_agpmode || !cap)
 		return;
+
+	/* A card without rates in its status would leave the bridge's rate */
+	pci_read_config_dword(pdev, cap + PCI_AGP_STATUS, &status);
+	if (!(status & (PCI_AGP_STATUS_RATE1 | PCI_AGP_STATUS_RATE2 |
+			PCI_AGP_STATUS_RATE4))) {
+		drm_info(&ldev->drm, "card reports no AGP rate (status 0x%08x), AGP off\n",
+			 status);
+		return;
+	}
 
 	ldev->agp_bridge = agp_backend_acquire(pdev);
 	if (!ldev->agp_bridge) {
@@ -133,6 +151,38 @@ static int lg_agp_bind(struct ttm_buffer_object *bo, struct ttm_resource *mem,
 }
 
 #endif
+
+/* ================================================================
+ * PCI pool: contiguous system memory the engine reads linear textures from
+ * by bus mastering (the vendor's driver pool textures), used without AGP
+ */
+
+static void lg_pool_init(struct lg_device *ldev)
+{
+	struct device *dev = ldev->drm.dev;
+	u64 size = PAGE_ALIGN((u64)max(lg_pool_kb, 0) * SZ_1K);
+
+	for (; size >= SZ_256K; size = PAGE_ALIGN(size / 2)) {
+		ldev->pool_cpu = dma_alloc_coherent(dev, size, &ldev->pool_bus,
+						    GFP_KERNEL | __GFP_NOWARN);
+		if (ldev->pool_cpu)
+			break;
+	}
+	if (!ldev->pool_cpu)
+		return;
+	ldev->gtt_size = size;
+	drm_info(&ldev->drm, "%llu KiB PCI memory for textures\n", size >> 10);
+}
+
+static void lg_pool_fini(struct lg_device *ldev)
+{
+	if (!ldev->pool_cpu)
+		return;
+	dma_free_coherent(ldev->drm.dev, ldev->gtt_size, ldev->pool_cpu,
+			  ldev->pool_bus);
+	ldev->pool_cpu = NULL;
+	ldev->gtt_size = 0;
+}
 
 /* ================================================================
  * TTM device
@@ -248,6 +298,17 @@ static int lg_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)
 	case TTM_PL_SYSTEM:
 	case TTM_PL_TT:		/* CPU access through the pages */
 		break;
+	case TTM_PL_PRIV: {	/* the pool: physically contiguous, PCI snooped */
+		struct page *pg = is_vmalloc_addr(ldev->pool_cpu) ?
+			vmalloc_to_page(ldev->pool_cpu) :
+			virt_to_page(ldev->pool_cpu);
+
+		mem->bus.offset = page_to_phys(pg) + (mem->start << PAGE_SHIFT);
+		mem->bus.addr = ldev->pool_cpu + (mem->start << PAGE_SHIFT);
+		mem->bus.is_iomem = true;
+		mem->bus.caching = ttm_cached;
+		break;
+	}
 	case TTM_PL_VRAM:
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + ldev->fb_base;
 		mem->bus.is_iomem = true;
@@ -275,12 +336,17 @@ int lg_ttm_init(struct lg_device *ldev)
 	int ret;
 
 	lg_agp_init(ldev);
+	ldev->gtt_type = TTM_PL_TT;
+	if (!ldev->agp_bridge) {
+		lg_pool_init(ldev);
+		ldev->gtt_type = TTM_PL_PRIV;
+	}
 
 	/* The GART takes 32 bit page addresses */
 	ret = ttm_device_init(&ldev->bdev, &lg_ttm_funcs, dev->dev,
 			      dev->anon_inode->i_mapping,
 			      dev->vma_offset_manager,
-			      ldev->gtt_size ? TTM_ALLOCATION_POOL_USE_DMA32 : 0);
+			      ldev->agp_bridge ? TTM_ALLOCATION_POOL_USE_DMA32 : 0);
 	if (ret)
 		goto err_agp;
 
@@ -290,7 +356,8 @@ int lg_ttm_init(struct lg_device *ldev)
 		goto err_device;
 
 	if (ldev->gtt_size) {
-		ret = ttm_range_man_init(&ldev->bdev, TTM_PL_TT, true,
+		ret = ttm_range_man_init(&ldev->bdev, ldev->gtt_type,
+					 ldev->gtt_type == TTM_PL_TT,
 					 ldev->gtt_size >> PAGE_SHIFT);
 		if (ret)
 			goto err_vram;
@@ -302,16 +369,19 @@ err_vram:
 err_device:
 	ttm_device_fini(&ldev->bdev);
 err_agp:
+	lg_pool_fini(ldev);
 	lg_agp_fini(ldev);
 	return ret;
 }
 
+/* Buffer objects may outlive the device: the pool goes with TTM */
 void lg_ttm_fini(struct lg_device *ldev)
 {
 	if (ldev->gtt_size)
-		ttm_range_man_fini(&ldev->bdev, TTM_PL_TT);
+		ttm_range_man_fini(&ldev->bdev, ldev->gtt_type);
 	ttm_range_man_fini(&ldev->bdev, TTM_PL_VRAM);
 	ttm_device_fini(&ldev->bdev);
+	lg_pool_fini(ldev);
 	lg_agp_fini(ldev);
 }
 
@@ -345,7 +415,7 @@ void lg_bo_placement(struct lg_bo *bo, u32 domain)
 
 	memset(&bo->place, 0, sizeof(bo->place));
 	bo->place.mem_type = domain == LAGUNA_GEM_DOMAIN_VRAM ? TTM_PL_VRAM :
-			     domain == LAGUNA_GEM_DOMAIN_GTT ? TTM_PL_TT :
+			     domain == LAGUNA_GEM_DOMAIN_GTT ? ldev->gtt_type :
 			     TTM_PL_SYSTEM;
 	/* Texture bases address the first 8192 lines (small pitches) */
 	lines = ((u64)(LG_MAX_TEX_LINE + 1) * lg_pitch(ldev)) >> PAGE_SHIFT;

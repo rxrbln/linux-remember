@@ -162,7 +162,8 @@ static int lg_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	drm_info(dev, "CL-GD5465 rev %u, %llu KiB, %s%s\n", ldev->rev,
 		 (u64)ldev->vram_size >> 10,
 		 ldev->use_dl ? "display lists" : "register writes",
-		 ldev->gtt_size ? ", AGP textures" : "");
+		 !ldev->gtt_size ? "" : ldev->agp_bridge ? ", AGP textures" :
+		 ", PCI pool textures");
 	return 0;
 
 err_reserve:
