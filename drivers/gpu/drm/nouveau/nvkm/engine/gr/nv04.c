@@ -979,7 +979,7 @@ nv04_gr_mthd_sifm(struct nvkm_device *device, u32 inst, u32 mthd, u32 data)
 	case 0x018c: func = nv04_gr_mthd_bind_rop; break;
 	case 0x0190: func = nv04_gr_mthd_bind_beta1; break;
 	case 0x0194: func = nv04_gr_mthd_bind_beta4; break;
-	case 0x0198: func = nv04_gr_mthd_bind_surf2d; break;
+	case 0x0198: func = nv04_gr_mthd_bind_surf2d_swzsurf; break;
 	case 0x0304: func = nv04_gr_mthd_set_operation; break;
 	default:
 		return false;
