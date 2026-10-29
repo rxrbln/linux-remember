@@ -49,12 +49,13 @@
 #define TGE_STATUS2			0x2370	/* R: wait-for-idle status	*/
 
 /* 3D per-vertex record (CPU-push path, <=3-vertex triangles, 3x per triangle) */
-#define TGE_V_MODE			0x21C0	/* triangle setup mode word	*/
-#define TGE_V_P0			0x21C4	/* [v+0x10], gated by ZENABLE	*/
-#define TGE_V_P1			0x21C8	/* [v+0x14], gated tex&&specular */
-#define TGE_V_UV			0x21CC	/* (word[v+0x1C]<<16)|[v+0x18]	*/
-#define TGE_V_W				0x21D0	/* [v+0x24], gated TEXTUREPERSP	*/
-#define TGE_V_XY			0x21D4	/* (Y<<16)|X			*/
+#define TGE_V_MODE			0x21C0	/* setup mode; base 0x300	*/
+#define TGE_V_Z				0x21C4	/* Z/depth [v+0x10], ZENABLE	*/
+#define TGE_V_CSPEC			0x21C8	/* colour: diffuse (untextured)	*/
+						/* or specular (tex && spec)	*/
+#define TGE_V_UV			0x21CC	/* texcoord 16.16, textured only */
+#define TGE_V_W				0x21D0	/* W/RHW [v+0x24], perspective	*/
+#define TGE_V_XY			0x21D4	/* (Y<<16)|X screen 16.16	*/
 
 /* 3D texture block program + start trigger */
 #define TGE_TEX_SETUP			0x2340
@@ -79,6 +80,7 @@
 #define TGE_OP_STATE_PATMONO		0x84000000u	/* pattern/mono latch	*/
 #define TGE_OP_FORMAT(fmt)		(0x90000000u | (fmt))	/* ROP3 / fmt load */
 #define TGE_OP_BLIT			0xB0000000u	/* VRAM copy		*/
+#define TGE_OP_INIT			0xF0000000u	/* engine init/reset	*/
 
 /* TGE_MODE (0x2124) fire word */
 #define TGE_FIRE_BASE			0x80400000u

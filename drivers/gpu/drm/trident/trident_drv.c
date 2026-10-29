@@ -76,6 +76,18 @@ static int trident_fifo_wait(struct trident_device *tdev, long timeout_us)
 	return 0;
 }
 
+/*
+ * Recover a wedged engine.  RE 2D-NOTES §3 (inferred from tridentfb + the 3D
+ * notes, verify on hw): the 0xF0000000 init opcode re-initialises the GE.
+ * Issued on a submit timeout so a bad command stream recovers rather than
+ * leaving the engine stuck for every later submit.
+ */
+static void trident_engine_reset(struct trident_device *tdev)
+{
+	tr_wr(tdev, TGE_CMD, TGE_OP_INIT);
+	trident_engine_idle(tdev, 100000);
+}
+
 /* ---- VRAM detection (CRTC SPR index 0x1F low nibble) ---- */
 
 static resource_size_t trident_detect_vram(struct trident_device *tdev)
@@ -317,6 +329,8 @@ static int trident_ioctl_submit(struct drm_device *dev, void *data,
 	}
 	if (!ret)
 		ret = trident_engine_idle(tdev, 1000000);
+	if (ret == -ETIMEDOUT)
+		trident_engine_reset(tdev);	/* recover the wedged engine */
 	if (!ret)
 		args->fence = ++tdev->fence_seqno;
 	mutex_unlock(&tdev->fifo_lock);
