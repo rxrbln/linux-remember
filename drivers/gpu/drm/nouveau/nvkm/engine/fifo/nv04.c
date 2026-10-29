@@ -655,12 +655,15 @@ nv04_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm, 
 	nvkm_wo32(ramfc, base + 0x00, offset);
 	nvkm_wo32(ramfc, base + 0x04, offset);
 	nvkm_wo32(ramfc, base + 0x08, chan->push->addr >> 4);
-	nvkm_wo32(ramfc, base + 0x10, NV_PFIFO_CACHE1_DMA_FETCH_TRIG_128_BYTES |
-				      NV_PFIFO_CACHE1_DMA_FETCH_SIZE_128_BYTES |
+	/* 8 outstanding 128 byte fetches run up to 1 KiB ahead into push
+	 * memory still being written or patched, and the pusher executes the
+	 * stale words; fetch 32 bytes at a time as xf86-video-nv does. */
+	nvkm_wo32(ramfc, base + 0x10, NV_PFIFO_CACHE1_DMA_FETCH_TRIG_32_BYTES |
+				      NV_PFIFO_CACHE1_DMA_FETCH_SIZE_32_BYTES |
 #ifdef __BIG_ENDIAN
 				      NV_PFIFO_CACHE1_BIG_ENDIAN |
 #endif
-				      NV_PFIFO_CACHE1_DMA_FETCH_MAX_REQS_8);
+				      NV_PFIFO_CACHE1_DMA_FETCH_MAX_REQS_1);
 	nvkm_done(ramfc);
 	return 0;
 }
