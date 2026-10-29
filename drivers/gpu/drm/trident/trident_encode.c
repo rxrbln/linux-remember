@@ -676,8 +676,10 @@ int tr_enc_vtx_check(const struct tr_enc_state *s, const u32 *w, u32 n)
 
 		x[i] = xy & 0xffff;
 		y[i] = xy >> 16;
-		if ((x[i] & 0xf) || (y[i] & 0xf) || (x[i] >> 4) >= s->width ||
-		    (y[i] >> 4) >= s->height)
+		/* vertices may lie on the right and bottom edge: the fill rule
+		 * leaves those pixels out, as for the edge setup */
+		if ((x[i] & 0xf) || (y[i] & 0xf) || (x[i] >> 4) > s->width ||
+		    (y[i] >> 4) > s->height)
 			return -1;
 	}
 	for (i = 0; i < 3; i++) {

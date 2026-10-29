@@ -285,7 +285,8 @@ struct drm_trident_pkt_multi_tri {
  *   mode: TRIDENT_VTX_FULL | attribute bits | order of the vertices
  *   three vertices: [Z] [colour] [(v << 16) | u, [W]] (y << 16) | x
  *
- * Positions 12.4 on whole pixels inside the render target, no more than 32
+ * Positions 12.4 on whole pixels inside the render target (right and bottom
+ * edge included, the fill rule leaves them out), no more than 32
  * pixels apart; the order bits (top, middle, bottom vertex, the rows they
  * share) as the positions give them.  Z with a depth buffer (z * 2^20),
  * colour without a texture or with TRIDENT_CTX_MODULATE, texture
