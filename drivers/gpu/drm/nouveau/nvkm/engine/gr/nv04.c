@@ -361,6 +361,8 @@ struct nv04_gr {
 	struct nvkm_gr base;
 	struct nv04_gr_chan *chan[16];
 	spinlock_t lock;
+	unsigned long nv03_intr_window;	/* NV03 trap storm guard */
+	unsigned int nv03_intr_count;
 };
 
 #define nv04_gr_chan(p) container_of((p), struct nv04_gr_chan, object)
@@ -1379,15 +1381,61 @@ nv04_gr_nsource[] = {
 	{}
 };
 
+/* NV03 PGRAPH interrupt as the vendor RM services it (nv3rm.vxd fcn 0x226b0,
+ * docs/nv03/agent-nv3-vertex-trap.md): stop the PGRAPH FIFO, wait idle, read
+ * the trap (address 0x4006b4: chid [30:24], class [20:16], subch [15:13],
+ * method; data 0x4006b8), ack by writing the pending bits back, resume.  The
+ * RM drops trapped methods it does not emulate (D3D vertex dwords, e.g. from
+ * zero area triangles); the ones it emulates are executed by the submitter
+ * before they reach PGRAPH.  Bit 8 is vblank (disp). */
+static void
+nv03_gr_intr(struct nv04_gr *gr)
+{
+	struct nvkm_subdev *subdev = &gr->base.engine.subdev;
+	struct nvkm_device *device = subdev->device;
+	u32 stat, stat1, addr, data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gr->lock, flags);
+	nvkm_wr32(device, 0x4006a4, 0x00000000);
+	nvkm_usec(device, 100,
+		if (!nvkm_rd32(device, 0x4006b0))
+			break;
+	);
+	stat = nvkm_rd32(device, 0x400100) & 0x11111011;
+	stat1 = nvkm_rd32(device, 0x400104);
+	addr = nvkm_rd32(device, 0x4006b4);
+	data = nvkm_rd32(device, 0x4006b8);
+	nvkm_wr32(device, 0x400100, stat);
+	nvkm_wr32(device, 0x400104, stat1);
+
+	nvkm_error_ratelimited(subdev, "intr %08x/%08x ch %d class %02x subc %d "
+			       "mthd %04x data %08x\n", stat, stat1,
+			       (addr >> 24) & 0x7f, 0x40 + ((addr >> 16) & 0x1f),
+			       (addr >> 13) & 7, addr & 0x1ffc, data);
+
+	/* a trap that keeps firing would starve the CPU: mask it, PGRAPH then
+	 * stalls on it but the machine stays reachable */
+	if (time_after(jiffies, gr->nv03_intr_window)) {
+		gr->nv03_intr_window = jiffies + HZ;
+		gr->nv03_intr_count = 0;
+	}
+	if (++gr->nv03_intr_count > 1000) {
+		nvkm_mask(device, 0x400140, 0x11111011, 0x00000000);
+		nvkm_error(subdev, "interrupt storm, PGRAPH interrupts masked\n");
+	}
+
+	nvkm_wr32(device, 0x4006a4, 0x00000001);
+	spin_unlock_irqrestore(&gr->lock, flags);
+}
+
 static void
 nv04_gr_intr(struct nvkm_gr *base)
 {
 	struct nv04_gr *gr = nv04_gr(base);
 	struct nvkm_subdev *subdev = &gr->base.engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	/* NV03 bit 8 is vblank, serviced by disp */
-	u32 stat = nvkm_rd32(device, NV03_PGRAPH_INTR) &
-		   (device->card_type == NV_03 ? ~0x00000100 : ~0);
+	u32 stat = nvkm_rd32(device, NV03_PGRAPH_INTR);
 	u32 nsource = nvkm_rd32(device, NV03_PGRAPH_NSOURCE);
 	u32 nstatus = nvkm_rd32(device, NV03_PGRAPH_NSTATUS);
 	u32 addr = nvkm_rd32(device, NV04_PGRAPH_TRAPPED_ADDR);
@@ -1402,8 +1450,11 @@ nv04_gr_intr(struct nvkm_gr *base)
 	struct nv04_gr_chan *chan;
 	unsigned long flags;
 
-	if (device->card_type == NV_03 && !stat)
+	if (device->card_type == NV_03) {
+		if (stat & 0x11111011)
+			nv03_gr_intr(gr);
 		return;
+	}
 
 	spin_lock_irqsave(&gr->lock, flags);
 	chan = gr->chan[chid];
@@ -1478,6 +1529,11 @@ nv04_gr_init(struct nvkm_gr *base)
 		/* no current channel, as the RM leaves it (nv3rm.vxd 0x35143) */
 		nvkm_wr32(device, 0x400194, 0x7f000000);
 		nvkm_wr32(device, 0x400190, 0x10000100);
+
+		/* trapped methods stall PGRAPH until serviced */
+		nvkm_wr32(device, 0x400100, 0x11111011);
+		nvkm_wr32(device, 0x400104, 0x11111111);
+		nvkm_mask(device, 0x400140, 0x11111011, 0x00000001);
 		return 0;
 	}
 
