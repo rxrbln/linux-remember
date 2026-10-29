@@ -711,6 +711,7 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_trident_submit *args = data;
 	struct drm_trident_submit_bo *ubos = NULL;
 	struct trident_submit s = { .tdev = tdev, .enc.out = tr_out };
+	struct dma_fence *fence;
 	struct drm_exec exec;
 	u32 *cmds = NULL;
 	u32 i;
@@ -813,10 +814,21 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 		ret = trident_cmd_flush(tdev);
 	if (ret == -EIO)
 		drm_err(dev, "command FIFO stalled\n");
-	if (!ret || ret == -EINTR) {
+
+	/* the engine works on while the caller prepares the next batch */
+	fence = trident_fence_emit(tdev);
+	if (fence) {
+		for (i = 0; i < s.nr_bos; i++)
+			dma_resv_add_fence(s.bos[i].bo->tbo.base.resv, fence,
+					   s.bos[i].flags & TRIDENT_SUBMIT_BO_WRITE ?
+					   DMA_RESV_USAGE_WRITE :
+					   DMA_RESV_USAGE_READ);
+		dma_fence_put(fence);
+		trident_fence_process(tdev);
+	} else {
 		int idle = trident_wait_idle_locked(tdev);
 
-		if (idle)
+		if (idle && !ret)
 			ret = idle;
 	}
 
@@ -852,10 +864,13 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 	switch (args->op) {
 	case TRIDENT_ENGINE_ACQUIRE:
 		mutex_lock(&tdev->submit_lock);
-		if (tdev->engine_owner && tdev->engine_owner != file_priv)
+		if (tdev->engine_owner && tdev->engine_owner != file_priv) {
 			ret = -EBUSY;
-		else
+		} else {
+			/* the display driver expects an idle engine */
+			trident_fence_wait_idle_locked(tdev);
 			tdev->engine_owner = file_priv;
+		}
 		mutex_unlock(&tdev->submit_lock);
 		return ret;
 	case TRIDENT_ENGINE_RELEASE:

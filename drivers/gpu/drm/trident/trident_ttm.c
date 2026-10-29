@@ -423,9 +423,7 @@ int trident_gem_mmap_ioctl(struct drm_device *dev, void *data,
 	return 0;
 }
 
-/* Submission waits for the engine, so no fences are ever attached; the
- * reservation wait keeps the interface valid for an asynchronous path.
- */
+/* Waits for the submission fences of the buffer */
 int trident_gem_wait_ioctl(struct drm_device *dev, void *data,
 			   struct drm_file *file_priv)
 {

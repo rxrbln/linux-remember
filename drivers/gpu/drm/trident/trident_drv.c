@@ -194,6 +194,7 @@ static int trident_pci_probe(struct pci_dev *pdev,
 	mutex_init(&tdev->submit_lock);
 	mutex_init(&tdev->access_lock);
 	init_waitqueue_head(&tdev->engine_queue);
+	trident_fence_init(tdev);
 
 	/* Bus mastering only for the optional command list */
 	pci_clear_master(pdev);
@@ -251,6 +252,7 @@ static void trident_pci_remove(struct pci_dev *pdev)
 	struct trident_device *tdev = to_trident(dev);
 
 	drm_dev_unplug(dev);
+	trident_fence_fini(tdev);
 	mutex_lock(&tdev->submit_lock);
 	if (tdev->reserve_bo) {
 		trident_bo_put(tdev->reserve_bo);

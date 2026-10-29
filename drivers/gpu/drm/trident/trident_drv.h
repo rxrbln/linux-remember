@@ -7,6 +7,8 @@
 #ifndef __TRIDENT_DRV_H__
 #define __TRIDENT_DRV_H__
 
+#include <linux/dma-fence.h>
+#include <linux/workqueue.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
@@ -69,6 +71,14 @@ struct trident_device {
 	wait_queue_head_t engine_queue;
 
 	struct trident_cmd cmd;
+
+	/* Submission fences, see trident_fence.c */
+	spinlock_t fence_lock;
+	struct list_head fence_pending;
+	struct delayed_work fence_work;
+	u64 fence_context;
+	atomic64_t fence_emitted;
+	atomic64_t fence_done;
 
 	/* Scanout or console area pinned at the start of video memory */
 	struct trident_bo *reserve_bo;
@@ -142,6 +152,12 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 void trident_engine_release(struct trident_device *tdev,
 			    struct drm_file *file_priv);
 int trident_wait_idle_locked(struct trident_device *tdev);
+
+void trident_fence_init(struct trident_device *tdev);
+void trident_fence_fini(struct trident_device *tdev);
+void trident_fence_process(struct trident_device *tdev);
+struct dma_fence *trident_fence_emit(struct trident_device *tdev);
+int trident_fence_wait_idle_locked(struct trident_device *tdev);
 int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
 			u32 want, u32 timeout_us, u32 *status);
 int trident_cmd_init(struct trident_device *tdev);

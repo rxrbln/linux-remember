@@ -77,8 +77,8 @@ struct drm_trident_gem_mmap {
 
 #define TRIDENT_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
 
-/* Submission is synchronous, so a buffer is idle once SUBMIT returns; the
- * wait exists for interface stability with an asynchronous engine path.
+/* SUBMIT returns while the engine still works on it: wait before CPU
+ * access to a buffer the engine reads or writes.
  */
 struct drm_trident_gem_wait {
 	__u32 handle;
