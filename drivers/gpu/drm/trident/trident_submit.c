@@ -43,7 +43,7 @@ struct trident_submit {
 	struct tr_enc_state st;
 	bool ctx_valid;
 	bool st_dirty;		/* 3D state lost to a 2D operation */
-	bool batch;		/* triangle batch open */
+	bool batch;		/* triangles sent since the last list end */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -167,7 +167,7 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 	memcpy(&pkt, data, sizeof(pkt));
 	s->ctx_valid = false;
 
-	if (!tr_cpp_ok(pkt.cpp) || !pkt.width || !pkt.height ||
+	if ((pkt.cpp != 2 && pkt.cpp != 4) || !pkt.width || !pkt.height ||
 	    pkt.width > TRIDENT_MAX_COORD || pkt.height > TRIDENT_MAX_COORD ||
 	    pkt.flags & ~TRIDENT_CTX_FLAGS)
 		return TR_REJECT(s, "context %ux%u cpp %u flags 0x%x", pkt.width,
@@ -182,14 +182,27 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 	st.width = pkt.width;
 	st.height = pkt.height;
 	st.cpp = pkt.cpp;
-	st.perspective = pkt.flags & TRIDENT_CTX_PERSPECTIVE;
-	st.modulate = pkt.flags & TRIDENT_CTX_MODULATE;
+	st.dither = pkt.flags & TRIDENT_CTX_DITHER;
+
+	/* compare functions and factors are sent while switched off as well */
+	if (pkt.zfunc > TRIDENT_ZCMP_ALWAYS ||
+	    pkt.alpha_func > TRIDENT_ZCMP_ALWAYS || pkt.alpha_ref > 255 ||
+	    pkt.blend_src > TRIDENT_BLEND_SRC_ALPHA_SAT ||
+	    pkt.blend_dst > TRIDENT_BLEND_SRC_ALPHA_SAT)
+		return TR_REJECT(s, "zfunc %u alpha %u %u blend %u %u", pkt.zfunc,
+				 pkt.alpha_func, pkt.alpha_ref, pkt.blend_src,
+				 pkt.blend_dst);
+	st.zfunc = pkt.zfunc;
+	st.zwrite = pkt.flags & TRIDENT_CTX_ZWRITE;
+	st.blend = pkt.flags & TRIDENT_CTX_BLEND;
+	st.blend_src = pkt.blend_src;
+	st.blend_dst = pkt.blend_dst;
+	st.alpha_test = pkt.flags & TRIDENT_CTX_ALPHA_TEST;
+	st.alpha_func = pkt.alpha_func;
+	st.alpha_ref = pkt.alpha_ref;
 
 	/* 16 bit depth with the pixel pitch of the colour buffer */
 	if (pkt.depth_bo != TRIDENT_NO_BO) {
-		st.zwrite = pkt.flags & TRIDENT_CTX_ZWRITE;
-		if (pkt.zfunc > TRIDENT_ZCMP_ALWAYS)
-			return TR_REJECT(s, "zfunc %u", pkt.zfunc);
 		ret = tr_check_rect(s, pkt.depth_bo, pkt.depth_offset,
 				    st.pitch_px * 2, 2, 0, 0, pkt.width,
 				    pkt.height, TRIDENT_SUBMIT_BO_READ |
@@ -198,28 +211,47 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 		if (ret)
 			return ret;
 		st.depth = true;
-		st.zfunc = pkt.zfunc;
 	}
 
 	if (pkt.tex_bo != TRIDENT_NO_BO) {
-		u64 size;
+		u32 lw = pkt.tex_log2_width, lh = pkt.tex_log2_height, i;
+		u64 size = 0, off = pkt.tex_offset;
 
-		if (pkt.tex_log2_width > TRIDENT_MAX_TEX_LOG2 ||
-		    pkt.tex_log2_height > TRIDENT_MAX_TEX_LOG2 ||
-		    pkt.tex_offset % 8)
-			return TR_REJECT(s, "texture 2^%u x 2^%u at 0x%x",
-					 pkt.tex_log2_width, pkt.tex_log2_height,
-					 pkt.tex_offset);
-		size = ((u64)pkt.cpp << pkt.tex_log2_width) <<
-		       pkt.tex_log2_height;
+		st.mipmap = pkt.flags & TRIDENT_CTX_MIPMAP;
+		st.tex_levels = st.mipmap ? pkt.tex_levels : 1;
+		if (lw > TRIDENT_MAX_TEX_LOG2 || lh > TRIDENT_MAX_TEX_LOG2 ||
+		    pkt.tex_offset % 8 || !st.tex_levels ||
+		    st.tex_levels > max(lw, lh) + 1 ||
+		    (st.mipmap && !(pkt.flags & TRIDENT_CTX_PERSPECTIVE)))
+			return TR_REJECT(s, "texture 2^%u x 2^%u, %u levels at 0x%x",
+					 lw, lh, pkt.tex_levels, pkt.tex_offset);
+
+		/* the levels follow each other, each half the previous size */
+		for (i = 0; i < st.tex_levels; i++) {
+			st.tex_base[i] = off + size;
+			size += ((u64)pkt.cpp << (lw > i ? lw - i : 0)) <<
+				(lh > i ? lh - i : 0);
+		}
 		ret = tr_lookup_bo(s, pkt.tex_bo, pkt.tex_offset, size,
-				   TRIDENT_SUBMIT_BO_READ, &st.tex_base);
+				   TRIDENT_SUBMIT_BO_READ, &st.tex_base[0]);
 		if (ret)
 			return ret;
+		/* the lookup returned the first level's address */
+		for (i = 1; i < st.tex_levels; i++)
+			st.tex_base[i] += st.tex_base[0] - pkt.tex_offset;
+
 		st.tex = true;
-		st.tex_log2w = pkt.tex_log2_width;
-		st.tex_log2h = pkt.tex_log2_height;
+		st.tex_log2w = lw;
+		st.tex_log2h = lh;
+		st.perspective = pkt.flags & TRIDENT_CTX_PERSPECTIVE;
+		st.modulate = pkt.flags & TRIDENT_CTX_MODULATE;
+		st.bilinear = pkt.flags & TRIDENT_CTX_BILINEAR;
+		st.clamp = pkt.flags & TRIDENT_CTX_CLAMP;
 	}
+
+	/* the texture combine replaces the blend and alpha test word */
+	if (st.modulate && (st.blend || st.alpha_test))
+		return TR_REJECT(s, "texture modulate with blend or alpha test");
 
 	s->st = st;
 	s->ctx_valid = true;
@@ -231,23 +263,20 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 
 static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 {
-	const struct drm_trident_vertex *dv = (const void *)data;
-	u32 i, n = ndw / TRIDENT_VERTEX_DWORDS;
-	u32 xmax, ymax;
+	u32 pos;
+	int len;
 
-	if (!ndw || ndw % TRIDENT_TRI_DWORDS)
-		return TR_REJECT(s, "triangle packet of %u dwords", ndw);
+	if (!ndw)
+		return TR_REJECT(s, "empty triangle packet");
 	if (!s->ctx_valid)
 		return TR_REJECT(s, "triangles without context");
 
-	/* The engine writes where the vertices say, keep them on the target */
-	xmax = s->st.width << 4;
-	ymax = s->st.height << 4;
-	for (i = 0; i < n; i++)
-		if (dv[i].x > xmax || dv[i].y > ymax)
-			return TR_REJECT(s, "vertex %u at %u,%u outside %ux%u",
-					 i, dv[i].x, dv[i].y, s->st.width,
-					 s->st.height);
+	/* The engine draws where the setup says, keep it on the target */
+	for (pos = 0; pos < ndw; pos += len) {
+		len = tr_enc_tri_check(&s->st, &data[pos], ndw - pos);
+		if (len < 0)
+			return TR_REJECT(s, "triangle setup at dword %u", pos);
+	}
 	if (!s->emit)
 		return 0;
 
@@ -256,17 +285,11 @@ static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 		tr_enc_3d_state(&s->enc, &s->st);
 		s->st_dirty = false;
 	}
-	if (!s->batch) {
-		tr_enc_tri_begin(&s->enc, &s->st);
-		s->batch = true;
+	for (pos = 0; pos < ndw; pos += len) {
+		len = tr_enc_tri_check(&s->st, &data[pos], ndw - pos);
+		tr_enc_tri(&s->enc, &s->st, &data[pos], len);
 	}
-	for (i = 0; i < n; i += 3) {
-		struct tr_enc_vertex v[3];
-
-		BUILD_BUG_ON(sizeof(v[0]) != sizeof(dv[0]));
-		memcpy(v, &dv[i], sizeof(v));
-		tr_enc_tri(&s->enc, &s->st, v);
-	}
+	s->batch = true;
 	return 0;
 }
 

@@ -24,15 +24,6 @@ struct tr_enc {
 	void (*out)(struct tr_enc *e, u32 reg, u32 val);
 };
 
-/* Window coordinates 12.4, the other fields as in struct drm_trident_vertex */
-struct tr_enc_vertex {
-	u32 x, y;
-	u32 z;
-	u32 argb;
-	s32 u, v;
-	u32 w;
-};
-
 struct tr_enc_state {
 	u32 color_base;
 	u32 pitch_px;
@@ -43,11 +34,24 @@ struct tr_enc_state {
 	u32 zfunc;
 	bool zwrite;
 	bool tex;
-	u32 tex_base;
+	u32 tex_base[11];	/* one per level */
 	u32 tex_log2w, tex_log2h;
+	u32 tex_levels;
 	bool perspective;
 	bool modulate;
+	bool bilinear;
+	bool mipmap;
+	bool clamp;
+	bool dither;
+	bool blend;
+	u32 blend_src, blend_dst;
+	bool alpha_test;
+	u32 alpha_func, alpha_ref;
 };
+
+/* The engine blends untextured SRC_ALPHA, INV_SRC_ALPHA with a constant */
+#define TR_ENC_CONST_ALPHA(s)	((s)->blend && !(s)->tex && \
+				 (s)->blend_src == 4 && (s)->blend_dst == 5)
 
 u32 tr_enc_bpp_sel(u32 cpp);
 
@@ -59,9 +63,9 @@ void tr_enc_copy(struct tr_enc *e, u32 sx, u32 sy, u32 dx, u32 dy, u32 w,
 		 u32 h, bool same_surface);
 
 void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s);
-void tr_enc_tri_begin(struct tr_enc *e, const struct tr_enc_state *s);
-void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s,
-		const struct tr_enc_vertex v[3]);
+int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
+void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
+		u32 n);
 void tr_enc_tri_end(struct tr_enc *e);
 
 #endif /* __TRIDENT_ENCODE_H__ */

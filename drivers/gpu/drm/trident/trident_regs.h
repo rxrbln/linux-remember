@@ -4,9 +4,10 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * From the vendor TRID_D3D.dll (state flush fn 0xB00C4140, triangle setup
- * fns 0xB00CD130/0xB00DDxxx, context init 0xB00BFE5F) and tridentfb's image
- * accel, which is the verified 2D reference; see docs/trident-3d/.
+ * From the vendor TRID_D3D.dll (state flush fn 0xB00C4140, edge setup
+ * writer 0xB00E5550, context init 0xB00BFE5F; register traces of the HAL
+ * run under emulation, docs/trident-3d/SETUP-NOTES.md) and tridentfb's
+ * image accel, which is the verified 2D reference.
  *
  * BAR1 = MMIO: the relocated VGA registers and the graphics engine (GE) at
  *        0x2100..0x237f, shared by 2D and 3D, mostly write-only.
@@ -38,14 +39,9 @@
 #define TGE_PALETTE			0x2174
 #define TGE_DST_BASE			0x217C	/* 2D destination / 3D render target */
 #define TGE_TEX_BASE			0x2180	/* + 4 * mip level */
-
-/* Triangle vertex registers, written per vertex as announced by V_MODE */
-#define TGE_V_MODE			0x21C0
-#define TGE_V_Z				0x21C4	/* sz * 2^20 */
-#define TGE_V_COLOR			0x21C8	/* ARGB */
-#define TGE_V_UV			0x21CC	/* (v << 16) | u, 12.4 texels */
-#define TGE_V_W				0x21D0	/* rhw' * 2^15 */
-#define TGE_V_XY			0x21D4	/* (y << 16) | x, 12.4 */
+#define TGE_SETUP			0x21FC	/* edge setup header, data from 0x2100 */
+#define TGE_SETUP_DATA			0x2100
+#define TGE_CONST_ALPHA			0x2110	/* alpha << 8, set before the setup */
 
 /* TGE_STATUS */
 #define TGE_STATUS_BUSY_MASK		0xF0000000	/* sub-engines busy */
@@ -54,40 +50,65 @@
 /* TGE_CMD opcodes */
 #define TGE_OP_COMMIT			0x10000000u	/* closes a surface setup */
 #define TGE_OP_DSTBPP(sel)		(0x40000000u | (sel))	/* 0 8, 1 16, 2 32 bpp */
+#define TGE_DSTBPP_DITHER		0x8
 #define TGE_OP_3D_SETUP			0x50000000u
 #define TGE_OP_PITCH(dst, src)		(0x60000000u | ((dst) << 16) | (src))	/* pixels */
 #define TGE_OP_STATE			0x80000000u
 #define TGE_OP_ROP(rop)			(0x90000000u | (rop))
-#define TGE_OP_ZSTATE			0xA0000000u	/* C4: zfunc 2:0, zwrite 5 */
+#define TGE_OP_ZSTATE			0xA0000000u	/* C4: zfunc 2:0 */
 #define TGE_OP_ZFUNC_MASK		0x7
-#define TGE_OP_ZWRITE			0x20
-#define TGE_OP_ALPHA			0xB0800001u	/* C8 with alpha test off */
-#define TGE_OP_TEXFMT			0xD1400000u	/* | log2h << 4 | log2w */
+#define TGE_OP_ZWRITE_OFF		0x20
+#define TGE_OP_PIXEL			0xB0800000u	/* C8: blend, alpha test */
+#define TGE_PIXEL_BLEND			0x02000000u
+#define TGE_PIXEL_ALPHA_TEST		0x01000000u
+#define TGE_PIXEL_ALPHA_FUNC(f)		((f) << 16)
+#define TGE_PIXEL_ALPHA_REF(r)		((r) << 8)
+#define TGE_PIXEL_FACTORS(s, d)		(((d) << 4) | (s))
+#define TGE_PIXEL_CONST_ALPHA		0x00400000u	/* blend alpha from TGE_CONST_ALPHA */
+#define TGE_OP_PIXEL_MODULATE		0xB0800008u	/* replaces C8 for texture modulate */
+#define TGE_OP_TEXFMT			0xD0000000u	/* E0 */
+#define TGE_TEXFMT_WRAP			0x01400000u
+#define TGE_TEXFMT_CLAMP		0x02800000u
+#define TGE_TEXFMT_SIZE(lv, lh, lw)	(((lv) << 8) | ((lh) << 4) | (lw))
 #define TGE_OP_TEXWIDTH			0xE0000000u	/* | (w - 1) << 16 */
 #define TGE_OP_TEXMODE			0x20000000u	/* E4 */
+#define TGE_TEXMODE_MIPMAP		0x04000000u
 #define TGE_TEXMODE_PERSPECTIVE		0x08000000u
 #define TGE_OP_INIT			0xF0000000u	/* opens a surface setup */
+#define TGE_OP_INIT_3D			0xF00000FFu	/* opens the 3D state */
 
 /* TGE_FIRE: 2D (tridentfb image accel) */
 #define TGE_FIRE_FILL			0x80C00600u
 #define TGE_FIRE_COPY			0x80400480u
 #define TGE_FIRE_REVERSE		0x00000004u
-/* TGE_FIRE: 3D triangle batch, written before the vertices */
+/* TGE_FIRE: 3D, written before each triangle */
 #define TGE_FIRE_TRI			0xE0400001u
 #define TGE_FIRE_TRI_TEX		0x01000000u
 #define TGE_FIRE_TRI_MODULATE		0x00004000u
+#define TGE_FIRE_TRI_BILINEAR		0x00002000u
 #define TGE_FIRE_TRI_Z			0x00000800u
+#define TGE_FIRE_3D_INIT		0x20C00000u
 
-/* TGE_V_MODE: attribute set and Y order of the next three vertices */
-#define TGE_VM_3VERT			0x00008000u
-#define TGE_VM_Z			0x00001000u
-#define TGE_VM_W			0x00000800u
-#define TGE_VM_UV			0x00000400u
-#define TGE_VM_COLOR			0x00000300u
-#define TGE_VM_TIE_TOP			0x00000080u	/* top and middle share a row */
-#define TGE_VM_TIE_BOT			0x00000040u	/* middle and bottom share a row */
-#define TGE_VM_ORDER(t, m, b)		(((t) << 4) | ((m) << 2) | (b))
-#define TGE_VM_CLOSE			0x30000000u	/* ends a triangle batch */
+/* 3D state prelude: a one pixel line through the setup registers */
+#define TGE_SETUP_PRELUDE		0x280A0064u
+#define TGE_SETUP_PRELUDE_XY		0x00640064u
+
+/* TGE_SETUP: edge setup block headers (uapi TRIDENT_SETUP_*) */
+#define TGE_SETUP_KIND_MASK		0xF8000000u
+#define TGE_SETUP_KIND_FIRST		0x68000000u
+#define TGE_SETUP_KIND_NEXT		0x60000000u
+#define TGE_SETUP_ATTRS			0x07E00000u
+#define TGE_SETUP_Z			0x04000000u	/* 3 words */
+#define TGE_SETUP_TEX			0x02000000u	/* 3 words */
+#define TGE_SETUP_W			0x01800000u	/* 2 words */
+#define TGE_SETUP_COLOR			0x00600000u	/* 5 words */
+#define TGE_SETUP_ALWAYS		0x00100000u
+#define TGE_SETUP_RIGHT			0x00040000u
+#define TGE_SETUP_MINOR			0x00020000u
+#define TGE_SETUP_LAST_ROW		0x00000FFFu
+#define TGE_SETUP_CLOSE			0x000A0000u
+#define TGE_EDGE_LEFT			0x40000000u	/* x decreases */
+#define TGE_EDGE_BASE			0x08000000u
 
 #define TGE_ROP_SRCCOPY			0xCC
 

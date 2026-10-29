@@ -102,7 +102,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_NDW(hdr)		((hdr) >> 16)
 
 #define TRIDENT_PKT_CONTEXT		0x1	/* struct drm_trident_pkt_context */
-#define TRIDENT_PKT_TRI			0x2	/* n * 3 * struct drm_trident_vertex */
+#define TRIDENT_PKT_TRI			0x2	/* triangle setup blocks, see below */
 #define TRIDENT_PKT_FILL		0x3	/* struct drm_trident_pkt_fill */
 #define TRIDENT_PKT_BLIT		0x4	/* struct drm_trident_pkt_blit */
 
@@ -118,19 +118,39 @@ struct drm_trident_gem_wait {
 #define TRIDENT_ZCMP_GEQUAL		6
 #define TRIDENT_ZCMP_ALWAYS		7
 
-#define TRIDENT_CTX_PERSPECTIVE		0x1	/* textured vertices carry W */
-#define TRIDENT_CTX_MODULATE		0x2	/* texels modulated by the vertex colour */
-#define TRIDENT_CTX_ZWRITE		0x4	/* depth writes, with a depth buffer */
-#define TRIDENT_CTX_FLAGS		0x7
+/* Blend factors (the D3DBLEND value minus one, as the engine takes it) */
+#define TRIDENT_BLEND_ZERO		0
+#define TRIDENT_BLEND_ONE		1
+#define TRIDENT_BLEND_SRC_COLOR		2
+#define TRIDENT_BLEND_INV_SRC_COLOR	3
+#define TRIDENT_BLEND_SRC_ALPHA		4
+#define TRIDENT_BLEND_INV_SRC_ALPHA	5
+#define TRIDENT_BLEND_DST_ALPHA		6
+#define TRIDENT_BLEND_INV_DST_ALPHA	7
+#define TRIDENT_BLEND_DST_COLOR		8
+#define TRIDENT_BLEND_INV_DST_COLOR	9
+#define TRIDENT_BLEND_SRC_ALPHA_SAT	10
+
+#define TRIDENT_CTX_PERSPECTIVE		0x001	/* textures with W words */
+#define TRIDENT_CTX_MODULATE		0x002	/* texels times colour, no blend or alpha test */
+#define TRIDENT_CTX_ZWRITE		0x004	/* depth writes, with a depth buffer */
+#define TRIDENT_CTX_BLEND		0x008	/* blend_src, blend_dst */
+#define TRIDENT_CTX_ALPHA_TEST		0x010	/* alpha_func, alpha_ref */
+#define TRIDENT_CTX_BILINEAR		0x020	/* texture filter */
+#define TRIDENT_CTX_MIPMAP		0x040	/* tex_levels levels, with PERSPECTIVE */
+#define TRIDENT_CTX_CLAMP		0x080	/* clamp texture coordinates, else wrap */
+#define TRIDENT_CTX_DITHER		0x100
+#define TRIDENT_CTX_FLAGS		0x1ff
 
 /*
- * Render target, depth buffer and texture of the following triangles.
- * Offsets are byte offsets inside the buffer objects and 8 byte aligned,
- * pitches are in bytes and multiples of 8.  The depth buffer holds 16 bit
- * values with the pixel pitch of the colour buffer (2 * color_pitch / cpp
- * bytes per line).  Textures are 2^log2_width x 2^log2_height texels of the
- * colour buffer's cpp, stored without padding.  Triangle vertices must lie
- * inside [0, width] x [0, height] of the render target.
+ * Render target, depth buffer, texture and fragment state of the following
+ * triangles.  Offsets are byte offsets inside the buffer objects and 8 byte
+ * aligned, pitches are in bytes and multiples of 8.  The depth buffer holds
+ * 16 bit values with the pixel pitch of the colour buffer (2 * color_pitch /
+ * cpp bytes per line).  Textures are 2^log2_width x 2^log2_height texels in
+ * the colour buffer's format (the engine reads texels in the render target
+ * format), stored without padding; with TRIDENT_CTX_MIPMAP the tex_levels
+ * levels follow each other, each half the size of the previous one.
  */
 struct drm_trident_pkt_context {
 	__u32 color_bo;
@@ -146,29 +166,38 @@ struct drm_trident_pkt_context {
 	__u32 tex_offset;
 	__u32 tex_log2_width;	/* 0..10 */
 	__u32 tex_log2_height;	/* 0..10 */
+	__u32 tex_levels;	/* 1..11, more than one with TRIDENT_CTX_MIPMAP */
+	__u32 blend_src;	/* TRIDENT_BLEND_* */
+	__u32 blend_dst;
+	__u32 alpha_func;	/* TRIDENT_ZCMP_* */
+	__u32 alpha_ref;	/* 0..255 */
 	__u32 flags;		/* TRIDENT_CTX_* */
 };
 
 /*
- * Triangle vertex, in the engine's fixed point formats:
- *  - x, y: window coordinates, unsigned 12.4
- *  - z: depth in [0, 1] scaled by 2^20 (depth buffer only)
- *  - argb: diffuse colour (untextured or TRIDENT_CTX_MODULATE)
- *  - u, v: texel coordinates (texture coordinate times texture size), 12.4,
- *    premultiplied by w with TRIDENT_CTX_PERSPECTIVE (textured only)
- *  - w: 1/w normalised per triangle into (0.5, 1] and scaled by 2^15
- *    (TRIDENT_CTX_PERSPECTIVE only)
+ * Triangles in the engine's edge setup form (docs/trident-3d/SETUP-NOTES.md),
+ * one after the other.  A triangle is one or two blocks and the close word:
+ *
+ *   TRIDENT_SETUP_FIRST | attribute flags | right | last row
+ *   major edge (3 words), attribute words, minor edge (3 words)
+ *   [TRIDENT_SETUP_NEXT | right | last row, minor edge (3 words)]
+ *   TRIDENT_SETUP_CLOSE
+ *
+ * An edge is the start (y << 16 | x) and its Bresenham step words.  The
+ * attribute flags must match the context: Z with a depth buffer, texture
+ * coordinates with a texture, W with TRIDENT_CTX_PERSPECTIVE, colour without
+ * a texture or with TRIDENT_CTX_MODULATE.  Rows and edges must stay inside
+ * the render target.
  */
-struct drm_trident_vertex {
-	__u32 x, y;
-	__u32 z;
-	__u32 argb;
-	__s32 u, v;
-	__u32 w;
-};
-
-#define TRIDENT_VERTEX_DWORDS		7
-#define TRIDENT_TRI_DWORDS		(3 * TRIDENT_VERTEX_DWORDS)
+#define TRIDENT_SETUP_FIRST		0x68120000
+#define TRIDENT_SETUP_NEXT		0x60100000
+#define TRIDENT_SETUP_CLOSE		0x000a0000
+#define TRIDENT_SETUP_Z			0x04000000	/* 3 words */
+#define TRIDENT_SETUP_TEX		0x02000000	/* 3 words */
+#define TRIDENT_SETUP_W			0x01800000	/* 2 words */
+#define TRIDENT_SETUP_COLOR		0x00600000	/* 5 words */
+#define TRIDENT_SETUP_RIGHT		0x00040000	/* major edge on the right */
+#define TRIDENT_SETUP_LAST_ROW		0x00000fff
 
 /* Solid fill of a rectangle */
 struct drm_trident_pkt_fill {

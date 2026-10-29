@@ -5,10 +5,10 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * 2D follows tridentfb's image accel (init_accel, fill_rect, copy_rect), the
- * verified reference for these chips.  3D follows the vendor TRID_D3D.dll:
- * render target, depth and texture as in the state flush (fn 0xB00C4140,
- * 0xB00C4697-0xB00C49E0, 0xB00C4D8D, 0xB00C4E89-0xB00C530D), the triangle
- * batch as in fns 0xB00CD130 / 0xB00DDxxx.  See docs/trident-3d/3D-NOTES.md.
+ * verified reference for these chips.  3D follows the register writes of the
+ * vendor TRID_D3D.dll HAL: the state flush (fn 0xB00C4140) and the edge
+ * setup blocks of its triangles (writer 0xB00E5550), docs/trident-3d/
+ * SETUP-NOTES.md.
  */
 #include "trident_encode.h"
 #include "trident_regs.h"
@@ -84,110 +84,225 @@ void tr_enc_copy(struct tr_enc *e, u32 sx, u32 sy, u32 dx, u32 dy, u32 w,
 	OUT(TGE_FIRE, TGE_FIRE_COPY | dir);
 }
 
+/* Opens the 3D state with a one pixel line through the setup registers */
+static void tr_enc_prelude(struct tr_enc *e)
+{
+	OUT(TGE_CMD, TGE_OP_INIT_3D);
+	OUT(TGE_FIRE, TGE_FIRE_3D_INIT);
+	OUT(TGE_SETUP, TGE_SETUP_PRELUDE);
+	OUT(TGE_SETUP_DATA, TGE_SETUP_PRELUDE_XY);
+	OUT(TGE_SETUP_DATA + 4, 0);
+	OUT(TGE_SETUP_DATA + 8, 0);
+	OUT(TGE_CMD, TGE_OP_INIT);
+}
+
+/* C8: the factors and alpha test reference stay set while switched off */
+static u32 tr_enc_pixel(const struct tr_enc_state *s)
+{
+	u32 pixel = TGE_OP_PIXEL |
+		    TGE_PIXEL_FACTORS(s->blend_src, s->blend_dst) |
+		    TGE_PIXEL_ALPHA_FUNC(s->alpha_func) |
+		    TGE_PIXEL_ALPHA_REF(s->alpha_ref);
+
+	if (s->blend)
+		pixel |= TGE_PIXEL_BLEND;
+	if (s->alpha_test)
+		pixel |= TGE_PIXEL_ALPHA_TEST;
+	return pixel;
+}
+
 void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
 {
+	u32 z;
+	u32 i;
+
+	tr_enc_prelude(e);
+
 	/* render target */
 	OUT(TGE_CMD, TGE_OP_PITCH(s->pitch_px, 0));
 	OUT(TGE_DST_BASE, s->color_base);
 	OUT(TGE_CMD, TGE_OP_INIT);
 	OUT(TGE_CMD, TGE_OP_COMMIT);
-	OUT(TGE_EXTENT, ((s->width - 1) << 16) | (s->height - 1));
-	OUT(TGE_CMD, TGE_OP_DSTBPP(tr_enc_bpp_sel(s->cpp)));
+	OUT(TGE_EXTENT, ((s->height - 1) << 16) | (s->width - 1));
+	OUT(TGE_CMD, TGE_OP_DSTBPP(s->cpp == 4 ? 2 : 1) |
+	    (s->dither ? TGE_DSTBPP_DITHER : 0));
 	OUT(TGE_CMD, TGE_OP_3D_SETUP);
 	OUT(TGE_CMD, TGE_OP_STATE | 0x200);
 	OUT(TGE_CMD, TGE_OP_ROP(TGE_ROP_SRCCOPY));
 
+	/* blending and alpha test share their word with the texture combine */
+	OUT(TGE_CMD, s->tex && s->modulate ? TGE_OP_PIXEL_MODULATE :
+					     tr_enc_pixel(s));
+
 	if (s->depth)
 		OUT(TGE_Z_BASE, s->depth_base);
+	z = s->zfunc & TGE_OP_ZFUNC_MASK;
+	if (!s->zwrite)
+		z |= TGE_OP_ZWRITE_OFF;
+	OUT(TGE_CMD, TGE_OP_ZSTATE | z);
 
 	if (s->tex) {
-		OUT(TGE_CMD, TGE_OP_TEXFMT | (s->tex_log2h << 4) | s->tex_log2w);
+		u32 levels = s->mipmap ? s->tex_levels : 1;
+
+		OUT(TGE_CMD, TGE_OP_TEXFMT |
+		    (s->clamp ? TGE_TEXFMT_CLAMP : TGE_TEXFMT_WRAP) |
+		    TGE_TEXFMT_SIZE(levels - 1, s->tex_log2h, s->tex_log2w));
 		OUT(TGE_CMD, TGE_OP_TEXWIDTH | (((1u << s->tex_log2w) - 1) << 16));
 		OUT(TGE_EXTENT, ((1u << s->tex_log2h) - 1) << 16);
-		OUT(TGE_TEX_BASE, s->tex_base);
+		for (i = 0; i < levels; i++)
+			OUT(TGE_TEX_BASE + 4 * i, s->tex_base[i]);
 		OUT(TGE_CMD, TGE_OP_TEXMODE |
+		    (s->mipmap ? TGE_TEXMODE_MIPMAP : 0) |
 		    (s->perspective ? TGE_TEXMODE_PERSPECTIVE : 0));
 		OUT(TGE_TEXCTRL, 0);
 	}
 }
 
-void tr_enc_tri_begin(struct tr_enc *e, const struct tr_enc_state *s)
+static u32 tr_enc_fire(const struct tr_enc_state *s)
 {
 	u32 fire = TGE_FIRE_TRI;
-	u32 z = TGE_OP_ZFUNC_MASK;	/* ALWAYS, as the vendor's 0xA0000007 */
 
-	if (s->depth) {
-		z = s->zfunc & TGE_OP_ZFUNC_MASK;
-		if (s->zwrite)
-			z |= TGE_OP_ZWRITE;
+	if (s->depth)
 		fire |= TGE_FIRE_TRI_Z;
-	}
 	if (s->tex) {
 		fire |= TGE_FIRE_TRI_TEX;
 		if (s->modulate)
 			fire |= TGE_FIRE_TRI_MODULATE;
+		if (s->bilinear)
+			fire |= TGE_FIRE_TRI_BILINEAR;
 	}
-
-	OUT(TGE_CMD, TGE_OP_ALPHA);
-	OUT(TGE_CMD, TGE_OP_ZSTATE | z);
-	OUT(TGE_FIRE, fire);
+	return fire;
 }
 
-/* Index order of the vertices by Y, top first; rows compare the integer part */
-static u32 tr_enc_order(const struct tr_enc_vertex v[3])
+/* Attribute flags and words of a first block for the state */
+static u32 tr_enc_attrs(const struct tr_enc_state *s, u32 *words)
 {
-	u32 i[3] = { 0, 1, 2 }, t, mode;
-	int a, b;
+	u32 flags = 0, n = 0;
 
-	for (a = 0; a < 2; a++)
-		for (b = 0; b < 2 - a; b++)
-			if ((s32)v[i[b]].y > (s32)v[i[b + 1]].y) {
-				t = i[b];
-				i[b] = i[b + 1];
-				i[b + 1] = t;
-			}
-
-	mode = TGE_VM_ORDER(i[0], i[1], i[2]);
-	if (!((v[i[0]].y ^ v[i[1]].y) & ~0xfu))
-		mode |= TGE_VM_TIE_TOP;
-	if (!((v[i[1]].y ^ v[i[2]].y) & ~0xfu))
-		mode |= TGE_VM_TIE_BOT;
-	return mode;
-}
-
-void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s,
-		const struct tr_enc_vertex v[3])
-{
-	bool color = !s->tex || s->modulate;
-	bool w = s->tex && s->perspective;
-	u32 mode = TGE_VM_3VERT | tr_enc_order(v);
-	int i;
-
-	if (s->depth)
-		mode |= TGE_VM_Z;
-	if (color)
-		mode |= TGE_VM_COLOR;
-	if (s->tex)
-		mode |= TGE_VM_UV;
-	if (w)
-		mode |= TGE_VM_W;
-
-	OUT(TGE_V_MODE, mode);
-	for (i = 0; i < 3; i++) {
-		if (s->depth)
-			OUT(TGE_V_Z, v[i].z);
-		if (color)
-			OUT(TGE_V_COLOR, v[i].argb);
-		if (s->tex)
-			OUT(TGE_V_UV, ((u32)(v[i].v & 0xffff) << 16) |
-				      ((u32)v[i].u & 0xffff));
-		if (w)
-			OUT(TGE_V_W, v[i].w);
-		OUT(TGE_V_XY, ((v[i].y & 0xffff) << 16) | (v[i].x & 0xffff));
+	if (s->depth) {
+		flags |= TGE_SETUP_Z;
+		n += 3;
 	}
+	if (s->tex) {
+		flags |= TGE_SETUP_TEX;
+		n += 3;
+		if (s->perspective) {
+			flags |= TGE_SETUP_W;
+			n += 2;
+		}
+	}
+	if (!s->tex || s->modulate) {
+		flags |= TGE_SETUP_COLOR;
+		n += 5;
+	}
+	*words = n;
+	return flags;
 }
 
+/*
+ * One Bresenham edge (start, step words) in canonical form; returns its
+ * start row; fails (-1) unless its x stays on the target over the given
+ * number of rows.
+ */
+static int tr_enc_edge(const struct tr_enc_state *s, const u32 *w, u32 rows,
+		       u32 *y0)
+{
+	u32 x0 = w[0] & 0xfff, b = w[1] & 0x7ff, i = w[2] & 0xffff;
+	u32 left = w[1] & TGE_EDGE_LEFT, reach;
+
+	*y0 = (w[0] >> 16) & 0xfff;
+	if ((w[0] & 0xf000f000) || (b & 7) ||
+	    (w[1] & ~TGE_EDGE_LEFT) != (TGE_EDGE_BASE | (b << 16) | b) ||
+	    w[2] != ((b << 16) | i) || x0 > s->width)
+		return -1;
+
+	/* whole steps plus the carries of the fraction, one more for rounding */
+	reach = i * rows + ((b * (rows + 1)) >> 11) + 1;
+	if (left ? reach > x0 + 1 : x0 + reach > s->width + 1)
+		return -1;
+	return 0;
+}
+
+/*
+ * Checks one triangle at w (n words left) against the state: block layout,
+ * attribute flags, rows and edges inside the render target.  Returns its
+ * length in words, or -1.
+ */
+int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n)
+{
+	const u32 known = TGE_SETUP_KIND_MASK | TGE_SETUP_ATTRS |
+			  TGE_SETUP_ALWAYS | TGE_SETUP_RIGHT |
+			  TGE_SETUP_MINOR | TGE_SETUP_LAST_ROW;
+	u32 attrs, flags = tr_enc_attrs(s, &attrs);
+	u32 len = 1 + 3 + attrs + 3, hdr = w[0], last, top, y, last2;
+	const u32 *major;
+
+	if (n < len + 1 || (hdr & ~known) ||
+	    (hdr & TGE_SETUP_KIND_MASK) != TGE_SETUP_KIND_FIRST ||
+	    !(hdr & TGE_SETUP_ALWAYS) || !(hdr & TGE_SETUP_MINOR) ||
+	    (hdr & TGE_SETUP_ATTRS) != flags)
+		return -1;
+	last = hdr & TGE_SETUP_LAST_ROW;
+	major = &w[1];
+
+	/* the minor edge starts on the major edge's row */
+	if (tr_enc_edge(s, &w[len - 3], last - ((w[len - 3] >> 16) & 0xfff) + 1,
+			&y) || last < y || last >= s->height)
+		return -1;
+	top = y;
+
+	last2 = last;
+	if ((w[len] & TGE_SETUP_KIND_MASK) == TGE_SETUP_KIND_NEXT) {
+		hdr = w[len];
+		if (n < len + 4 + 1 || (hdr & ~known) || !(hdr & TGE_SETUP_ALWAYS) ||
+		    (hdr & (TGE_SETUP_ATTRS | TGE_SETUP_MINOR)) ||
+		    (hdr & TGE_SETUP_RIGHT) != (w[0] & TGE_SETUP_RIGHT))
+			return -1;
+		last2 = hdr & TGE_SETUP_LAST_ROW;
+		if (tr_enc_edge(s, &w[len + 1], last2 - last, &y) ||
+		    y != last + 1 || last2 < y || last2 >= s->height)
+			return -1;
+		len += 4;
+	}
+	if (tr_enc_edge(s, major, last2 - top + 1, &y) || y != top ||
+	    w[len] != TGE_SETUP_CLOSE)
+		return -1;
+	return len + 1;
+}
+
+/* One checked triangle: fire, then the blocks into the setup registers */
+void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
+		u32 n)
+{
+	u32 attrs, i, len;
+
+	tr_enc_attrs(s, &attrs);
+	len = 1 + 3 + attrs + 3;
+
+	/* the alpha of the colour start word, see TR_ENC_CONST_ALPHA */
+	if (TR_ENC_CONST_ALPHA(s)) {
+		tr_enc_prelude(e);
+		OUT(TGE_CONST_ALPHA, (w[4 + (s->depth ? 3 : 0)] >> 24) << 8);
+		OUT(TGE_CMD, tr_enc_pixel(s) | TGE_PIXEL_CONST_ALPHA);
+	}
+	OUT(TGE_FIRE, tr_enc_fire(s));
+	OUT(TGE_SETUP, w[0]);
+	for (i = 1; i < len; i++)
+		OUT(TGE_SETUP_DATA + 4 * (i - 1), w[i]);
+	if (len + 4 < n) {
+		OUT(TGE_SETUP, w[len]);
+		for (i = 0; i < 3; i++)
+			OUT(TGE_SETUP_DATA + 4 * i, w[len + 1 + i]);
+		len += 4;
+	}
+	OUT(TGE_SETUP, w[len]);
+}
+
+/* After the last triangle: the fog colour six times pushes the pipeline */
 void tr_enc_tri_end(struct tr_enc *e)
 {
-	OUT(TGE_V_MODE, TGE_VM_CLOSE);
+	int i;
+
+	for (i = 0; i < 6; i++)
+		OUT(TGE_COLOR_BG, 0);
 }
