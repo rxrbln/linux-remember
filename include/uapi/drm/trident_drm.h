@@ -105,6 +105,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_TRI			0x2	/* triangle setup blocks, see below */
 #define TRIDENT_PKT_FILL		0x3	/* struct drm_trident_pkt_fill */
 #define TRIDENT_PKT_BLIT		0x4	/* struct drm_trident_pkt_blit */
+#define TRIDENT_PKT_STRIP_TRI		0x5	/* struct drm_trident_pkt_strip_tri + setups */
 
 #define TRIDENT_NO_BO			0xffffffff
 
@@ -204,6 +205,27 @@ struct drm_trident_pkt_context {
 #define TRIDENT_SETUP_COLOR		0x00600000	/* 5 words */
 #define TRIDENT_SETUP_RIGHT		0x00040000	/* major edge on the right */
 #define TRIDENT_SETUP_LAST_ROW		0x00000fff
+
+/*
+ * One textured triangle in two passes, as the vendor driver draws texture
+ * modulate under blending (the engine has one word for both): pass 1, the
+ * triangle's setup moved to the window origin (x, y), draws it modulated
+ * into the strip; pass 2, a setup with texture coordinates (and Z) only,
+ * maps the strip back, u = x - x0 and v = (y - y0) * 2^(n-4) + (x - x0) / 16
+ * on a 16 x 256 texture, blended onto the target.  Both setups follow the
+ * struct, in the TRIDENT_PKT_TRI form.  16 bpp targets, the context with a
+ * texture; the strip has no alpha.
+ */
+#define TRIDENT_STRIP_SIZE		8192
+
+struct drm_trident_pkt_strip_tri {
+	__u32 strip_bo;		/* TRIDENT_STRIP_SIZE bytes, read and written */
+	__u32 strip_offset;
+	__u32 x, y;		/* window origin on the target */
+	__u32 log2_width;	/* 4..8: the window is 2^n x 4096 >> n pixels */
+	__u32 pass1_dwords;
+	__u32 pass2_dwords;
+};
 
 /* Solid fill of a rectangle */
 struct drm_trident_pkt_fill {

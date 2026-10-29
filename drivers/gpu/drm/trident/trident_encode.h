@@ -51,6 +51,13 @@ struct tr_enc_state {
 	u32 tex_key_color;
 };
 
+/* Two pass draw window (TRIDENT_PKT_STRIP_TRI) */
+struct tr_enc_strip {
+	u32 base;		/* strip in video memory */
+	u32 x, y;		/* window origin on the target */
+	u32 log2w;		/* window 2^log2w x TGE_STRIP_PIXELS >> log2w */
+};
+
 /* The engine blends untextured SRC_ALPHA, INV_SRC_ALPHA with a constant */
 #define TR_ENC_CONST_ALPHA(s)	((s)->blend && !(s)->tex && \
 				 (s)->blend_src == 4 && (s)->blend_dst == 5)
@@ -69,6 +76,12 @@ int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
 void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 		u32 n);
 void tr_enc_tri_end(struct tr_enc *e);
+int tr_enc_strip_check(const struct tr_enc_state *s,
+		       const struct tr_enc_strip *k, const u32 *w1, u32 n1,
+		       const u32 *w2, u32 n2);
+void tr_enc_strip(struct tr_enc *e, const struct tr_enc_state *s,
+		  const struct tr_enc_strip *k, const u32 *w1, u32 n1,
+		  const u32 *w2, u32 n2);
 void tr_enc_key_off(struct tr_enc *e);
 
 #endif /* __TRIDENT_ENCODE_H__ */

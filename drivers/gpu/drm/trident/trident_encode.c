@@ -111,11 +111,33 @@ static u32 tr_enc_pixel(const struct tr_enc_state *s)
 	return pixel;
 }
 
-void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
+static void tr_enc_tex(struct tr_enc *e, const struct tr_enc_state *s)
 {
-	u32 z;
+	u32 levels = s->mipmap ? s->tex_levels : 1;
 	u32 i;
 
+	OUT(TGE_CMD, TGE_OP_TEXFMT |
+	    (s->clamp ? TGE_TEXFMT_CLAMP : TGE_TEXFMT_WRAP) |
+	    TGE_TEXFMT_SIZE(levels - 1, s->tex_log2h, s->tex_log2w));
+	OUT(TGE_CMD, TGE_OP_TEXWIDTH | (((1u << s->tex_log2w) - 1) << 16));
+	OUT(TGE_EXTENT, ((1u << s->tex_log2h) - 1) << 16);
+	for (i = 0; i < levels; i++)
+		OUT(TGE_TEX_BASE + 4 * i, s->tex_base[i]);
+	OUT(TGE_CMD, TGE_OP_TEXMODE |
+	    (s->mipmap ? TGE_TEXMODE_MIPMAP : 0) |
+	    (s->perspective ? TGE_TEXMODE_PERSPECTIVE : 0));
+	OUT(TGE_TEXCTRL, 0);
+}
+
+/* C4: Z function, sent without a depth buffer as well */
+static u32 tr_enc_zstate(const struct tr_enc_state *s)
+{
+	return TGE_OP_ZSTATE | (s->zfunc & TGE_OP_ZFUNC_MASK) |
+	       (s->zwrite ? 0 : TGE_OP_ZWRITE_OFF);
+}
+
+void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
+{
 	tr_enc_prelude(e);
 
 	/* render target */
@@ -142,26 +164,10 @@ void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
 
 	if (s->depth)
 		OUT(TGE_Z_BASE, s->depth_base);
-	z = s->zfunc & TGE_OP_ZFUNC_MASK;
-	if (!s->zwrite)
-		z |= TGE_OP_ZWRITE_OFF;
-	OUT(TGE_CMD, TGE_OP_ZSTATE | z);
+	OUT(TGE_CMD, tr_enc_zstate(s));
 
-	if (s->tex) {
-		u32 levels = s->mipmap ? s->tex_levels : 1;
-
-		OUT(TGE_CMD, TGE_OP_TEXFMT |
-		    (s->clamp ? TGE_TEXFMT_CLAMP : TGE_TEXFMT_WRAP) |
-		    TGE_TEXFMT_SIZE(levels - 1, s->tex_log2h, s->tex_log2w));
-		OUT(TGE_CMD, TGE_OP_TEXWIDTH | (((1u << s->tex_log2w) - 1) << 16));
-		OUT(TGE_EXTENT, ((1u << s->tex_log2h) - 1) << 16);
-		for (i = 0; i < levels; i++)
-			OUT(TGE_TEX_BASE + 4 * i, s->tex_base[i]);
-		OUT(TGE_CMD, TGE_OP_TEXMODE |
-		    (s->mipmap ? TGE_TEXMODE_MIPMAP : 0) |
-		    (s->perspective ? TGE_TEXMODE_PERSPECTIVE : 0));
-		OUT(TGE_TEXCTRL, 0);
-	}
+	if (s->tex)
+		tr_enc_tex(e, s);
 }
 
 static u32 tr_enc_fire(const struct tr_enc_state *s)
@@ -308,7 +314,108 @@ void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 	OUT(TGE_SETUP, w[len]);
 }
 
-/* After the last triangle: the fog colour six times pushes the pipeline */
+/* Pass 2 of a two pass draw: the strip as texture, no modulate */
+static void tr_enc_strip_state(struct tr_enc_state *st, const struct tr_enc_state *s)
+{
+	*st = *s;
+	st->modulate = false;
+	st->bilinear = false;
+	st->perspective = false;
+	st->mipmap = false;
+}
+
+/*
+ * Pass 1 is the triangle's setup moved to the window origin, checked
+ * against the window; pass 2 maps the strip (texture only, and Z), checked
+ * against the target.  Both in the usual form, with the close word.
+ */
+int tr_enc_strip_check(const struct tr_enc_state *s,
+		       const struct tr_enc_strip *k, const u32 *w1, u32 n1,
+		       const u32 *w2, u32 n2)
+{
+	struct tr_enc_state st = *s;
+
+	if (!s->tex || s->cpp != 2 || k->log2w < TGE_STRIP_TEX_LOG2W ||
+	    k->log2w > 8 || k->x >= s->width || k->y >= s->height)
+		return -1;
+	st.width = 1u << k->log2w;
+	st.height = TGE_STRIP_PIXELS >> k->log2w;
+	if (tr_enc_tri_check(&st, w1, n1) != (int)n1)
+		return -1;
+	tr_enc_strip_state(&st, s);
+	return tr_enc_tri_check(&st, w2, n2) == (int)n2 ? 0 : -1;
+}
+
+/* The blocks of a checked triangle, the last one ending it (no close) */
+static void tr_enc_blocks_end(struct tr_enc *e, const struct tr_enc_state *s,
+			      const u32 *w, u32 n)
+{
+	u32 attrs, len, i;
+	bool two;
+
+	tr_enc_attrs(s, &attrs);
+	len = 1 + 3 + attrs + 3;
+	two = n > len + 1;
+	OUT(TGE_SETUP, w[0] | (two ? 0 : TGE_SETUP_END));
+	for (i = 1; i < len; i++)
+		OUT(TGE_SETUP_DATA + 4 * (i - 1), w[i]);
+	if (two) {
+		OUT(TGE_SETUP, w[len] | TGE_SETUP_END);
+		for (i = 0; i < 3; i++)
+			OUT(TGE_SETUP_DATA + 4 * i, w[len + 1 + i]);
+	}
+}
+
+/*
+ * Textured, modulated and blended triangles in two passes as the vendor HAL
+ * draws them (TRID_D3D.dll 0xB00E1xxx, docs/trident-3d/SETUP-NOTES.md):
+ * modulated into the offscreen strip, then the strip blended onto the
+ * target, then the state's texture again.
+ */
+void tr_enc_strip(struct tr_enc *e, const struct tr_enc_state *s,
+		  const struct tr_enc_strip *k, const u32 *w1, u32 n1,
+		  const u32 *w2, u32 n2)
+{
+	const u32 w = 1u << k->log2w, h = TGE_STRIP_PIXELS >> k->log2w;
+	struct tr_enc_state st;
+
+	tr_enc_prelude(e);
+	OUT(TGE_CMD, TGE_OP_PITCH(w, 0));
+	OUT(TGE_DST_BASE, k->base);
+	OUT(TGE_CMD, TGE_OP_COMMIT);
+	OUT(TGE_EXTENT, ((h - 1) << 16) | (w - 1));
+	OUT(TGE_CMD, TGE_OP_PIXEL_MODULATE);
+	/* the strip has no depth: test always, never write */
+	OUT(TGE_CMD, s->depth ? TGE_OP_ZSTATE | TGE_OP_ZFUNC_ALWAYS |
+			       TGE_OP_ZWRITE_OFF : tr_enc_zstate(s));
+	OUT(TGE_CMD, TGE_OP_TEXKEY);
+	OUT(TGE_FIRE, tr_enc_fire(s));
+	tr_enc_blocks_end(e, s, w1, n1);
+
+	tr_enc_strip_state(&st, s);
+	tr_enc_prelude(e);
+	OUT(TGE_CMD, TGE_OP_PITCH(s->pitch_px, 0));
+	OUT(TGE_DST_BASE, s->color_base);
+	OUT(TGE_DST_BASE, s->color_base);
+	OUT(TGE_CMD, TGE_OP_COMMIT | (k->y << 16) | k->x);
+	OUT(TGE_EXTENT, ((k->y + h - 1) << 16) | (k->x + w - 1));
+	if (s->depth)
+		OUT(TGE_CMD, tr_enc_zstate(s));
+	OUT(TGE_CMD, TGE_OP_TEXFMT | TGE_TEXFMT_STRIP |
+	    TGE_TEXFMT_SIZE(0, TGE_STRIP_TEX_LOG2H, TGE_STRIP_TEX_LOG2W));
+	OUT(TGE_CMD, TGE_OP_TEXWIDTH | (((1u << TGE_STRIP_TEX_LOG2W) - 1) << 16));
+	OUT(TGE_EXTENT, ((1u << TGE_STRIP_TEX_LOG2H) - 1) << 16);
+	OUT(TGE_TEX_BASE, k->base);
+	OUT(TGE_CMD, TGE_OP_TEXMODE);
+	OUT(TGE_TEXCTRL, 0);
+	OUT(TGE_CMD, tr_enc_pixel(s));
+	OUT(TGE_FIRE, tr_enc_fire(&st));
+	tr_enc_blocks_end(e, &st, w2, n2);
+
+	tr_enc_prelude(e);
+	tr_enc_tex(e, s);
+}
+
 /* The key stays on for 2D too, where TGE_COLOR_FG is the fill colour; the
  * X driver's ImageSync switches it off the same way
  */
@@ -317,6 +424,7 @@ void tr_enc_key_off(struct tr_enc *e)
 	OUT(TGE_CMD, TGE_OP_TEXKEY);
 }
 
+/* After the last triangle: the fog colour six times pushes the pipeline */
 void tr_enc_tri_end(struct tr_enc *e)
 {
 	int i;

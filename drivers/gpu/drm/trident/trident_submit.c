@@ -45,6 +45,7 @@ struct trident_submit {
 	bool st_dirty;		/* 3D state lost to a 2D operation */
 	bool batch;		/* triangles sent since the last list end */
 	bool key_on;		/* texture key enabled in the engine */
+	bool strip_ready;	/* a two pass draw left what the next one needs */
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -283,13 +284,17 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 	    (!st.tex || pkt.cpp != 2 || pkt.tex_key > 0xffff))
 		return TR_REJECT(s, "texture key 0x%x at cpp %u", pkt.tex_key, pkt.cpp);
 
-	/* the texture combine replaces the blend and alpha test word */
-	if (st.modulate && (st.blend || st.alpha_test))
-		return TR_REJECT(s, "texture modulate with blend or alpha test");
+	/*
+	 * The texture combine replaces the blend and alpha test word: modulate
+	 * under blending takes two passes (TRIDENT_PKT_STRIP_TRI).
+	 */
+	if (st.modulate && st.alpha_test)
+		return TR_REJECT(s, "texture modulate with alpha test");
 
 	s->st = st;
 	s->ctx_valid = true;
 	s->st_dirty = true;
+	s->strip_ready = false;
 	if (s->emit)
 		tr_batch_close(s);
 	return 0;
@@ -304,6 +309,8 @@ static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 		return TR_REJECT(s, "empty triangle packet");
 	if (!s->ctx_valid)
 		return TR_REJECT(s, "triangles without context");
+	if (s->st.modulate && s->st.blend)
+		return TR_REJECT(s, "texture modulate with blend in one pass");
 
 	/* The engine draws where the setup says, keep it on the target */
 	for (pos = 0; pos < ndw; pos += len) {
@@ -331,6 +338,57 @@ static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+static int tr_pkt_strip(struct trident_submit *s, const u32 *data, u32 ndw)
+{
+	const u32 head = sizeof(struct drm_trident_pkt_strip_tri) / 4;
+	struct drm_trident_pkt_strip_tri pkt;
+	struct tr_enc_strip k;
+	const u32 *w1, *w2;
+	int ret;
+
+	if (ndw < head)
+		return TR_REJECT(s, "two pass packet of %u dwords", ndw);
+	memcpy(&pkt, data, sizeof(pkt));
+	if (!s->ctx_valid)
+		return TR_REJECT(s, "two pass triangle without context");
+	if (pkt.pass1_dwords > ndw - head ||
+	    pkt.pass2_dwords != ndw - head - pkt.pass1_dwords ||
+	    pkt.strip_offset % 8)
+		return TR_REJECT(s, "two pass setups %u + %u in %u dwords",
+				 pkt.pass1_dwords, pkt.pass2_dwords, ndw);
+	ret = tr_lookup_bo(s, pkt.strip_bo, pkt.strip_offset, TRIDENT_STRIP_SIZE,
+			   TRIDENT_SUBMIT_BO_READ | TRIDENT_SUBMIT_BO_WRITE,
+			   &k.base);
+	if (ret)
+		return ret;
+	k.x = pkt.x;
+	k.y = pkt.y;
+	k.log2w = pkt.log2_width;
+	w1 = &data[head];
+	w2 = &w1[pkt.pass1_dwords];
+	if (tr_enc_strip_check(&s->st, &k, w1, pkt.pass1_dwords, w2,
+			       pkt.pass2_dwords))
+		return TR_REJECT(s, "two pass triangle at %u,%u, 2^%u wide",
+				 pkt.x, pkt.y, pkt.log2_width);
+	if (!s->emit)
+		return 0;
+
+	/* pass 1 needs the target format and the texture of the state */
+	if (s->st_dirty && !s->strip_ready) {
+		tr_end_3d(s);
+		tr_enc_3d_state(&s->enc, &s->st);
+		s->key_on |= s->st.tex && s->st.tex_key;
+	}
+	tr_enc_strip(&s->enc, &s->st, &k, w1, pkt.pass1_dwords, w2,
+		     pkt.pass2_dwords);
+	/* the strip switched the key off, pass 2 left its window as clip */
+	s->key_on = false;
+	s->st_dirty = true;
+	s->strip_ready = true;
+	s->batch = true;
+	return 0;
+}
+
 static int tr_pkt_fill(struct trident_submit *s, const u32 *data)
 {
 	struct drm_trident_pkt_fill pkt;
@@ -351,6 +409,7 @@ static int tr_pkt_fill(struct trident_submit *s, const u32 *data)
 	tr_enc_fill(&s->enc, pkt.x, pkt.y, pkt.width, pkt.height, pkt.color,
 		    pkt.cpp);
 	s->st_dirty = true;
+	s->strip_ready = false;
 	return 0;
 }
 
@@ -380,6 +439,7 @@ static int tr_pkt_blit(struct trident_submit *s, const u32 *data)
 		    pkt.width, pkt.height,
 		    src == dst && pkt.src_pitch == pkt.dst_pitch);
 	s->st_dirty = true;
+	s->strip_ready = false;
 	return 0;
 }
 
@@ -396,6 +456,7 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 
 	s->ctx_valid = false;
 	s->st_dirty = true;
+	s->strip_ready = false;
 	s->batch = false;
 
 	while (pos < ndw) {
@@ -409,7 +470,7 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 					hdr, pos - 1, ndw);
 			break;
 		}
-		if (type != TRIDENT_PKT_TRI &&
+		if (type != TRIDENT_PKT_TRI && type != TRIDENT_PKT_STRIP_TRI &&
 		    (type >= ARRAY_SIZE(tr_pkt_size) || !tr_pkt_size[type] ||
 		     len != tr_pkt_size[type])) {
 			ret = TR_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -428,6 +489,9 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case TRIDENT_PKT_BLIT:
 			ret = tr_pkt_blit(s, data);
+			break;
+		case TRIDENT_PKT_STRIP_TRI:
+			ret = tr_pkt_strip(s, data, len);
 			break;
 		}
 		if (ret)

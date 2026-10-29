@@ -58,6 +58,7 @@
 #define TGE_OP_ROP(rop)			(0x90000000u | (rop))
 #define TGE_OP_ZSTATE			0xA0000000u	/* C4: zfunc 2:0 */
 #define TGE_OP_ZFUNC_MASK		0x7
+#define TGE_OP_ZFUNC_ALWAYS		0x7
 #define TGE_OP_ZWRITE_OFF		0x20
 #define TGE_OP_PIXEL			0xB0800000u	/* C8: blend, alpha test */
 #define TGE_PIXEL_BLEND			0x02000000u
@@ -70,6 +71,7 @@
 #define TGE_OP_TEXFMT			0xD0000000u	/* E0 */
 #define TGE_TEXFMT_WRAP			0x01400000u
 #define TGE_TEXFMT_CLAMP		0x02800000u
+#define TGE_TEXFMT_STRIP		0x01800000u	/* the strip read as 16 x 256 */
 #define TGE_TEXFMT_SIZE(lv, lh, lw)	(((lv) << 8) | ((lh) << 4) | (lw))
 #define TGE_OP_TEXWIDTH			0xE0000000u	/* | (w - 1) << 16 */
 #define TGE_OP_TEXMODE			0x20000000u	/* E4 */
@@ -105,6 +107,7 @@
 #define TGE_SETUP_TEX			0x02000000u	/* 3 words */
 #define TGE_SETUP_W			0x01800000u	/* 2 words */
 #define TGE_SETUP_COLOR			0x00600000u	/* 5 words */
+#define TGE_SETUP_END			0x00080000u	/* last block, no close word */
 #define TGE_SETUP_ALWAYS		0x00100000u
 #define TGE_SETUP_RIGHT			0x00040000u
 #define TGE_SETUP_MINOR			0x00020000u
@@ -114,6 +117,11 @@
 #define TGE_EDGE_BASE			0x08000000u
 
 #define TGE_ROP_SRCCOPY			0xCC
+
+/* offscreen strip of the two pass draws: 2^n x 4096 >> n pixels, 16 bpp */
+#define TGE_STRIP_PIXELS		4096
+#define TGE_STRIP_TEX_LOG2W		4
+#define TGE_STRIP_TEX_LOG2H		8
 
 /* --- VGA extension registers (port numbers, also at BAR1 + port) --- */
 #define TVGA_SEQ_INDEX			0x3C4
