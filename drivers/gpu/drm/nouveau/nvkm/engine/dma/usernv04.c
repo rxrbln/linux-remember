@@ -49,44 +49,26 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 	u32 length = dmaobj->base.limit - dmaobj->base.start;
 	int ret;
 
-	if (dmaobj->clone) {
-		struct nvkm_memory *pgt =
-			device->mmu->vmm->pd->pt[0]->memory;
-		if (!dmaobj->base.start)
-			return nvkm_gpuobj_wrap(pgt, pgpuobj);
-		nvkm_kmap(pgt);
-		offset  = nvkm_ro32(pgt, 8 + (offset >> 10));
-		offset &= 0xfffff000;
-		nvkm_done(pgt);
-	}
-
-	/* NV03 DMA objects use the NV1 instance layout (NV1-HW-REF 6.1, confirmed
-	 * against nv3rm.vxd + rivafb nv3TablePRAMIN): dword0 = 0x00010000 |
-	 * adjust (the "always set" bit16 + the sub-page byte offset in [11:0]),
-	 * dword1 = limit, dword2 = frame0.  VRAM and the AGP aperture are linear
-	 * from frame0 (rivafb's all-VRAM object is a single frame covering 8 MiB),
-	 * so one clean page-aligned frame suffices; the DMA target/access come
-	 * from the CACHE1 DMA_TARGET register, not from object flag bits.  The
-	 * pusher dereferences DMA_PT = object + 8 = &frame0.  This differs from
-	 * NV04 in dword0 (no class/flags, bit16 set, adjust in [11:0] not [31:20])
-	 * and in the frame dwords (no flags2 access bits dirtying the address). */
+	/* NV03 DMA objects (nv3rm.vxd writer fcn 0x143ad): dword0 = target<<24 |
+	 * 0x00010000 | adjust, dword1 = limit, then one frame|3 PTE per page and
+	 * a 0xffffffff terminator.  Targets (RM memtype classifier fcn 0xb8a5):
+	 * 0 VRAM with VRAM offsets (rivafb's PRAMIN 0x500 object), 2 PCI system
+	 * memory, 3 AGP, both with bus addresses. */
 	if (device->card_type == NV_03) {
-		/* NV1-style DMA object: dword0 = target<<24 | 0x00010000 | adjust,
-		 * dword1 = limit, then a page table of frame|0x03 PTEs (rivafb
-		 * PRAMIN[0x502+i] = (i<<12)|0x03), 0xffffffff terminator.  DMA_PT (the
-		 * pusher TLB) points at the PTE array (object+8).  dword0[31:24] =
-		 * aperture (0x02 VRAM, 0x03 AGP/PCI) matching CACHE1 DMA_TARGET.  A
-		 * single frame without per-page PTEs + valid bits faults the TLB. */
-		u32 tgt = (dmaobj->base.target == NV_MEM_TARGET_VRAM) ? 2 : 3;
-		u32 npages = (u32)((adjust + length) >> 12) + 1;
+		u32 tgt, npages = (u32)((adjust + length) >> 12) + 1;
 		u32 i;
 
-		/* target 2 addresses VRAM through its bus window: the RM writer
-		 * (nv3rm.vxd fcn 0x143ad) gets the ICD's whole-VRAM texture
-		 * ctxdma as the framebuffer bus base, VRAM offsets would hit
-		 * system memory (hw verified) */
-		if (tgt == 2)
-			offset += device->func->resource_addr(device, NVKM_BAR1_FB);
+		switch (dmaobj->base.target) {
+		case NV_MEM_TARGET_VRAM:
+			tgt = 0;
+			break;
+		case NV_MEM_TARGET_PCI_NOSNOOP:	/* the AGP aperture */
+			tgt = 3;
+			break;
+		default:
+			tgt = 2;
+			break;
+		}
 
 		/* Always build the full per-page table (rivafb builds the whole-VRAM
 		 * table at PRAMIN[0x502+i]); the NV3 pusher TLB does per-page lookups,
@@ -99,13 +81,37 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 		nvkm_kmap(*pgpuobj);
 		nvkm_wo32(*pgpuobj, 0x00, (tgt << 24) | 0x00010000 | (u32)adjust);
 		nvkm_wo32(*pgpuobj, 0x04, length);
-		for (i = 0; i < npages; i++)	/* contiguous frames + 0x03 valid bits */
-			nvkm_wo32(*pgpuobj, 0x08 + i * 4,
-				  ((u32)offset + i * 0x1000) | 0x00000003);
+		for (i = 0; i < npages; i++) {
+			u32 frame = (u32)offset + i * 0x1000;
+
+			/* system memory through the nv04 VM: per page bus address */
+			if (dmaobj->clone) {
+				struct nvkm_memory *pgt =
+					device->mmu->vmm->pd->pt[0]->memory;
+
+				nvkm_kmap(pgt);
+				frame = nvkm_ro32(pgt, 8 + (((dmaobj->base.start >> 12) + i) << 2)) &
+					0xfffff000;
+				nvkm_done(pgt);
+			}
+			nvkm_wo32(*pgpuobj, 0x08 + i * 4, frame | 0x00000003);
+		}
 		nvkm_wo32(*pgpuobj, 0x08 + npages * 4, 0xffffffff);
 		nvkm_done(*pgpuobj);
 		return 0;
 	}
+
+	if (dmaobj->clone) {
+		struct nvkm_memory *pgt =
+			device->mmu->vmm->pd->pt[0]->memory;
+		if (!dmaobj->base.start)
+			return nvkm_gpuobj_wrap(pgt, pgpuobj);
+		nvkm_kmap(pgt);
+		offset  = nvkm_ro32(pgt, 8 + (offset >> 10));
+		offset &= 0xfffff000;
+		nvkm_done(pgt);
+	}
+
 
 	ret = nvkm_gpuobj_new(device, 16, align, false, parent, pgpuobj);
 	if (ret == 0) {
