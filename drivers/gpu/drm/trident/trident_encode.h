@@ -49,6 +49,13 @@ struct tr_enc_state {
 	u32 alpha_func, alpha_ref;
 	bool tex_key;
 	u32 tex_key_color;
+	bool scissor;		/* else the whole target */
+	u32 clip_x0, clip_y0, clip_x1, clip_y1;	/* inclusive */
+	bool logic_op;
+	u32 rop;		/* ternary ROP byte, S = 0xCC, D = 0xAA */
+	bool fog;
+	u32 fog_color;		/* target format */
+	bool color_rgb;		/* colour attribute without the alpha word */
 };
 
 /* Two pass draw window (TRIDENT_PKT_STRIP_TRI) */
@@ -75,7 +82,12 @@ void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s);
 int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
 void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 		u32 n);
-void tr_enc_tri_end(struct tr_enc *e);
+void tr_enc_tri_end(struct tr_enc *e, const struct tr_enc_state *s);
+int tr_enc_multi_check(const struct tr_enc_state *s, const u32 *w1, u32 n1,
+		       const u32 *ws, u32 ns, const u32 *wf, u32 nf);
+void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,
+		  const u32 *w1, u32 n1, const u32 *ws, u32 ns,
+		  const u32 *wf, u32 nf);
 int tr_enc_strip_check(const struct tr_enc_state *s,
 		       const struct tr_enc_strip *k, const u32 *w1, u32 n1,
 		       const u32 *w2, u32 n2);

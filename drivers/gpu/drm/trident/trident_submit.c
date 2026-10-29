@@ -157,7 +157,7 @@ static int tr_check_rect(struct trident_submit *s, u32 index, u32 offset,
 static void tr_batch_close(struct trident_submit *s)
 {
 	if (s->batch) {
-		tr_enc_tri_end(&s->enc);
+		tr_enc_tri_end(&s->enc, &s->st);
 		s->batch = false;
 	}
 }
@@ -280,6 +280,29 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 		st.tex_key_color = pkt.tex_key;
 	}
 
+	/* fog colour as the vendor packs it: truncated to the target format */
+	st.fog = pkt.flags & TRIDENT_CTX_FOG;
+	st.fog_color = pkt.cpp == 2 ? ((pkt.fog_color >> 8) & 0xf800) |
+		       ((pkt.fog_color >> 5) & 0x07e0) |
+		       ((pkt.fog_color >> 3) & 0x001f) :
+		       pkt.fog_color & 0xffffff;
+	if (st.fog && !st.tex && (st.blend || st.alpha_test))
+		return TR_REJECT(s, "untextured fog with blend or alpha test");
+
+	st.logic_op = pkt.flags & TRIDENT_CTX_LOGIC_OP;
+	st.rop = pkt.rop & 0xff;
+	st.scissor = pkt.flags & TRIDENT_CTX_SCISSOR;
+	if (st.scissor) {
+		if (pkt.clip_x0 > pkt.clip_x1 || pkt.clip_y0 > pkt.clip_y1 ||
+		    pkt.clip_x1 >= pkt.width || pkt.clip_y1 >= pkt.height)
+			return TR_REJECT(s, "scissor %u,%u %u,%u", pkt.clip_x0,
+					 pkt.clip_y0, pkt.clip_x1, pkt.clip_y1);
+		st.clip_x0 = pkt.clip_x0;
+		st.clip_y0 = pkt.clip_y0;
+		st.clip_x1 = pkt.clip_x1;
+		st.clip_y1 = pkt.clip_y1;
+	}
+
 	if ((pkt.flags & TRIDENT_CTX_TEX_KEY) &&
 	    (!st.tex || pkt.cpp != 2 || pkt.tex_key > 0xffff))
 		return TR_REJECT(s, "texture key 0x%x at cpp %u", pkt.tex_key, pkt.cpp);
@@ -389,6 +412,45 @@ static int tr_pkt_strip(struct trident_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
+{
+	const u32 head = sizeof(struct drm_trident_pkt_multi_tri) / 4;
+	struct drm_trident_pkt_multi_tri pkt;
+	const u32 *w1, *ws, *wf;
+
+	if (ndw < head)
+		return TR_REJECT(s, "multi pass packet of %u dwords", ndw);
+	memcpy(&pkt, data, sizeof(pkt));
+	if (!s->ctx_valid)
+		return TR_REJECT(s, "multi pass triangle without context");
+	if (pkt.tri_dwords > ndw - head ||
+	    pkt.specular_dwords > ndw - head - pkt.tri_dwords ||
+	    pkt.fog_dwords != ndw - head - pkt.tri_dwords - pkt.specular_dwords)
+		return TR_REJECT(s, "multi pass setups %u + %u + %u in %u dwords",
+				 pkt.tri_dwords, pkt.specular_dwords,
+				 pkt.fog_dwords, ndw);
+	w1 = &data[head];
+	ws = &w1[pkt.tri_dwords];
+	wf = &ws[pkt.specular_dwords];
+	if (tr_enc_multi_check(&s->st, w1, pkt.tri_dwords, ws,
+			       pkt.specular_dwords, wf, pkt.fog_dwords))
+		return TR_REJECT(s, "multi pass triangle setups");
+	if (!s->emit)
+		return 0;
+
+	/* the passes set what differs from the state, the rest comes first */
+	if (s->st_dirty && !s->strip_ready) {
+		tr_end_3d(s);
+		tr_enc_3d_state(&s->enc, &s->st);
+	}
+	tr_enc_multi(&s->enc, &s->st, w1, pkt.tri_dwords, ws,
+		     pkt.specular_dwords, wf, pkt.fog_dwords);
+	s->st_dirty = true;
+	s->strip_ready = true;
+	s->batch = true;
+	return 0;
+}
+
 static int tr_pkt_fill(struct trident_submit *s, const u32 *data)
 {
 	struct drm_trident_pkt_fill pkt;
@@ -471,6 +533,7 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		}
 		if (type != TRIDENT_PKT_TRI && type != TRIDENT_PKT_STRIP_TRI &&
+		    type != TRIDENT_PKT_MULTI_TRI &&
 		    (type >= ARRAY_SIZE(tr_pkt_size) || !tr_pkt_size[type] ||
 		     len != tr_pkt_size[type])) {
 			ret = TR_REJECT(s, "packet 0x%x at %u", hdr, pos - 1);
@@ -492,6 +555,9 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case TRIDENT_PKT_STRIP_TRI:
 			ret = tr_pkt_strip(s, data, len);
+			break;
+		case TRIDENT_PKT_MULTI_TRI:
+			ret = tr_pkt_multi(s, data, len);
 			break;
 		}
 		if (ret)

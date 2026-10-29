@@ -144,13 +144,19 @@ void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
 	OUT(TGE_CMD, TGE_OP_PITCH(s->pitch_px, 0));
 	OUT(TGE_DST_BASE, s->color_base);
 	OUT(TGE_CMD, TGE_OP_INIT);
-	OUT(TGE_CMD, TGE_OP_COMMIT);
-	OUT(TGE_EXTENT, ((s->height - 1) << 16) | (s->width - 1));
+	/* the clip window is a scissor (docs/trident-3d/ROP-CLIP-NOTES.md) */
+	if (s->scissor) {
+		OUT(TGE_CMD, TGE_OP_COMMIT | (s->clip_y0 << 16) | s->clip_x0);
+		OUT(TGE_EXTENT, (s->clip_y1 << 16) | s->clip_x1);
+	} else {
+		OUT(TGE_CMD, TGE_OP_COMMIT);
+		OUT(TGE_EXTENT, ((s->height - 1) << 16) | (s->width - 1));
+	}
 	OUT(TGE_CMD, TGE_OP_DSTBPP(s->cpp == 4 ? 2 : 1) |
 	    (s->dither ? TGE_DSTBPP_DITHER : 0));
 	OUT(TGE_CMD, TGE_OP_3D_SETUP);
 	OUT(TGE_CMD, TGE_OP_STATE | 0x200);
-	OUT(TGE_CMD, TGE_OP_ROP(TGE_ROP_SRCCOPY));
+	OUT(TGE_CMD, TGE_OP_ROP(s->logic_op ? s->rop : TGE_ROP_SRCCOPY));
 
 	/* the next prelude switches the key off again */
 	if (s->tex && s->tex_key) {
@@ -158,9 +164,17 @@ void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s)
 		OUT(TGE_CMD, TGE_OP_TEXKEY | TGE_TEXKEY_ON);
 	}
 
-	/* blending and alpha test share their word with the texture combine */
-	OUT(TGE_CMD, s->tex && s->modulate ? TGE_OP_PIXEL_MODULATE :
-					     tr_enc_pixel(s));
+	/*
+	 * Blending and alpha test share their word with the texture combine
+	 * and with untextured fog, which lerps with TGE_COLOR_BG.
+	 */
+	if (!s->tex && s->fog) {
+		OUT(TGE_COLOR_BG, s->fog_color);
+		OUT(TGE_CMD, TGE_OP_PIXEL_FOG);
+	} else {
+		OUT(TGE_CMD, s->tex && s->modulate ? TGE_OP_PIXEL_MODULATE :
+						     tr_enc_pixel(s));
+	}
 
 	if (s->depth)
 		OUT(TGE_Z_BASE, s->depth_base);
@@ -176,6 +190,8 @@ static u32 tr_enc_fire(const struct tr_enc_state *s)
 
 	if (s->depth)
 		fire |= TGE_FIRE_TRI_Z;
+	if (s->logic_op)
+		fire |= TGE_FIRE_TRI_ROP;
 	if (s->tex) {
 		fire |= TGE_FIRE_TRI_TEX;
 		if (s->modulate)
@@ -203,7 +219,10 @@ static u32 tr_enc_attrs(const struct tr_enc_state *s, u32 *words)
 			n += 2;
 		}
 	}
-	if (!s->tex || s->modulate) {
+	if (s->color_rgb) {
+		flags |= TGE_SETUP_COLOR_RGB;
+		n += 4;
+	} else if (!s->tex || s->modulate) {
 		flags |= TGE_SETUP_COLOR;
 		n += 5;
 	}
@@ -425,10 +444,78 @@ void tr_enc_key_off(struct tr_enc *e)
 }
 
 /* After the last triangle: the fog colour six times pushes the pipeline */
-void tr_enc_tri_end(struct tr_enc *e)
+void tr_enc_tri_end(struct tr_enc *e, const struct tr_enc_state *s)
 {
 	int i;
 
 	for (i = 0; i < 6; i++)
-		OUT(TGE_COLOR_BG, 0);
+		OUT(TGE_COLOR_BG, s->fog_color);
+}
+
+/* The untextured passes after the textured one: specular (RGB) or fog */
+static void tr_enc_pass_state(struct tr_enc_state *st,
+			      const struct tr_enc_state *s, bool rgb)
+{
+	*st = *s;
+	st->tex = false;
+	st->modulate = false;
+	st->color_rgb = rgb;
+}
+
+/*
+ * Textured triangles with specular or fog (docs/trident-3d/FOGSPEC-NOTES.md):
+ * the textured triangle, the specular colour (Z and colour without alpha)
+ * and the fog pass (Z and colour, alpha the fog factor), each checked.
+ */
+int tr_enc_multi_check(const struct tr_enc_state *s, const u32 *w1, u32 n1,
+		       const u32 *ws, u32 ns, const u32 *wf, u32 nf)
+{
+	struct tr_enc_state st;
+
+	if (!s->tex || s->blend || s->alpha_test || s->tex_key || (nf && !s->fog) ||
+	    (!ns && !nf) || tr_enc_tri_check(s, w1, n1) != (int)n1)
+		return -1;
+	tr_enc_pass_state(&st, s, true);
+	if (ns && tr_enc_tri_check(&st, ws, ns) != (int)ns)
+		return -1;
+	tr_enc_pass_state(&st, s, false);
+	if (nf && tr_enc_tri_check(&st, wf, nf) != (int)nf)
+		return -1;
+	return 0;
+}
+
+/*
+ * As the vendor HAL draws them per triangle (0xB00CE310): only the last pass
+ * writes Z, the earlier ones test it; a fog pass after a specular pass
+ * tests for equal Z.
+ */
+void tr_enc_multi(struct tr_enc *e, const struct tr_enc_state *s,
+		  const u32 *w1, u32 n1, const u32 *ws, u32 ns,
+		  const u32 *wf, u32 nf)
+{
+	const u32 z = tr_enc_zstate(s);
+	struct tr_enc_state st;
+
+	tr_enc_prelude(e);
+	OUT(TGE_CMD, s->modulate ? TGE_OP_PIXEL_MODULATE : tr_enc_pixel(s));
+	OUT(TGE_CMD, z | TGE_OP_ZWRITE_OFF);
+	tr_enc_tri(e, s, w1, n1);
+
+	if (ns) {
+		tr_enc_pass_state(&st, s, true);
+		tr_enc_prelude(e);
+		OUT(TGE_CMD, TGE_OP_PIXEL_ADD);
+		OUT(TGE_CMD, z);
+		OUT(TGE_FIRE, tr_enc_fire(&st));
+		tr_enc_blocks_end(e, &st, ws, ns);
+	}
+	if (nf) {
+		tr_enc_pass_state(&st, s, false);
+		tr_enc_prelude(e);
+		OUT(TGE_COLOR_FG, s->fog_color);
+		OUT(TGE_CMD, TGE_OP_PIXEL_FOG_PASS);
+		OUT(TGE_CMD, ns ? (z & ~5u) | TGE_OP_ZFUNC_EQUAL : z);
+		OUT(TGE_FIRE, tr_enc_fire(&st));
+		tr_enc_blocks_end(e, &st, wf, nf);
+	}
 }

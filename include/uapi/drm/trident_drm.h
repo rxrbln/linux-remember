@@ -106,6 +106,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_FILL		0x3	/* struct drm_trident_pkt_fill */
 #define TRIDENT_PKT_BLIT		0x4	/* struct drm_trident_pkt_blit */
 #define TRIDENT_PKT_STRIP_TRI		0x5	/* struct drm_trident_pkt_strip_tri + setups */
+#define TRIDENT_PKT_MULTI_TRI		0x6	/* struct drm_trident_pkt_multi_tri + setups */
 
 #define TRIDENT_NO_BO			0xffffffff
 
@@ -142,7 +143,10 @@ struct drm_trident_gem_wait {
 #define TRIDENT_CTX_CLAMP		0x080	/* clamp texture coordinates, else wrap */
 #define TRIDENT_CTX_DITHER		0x100
 #define TRIDENT_CTX_TEX_KEY		0x200	/* texels equal to tex_key are not drawn, 16 bpp */
-#define TRIDENT_CTX_FLAGS		0x3ff
+#define TRIDENT_CTX_FOG			0x400	/* fog, see struct drm_trident_pkt_multi_tri */
+#define TRIDENT_CTX_LOGIC_OP		0x800	/* rop instead of copy */
+#define TRIDENT_CTX_SCISSOR		0x1000	/* draw inside clip_* only */
+#define TRIDENT_CTX_FLAGS		0x1fff
 
 /*
  * Render target, depth buffer, texture and fragment state of the following
@@ -179,6 +183,10 @@ struct drm_trident_pkt_context {
 	__u32 alpha_ref;	/* 0..255 */
 	__u32 flags;		/* TRIDENT_CTX_* */
 	__u32 tex_key;		/* 0..0xffff, texel value */
+	__u32 fog_color;	/* 0x00RRGGBB */
+	__u32 rop;		/* ternary ROP byte (source 0xCC, target 0xAA) */
+	__u32 clip_x0, clip_y0;	/* inclusive, inside the target */
+	__u32 clip_x1, clip_y1;
 };
 
 /*
@@ -225,6 +233,26 @@ struct drm_trident_pkt_strip_tri {
 	__u32 log2_width;	/* 4..8: the window is 2^n x 4096 >> n pixels */
 	__u32 pass1_dwords;
 	__u32 pass2_dwords;
+};
+
+/*
+ * Fog and specular, as the vendor driver draws them (vertex fog only, the
+ * fog factor f in the alpha of the colour attribute, 1.0 = no fog):
+ * untextured, TRIDENT_CTX_FOG makes TRIDENT_PKT_TRI blend the colour with
+ * fog_color by f (no blending or alpha test then).  Textured triangles with
+ * specular or fog take TRIDENT_PKT_MULTI_TRI: the textured triangle with Z
+ * writes off, then optionally the specular colour added (Z and the colour
+ * attribute without the alpha word, TRIDENT_SETUP_COLOR_RGB), then
+ * optionally the fog pass (Z and colour, its alpha the fog factor; needs
+ * TRIDENT_CTX_FOG).  Only the last pass writes Z, a fog pass after a
+ * specular one tests for equal Z.  No blending, alpha test or texture key.
+ */
+#define TRIDENT_SETUP_COLOR_RGB		0x00400000	/* 4 words: start, R, G, B */
+
+struct drm_trident_pkt_multi_tri {
+	__u32 tri_dwords;	/* the textured triangle, TRIDENT_PKT_TRI form */
+	__u32 specular_dwords;	/* 0 or the specular pass */
+	__u32 fog_dwords;	/* 0 or the fog pass */
 };
 
 /* Solid fill of a rectangle */

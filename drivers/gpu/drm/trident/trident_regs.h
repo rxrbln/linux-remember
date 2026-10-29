@@ -67,6 +67,11 @@
 #define TGE_PIXEL_ALPHA_REF(r)		((r) << 8)
 #define TGE_PIXEL_FACTORS(s, d)		(((d) << 4) | (s))
 #define TGE_PIXEL_CONST_ALPHA		0x00400000u	/* blend alpha from TGE_CONST_ALPHA */
+/* fog and specular words of the vendor HAL (docs/trident-3d/FOGSPEC-NOTES.md) */
+#define TGE_OP_PIXEL_FOG		0xB6000054u	/* lerp with TGE_COLOR_BG by alpha */
+#define TGE_OP_PIXEL_FOG_PASS		0xBA000045u	/* TGE_COLOR_FG over the target */
+#define TGE_OP_PIXEL_ADD		0xB2000011u	/* blend ONE, ONE */
+#define TGE_OP_ZFUNC_EQUAL		0x2
 #define TGE_OP_PIXEL_MODULATE		0xB0800008u	/* replaces C8 for texture modulate */
 #define TGE_OP_TEXFMT			0xD0000000u	/* E0 */
 #define TGE_TEXFMT_WRAP			0x01400000u
@@ -92,6 +97,7 @@
 #define TGE_FIRE_TRI_MODULATE		0x00004000u
 #define TGE_FIRE_TRI_BILINEAR		0x00002000u
 #define TGE_FIRE_TRI_Z			0x00000800u
+#define TGE_FIRE_TRI_ROP		0x00000400u	/* logic op of the ROP word */
 #define TGE_FIRE_3D_INIT		0x20C00000u
 
 /* 3D state prelude: a one pixel line through the setup registers */
@@ -107,6 +113,7 @@
 #define TGE_SETUP_TEX			0x02000000u	/* 3 words */
 #define TGE_SETUP_W			0x01800000u	/* 2 words */
 #define TGE_SETUP_COLOR			0x00600000u	/* 5 words */
+#define TGE_SETUP_COLOR_RGB		0x00400000u	/* 4 words, no alpha */
 #define TGE_SETUP_END			0x00080000u	/* last block, no close word */
 #define TGE_SETUP_ALWAYS		0x00100000u
 #define TGE_SETUP_RIGHT			0x00040000u
