@@ -603,3 +603,121 @@ void tr_enc_lines(struct tr_enc *e, const struct tr_enc_state *s,
 	}
 	OUT(TGE_SETUP, TGE_SETUP_CLOSE);
 }
+
+/* Words per vertex of the vertex setup and the mode bits for the state */
+static u32 tr_enc_vtx_mode(const struct tr_enc_state *s, u32 *words)
+{
+	u32 mode = TGE_VTX_FULL, n = 1;
+
+	if (s->depth) {
+		mode |= TGE_VTX_Z_ON;
+		n++;
+	}
+	if (!s->tex || s->modulate) {
+		mode |= TGE_VTX_COLOR_ON;
+		n++;
+	}
+	if (s->tex) {
+		mode |= TGE_VTX_TEX_ON;
+		n++;
+		if (s->perspective) {
+			mode |= TGE_VTX_W_ON;
+			n++;
+		}
+	}
+	*words = n;
+	return mode;
+}
+
+/* Top, middle, bottom vertex and their shared rows (vendor fn 0xB00D58C0) */
+static u32 tr_enc_vtx_order(const u32 y[3])
+{
+	u32 t, m, b, o;
+
+	if (y[0] < y[1]) {
+		if (y[1] < y[2]) {
+			t = 0; m = 1; b = 2;
+		} else if (y[0] < y[2]) {
+			t = 0; m = 2; b = 1;
+		} else {
+			t = 2; m = 0; b = 1;
+		}
+	} else if (y[1] < y[2]) {
+		if (y[0] < y[2]) {
+			t = 1; m = 0; b = 2;
+		} else {
+			t = 1; m = 2; b = 0;
+		}
+	} else {
+		t = 2; m = 1; b = 0;
+	}
+	o = (t << 4) | (m << 2) | b;
+	if (!((y[t] ^ y[m]) & ~0xfu))
+		o |= TGE_VTX_TIE_TOP;
+	if (!((y[m] ^ y[b]) & ~0xfu))
+		o |= TGE_VTX_TIE_BOTTOM;
+	return o;
+}
+
+/*
+ * One vertex setup triangle (docs/trident-3d/VERTEX-SETUP-NOTES.md): the
+ * mode for the state, the vertices on whole pixels inside the target and
+ * within the vendor's 32 pixels, the order bits matching them.  Returns
+ * its length or -1.
+ */
+int tr_enc_vtx_check(const struct tr_enc_state *s, const u32 *w, u32 n)
+{
+	u32 per, mode = tr_enc_vtx_mode(s, &per), x[3], y[3], i;
+
+	if (n < 1 + 3 * per || (w[0] & ~0xffu) != mode)
+		return -1;
+	for (i = 0; i < 3; i++) {
+		const u32 xy = w[1 + per * i + per - 1];
+
+		x[i] = xy & 0xffff;
+		y[i] = xy >> 16;
+		if ((x[i] & 0xf) || (y[i] & 0xf) || (x[i] >> 4) >= s->width ||
+		    (y[i] >> 4) >= s->height)
+			return -1;
+	}
+	for (i = 0; i < 3; i++) {
+		const u32 j = (i + 1) % 3;
+
+		if (abs((int)x[j] - (int)x[i]) > TGE_VTX_LIMIT << 4 ||
+		    abs((int)y[j] - (int)y[i]) > TGE_VTX_LIMIT << 4)
+			return -1;
+	}
+	if ((w[0] & 0xff) != tr_enc_vtx_order(y))
+		return -1;
+	return 1 + 3 * per;
+}
+
+/* Checked triangles: one fire, the mode and vertex words, the close word */
+void tr_enc_vtx(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
+		u32 n)
+{
+	u32 per, pos, i;
+
+	tr_enc_vtx_mode(s, &per);
+	OUT(TGE_FIRE, tr_enc_fire(s));
+	for (pos = 0; pos + 1 + 3 * per <= n; pos += 1 + 3 * per) {
+		const u32 *v = &w[pos + 1];
+
+		OUT(TGE_VTX_MODE, w[pos]);
+		for (i = 0; i < 3; i++, v += per) {
+			u32 k = 0;
+
+			if (s->depth)
+				OUT(TGE_VTX_Z, v[k++]);
+			if (!s->tex || s->modulate)
+				OUT(TGE_VTX_COLOR, v[k++]);
+			if (s->tex) {
+				OUT(TGE_VTX_UV, v[k++]);
+				if (s->perspective)
+					OUT(TGE_VTX_W, v[k++]);
+			}
+			OUT(TGE_VTX_XY, v[k]);
+		}
+	}
+	OUT(TGE_VTX_MODE, TGE_VTX_CLOSE);
+}

@@ -40,6 +40,21 @@
 #define TGE_DST_BASE			0x217C	/* 2D destination / 3D render target */
 #define TGE_TEX_BASE			0x2180	/* + 4 * mip level */
 #define TGE_SETUP			0x21FC	/* edge setup header, data from 0x2100 */
+#define TGE_VTX_MODE			0x21C0	/* vertex setup: mode, close */
+#define TGE_VTX_Z			0x21C4
+#define TGE_VTX_COLOR			0x21C8
+#define TGE_VTX_UV			0x21CC
+#define TGE_VTX_W			0x21D0
+#define TGE_VTX_XY			0x21D4	/* last word of a vertex */
+#define TGE_VTX_CLOSE			0x30000000u
+#define TGE_VTX_FULL			0x8000u
+#define TGE_VTX_Z_ON			0x1000u
+#define TGE_VTX_W_ON			0x0800u
+#define TGE_VTX_TEX_ON			0x0400u
+#define TGE_VTX_COLOR_ON		0x0300u
+#define TGE_VTX_TIE_TOP			0x0080u
+#define TGE_VTX_TIE_BOTTOM		0x0040u
+#define TGE_VTX_LIMIT			32	/* pixels between vertices */
 #define TGE_SETUP_DATA			0x2100
 #define TGE_CONST_ALPHA			0x2110	/* alpha << 8, set before the setup */
 

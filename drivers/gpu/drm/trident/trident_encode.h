@@ -12,10 +12,12 @@
 #define __TRIDENT_ENCODE_H__
 
 #ifdef __KERNEL__
+#include <linux/math.h>
 #include <linux/types.h>
 #else
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 typedef uint32_t u32;
 typedef int32_t s32;
 #endif
@@ -83,6 +85,9 @@ int tr_enc_tri_check(const struct tr_enc_state *s, const u32 *w, u32 n);
 void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
 		u32 n);
 void tr_enc_tri_end(struct tr_enc *e, const struct tr_enc_state *s);
+int tr_enc_vtx_check(const struct tr_enc_state *s, const u32 *w, u32 n);
+void tr_enc_vtx(struct tr_enc *e, const struct tr_enc_state *s, const u32 *w,
+		u32 n);
 int tr_enc_line_check(const struct tr_enc_state *s, const u32 *w, u32 n,
 		      bool point);
 void tr_enc_lines(struct tr_enc *e, const struct tr_enc_state *s,

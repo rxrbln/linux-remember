@@ -108,6 +108,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_STRIP_TRI		0x5	/* struct drm_trident_pkt_strip_tri + setups */
 #define TRIDENT_PKT_MULTI_TRI		0x6	/* struct drm_trident_pkt_multi_tri + setups */
 #define TRIDENT_PKT_LINES		0x7	/* TRIDENT_LINES_* then line or point blocks */
+#define TRIDENT_PKT_VTX			0x8	/* small triangles, vertex setup */
 
 #define TRIDENT_NO_BO			0xffffffff
 
@@ -276,6 +277,25 @@ struct drm_trident_pkt_multi_tri {
 #define TRIDENT_LINES_POINTS		0x1	/* points, else lines */
 #define TRIDENT_SETUP_LINE		0x280a0000
 #define TRIDENT_SETUP_POINT		0x28020000
+
+/*
+ * Small triangles through the vertex setup, as the vendor driver sends
+ * them (docs/trident-3d/VERTEX-SETUP-NOTES.md), one after the other:
+ *
+ *   mode: TRIDENT_VTX_FULL | attribute bits | order of the vertices
+ *   three vertices: [Z] [colour] [(v << 16) | u, [W]] (y << 16) | x
+ *
+ * Positions 12.4 on whole pixels inside the render target, no more than 32
+ * pixels apart; the order bits (top, middle, bottom vertex, the rows they
+ * share) as the positions give them.  Z with a depth buffer (z * 2^20),
+ * colour without a texture or with TRIDENT_CTX_MODULATE, texture
+ * coordinates 12.4 texels, W with TRIDENT_CTX_PERSPECTIVE.
+ */
+#define TRIDENT_VTX_FULL		0x8000
+#define TRIDENT_VTX_Z			0x1000
+#define TRIDENT_VTX_W			0x0800
+#define TRIDENT_VTX_TEX			0x0400
+#define TRIDENT_VTX_COLOR		0x0300
 
 /* Solid fill of a rectangle */
 struct drm_trident_pkt_fill {
