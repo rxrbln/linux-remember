@@ -31,6 +31,9 @@
 #include "nouveau_chan.h"
 
 int nouveau_dma_wait(struct nouveau_channel *, int size);
+void nv03_dma_put(struct nouveau_channel *, int put);
+int nv03_dma_submit(struct nouveau_channel *, struct nouveau_bo *, u32 offset,
+		    u32 length);
 
 /*
  * There's a hw race condition where you can't jump to your PUT offset,
@@ -80,6 +83,10 @@ OUT_RING(struct nouveau_channel *chan, int data)
 }
 
 #define WRITE_PUT(val) do {                                                    \
+	if (chan->user_put == ~0) {                                            \
+		nv03_dma_put(chan, (val));                                     \
+		break;                                                         \
+	}                                                                      \
 	mb();                                                   \
 	nouveau_bo_rd32(chan->push.buffer, 0);                                 \
 	nvif_wr32(&chan->user, chan->user_put, ((val) << 2) + chan->push.addr);\

@@ -28,6 +28,8 @@
 #include "nouveau_dma.h"
 #include "nouveau_vmm.h"
 
+#include <engine/fifo.h>
+
 #include <nvif/user.h>
 
 /* Fetch and adjust GPU GET pointer
@@ -41,6 +43,10 @@ static inline int
 READ_GET(struct nouveau_channel *chan, uint64_t *prev_get, int *timeout)
 {
 	uint64_t val;
+
+	/* NV03 PIO submission is synchronous: everything put was consumed */
+	if (chan->user_get == ~0)
+		return chan->dma.put;
 
 	val = nvif_rd32(chan->userd, chan->user_get);
 
@@ -64,6 +70,54 @@ READ_GET(struct nouveau_channel *chan, uint64_t *prev_get, int *timeout)
 		return -EINVAL;
 
 	return (val - chan->push.addr) >> 2;
+}
+
+/* NV03 has no DMA pusher, the kernel feeds CACHE1 by PIO (nvkm fifo/nv04.c);
+ * a put behind the current one is a wrap, submit up to the jump */
+void
+nv03_dma_put(struct nouveau_channel *chan, int put)
+{
+	struct nvkm_device *device = nvxx_device(chan->cli->drm);
+	int end = put >= chan->dma.put ? put : chan->dma.cur;
+
+	if (end > chan->dma.put)
+		nv03_fifo_pio_submit(device->fifo, chan->chid,
+				     (u32 *)chan->push.buffer->kmap.virtual +
+				     chan->dma.put, end - chan->dma.put);
+}
+
+int
+nv03_dma_submit(struct nouveau_channel *chan, struct nouveau_bo *nvbo,
+		u32 offset, u32 length)
+{
+	struct nvkm_device *device = nvxx_device(chan->cli->drm);
+	bool is_iomem;
+	u32 *ptr, *tmp = NULL;
+	int ret;
+
+	if ((offset | length) & 3 || offset + length > nvbo->bo.base.size)
+		return -EINVAL;
+	if (!nvbo->kmap.virtual) {
+		ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size),
+				  &nvbo->kmap);
+		if (ret)
+			return ret;
+		nvbo->validate_mapped = true;
+	}
+
+	ptr = ttm_kmap_obj_virtual(&nvbo->kmap, &is_iomem);
+	ptr += offset / 4;
+	if (is_iomem) {
+		tmp = kvmalloc(length, GFP_KERNEL);
+		if (!tmp)
+			return -ENOMEM;
+		memcpy_fromio(tmp, (void __iomem *)ptr, length);
+		ptr = tmp;
+	}
+
+	ret = nv03_fifo_pio_submit(device->fifo, chan->chid, ptr, length / 4);
+	kvfree(tmp);
+	return ret;
 }
 
 int

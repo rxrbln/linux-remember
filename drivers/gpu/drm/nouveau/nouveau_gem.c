@@ -880,6 +880,21 @@ revalidate:
 
 		nvif_chan_gpfifo_post(&chan->chan);
 	} else
+	if (drm->client.device.info.chipset < 0x04) {
+		/* NV03: no DMA fetch, user streams go to CACHE1 by PIO */
+		PUSH_KICK(&chan->chan.push);
+		for (i = 0; i < req->nr_push; i++) {
+			struct nouveau_bo *nvbo = (void *)(unsigned long)
+				bo[push[i].bo_index].user_priv;
+
+			ret = nv03_dma_submit(chan, nvbo, push[i].offset,
+					      push[i].length);
+			if (ret) {
+				NV_PRINTK(err, cli, "nv03 submit: %d\n", ret);
+				goto out;
+			}
+		}
+	} else
 	if (drm->client.device.info.chipset >= 0x25) {
 		ret = PUSH_WAIT(&chan->chan.push, req->nr_push * 2);
 		if (ret) {

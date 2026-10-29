@@ -166,8 +166,8 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 
 	/* allocate memory for dma push buffer */
 	target = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT;
-	if (nouveau_vram_pushbuf || drm->client.device.info.chipset < 0x04)
-		target = NOUVEAU_GEM_DOMAIN_VRAM;	/* NV03: contiguous VRAM pushbuffer */
+	if (nouveau_vram_pushbuf)
+		target = NOUVEAU_GEM_DOMAIN_VRAM;
 
 	ret = nouveau_bo_new_map(cli, target, size, &chan->push.buffer);
 	if (ret) {
@@ -440,10 +440,9 @@ nouveau_channel_init(struct nouveau_channel *chan, u32 vram, u32 gart)
 	/* initialise dma tracking parameters */
 	if (chan->user.oclass < NV50_CHANNEL_GPFIFO) {
 		if (device->info.chipset < 0x04) {
-			/* NV03: PUT/GET are the global CACHE1 regs (userd mapped at the
-			 * CACHE1 region 0x3000): map+0x224=0x3224 PUT, +0x228=0x3228 GET. */
-			chan->user_put = 0x224;
-			chan->user_get = 0x228;
+			/* NV03: no DMA pusher, the ring is submitted by PIO */
+			chan->user_put = ~0;
+			chan->user_get = ~0;
 		} else {
 			chan->user_put = 0x40;
 			chan->user_get = 0x44;

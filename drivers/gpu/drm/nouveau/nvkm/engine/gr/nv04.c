@@ -30,6 +30,14 @@
 #include <engine/fifo/chan.h>
 #include <subdev/instmem.h>
 #include <subdev/timer.h>
+#define NV03_PGRAPH_A4(r) (r), (r) + 0x04, (r) + 0x08, (r) + 0x0c
+#define NV03_PGRAPH_A16(r) NV03_PGRAPH_A4(r), NV03_PGRAPH_A4((r) + 0x10), \
+			   NV03_PGRAPH_A4((r) + 0x20), NV03_PGRAPH_A4((r) + 0x30)
+#define NV03_PGRAPH_ARRAY(r, n) NV03_PGRAPH_A16(r) \
+			   __NV03_PGRAPH_ARRAY_##n(r)
+#define __NV03_PGRAPH_ARRAY_16(r)
+#define __NV03_PGRAPH_ARRAY_32(r) , NV03_PGRAPH_A16((r) + 0x40)
+
 
 static u32
 nv04_gr_ctx_regs[] = {
@@ -356,11 +364,38 @@ struct nv04_gr {
 
 #define nv04_gr_chan(p) container_of((p), struct nv04_gr_chan, object)
 
+/* NV03 per-channel PGRAPH context, nv3rm.vxd save 0x33b4a / load 0x35143
+ * (plus the canvas/cliprect registers the RM recomputes on load) */
+static const u32 nv03_gr_ctx_regs[] = {
+	0x400508, 0x400624, 0x400640, 0x40053c, 0x400540, 0x400544, 0x400548,
+	0x400628, 0x40062c,
+	0x400600, 0x400604, 0x400608, 0x40060c, 0x400610, 0x400614, 0x400618,
+	0x400630, 0x400634, 0x400638, 0x40063c,
+	0x400650, 0x400654, 0x400658, 0x40065c, 0x4006a8,
+	0x40050c, 0x40061c,
+	NV03_PGRAPH_ARRAY(0x400400, 32),
+	NV03_PGRAPH_ARRAY(0x400480, 32),
+	0x400560, 0x400564, 0x400568, 0x40056c, 0x400534, 0x400538,
+	0x400514, 0x400518, 0x40051c, 0x400520, 0x400500, 0x400504,
+	0x400524, 0x40052c, 0x400528, 0x400530, 0x400644,
+	NV03_PGRAPH_ARRAY(0x400580, 16),
+	0x4005c0, 0x4005c4, 0x4005c8, 0x4005cc, 0x4005d0, 0x4005d4,
+	0x40054c, 0x400510, 0x400570,
+	0x400684, 0x40068c,
+	0x401210, 0x401220, 0x401230, 0x401240, 0x401280, 0x401290, 0x401400,
+	0x401800, 0x401810, 0x401820, 0x401830, 0x401840,
+	0x400550, 0x400554, 0x400558, 0x40055c,
+	0x400690, 0x400694, 0x400698, 0x40069c, 0x4006a0,
+};
+
 struct nv04_gr_chan {
 	struct nvkm_object object;
 	struct nv04_gr *gr;
 	int chid;
 	u32 nv04[ARRAY_SIZE(nv04_gr_ctx_regs)];
+	u32 nv03[ARRAY_SIZE(nv03_gr_ctx_regs)];
+	u32 nv03_user, nv03_cache[8], nv03_inst, nv03_dma;
+	bool nv03_valid;
 };
 
 /*******************************************************************************
@@ -1165,6 +1200,10 @@ nv04_gr_chan_fini(struct nvkm_object *object, enum nvkm_suspend_state suspend)
 	struct nvkm_device *device = gr->base.engine.subdev.device;
 	unsigned long flags;
 
+	/* NV03 contexts are switched by the PIO submitter (nv03_gr_chan_switch) */
+	if (device->card_type == NV_03)
+		return 0;
+
 	spin_lock_irqsave(&gr->lock, flags);
 	nvkm_mask(device, NV04_PGRAPH_FIFO, 0x00000001, 0x00000000);
 	if (nv04_gr_channel(gr) == chan)
@@ -1179,6 +1218,77 @@ nv04_gr_chan = {
 	.dtor = nv04_gr_chan_dtor,
 	.fini = nv04_gr_chan_fini,
 };
+
+/* NV03 PGRAPH channel switch, nv3rm.vxd fcn 0x35143: the PIO submitter calls
+ * it with PFIFO caches and pullers stopped when it changes channels */
+int
+nv03_gr_chan_switch(struct nvkm_gr *base, int prev, int next)
+{
+	struct nv04_gr *gr = nv04_gr(base);
+	struct nvkm_device *device = gr->base.engine.subdev.device;
+	struct nv04_gr_chan *chan;
+	unsigned long flags;
+	u32 fe;
+	int i, ret = 0;
+
+	spin_lock_irqsave(&gr->lock, flags);
+	fe = nvkm_rd32(device, 0x4006a4);
+	nvkm_wr32(device, 0x4006a4, 0x00000000);
+	if (nvkm_msec(device, 2000,
+		if (!nvkm_rd32(device, 0x4006b0))
+			break;
+	) < 0)
+		ret = -ETIMEDOUT;
+
+	if (nvkm_rd32(device, 0x400084) & 0x00000001)
+		nvkm_mask(device, 0x400080, 0x00000001, 0x00000000);
+	nvkm_mask(device, 0x400080, 0x00000008, 0x00000008);
+	nvkm_mask(device, 0x400080, 0x00000004, 0x00000004);
+
+	chan = (prev >= 0 && prev < ARRAY_SIZE(gr->chan)) ? gr->chan[prev] : NULL;
+	if (chan && prev != next) {
+		for (i = 0; i < ARRAY_SIZE(nv03_gr_ctx_regs); i++)
+			chan->nv03[i] = nvkm_rd32(device, nv03_gr_ctx_regs[i]);
+		chan->nv03_user = nvkm_rd32(device, 0x400194);
+		for (i = 0; i < 8; i++)
+			chan->nv03_cache[i] = nvkm_rd32(device, 0x4001a0 + i * 4);
+		chan->nv03_inst = nvkm_rd32(device, 0x400688);
+		chan->nv03_dma = nvkm_rd32(device, 0x400680);
+		chan->nv03_valid = true;
+	}
+
+	chan = (next >= 0 && next < ARRAY_SIZE(gr->chan)) ? gr->chan[next] : NULL;
+	if (chan && chan->nv03_valid) {
+		for (i = 0; i < ARRAY_SIZE(nv03_gr_ctx_regs); i++)
+			nvkm_wr32(device, nv03_gr_ctx_regs[i], chan->nv03[i]);
+	} else {
+		/* RM defaults for a channel without saved state (0x36aa8) */
+		for (i = 0; i < ARRAY_SIZE(nv03_gr_ctx_regs); i++)
+			nvkm_wr32(device, nv03_gr_ctx_regs[i], 0x00000000);
+		nvkm_wr32(device, 0x40055c, 0x3fff07ff);
+		nvkm_wr32(device, 0x400554, 0x3fff07ff);
+		nvkm_wr32(device, 0x400544, 0x00007fff);
+		nvkm_wr32(device, 0x400548, 0x00007fff);
+		nvkm_wr32(device, 0x400568, 0x00007fff);
+		nvkm_wr32(device, 0x40056c, 0x00007fff);
+		nvkm_wr32(device, 0x401400, 0xffffffff);
+	}
+
+	nvkm_wr32(device, 0x400194, ((chan && chan->nv03_valid ? chan->nv03_user : 0) &
+				     0x80ffffff) | (next & 0x7f) << 24);
+	for (i = 0; i < 8; i++)
+		nvkm_wr32(device, 0x4001a0 + i * 4,
+			  chan && chan->nv03_valid ? chan->nv03_cache[i] : 0);
+	nvkm_wr32(device, 0x400180,
+		  nvkm_rd32(device, 0x4001a0 +
+			    ((nvkm_rd32(device, 0x400194) >> 13) & 7) * 4));
+	nvkm_wr32(device, 0x400688, chan && chan->nv03_valid ? chan->nv03_inst : 0);
+	nvkm_wr32(device, 0x400680, chan && chan->nv03_valid ? chan->nv03_dma : 0);
+	nvkm_wr32(device, 0x400190, 0x10010100);
+	nvkm_wr32(device, 0x4006a4, fe | 0x00000001);
+	spin_unlock_irqrestore(&gr->lock, flags);
+	return ret;
+}
 
 static int
 nv04_gr_chan_new(struct nvkm_gr *base, struct nvkm_chan *fifoch,
@@ -1363,6 +1473,10 @@ nv04_gr_init(struct nvkm_gr *base)
 
 		for (i = 0; i < ARRAY_SIZE(nv3); i++)
 			nvkm_wr32(device, nv3[i].reg, nv3[i].val);
+
+		/* no current channel, as the RM leaves it (nv3rm.vxd 0x35143) */
+		nvkm_wr32(device, 0x400194, 0x7f000000);
+		nvkm_wr32(device, 0x400190, 0x10000100);
 		return 0;
 	}
 
@@ -1448,14 +1562,96 @@ nv04_gr = {
 	}
 };
 
-/* NV03 objects use NV3 RAMHT tags and instance words, only the classes
- * implemented for NV3 are exposed */
+/* NV03 objects: hw class (RAMHT tag = 0x80 | hwclass, nv3rm.vxd class table)
+ * and the instance words of rivafb's NVIDIA tables (riva_tbl.h, 15 bpp); the
+ * four surface classes are rivafb's four surface slots */
+static const struct nv03_gr_class {
+	u16 oclass;
+	u8 hwclass;
+	u32 ctx0, ctx1;
+} nv03_gr_class[] = {
+	{ 0x0018, 0x46, 0x10110208 },			/* pattern */
+	{ 0x0019, 0x45, 0x10110200 },			/* clip */
+	{ 0x001c, 0x4a, 0x10118200 },			/* lin */
+	{ 0x001f, 0x50, 0x10110200 },			/* blit */
+	{ 0x0021, 0x51, 0x10118200 },			/* ifc */
+	{ 0x0043, 0x42, 0x10110200 },			/* rop */
+	{ 0x0048, 0x57, 0x10419208, 0x00000140 },	/* d3d tri */
+	{ 0x004b, 0x4c, 0x10110200 },			/* gdi */
+	{ 0x0058, 0x5c, 0x10100200 },			/* surface slot 0 */
+	{ 0x0059, 0x5c, 0x10210200 },			/* surface slot 1 */
+	{ 0x005a, 0x5c, 0x10420200 },			/* surface slot 2 */
+	{ 0x005b, 0x5c, 0x10830200 },			/* surface slot 3 */
+	{}
+};
+
+static const struct nv03_gr_class *
+nv03_gr_class_find(u32 oclass)
+{
+	const struct nv03_gr_class *c;
+
+	for (c = nv03_gr_class; c->oclass; c++) {
+		if (c->oclass == oclass)
+			return c;
+	}
+	return NULL;
+}
+
+/* RAMHT context of an NV03 gr object, the instance unit is added on insert */
+u32
+nv03_gr_object_ramht(struct nvkm_object *object)
+{
+	const struct nv03_gr_class *c = nv03_gr_class_find(object->oclass);
+
+	return c ? 0x00800000 | c->hwclass << 16 : 0;
+}
+
+static int
+nv03_gr_object_bind(struct nvkm_object *object, struct nvkm_gpuobj *parent,
+		    int align, struct nvkm_gpuobj **pgpuobj)
+{
+	const struct nv03_gr_class *c = nv03_gr_class_find(object->oclass);
+	int ret;
+
+	if (!c)
+		return -EINVAL;
+
+	ret = nvkm_gpuobj_new(object->engine->subdev.device, 16, max(align, 16),
+			      false, parent, pgpuobj);
+	if (ret == 0) {
+		nvkm_kmap(*pgpuobj);
+		nvkm_wo32(*pgpuobj, 0x00, c->ctx0);
+		nvkm_wo32(*pgpuobj, 0x04, c->ctx1);
+		nvkm_wo32(*pgpuobj, 0x08, 0x00000000);
+		nvkm_wo32(*pgpuobj, 0x0c, 0x00000000);
+		nvkm_done(*pgpuobj);
+	}
+	return ret;
+}
+
+static const struct nvkm_object_func
+nv03_gr_object = {
+	.bind = nv03_gr_object_bind,
+};
+
 static const struct nvkm_gr_func
 nv03_gr = {
 	.init = nv04_gr_init,
 	.intr = nv04_gr_intr,
 	.chan_new = nv04_gr_chan_new,
 	.sclass = {
+		{ -1, -1, 0x0018, &nv03_gr_object },
+		{ -1, -1, 0x0019, &nv03_gr_object },
+		{ -1, -1, 0x001c, &nv03_gr_object },
+		{ -1, -1, 0x001f, &nv03_gr_object },
+		{ -1, -1, 0x0021, &nv03_gr_object },
+		{ -1, -1, 0x0043, &nv03_gr_object },
+		{ -1, -1, 0x0048, &nv03_gr_object },
+		{ -1, -1, 0x004b, &nv03_gr_object },
+		{ -1, -1, 0x0058, &nv03_gr_object },
+		{ -1, -1, 0x0059, &nv03_gr_object },
+		{ -1, -1, 0x005a, &nv03_gr_object },
+		{ -1, -1, 0x005b, &nv03_gr_object },
 		{}
 	}
 };

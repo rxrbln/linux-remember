@@ -67,6 +67,29 @@ nvkm_ramht_search(struct nvkm_ramht *ramht, int chid, u32 handle)
 	return NULL;
 }
 
+/* NV03 resolves SET_OBJECT in software (no hw RAMHT in the puller), so the
+ * CACHE_ERROR handler needs the stored context word, not just the inst. */
+u32
+nvkm_ramht_ctx(struct nvkm_ramht *ramht, int chid, u32 handle)
+{
+	u32 co, ho, ctx = 0;
+
+	co = ho = nvkm_ramht_hash(ramht, chid, handle);
+	do {
+		if (ramht->data[co].chid == chid &&
+		    ramht->data[co].handle == handle) {
+			nvkm_kmap(ramht->gpuobj);
+			ctx = nvkm_ro32(ramht->gpuobj, (co << 3) + 4);
+			nvkm_done(ramht->gpuobj);
+			return ctx;
+		}
+		if (++co >= ramht->size)
+			co = 0;
+	} while (co != ho);
+
+	return 0;
+}
+
 static int
 nvkm_ramht_update(struct nvkm_ramht *ramht, int co, struct nvkm_object *object,
 		  int chid, int addr, u32 handle, u32 context)

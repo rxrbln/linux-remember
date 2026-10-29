@@ -26,6 +26,8 @@ struct nvkm_chan {
 	} userd;
 
 	u32 ramfc_offset;
+	u32 nv03_subc[8];	/* NV03: RAMHT context bound per subchannel */
+	bool nv03_reload;	/* NV03: CACHE1 contexts must be reloaded */
 	struct nvkm_gpuobj *ramfc;
 	struct nvkm_gpuobj *cache;
 	struct nvkm_gpuobj *eng;
@@ -50,6 +52,7 @@ struct nvkm_chan {
 };
 
 struct nvkm_chan *nvkm_chan_get_chid(struct nvkm_engine *, int id, unsigned long *irqflags);
+int nv03_fifo_pio_submit(struct nvkm_fifo *, int chid, const u32 *push, u32 dwords);
 struct nvkm_chan *nvkm_chan_get_inst(struct nvkm_engine *, u64 inst, unsigned long *irqflags);
 void nvkm_chan_put(struct nvkm_chan **, unsigned long irqflags);
 

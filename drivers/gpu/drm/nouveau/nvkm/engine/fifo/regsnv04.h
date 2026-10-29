@@ -122,6 +122,23 @@
 #define NV10_PFIFO_CACHE1_ACQUIRE_VALUE                    0x00003268
 #define NV10_PFIFO_CACHE1_SEMAPHORE                        0x0000326C
 #define NV03_PFIFO_CACHE1_GET                              0x00003270
+
+/* NV03 PIO FIFO (NV1 style, verified on hw): CACHE1 PUT/GET are Gray-coded
+ * slot counters, the method/data array is at 0x3300, RUNOUT keeps rejected
+ * writes in RAMRO, clients write the per-channel USER window */
+#define NV03_PFIFO_RUNOUT_STATUS                           0x00002400
+#define NV03_PFIFO_RUNOUT_PUT                              0x00002410
+#define NV03_PFIFO_RUNOUT_GET                              0x00002420
+#define NV03_PFIFO_CACHE1_STATUS                           0x00003214
+#    define NV03_PFIFO_CACHE1_STATUS_EMPTY                 0x00000010
+#    define NV03_PFIFO_CACHE1_PULL0_HASH_FAILED            0x00000010
+#define NV03_PFIFO_CACHE1_CTX(s)                   (0x00003280 + (s) * 0x10)
+#define NV03_PFIFO_CACHE1_METHOD(i)                (0x00003300 + (i) * 8)
+#define NV03_PFIFO_CACHE1_DATA(i)                  (0x00003304 + (i) * 8)
+#define NV03_USER(c)                               (0x00800000 + (c) * 0x10000)
+#define NV03_USER_SUBC(s)                          ((s) * 0x2000)
+#define NV03_USER_FREE                                     0x00000010
+#define NV03_FIFO_GUARANTEED                               0x0000007c
 #define NV04_PFIFO_CACHE1_ENGINE                           0x00003280
 #define NV04_PFIFO_CACHE1_DMA_DCOUNT                       0x000032A0
 #define NV40_PFIFO_GRCTX_INSTANCE                          0x000032E0

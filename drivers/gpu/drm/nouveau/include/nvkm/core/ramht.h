@@ -27,4 +27,5 @@ int  nvkm_ramht_insert(struct nvkm_ramht *, struct nvkm_object *,
 void nvkm_ramht_remove(struct nvkm_ramht *, int cookie);
 struct nvkm_gpuobj *
 nvkm_ramht_search(struct nvkm_ramht *, int chid, u32 handle);
+u32  nvkm_ramht_ctx(struct nvkm_ramht *, int chid, u32 handle);
 #endif
