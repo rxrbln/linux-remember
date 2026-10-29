@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 
 #include "laguna_drv.h"
@@ -27,10 +28,13 @@
 				 LAGUNA_TEX_BILINEAR)
 #define LG_TEX_MAX_CODE		5	/* 512 texels */
 
-/* Header flags seen on triangles in the vendor packets; line and point
- * packets are not accepted until their lengths are hardware verified
- */
-#define LG_TRI_FLAGS		0x00ff7000
+/* Header flags seen per primitive in the vendor packets */
+#define LG_TRI_FLAGS		0x00e77000
+#define LG_LINE_FLAGS		0x00c77000
+#define LG_POINT_FLAGS		0x00c66000
+/* Triangle x word flags: the vendor always sends bit 29 only */
+#define LG_TRI_X_FLAGS		0x70000000
+#define LG_TRI_X_FLAGS_HAL	0x20000000
 
 /* Triangle setup words (lg_setup.c), all 16.16 */
 #define LG_TRI_X		0	/* 28 bit long edge x + 0xffff, bit 31 right major */
@@ -42,7 +46,21 @@
 #define LG_TRI_DW_UP		9
 #define LG_TRI_DW_LO		10
 
+/* Line and point setup words, 16.16 */
+#define LG_LINE_X		0
+#define LG_LINE_Y		1
+#define LG_LINE_DX		5
+#define LG_LINE_STEPS		6
+#define LG_LINE_DY		7
+#define LG_POINT_X		0
+#define LG_POINT_Y		1
+
 /* 2D register writes in display lists, (reg - 0x400) / 4 << 8 | count */
+/* 2D in lists as DD builds them (2D-NOTES 8.14): 16 bit register pairs
+ * (reg - 0x400) / 2 << 16 | value, dword writes to the extent registers
+ */
+#define LG_DL2D_PAIRS(n)	(LG_DL_WRITE_400 | 0x2000 | (n))
+#define LG_DL2D_PAIR(reg, v)	(((((reg) - 0x400) / 2) << 16) | ((v) & 0xffff))
 #define LG_DL2D(reg)		(LG_DL_WRITE_400 | (((reg) - 0x400) / 4) << 8 | 1)
 #define LG_DL_PAL(reg)		(LG_DL_WRITE_000 | ((reg) / 4) << 8 | 1)
 #define LG_DL_4000(reg)		(LG_DL_WRITE_4000 | (((reg) - 0x4000) / 4) << 8 | 1)
@@ -50,7 +68,8 @@
 struct lg_submit_bo {
 	struct lg_bo *bo;
 	u32 flags;
-	u32 offset;		/* VRAM address once validated */
+	bool gtt;
+	u32 offset;		/* VRAM or AGP bus address once validated */
 };
 
 struct lg_submit {
@@ -65,7 +84,7 @@ struct lg_submit {
 	u32 width, height, cpp;
 	u32 render;		/* user bits of LG_3D_RENDER */
 	bool tex_valid;
-	bool tex_dirty;		/* first triangle after a texture change */
+	bool tex_linear;	/* AGP texture: cache flush after primitives */
 	u32 tex_control;	/* pending palette load bit clear */
 };
 
@@ -86,7 +105,7 @@ static int lg_out(struct lg_submit *s, const u32 *dw, u32 n)
  */
 
 static int lg_lookup_bo(struct lg_submit *s, u32 index, u32 offset,
-			u64 size, u32 flags, u32 *addr)
+			u64 size, u32 flags, bool gtt, u32 *addr)
 {
 	struct lg_submit_bo *sbo;
 
@@ -94,6 +113,9 @@ static int lg_lookup_bo(struct lg_submit *s, u32 index, u32 offset,
 		return LG_REJECT(s, "bo index %u of %u", index, s->nr_bos);
 
 	sbo = &s->bos[index];
+	if (sbo->gtt != gtt)
+		return LG_REJECT(s, "bo %u not in %s memory", index,
+				 gtt ? "AGP" : "video");
 	if (!(sbo->flags & flags))
 		return LG_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
 				 sbo->flags, flags);
@@ -117,7 +139,8 @@ static int lg_check_rect(struct lg_submit *s, const char *what, u32 index,
 		return LG_REJECT(s, "%s %ux%u at pitch %u", what, bytes, lines,
 				 s->pitch);
 	ret = lg_lookup_bo(s, index, offset,
-			   (u64)(lines - 1) * s->pitch + bytes, flags, &addr);
+			   (u64)(lines - 1) * s->pitch + bytes, flags, false,
+			   &addr);
 	if (ret)
 		return ret;
 	*x = addr % s->pitch;
@@ -137,12 +160,17 @@ static u32 lg_depth_code(u32 cpp)
 	return cpp == 1 ? 1 : cpp == 2 ? 2 : 4;
 }
 
-static int lg_emit_render(struct lg_submit *s)
+static u32 lg_render(struct lg_submit *s)
 {
 	/* Without a depth buffer Z addresses the colour rows: never write */
 	u32 z = s->depth ? 0 : LAGUNA_RENDER_ZWRITE_DISABLE | LAGUNA_RENDER_ZALWAYS;
-	u32 dw[2] = { LG_DL_WRITE3D(LG_3D_RENDER, 1),
-		      s->render | z | lg_depth_code(s->cpp) };
+
+	return s->render | z | lg_depth_code(s->cpp);
+}
+
+static int lg_emit_render(struct lg_submit *s)
+{
+	u32 dw[2] = { LG_DL_WRITE3D(LG_3D_RENDER, 1), lg_render(s) };
 
 	return lg_out(s, dw, 2);
 }
@@ -150,7 +178,8 @@ static int lg_emit_render(struct lg_submit *s)
 static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 {
 	struct drm_laguna_pkt_context ctx;
-	u32 cx, cy, zx = 0, zy, dw[12];
+	u32 cx, cy, zx = 0, zy, dw[24];
+
 	int ret;
 
 	memcpy(&ctx, data, sizeof(ctx));
@@ -178,8 +207,8 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	/* Render target and depth start at x = 0 on 32 line boundaries,
 	 * the depth x offset is not programmable
 	 */
-	if (cx || zx || cy % 32 || zy % 32 || cy > 0xffff || zy > 0xffff ||
-	    ctx.width * max(ctx.cpp, 2u) > s->pitch)
+	if (cx || zx || cy % 32 || zy % 32 || cy > LG_MAX_TEX_LINE ||
+	    zy > LG_MAX_TEX_LINE || ctx.width * max(ctx.cpp, 2u) > s->pitch)
 		return LG_REJECT(s, "context color %u,%u depth %u,%u", cx, cy,
 				 zx, zy);
 
@@ -190,30 +219,38 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	s->cpp = ctx.cpp;
 	s->render = LG_RENDER_DEFAULT;
 	s->tex_valid = false;
-	s->tex_dirty = false;
+	s->tex_linear = false;
 	s->tex_control = 0;
 
+	/* The HAL's state upload blocks (CLVMD3D, run-tri.py --dlist) */
 	dw[0] = LG_DL_WRITE3D(0x4100, 1);
 	dw[1] = 0;
-	dw[2] = LG_DL_WRITE3D(LG_3D_RT_X, 2);
-	dw[3] = 0;
-	dw[4] = (zy << 16) | cy;
-	dw[5] = LG_DL_WRITE3D(LG_3D_CLIP_X, 3);
-	dw[6] = 0x80000000 | ((ctx.width - 1) << 16);
-	dw[7] = 0x80000000 | ((ctx.height - 1) << 16);
-	dw[8] = 0;
-	dw[9] = LG_DL_WRITE3D(0x401c, 1);
-	dw[10] = 0x10000;
-	ret = lg_out(s, dw, 11);
-	if (!ret)
-		ret = lg_emit_render(s);
-	return ret;
+	dw[2] = LG_DL_WRITE3D(LG_3D_RENDER, 6);
+	dw[3] = lg_render(s);
+	dw[4] = 0;
+	dw[5] = 0;
+	dw[6] = 0;
+	dw[7] = 0;
+	dw[8] = (zy << 16) | cy;
+	dw[9] = LG_DL_WRITE3D(0x4128, 5);
+	dw[10] = 0;
+	dw[11] = 0;
+	dw[12] = 0;
+	dw[13] = 0;
+	dw[14] = 0;
+	dw[15] = LG_DL_WRITE3D(LG_3D_CLIP_X, 3);
+	dw[16] = 0x80000000 | ((ctx.width - 1) << 16);
+	dw[17] = 0x80000000 | ((ctx.height - 1) << 16);
+	dw[18] = 0;
+	dw[19] = LG_DL_WRITE3D(0x401c, 1);
+	dw[20] = 0x10000;
+	return lg_out(s, dw, 21);
 }
 
 static bool lg_state_reg_ok(u32 reg)
 {
 	return reg == LAGUNA_REG_RENDER || reg == LAGUNA_REG_COLORKEY_LOW ||
-	       reg == LAGUNA_REG_COLORKEY_HIGH || reg == LAGUNA_REG_FOG_COLOR ||
+	       reg == LAGUNA_REG_FOG_COLOR ||
 	       (reg >= LAGUNA_REG_DITHER && reg < LAGUNA_REG_DITHER + 32 &&
 		!(reg & 3));
 }
@@ -232,7 +269,12 @@ static int lg_pkt_state(struct lg_submit *s, const u32 *data, u32 ndw)
 		if (!lg_state_reg_ok(reg))
 			return LG_REJECT(s, "state register 0x%x", reg);
 		if (reg == LAGUNA_REG_RENDER) {
-			if (val & ~LG_RENDER_USER_MASK)
+			u32 blend = val & LAGUNA_RENDER_BLEND_MASK;
+
+			/* Blend modes of the HAL: alpha blend, fog */
+			if ((val & ~LG_RENDER_USER_MASK) ||
+			    (blend && blend != LAGUNA_RENDER_BLEND_SRCALPHA &&
+			     blend != LAGUNA_RENDER_FOG))
 				return LG_REJECT(s, "render 0x%x", val);
 			s->render = val;
 			ret = lg_emit_render(s);
@@ -269,7 +311,8 @@ static u32 lg_texel_bits(u32 control)
 static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 {
 	struct drm_laguna_pkt_texture pkt;
-	u32 wcode, hcode, bits, bytes, x, y, dw[11];
+	u32 wcode, hcode, bits, bytes, x, y = 0, dw[14];
+	bool linear;
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -284,29 +327,46 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 		return LG_REJECT(s, "texture control 0x%x", pkt.control);
 
 	bytes = DIV_ROUND_UP((16 << wcode) * bits, 8);
-	ret = lg_check_rect(s, "texture", pkt.bo, pkt.offset, bytes,
-			    16 << hcode, LAGUNA_SUBMIT_BO_READ, &x, &y);
+	linear = pkt.bo < s->nr_bos && s->bos[pkt.bo].gtt;
+	if (linear) {
+		if (pkt.offset % 4)
+			return LG_REJECT(s, "AGP texture at 0x%x", pkt.offset);
+		ret = lg_lookup_bo(s, pkt.bo, pkt.offset, (u64)bytes << (4 + hcode),
+				   LAGUNA_SUBMIT_BO_READ, true, &x);
+	} else {
+		ret = lg_check_rect(s, "texture", pkt.bo, pkt.offset, bytes,
+				    16 << hcode, LAGUNA_SUBMIT_BO_READ, &x, &y);
+		if (!ret && (x % 32 || y % 16 || x > 0x1fe0 || y > LG_MAX_TEX_LINE))
+			ret = LG_REJECT(s, "texture at %u,%u", x, y);
+	}
 	if (ret)
 		return ret;
-	if (x % 32 || y % 16 || x > 0x1fe0 || y > LG_MAX_TEX_LINE)
-		return LG_REJECT(s, "texture at %u,%u", x, y);
 
 	s->tex_valid = true;
-	s->tex_dirty = true;
+	s->tex_linear = linear;
 	s->tex_control = pkt.control & LAGUNA_TEX_PALETTE_LOAD;
-
-	/* Level switch of the HAL (CLVMD3D 0xb00bad17): tiled texture */
-	dw[0] = LG_DL_TEX_INVALIDATE;
-	dw[1] = LG_DL_WRITE3D(LG_3D_TEX_CONTROL, 2);
-	dw[2] = pkt.control | LG_TEX_ENABLE;
-	dw[3] = ((y >> 4) << 20) | x;
-	dw[4] = LG_DL_WRITE3D(LG_3D_RT_X, 1);
-	dw[5] = 0;
-	dw[6] = LG_DL_4000(LG_3D_TEX_LINEAR);
-	dw[7] = 0;
 	if (s->tex_control)
 		s->tex_control = pkt.control | LG_TEX_ENABLE;
-	return lg_out(s, dw, 8);
+
+	/* Level switch slot of the HAL (CLVMD3D 0xb00bad17), AGP textures at
+	 * their bus address (0xb00b88fb); the colour key high byte follows
+	 * the bilinear filter (412c = 0x03000000)
+	 */
+	dw[0] = LG_DL_SLOT;
+	dw[1] = LG_DL_WRITE3D(LG_3D_TEX_CONTROL, 2);
+	dw[2] = pkt.control | LG_TEX_ENABLE;
+	dw[3] = linear ? 0 : ((y >> 4) << 20) | x;
+	dw[4] = LG_DL_WRITE3D(LG_3D_RT_X, 1);
+	dw[5] = linear ? LG_RT_X_TEX_LINEAR : 0;
+	dw[6] = LG_DL_4000(LG_3D_TEX_LIN_OFFSET);
+	dw[7] = linear ? x & 0xfff : 0;
+	dw[8] = LG_DL_4000(LG_3D_TEX_LINEAR);
+	dw[9] = linear;
+	dw[10] = LG_DL_4000(LG_3D_TEX_LIN_BASE);
+	dw[11] = linear ? x & ~0xfff : 0;
+	dw[12] = LG_DL_WRITE3D(LAGUNA_REG_COLORKEY_HIGH, 1);
+	dw[13] = (pkt.control & LAGUNA_TEX_BILINEAR) ? 0x03000000 : 0;
+	return lg_out(s, dw, 14);
 }
 
 /* 0x9C texture palette load (CLVMD3D 0xb00b2ba1..2c4d) */
@@ -349,19 +409,36 @@ static int lg_prim_words(struct lg_submit *s, u32 hdr)
 	u32 alpha = !!(hdr & LAGUNA_PRIM_ALPHA);
 	u32 spec = (hdr & LAGUNA_PRIM_SPECULAR) ? 9 + alpha : 0;
 	u32 z = !!(hdr & LAGUNA_PRIM_Z), g = !!(hdr & LAGUNA_PRIM_GOURAUD);
+	u32 tex = !!(hdr & LAGUNA_PRIM_TEXTURE);
+	u32 persp = !!(hdr & LAGUNA_PRIM_PERSPECTIVE);
+	u32 flags;
 
 	switch (hdr & LAGUNA_PRIM_OPCODE_MASK) {
 	case LAGUNA_PRIM_TRIANGLE:
-		if (hdr & ~(LAGUNA_PRIM_OPCODE_MASK | LG_TRI_FLAGS |
-			    LAGUNA_PRIM_COUNT_MASK))
-			return -1;
-		if ((hdr & LAGUNA_PRIM_PERSPECTIVE) && !(hdr & LAGUNA_PRIM_TEXTURE))
-			return -1;
-		return 11 + 6 * g + 3 * z + 3 * alpha + spec +
-			((hdr & LAGUNA_PRIM_TEXTURE) ?
-			 ((hdr & LAGUNA_PRIM_PERSPECTIVE) ? 12 : 6) : 0);
+		flags = LG_TRI_FLAGS;
+		break;
+	case LAGUNA_PRIM_LINE:
+		flags = LG_LINE_FLAGS;
+		break;
+	case LAGUNA_PRIM_POINT:
+		flags = LG_POINT_FLAGS;
+		break;
 	default:
 		return -1;
+	}
+	if ((hdr & ~(LAGUNA_PRIM_OPCODE_MASK | flags | LAGUNA_PRIM_COUNT_MASK)) ||
+	    (persp && !tex))
+		return -1;
+
+	switch (hdr & LAGUNA_PRIM_OPCODE_MASK) {
+	case LAGUNA_PRIM_TRIANGLE:
+		return 11 + 6 * g + 3 * z + 3 * alpha + spec +
+			(tex ? (persp ? 12 : 6) : 0);
+	case LAGUNA_PRIM_LINE:
+		return 8 + 3 * g + 2 * z + 3 * alpha + spec +
+			(tex ? (persp ? 6 : 4) : 0);
+	default:
+		return 5 + z + 2 * tex + 3 * alpha + spec;
 	}
 }
 
@@ -392,10 +469,12 @@ static int lg_check_tri(struct lg_submit *s, const u32 *w)
 	const s32 ys = (s32)w[LG_TRI_Y] >> 16;
 	const u32 upper = w[LG_TRI_ROWS] & 0xffff, lower = w[LG_TRI_ROWS] >> 16;
 	const bool right = w[LG_TRI_X] & 0x80000000;
-	const s64 maxx = s->pitch / max(s->cpp, 2u) - 1;
+	const s64 maxx = s->width - 1;
 	s64 r[4], wd[4], lo, hi;
 	int i, n = 2;
 
+	if ((w[LG_TRI_X] & LG_TRI_X_FLAGS) != LG_TRI_X_FLAGS_HAL)
+		return LG_REJECT(s, "triangle x word 0x%08x", w[LG_TRI_X]);
 	if ((w[LG_TRI_Y] & 0xffff) || ys < 0 ||
 	    (u64)ys + upper + 1 + lower > s->height)
 		return LG_REJECT(s, "triangle rows %d + %u + %u of %u", ys,
@@ -424,8 +503,101 @@ static int lg_check_tri(struct lg_submit *s, const u32 *w)
 	return 0;
 }
 
+/*
+ * Pixels of 16.16 positions in [lo, hi] with either truncation or rounding
+ * by the engine
+ */
+static int lg_check_extent(struct lg_submit *s, const char *what, s64 xlo,
+			   s64 xhi, s64 ylo, s64 yhi)
+{
+	const s64 maxx = s->width - 1;
+
+	if ((xlo >> 16) < 0 || (xhi + 0xffff) >> 16 > maxx ||
+	    (ylo >> 16) < 0 || (yhi + 0xffff) >> 16 >= s->height)
+		return LG_REJECT(s, "%s 0x%llx..0x%llx, 0x%llx..0x%llx", what,
+				 xlo, xhi, ylo, yhi);
+	return 0;
+}
+
+/* A line steps linearly from its start, the ends bound every pixel */
+static int lg_check_line(struct lg_submit *s, const u32 *w)
+{
+	const s64 x0 = (s32)w[LG_LINE_X], y0 = (s32)w[LG_LINE_Y];
+	const u32 n = w[LG_LINE_STEPS];
+	s64 x1, y1;
+
+	if (n > 2 * LG_MAX_COORD)
+		return LG_REJECT(s, "line of %u steps", n);
+	x1 = x0 + (s64)n * (s32)w[LG_LINE_DX];
+	y1 = y0 + (s64)n * (s32)w[LG_LINE_DY];
+	return lg_check_extent(s, "line", min(x0, x1), max(x0, x1),
+			       min(y0, y1), max(y0, y1));
+}
+
+/* The HAL biases points by 0.5 - 2^-16, which suggests truncation; a
+ * rounding engine stays inside too
+ */
+static int lg_check_point(struct lg_submit *s, const u32 *w)
+{
+	const s64 x = (s32)w[LG_POINT_X], y = (s32)w[LG_POINT_Y];
+
+	return lg_check_extent(s, "point", x, x, y, y);
+}
+
+/*
+ * The HAL flushes the texture cache after each primitive batch while an AGP
+ * texture is bound (CLVMD3D 0xb00b8ec9, 0xb00b2352), waits before it and
+ * sets header bit 26 in lists; the register path flushes by MMIO
+ * (0xb00b2387).
+ */
+static int lg_tex_wait(struct lg_submit *s)
+{
+	u32 dw[2] = { LG_DL_WAIT | LG_ES_TEX_BUSY, LG_DL_WAIT | LG_ES_TEX_BUSY };
+
+	return lg_out(s, dw, 2);
+}
+
+static int lg_tex_flush(struct lg_submit *s)
+{
+	u32 rc = lg_render(s), dw[25];
+	int ret;
+
+	if (!s->ldev->use_dl) {
+		dw[0] = LG_PIO_TEX_FLUSH;
+		return lg_out(s, dw, 1);
+	}
+
+	ret = lg_tex_wait(s);
+	if (ret)
+		return ret;
+	dw[0] = LG_DL_WRITE3D(LG_3D_RENDER, 1);
+	dw[1] = rc | 0x8000;
+	dw[2] = LG_DL_WRITE3D(0x40c4, 2);
+	dw[3] = 0;
+	dw[4] = 0x01000000;
+	dw[5] = LG_DL_DRAW9;
+	dw[6] = 0;
+	dw[7] = 0;
+	dw[8] = 0x00ff0000;
+	dw[9] = 0;
+	dw[10] = 0;
+	dw[11] = 0;
+	dw[12] = 0xa;
+	dw[13] = 0x10000;
+	dw[14] = 0x10000;
+	dw[15] = LG_DL_WRITE3D(LG_3D_RENDER, 1);
+	dw[16] = rc;
+	dw[17] = LG_DL_WRITE3D(0x40c4, 2);
+	dw[18] = 0xdeadbeaf;
+	dw[19] = 0xbeafdead;
+	dw[20] = LG_DL_WRITE3D(LG_3D_LINE_STEPS, 1);
+	dw[21] = 0;
+	return lg_out(s, dw, 22);
+}
+
 static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 {
+	bool flush = false;
 	u32 pos = 0;
 	int ret;
 
@@ -434,37 +606,54 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 
 	while (pos < ndw) {
 		u32 hdr = data[pos], op = hdr & LAGUNA_PRIM_OPCODE_MASK;
+		bool tex = hdr & LAGUNA_PRIM_TEXTURE;
 		int n = lg_prim_words(s, hdr);
 
 		if (n < 0 || n != (hdr & LAGUNA_PRIM_COUNT_MASK) ||
 		    n > ndw - pos - 1)
 			return LG_REJECT(s, "primitive 0x%08x at %u of %u", hdr,
 					 pos, ndw);
-		if ((hdr & LAGUNA_PRIM_TEXTURE) && !s->tex_valid)
+		if (tex && !s->tex_valid)
 			return LG_REJECT(s, "textured primitive without texture");
 		if ((hdr & LAGUNA_PRIM_Z) && !s->depth)
 			return LG_REJECT(s, "depth primitive without depth buffer");
-		ret = lg_check_tri(s, &data[pos + 1]);
+		if (op == LAGUNA_PRIM_TRIANGLE)
+			ret = lg_check_tri(s, &data[pos + 1]);
+		else if (op == LAGUNA_PRIM_LINE)
+			ret = lg_check_line(s, &data[pos + 1]);
+		else
+			ret = lg_check_point(s, &data[pos + 1]);
 		if (ret)
 			return ret;
 
 		if (s->emit) {
-			if (op == LAGUNA_PRIM_TRIANGLE && s->tex_dirty) {
-				u32 w[2] = { LG_DL_WAIT | LG_ES_TEX_BUSY,
-					     LG_DL_WAIT | LG_ES_TEX_BUSY };
+			u32 bit26 = 0;
+
+			if (tex && s->tex_linear) {
+				if (!flush && s->ldev->use_dl) {
+					ret = lg_tex_wait(s);
+					if (ret)
+						return ret;
+				}
+				flush = true;
+				if (s->ldev->use_dl)
+					bit26 = LG_PRIM_TEX_INVALIDATE;
+			}
+			/* The line step count register selects one pixel */
+			if (op == LAGUNA_PRIM_POINT) {
+				u32 w[2] = { LG_DL_WRITE3D(LG_3D_LINE_STEPS, 1), 0 };
 
 				ret = lg_out(s, w, 2);
 				if (ret)
 					return ret;
-				data[pos] |= LG_PRIM_TEX_INVALIDATE;
-				s->tex_dirty = false;
 			}
+			data[pos] |= bit26;
 			ret = lg_out(s, &data[pos], n + 1);
+			data[pos] &= ~bit26;
 			if (ret)
 				return ret;
-			data[pos] &= ~LG_PRIM_TEX_INVALIDATE;
 			/* The palette load bit is one shot (CLVMD3D 0xb00b234a) */
-			if (s->tex_control) {
+			if (tex && s->tex_control) {
 				u32 w[2] = { LG_DL_WRITE3D(LG_3D_TEX_CONTROL, 1),
 					     s->tex_control & ~LAGUNA_TEX_PALETTE_LOAD };
 
@@ -476,33 +665,45 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 		}
 		pos += n + 1;
 	}
-	return 0;
+	return flush ? lg_tex_flush(s) : 0;
 }
 
 /* ================================================================
  * 2D packets: byte addressed fill and copy of the DirectDraw HAL
  */
 
+/*
+ * 2D operations wait for the 3D engine with the list word the vendor puts
+ * after its 2D operations (0x720003e0); the planemask is written as the X
+ * driver may have changed it
+ */
 static int lg_2d_begin(struct lg_submit *s, u32 dbd)
 {
-	u32 dw[5] = { LG_DL_WAIT | LG_ES_BUSY,
-		      LG_DL2D(LG_BITMASK), 0xffffffff,
-		      LG_DL2D(LG_DRAWDEF), dbd };
+	u32 dw[6] = { LG_DL_WAIT | 0x3e0, LG_DL2D_PAIRS(4),
+		      LG_DL2D_PAIR(LG_BITMASK, 0xffff),
+		      LG_DL2D_PAIR(LG_BITMASK + 2, 0xffff),
+		      LG_DL2D_PAIR(LG_DRAWDEF + 2, dbd >> 16),
+		      LG_DL2D_PAIR(LG_DRAWDEF, dbd) };
 
-	return lg_out(s, dw, 5);
+	return lg_out(s, dw, 6);
 }
 
-static int lg_2d_end(struct lg_submit *s)
+/* Byte addressed operation: OP0 and the extent, 0x720 starts it */
+static int lg_2d_run(struct lg_submit *s, u32 dx, u32 dy, u32 w, u32 h)
 {
-	u32 dw = LG_DL_WAIT | 0x3e0;
+	u32 dw[6] = { LG_DL2D_PAIRS(2),
+		      LG_DL2D_PAIR(LG_OP0_MRDRAM, dx),
+		      LG_DL2D_PAIR(LG_OP0_MRDRAM + 2, dy),
+		      LG_DL2D(LG_MBLTEXT_EX), (h << 16) | w,
+		      LG_DL_WAIT | 0x3e0 };
 
-	return lg_out(s, &dw, 1);
+	return lg_out(s, dw, 6);
 }
 
 static int lg_pkt_fill(struct lg_submit *s, const u32 *data)
 {
 	struct drm_laguna_pkt_fill pkt;
-	u32 x, y, dw[6];
+	u32 x, y, dw[3];
 	int ret;
 
 	memcpy(&pkt, data, sizeof(pkt));
@@ -517,24 +718,22 @@ static int lg_pkt_fill(struct lg_submit *s, const u32 *data)
 	ret = lg_2d_begin(s, LG_DBD_FILL);
 	if (ret)
 		return ret;
-	dw[0] = LG_DL2D(LG_BGCOLOR);
-	dw[1] = pkt.color;
-	dw[2] = LG_DL2D(LG_OP0_MRDRAM);
-	dw[3] = (y << 16) | x;
-	dw[4] = LG_DL2D(LG_MBLTEXT_EX);
-	dw[5] = (pkt.height << 16) | pkt.width;
-	ret = lg_out(s, dw, 6);
-	return ret ? ret : lg_2d_end(s);
+	dw[0] = LG_DL2D_PAIRS(2);
+	dw[1] = LG_DL2D_PAIR(LG_BGCOLOR, pkt.color);
+	dw[2] = LG_DL2D_PAIR(LG_BGCOLOR + 2, pkt.color >> 16);
+	ret = lg_out(s, dw, 3);
+	return ret ? ret : lg_2d_run(s, x, y, pkt.width, pkt.height);
 }
 
 static int lg_copy(struct lg_submit *s, u32 sx, u32 sy, u32 dx, u32 dy,
 		   u32 w, u32 h)
 {
-	u32 dw[6] = { LG_DL2D(LG_OP1_MRDRAM), (sy << 16) | sx,
-		      LG_DL2D(LG_OP0_MRDRAM), (dy << 16) | dx,
-		      LG_DL2D(LG_MBLTEXT_EX), (h << 16) | w };
+	u32 dw[3] = { LG_DL2D_PAIRS(2),
+		      LG_DL2D_PAIR(LG_OP1_MRDRAM, sx),
+		      LG_DL2D_PAIR(LG_OP1_MRDRAM + 2, sy) };
+	int ret = lg_out(s, dw, 3);
 
-	return lg_out(s, dw, 6);
+	return ret ? ret : lg_2d_run(s, dx, dy, w, h);
 }
 
 static int lg_pkt_blit(struct lg_submit *s, const u32 *data)
@@ -587,7 +786,7 @@ static int lg_pkt_blit(struct lg_submit *s, const u32 *data)
 	} else {
 		ret = lg_copy(s, sx, sy, dx, dy, pkt.width, pkt.height);
 	}
-	return ret ? ret : lg_2d_end(s);
+	return ret;
 }
 
 /* ================================================================
@@ -608,7 +807,7 @@ static int lg_submit_parse(struct lg_submit *s, u32 *cmds, u32 ndw)
 
 	s->ctx_valid = false;
 	s->tex_valid = false;
-	s->tex_dirty = false;
+	s->tex_linear = false;
 	s->tex_control = 0;
 
 	while (pos < ndw) {
@@ -690,10 +889,11 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 	struct lg_submit s = { .ldev = ldev };
 	struct dma_fence *fence;
 	struct drm_exec exec;
+	bool entered = false;
 	u64 seq_start;
 	u32 *cmds = NULL;
 	u32 i;
-	int ret;
+	int ret, idx;
 
 	if (args->flags || args->pad || !args->cmds_size ||
 	    args->cmds_size % 4 || args->cmds_size > LG_MAX_SUBMIT_SIZE ||
@@ -731,9 +931,14 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 		}
 		s.bos[s.nr_bos].bo = to_lg_bo(gem);
 		s.bos[s.nr_bos].flags = ubos[i].flags;
+		s.bos[s.nr_bos].gtt = to_lg_bo(gem)->domain == LAGUNA_GEM_DOMAIN_GTT;
 		s.nr_bos++;
-		if (to_lg_bo(gem)->domain != LAGUNA_GEM_DOMAIN_VRAM) {
+		if (to_lg_bo(gem)->domain == LAGUNA_GEM_DOMAIN_SYSTEM) {
 			ret = LG_REJECT(&s, "bo %u is a system memory bo", i);
+			goto out_put;
+		}
+		if (s.bos[i].gtt && (ubos[i].flags & LAGUNA_SUBMIT_BO_WRITE)) {
+			ret = LG_REJECT(&s, "bo %u: AGP memory is read only", i);
 			goto out_put;
 		}
 	}
@@ -741,6 +946,16 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 	ret = lg_engine_wait(ldev, file_priv);
 	if (ret)
 		goto out_put;
+
+	if (ldev->locked_up) {
+		ret = -EIO;
+		goto out_unlock_engine;
+	}
+	if (!drm_dev_enter(dev, &idx)) {
+		ret = -ENODEV;
+		goto out_unlock_engine;
+	}
+	entered = true;
 
 	/* Surfaces are laid out at the pitch of the current display mode */
 	s.pitch = lg_pitch(ldev);
@@ -764,7 +979,7 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s.nr_bos; i++) {
 		struct lg_bo *bo = s.bos[i].bo;
 
-		lg_bo_placement(bo, LAGUNA_GEM_DOMAIN_VRAM);
+		lg_bo_placement(bo, bo->domain);
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 		if (ret) {
 			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
@@ -775,7 +990,12 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 
 	/* Reserved buffers are not evicted by the validation of later ones */
 	for (i = 0; i < s.nr_bos; i++)
-		s.bos[i].offset = lg_bo_vram_offset(s.bos[i].bo);
+		s.bos[i].offset = s.bos[i].gtt ?
+			lg_bo_gtt_address(ldev, s.bos[i].bo) :
+			lg_bo_vram_offset(s.bos[i].bo);
+
+	/* CPU writes to write combined AGP pages before the engine reads */
+	wmb();
 
 	/* Validate the whole stream before anything reaches the engine */
 	ret = lg_submit_parse(&s, cmds, args->cmds_size / 4);
@@ -821,6 +1041,8 @@ int lg_submit_ioctl(struct drm_device *dev, void *data,
 out_unlock:
 	drm_exec_fini(&exec);
 out_unlock_engine:
+	if (entered)
+		drm_dev_exit(idx);
 	mutex_unlock(&ldev->submit_lock);
 out_put:
 	for (i = 0; i < s.nr_bos; i++)
@@ -841,23 +1063,30 @@ int lg_engine_ioctl(struct drm_device *dev, void *data,
 {
 	struct lg_device *ldev = to_lg_device(dev);
 	struct drm_laguna_engine *args = data;
-	int ret = 0;
+	int ret = 0, idx;
 
 	if (args->pad)
 		return -EINVAL;
 
 	switch (args->op) {
 	case LAGUNA_ENGINE_ACQUIRE:
+		if (!drm_dev_enter(dev, &idx))
+			return -ENODEV;
 		mutex_lock(&ldev->submit_lock);
 		if (ldev->engine_owner && ldev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			/* A lockup was reset, the engine is idle either way */
+			/* A reset lockup leaves the engine idle, a locked up one
+			 * may still run: the owner must not program it then
+			 */
 			if (!lg_kick(ldev))
 				lg_wait_idle_locked(ldev);
 			ldev->engine_owner = file_priv;
+			if (ldev->locked_up)
+				ret = -EIO;
 		}
 		mutex_unlock(&ldev->submit_lock);
+		drm_dev_exit(idx);
 		return ret;
 	case LAGUNA_ENGINE_RELEASE:
 		if (ldev->engine_owner != file_priv)
@@ -871,11 +1100,16 @@ int lg_engine_ioctl(struct drm_device *dev, void *data,
 
 void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv)
 {
+	int idx;
+
 	mutex_lock(&ldev->submit_lock);
 	if (ldev->engine_owner == file_priv) {
 		ldev->engine_owner = NULL;
 		/* The X driver may have set a mode or reset the chip */
-		lg_engine_setup(ldev);
+		if (drm_dev_enter(&ldev->drm, &idx)) {
+			lg_engine_setup(ldev);
+			drm_dev_exit(idx);
+		}
 		ldev->pio_render = 0;
 	}
 	mutex_unlock(&ldev->submit_lock);

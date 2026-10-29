@@ -49,6 +49,9 @@ static int lg_getparam_ioctl(struct drm_device *dev, void *data,
 	case LAGUNA_PARAM_DISPLAY_LIST:
 		args->value = ldev->use_dl;
 		break;
+	case LAGUNA_PARAM_GTT_SIZE:
+		args->value = ldev->gtt_size;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -156,9 +159,10 @@ static int lg_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_reserve;
 
-	drm_info(dev, "CL-GD5465 rev %u, %llu KiB, %s\n", ldev->rev,
+	drm_info(dev, "CL-GD5465 rev %u, %llu KiB, %s%s\n", ldev->rev,
 		 (u64)ldev->vram_size >> 10,
-		 ldev->use_dl ? "display lists" : "register writes");
+		 ldev->use_dl ? "display lists" : "register writes",
+		 ldev->gtt_size ? ", AGP textures" : "");
 	return 0;
 
 err_reserve:
@@ -178,10 +182,16 @@ static void lg_pci_remove(struct pci_dev *pdev)
 
 	drm_dev_unplug(dev);
 	lg_dma_fini(ldev);
+	mutex_lock(&ldev->submit_lock);
 	if (ldev->reserve_bo) {
 		lg_bo_put(ldev->reserve_bo);
 		ldev->reserve_bo = NULL;
 	}
+	/* Files closed later must not touch the registers */
+	ldev->reserve_owner = NULL;
+	ldev->engine_owner = NULL;
+	mutex_unlock(&ldev->submit_lock);
+	wake_up_all(&ldev->engine_queue);
 	lg_fence_fini(ldev);
 }
 

@@ -23,10 +23,13 @@ static bool lg_use_dl;
 module_param_named(dlist, lg_use_dl, bool, 0444);
 MODULE_PARM_DESC(dlist, "Use bus master display lists, otherwise program the engine by CPU (default: false)");
 
-#define LG_USEC_TIMEOUT		100000
+/* One wait: a 2048 x 2048 textured triangle takes far below a second */
+#define LG_USEC_TIMEOUT		1000000
 #define LG_POLL_NS		(50 * NSEC_PER_USEC)
+/* After a lockup: time for queued work to finish before memory is released */
+#define LG_RESET_IDLE_MS	5000
 
-/* Room for the list end: wait idle, fence, texture cache invalidate, halt */
+/* Room for the list end: wait idle, fence, 0x6c800000, halt */
 #define LG_DL_TAIL_DWORDS	4
 #define LG_SLOT_USABLE		(LG_SLOT_SIZE - LG_DL_TAIL_DWORDS * sizeof(u32))
 #define LG_DL_POOL_HEAD		8
@@ -35,14 +38,22 @@ MODULE_PARM_DESC(dlist, "Use bus master display lists, otherwise program the eng
  * Engine access
  */
 
-/* Global tiled pitch, 0 outside the native (tiled) display modes */
+/*
+ * Global tiled pitch, 0 outside the native (tiled) display modes; the
+ * display driver's mode stays valid while it is switched to the console
+ */
 u32 lg_pitch(struct lg_device *ldev)
 {
 	u32 tw = (LG_READ16(LG_CONTROL) & LG_CONTROL_TILE256) ? 256 : 128;
+	u32 pitch = 0;
 
-	if (!(LG_READ16(0x2c4) & 0x80))		/* TILECTRL native mode */
-		return 0;
-	return (LG_READ8(LG_TILE) & 0x3f) * tw;
+	if (LG_READ16(0x2c4) & 0x80)		/* TILECTRL native mode */
+		pitch = (LG_READ8(LG_TILE) & 0x3f) * tw;
+	if (pitch)
+		ldev->last_pitch = pitch;
+	else if (READ_ONCE(ldev->reserve_owner))
+		pitch = ldev->last_pitch;
+	return pitch;
 }
 
 static u32 lg_es(struct lg_device *ldev)
@@ -140,15 +151,19 @@ static void lg_dl_pause(struct lg_device *ldev)
 }
 
 /*
- * No engine reset is known: stop the list processor, set the engine up again
- * and fail the outstanding work.
+ * No engine reset is known: stop the list processor and fail the
+ * outstanding work once the engine is idle.  An engine that keeps running
+ * may still write the buffers of that work, it stays held until the engine
+ * stops (lg_fence_timer retries).
  */
 void lg_engine_reset(struct lg_device *ldev)
 {
 	unsigned long flags;
+	int ms;
 
-	drm_err(&ldev->drm, "engine lockup (status 0x%08x, 2D 0x%04x)\n",
-		lg_es(ldev), LG_READ16(LG_STATUS));
+	if (!ldev->locked_up)
+		drm_err(&ldev->drm, "engine lockup (status 0x%08x, 2D 0x%04x)\n",
+			lg_es(ldev), LG_READ16(LG_STATUS));
 
 	timer_delete_sync(&ldev->fence_timer);
 	hrtimer_cancel(&ldev->poll_timer);
@@ -157,6 +172,17 @@ void lg_engine_reset(struct lg_device *ldev)
 		LG_WRITE(LG_DL_START, LG_DL_HALT);
 	}
 	ldev->tail = 0;
+
+	for (ms = 0; ms < LG_RESET_IDLE_MS && !lg_engine_idle(ldev); ms++)
+		usleep_range(1000, 2000);
+	if (!lg_engine_idle(ldev)) {
+		if (!ldev->locked_up)
+			drm_err(&ldev->drm, "engine does not stop, submissions refused\n");
+		ldev->locked_up = true;
+		mod_timer(&ldev->fence_timer, jiffies + LG_LOCKUP_TIMEOUT);
+		return;
+	}
+	ldev->locked_up = false;
 
 	spin_lock_irqsave(&ldev->fence_lock, flags);
 	ldev->seq_emitted = ldev->seq_queued;
@@ -243,7 +269,8 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 			if (reg <= LG_3D_RENDER && reg + 4 * n > LG_3D_RENDER)
 				ldev->pio_render = le32_to_cpu(p[pos + (LG_3D_RENDER - reg) / 4]);
 			ret = lg_port_write(ldev, &p[pos], n, hdr);
-		} else if (op == 0x00 || op == 0x08 || op == 0x11 || op == 0x15) {
+		} else if (op == 0x00 || op == 0x04 || op == 0x08 || op == 0x0c ||
+			   op == 0x11 || op == 0x15) {
 			n = hdr & LAGUNA_PRIM_COUNT_MASK;
 			ret = lg_port_write(ldev, &p[pos], n,
 					    hdr & ~LG_PRIM_TEX_INVALIDATE);
@@ -263,8 +290,8 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 			ret = 0;
 			if (base == 0x400)
 				ret = lg_wait_qfree(ldev, 2 * n + 1);
-			else if (base == 0x4000)
-				ret = lg_wait_es(ldev, LG_ES_PORT_BUSY);
+			else if (base == 0x4000)	/* port drained, engine idle */
+				ret = lg_wait_es(ldev, LG_ES_PORT_BUSY | LG_ES_TEX_BUSY);
 			for (i = 0; !ret && i < n; i++)
 				LG_WRITE(reg + 4 * i, le32_to_cpu(p[pos + i]));
 			if (!ret && base == 0x4000)
@@ -272,7 +299,10 @@ static int lg_pio_run(struct lg_device *ldev, struct lg_slot *slot)
 		} else if ((hdr & 0xff000000) == LG_DL_WAIT) {
 			n = 0;
 			ret = lg_wait_es(ldev, hdr & 0xffff);
-		} else if (hdr == LG_DL_TEX_INVALIDATE) {
+		} else if (hdr == LG_DL_SLOT) {
+			n = 0;		/* the vendor's port path skips it */
+			ret = 0;
+		} else if (hdr == LG_PIO_TEX_FLUSH) {
 			n = 0;
 			ret = lg_pio_tex_flush(ldev, ldev->pio_render);
 		} else if ((hdr & 0xff800000) == LG_DL_SKIP) {
@@ -333,10 +363,11 @@ static void lg_dl_emit(struct lg_device *ldev, u64 seq)
 
 	lockdep_assert_held(&ldev->fence_lock);
 
-	end[0] = cpu_to_le32(LG_DL_WAIT | LG_ES_BUSY);
+	/* The vendor waits 0x3e0 in lists, 0xbe0 only before palette loads */
+	end[0] = cpu_to_le32(LG_DL_WAIT | 0x3e0);
 	end[1] = cpu_to_le32(LG_DL_FENCE | (lg_tag(ldev, seq) << 8) |
 			     LG_DL_CONTROL_INIT);
-	end[2] = cpu_to_le32(LG_DL_TEX_INVALIDATE);
+	end[2] = cpu_to_le32(LG_DL_SLOT);
 	end[3] = cpu_to_le32(LG_DL_HALT);
 	slot->len += LG_DL_TAIL_DWORDS * sizeof(u32);
 	/* The list is complete before the processor can reach it */
@@ -345,10 +376,13 @@ static void lg_dl_emit(struct lg_device *ldev, u64 seq)
 	if (ldev->seq_emitted == ldev->seq_retired) {
 		int i;
 
-		/* The last list may still run its tail after the fence */
+		/* The last list may still run its tail after the fence; the
+		 * vendor restarts a stopped processor only, else the poll does
+		 */
 		for (i = 0; i < 1000 && !ldev->dl_paused && !lg_dl_stopped(ldev); i++)
 			udelay(1);
-		lg_dl_start(ldev, seq - 1);
+		if (ldev->dl_paused || lg_dl_stopped(ldev))
+			lg_dl_start(ldev, seq - 1);
 	} else {
 		struct lg_slot *prev = &ldev->slot[(seq - 1) % LG_SLOTS];
 
@@ -531,6 +565,11 @@ static void lg_fence_timer(struct timer_list *t)
 	if (READ_ONCE(ldev->seq_retired) == READ_ONCE(ldev->seq_emitted))
 		return;
 
+	if (READ_ONCE(ldev->locked_up)) {
+		schedule_work(&ldev->reset_work);
+		return;
+	}
+
 	if (time_after(jiffies, ldev->last_progress + LG_LOCKUP_TIMEOUT))
 		schedule_work(&ldev->reset_work);
 	else
@@ -545,7 +584,8 @@ static void lg_reset_work(struct work_struct *work)
 	mutex_lock(&ldev->submit_lock);
 	lg_fence_process(ldev);
 	if (ldev->seq_retired != ldev->seq_emitted &&
-	    time_after(jiffies, ldev->last_progress + LG_LOCKUP_TIMEOUT))
+	    (ldev->locked_up ||
+	     time_after(jiffies, ldev->last_progress + LG_LOCKUP_TIMEOUT)))
 		lg_engine_reset(ldev);
 	mutex_unlock(&ldev->submit_lock);
 }

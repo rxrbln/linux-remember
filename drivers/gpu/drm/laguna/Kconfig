@@ -2,6 +2,7 @@
 config DRM_LAGUNA
 	tristate "Cirrus Logic CL-GD5465 (Laguna3D) 3D acceleration"
 	depends on DRM && PCI
+	depends on AGP || AGP=n
 	select DRM_TTM
 	select DRM_TTM_HELPER
 	select DRM_EXEC

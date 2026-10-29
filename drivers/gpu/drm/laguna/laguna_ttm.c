@@ -1,18 +1,138 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * Video memory management of the CL-GD5465 (Laguna3D) render driver.
+ * Video and AGP memory management of the CL-GD5465 (Laguna3D) render driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/dma-resv.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 
+#include <drm/drm_drv.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "laguna_drv.h"
+
+static int lg_agpmode = 1;
+module_param_named(agpmode, lg_agpmode, int, 0444);
+MODULE_PARM_DESC(agpmode, "AGP mode for textures (0 = off, 1 = default, 2)");
+
+/* ================================================================
+ * AGP aperture: the engine reads linear textures at a bus address
+ */
+
+#if IS_ENABLED(CONFIG_AGP)
+
+static void lg_agp_init(struct lg_device *ldev)
+{
+	struct pci_dev *pdev = to_pci_dev(ldev->drm.dev);
+	struct agp_kern_info info;
+	u32 rates;
+	int ret;
+
+	if (!lg_agpmode || !pci_find_capability(pdev, PCI_CAP_ID_AGP))
+		return;
+
+	ldev->agp_bridge = agp_backend_acquire(pdev);
+	if (!ldev->agp_bridge) {
+		drm_info(&ldev->drm, "AGP unavailable, textures in video memory\n");
+		return;
+	}
+
+	ret = agp_copy_info(ldev->agp_bridge, &info);
+	if (ret)
+		goto err_release;
+
+	/* One of the 1x/2x rates supported by both sides */
+	rates = info.mode & 0x7;
+	if (lg_agpmode > 0)
+		rates &= (lg_agpmode << 1) - 1;
+	if (!rates || !info.aper_size || info.aper_base > U32_MAX ||
+	    info.aper_base + (u64)info.aper_size * SZ_1M > (u64)U32_MAX + 1) {
+		ret = -EINVAL;
+		goto err_release;
+	}
+	agp_enable(ldev->agp_bridge, (info.mode & ~0x7) | (1 << __fls(rates)));
+
+	ldev->agp_base = info.aper_base;
+	ldev->gtt_size = (u64)info.aper_size * SZ_1M;
+	drm_info(&ldev->drm, "AGP %ux, %zu MiB aperture for textures\n",
+		 1 << __fls(rates), info.aper_size);
+	return;
+
+err_release:
+	agp_backend_release(ldev->agp_bridge);
+	ldev->agp_bridge = NULL;
+	drm_info(&ldev->drm, "AGP setup failed (%d), textures in video memory\n",
+		 ret);
+}
+
+static void lg_agp_fini(struct lg_device *ldev)
+{
+	if (!ldev->agp_bridge)
+		return;
+	agp_backend_release(ldev->agp_bridge);
+	ldev->agp_bridge = NULL;
+	ldev->gtt_size = 0;
+}
+
+/* AGP backed pages are write combined, the others cached */
+static bool lg_tt_is_agp(struct ttm_tt *tt)
+{
+	return tt->caching == ttm_write_combined;
+}
+
+/* ttm_agp_unbind() keeps an agp_memory it unbinds, a second call frees it
+ * so that the next bind allocates one at the new aperture offset
+ */
+static void lg_agp_release(struct ttm_tt *tt)
+{
+	int i;
+
+	for (i = 0; i < 2 && ttm_agp_is_bound(tt); i++)
+		ttm_agp_unbind(tt);
+}
+
+static int lg_agp_bind(struct ttm_buffer_object *bo, struct ttm_resource *mem,
+		       struct ttm_operation_ctx *ctx)
+{
+	int ret;
+
+	ret = ttm_bo_populate(bo, ctx);
+	if (ret)
+		return ret;
+
+	lg_agp_release(bo->ttm);
+	ret = ttm_agp_bind(bo->ttm, mem);
+	if (ret)
+		lg_agp_release(bo->ttm);
+	return ret;
+}
+
+#else
+
+static void lg_agp_init(struct lg_device *ldev)
+{
+}
+
+static void lg_agp_fini(struct lg_device *ldev)
+{
+}
+
+static void lg_agp_release(struct ttm_tt *tt)
+{
+}
+
+static int lg_agp_bind(struct ttm_buffer_object *bo, struct ttm_resource *mem,
+		       struct ttm_operation_ctx *ctx)
+{
+	return -ENODEV;
+}
+
+#endif
 
 /* ================================================================
  * TTM device
@@ -22,6 +142,13 @@ static struct ttm_tt *lg_ttm_tt_create(struct ttm_buffer_object *bo,
 				       u32 page_flags)
 {
 	struct ttm_tt *tt;
+
+#if IS_ENABLED(CONFIG_AGP)
+	struct lg_device *ldev = bdev_to_lg(bo->bdev);
+
+	if (ttm_to_lg_bo(bo)->domain == LAGUNA_GEM_DOMAIN_GTT)
+		return ttm_agp_tt_create(bo, ldev->agp_bridge, page_flags);
+#endif
 
 	tt = kzalloc_obj(*tt);
 	if (!tt)
@@ -36,6 +163,13 @@ static struct ttm_tt *lg_ttm_tt_create(struct ttm_buffer_object *bo,
 
 static void lg_ttm_tt_destroy(struct ttm_device *bdev, struct ttm_tt *tt)
 {
+#if IS_ENABLED(CONFIG_AGP)
+	if (lg_tt_is_agp(tt)) {
+		lg_agp_release(tt);
+		ttm_agp_destroy(tt);
+		return;
+	}
+#endif
 	ttm_tt_fini(tt);
 	kfree(tt);
 }
@@ -72,6 +206,25 @@ static int lg_bo_move(struct ttm_buffer_object *bo, bool evict,
 	if (ret)
 		return ret;
 
+	/* System and AGP placements share the pages, only the binding changes */
+	if (new_mem->mem_type == TTM_PL_TT || old_mem->mem_type == TTM_PL_TT) {
+		if (new_mem->mem_type != TTM_PL_SYSTEM &&
+		    old_mem->mem_type != TTM_PL_SYSTEM) {
+			hop->mem_type = TTM_PL_SYSTEM;
+			hop->flags = TTM_PL_FLAG_TEMPORARY;
+			return -EMULTIHOP;
+		}
+		if (new_mem->mem_type == TTM_PL_TT) {
+			ret = lg_agp_bind(bo, new_mem, ctx);
+			if (ret)
+				return ret;
+		} else {
+			lg_agp_release(bo->ttm);
+		}
+		ttm_bo_move_null(bo, new_mem);
+		return 0;
+	}
+
 	/* Never populated: nothing to copy, but into VRAM the copy clears */
 	if (old_mem->mem_type == TTM_PL_SYSTEM && !bo->ttm &&
 	    new_mem->mem_type != TTM_PL_VRAM) {
@@ -81,12 +234,19 @@ static int lg_bo_move(struct ttm_buffer_object *bo, bool evict,
 	return ttm_bo_move_memcpy(bo, ctx, new_mem);
 }
 
+static void lg_bo_delete_mem_notify(struct ttm_buffer_object *bo)
+{
+	if (bo->resource && bo->resource->mem_type == TTM_PL_TT && bo->ttm)
+		lg_agp_release(bo->ttm);
+}
+
 static int lg_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)
 {
 	struct lg_device *ldev = bdev_to_lg(bdev);
 
 	switch (mem->mem_type) {
 	case TTM_PL_SYSTEM:
+	case TTM_PL_TT:		/* CPU access through the pages */
 		break;
 	case TTM_PL_VRAM:
 		mem->bus.offset = (mem->start << PAGE_SHIFT) + ldev->fb_base;
@@ -105,6 +265,7 @@ static const struct ttm_device_funcs lg_ttm_funcs = {
 	.eviction_valuable = ttm_bo_eviction_valuable,
 	.evict_flags = lg_evict_flags,
 	.move = lg_bo_move,
+	.delete_mem_notify = lg_bo_delete_mem_notify,
 	.io_mem_reserve = lg_io_mem_reserve,
 };
 
@@ -113,23 +274,45 @@ int lg_ttm_init(struct lg_device *ldev)
 	struct drm_device *dev = &ldev->drm;
 	int ret;
 
+	lg_agp_init(ldev);
+
+	/* The GART takes 32 bit page addresses */
 	ret = ttm_device_init(&ldev->bdev, &lg_ttm_funcs, dev->dev,
 			      dev->anon_inode->i_mapping,
-			      dev->vma_offset_manager, 0);
+			      dev->vma_offset_manager,
+			      ldev->gtt_size ? TTM_ALLOCATION_POOL_USE_DMA32 : 0);
 	if (ret)
-		return ret;
+		goto err_agp;
 
 	ret = ttm_range_man_init(&ldev->bdev, TTM_PL_VRAM, false,
 				 ldev->managed_size >> PAGE_SHIFT);
 	if (ret)
-		ttm_device_fini(&ldev->bdev);
+		goto err_device;
+
+	if (ldev->gtt_size) {
+		ret = ttm_range_man_init(&ldev->bdev, TTM_PL_TT, true,
+					 ldev->gtt_size >> PAGE_SHIFT);
+		if (ret)
+			goto err_vram;
+	}
+	return 0;
+
+err_vram:
+	ttm_range_man_fini(&ldev->bdev, TTM_PL_VRAM);
+err_device:
+	ttm_device_fini(&ldev->bdev);
+err_agp:
+	lg_agp_fini(ldev);
 	return ret;
 }
 
 void lg_ttm_fini(struct lg_device *ldev)
 {
+	if (ldev->gtt_size)
+		ttm_range_man_fini(&ldev->bdev, TTM_PL_TT);
 	ttm_range_man_fini(&ldev->bdev, TTM_PL_VRAM);
 	ttm_device_fini(&ldev->bdev);
+	lg_agp_fini(ldev);
 }
 
 /* ================================================================
@@ -161,8 +344,9 @@ void lg_bo_placement(struct lg_bo *bo, u32 domain)
 	u64 lines;
 
 	memset(&bo->place, 0, sizeof(bo->place));
-	bo->place.mem_type = domain == LAGUNA_GEM_DOMAIN_VRAM ?
-		TTM_PL_VRAM : TTM_PL_SYSTEM;
+	bo->place.mem_type = domain == LAGUNA_GEM_DOMAIN_VRAM ? TTM_PL_VRAM :
+			     domain == LAGUNA_GEM_DOMAIN_GTT ? TTM_PL_TT :
+			     TTM_PL_SYSTEM;
 	/* Texture bases address the first 8192 lines (small pitches) */
 	lines = ((u64)(LG_MAX_TEX_LINE + 1) * lg_pitch(ldev)) >> PAGE_SHIFT;
 	if (domain == LAGUNA_GEM_DOMAIN_VRAM && lines &&
@@ -181,7 +365,8 @@ int lg_bo_create(struct lg_device *ldev, u64 size, u32 domain, u32 align,
 	int ret;
 
 	size = PAGE_ALIGN(size);
-	if (!size || size > ldev->managed_size)
+	if (!size || size > (domain == LAGUNA_GEM_DOMAIN_GTT ? ldev->gtt_size :
+			     ldev->managed_size))
 		return -EINVAL;
 
 	bo = kzalloc_obj(*bo);
@@ -318,10 +503,12 @@ int lg_fb_reserve_ioctl(struct drm_device *dev, void *data,
 	struct drm_laguna_fb_reserve *args = data;
 	struct lg_bo *bo;
 	u32 handle;
-	int ret;
+	int ret, idx;
 
 	if (args->pad || args->size > ldev->managed_size)
 		return -EINVAL;
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	mutex_lock(&ldev->submit_lock);
 
@@ -356,15 +543,22 @@ int lg_fb_reserve_ioctl(struct drm_device *dev, void *data,
 	args->handle = handle;
 out:
 	mutex_unlock(&ldev->submit_lock);
+	drm_dev_exit(idx);
 	return ret;
 }
 
 void lg_reserve_file_close(struct lg_device *ldev, struct drm_file *file_priv)
 {
+	int idx;
+
 	mutex_lock(&ldev->submit_lock);
 	if (ldev->reserve_owner == file_priv) {
 		lg_reserve_release(ldev);
-		lg_reserve_console(ldev);
+		/* The console size is read from the CRTC */
+		if (drm_dev_enter(&ldev->drm, &idx)) {
+			lg_reserve_console(ldev);
+			drm_dev_exit(idx);
+		}
 	}
 	mutex_unlock(&ldev->submit_lock);
 }
@@ -378,12 +572,17 @@ int lg_gem_create_ioctl(struct drm_device *dev, void *data,
 {
 	struct lg_device *ldev = to_lg_device(dev);
 	struct drm_laguna_gem_create *args = data;
-	u32 domain = args->flags & LAGUNA_GEM_DOMAIN_SYSTEM, align = 0;
+	u32 domain = args->flags & (LAGUNA_GEM_DOMAIN_SYSTEM | LAGUNA_GEM_DOMAIN_GTT);
+	u32 align = 0;
 	struct lg_bo *bo;
 	int ret;
 
-	if (args->flags & ~(LAGUNA_GEM_DOMAIN_SYSTEM | LAGUNA_GEM_CREATE_ALIGN32))
+	if (args->flags & ~(LAGUNA_GEM_DOMAIN_SYSTEM | LAGUNA_GEM_DOMAIN_GTT |
+			    LAGUNA_GEM_CREATE_ALIGN32) ||
+	    domain == (LAGUNA_GEM_DOMAIN_SYSTEM | LAGUNA_GEM_DOMAIN_GTT))
 		return -EINVAL;
+	if (domain == LAGUNA_GEM_DOMAIN_GTT && !ldev->gtt_size)
+		return -ENODEV;
 
 	if (args->flags & LAGUNA_GEM_CREATE_ALIGN32) {
 		u32 pitch = lg_pitch(ldev);

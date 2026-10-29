@@ -58,6 +58,7 @@ extern "C" {
 #define LAGUNA_PARAM_VRAM_AVAIL		4	/* VRAM_SIZE minus the pinned scanout */
 #define LAGUNA_PARAM_PITCH		5	/* bytes, 0 while no tiled mode is set */
 #define LAGUNA_PARAM_DISPLAY_LIST	6	/* 1 with bus master display lists */
+#define LAGUNA_PARAM_GTT_SIZE		7	/* bytes of AGP memory for textures, 0 without */
 
 struct drm_laguna_getparam {
 	__u32 param;
@@ -76,10 +77,13 @@ struct drm_laguna_getparam {
  * depth buffers start at x = 0 on a multiple of 32 lines, textures on a
  * multiple of 16 lines and 32 bytes; LAGUNA_GEM_CREATE_ALIGN32 places a
  * buffer object on a 32 line boundary.
+ *
+ * AGP memory (LAGUNA_PARAM_GTT_SIZE non-zero) holds linear textures only.
  */
 #define LAGUNA_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
 #define LAGUNA_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
 #define LAGUNA_GEM_CREATE_ALIGN32	0x2	/* start on a 32 line boundary */
+#define LAGUNA_GEM_DOMAIN_GTT		0x4	/* AGP aperture, textures */
 
 struct drm_laguna_gem_create {
 	__u64 size;
@@ -140,7 +144,9 @@ struct drm_laguna_pkt_context {
 
 /*
  * 3D registers accepted in LAGUNA_PKT_STATE.  The kernel owns the colour
- * depth field of RENDER and the clip, surface and texture address registers.
+ * depth field of RENDER, the clip, surface and texture address registers
+ * and COLORKEY_HIGH (written with the texture: its top byte follows the
+ * bilinear filter).  RENDER takes the blend modes of the vendor driver only.
  */
 #define LAGUNA_REG_RENDER		0x4104
 #	define LAGUNA_RENDER_BLEND_SRCALPHA	0x00009000	/* src alpha, 1 - src alpha */
@@ -157,13 +163,15 @@ struct drm_laguna_pkt_context {
 #	define LAGUNA_RENDER_ZWRITE_DISABLE	0x10000000
 #	define LAGUNA_RENDER_ZALWAYS		0x20000000
 #define LAGUNA_REG_COLORKEY_LOW		0x4128	/* enables 27:24, RGB888 */
-#define LAGUNA_REG_COLORKEY_HIGH	0x412c	/* RGB888, 31:24 filter tuning */
+#define LAGUNA_REG_COLORKEY_HIGH	0x412c	/* RGB888, 31:24 filter tuning (kernel) */
 #define LAGUNA_REG_FOG_COLOR		0x4130	/* RGB888 */
 #define LAGUNA_REG_DITHER		0x4140	/* 8 registers, 4x4 matrix */
 
 /*
  * Texture of the following primitives, a tiled rectangle at the global
- * pitch; widths and heights below 16 texels occupy 16 (store replicated).
+ * pitch in video memory, or in an AGP memory buffer object linear with
+ * rows of the stored width packed (offset 4 byte aligned).  Widths and
+ * heights below 16 texels occupy 16 (store replicated).
  */
 #define LAGUNA_TEX_WIDTH_SHIFT		0	/* log2(width) - 4, 0..5 */
 #define LAGUNA_TEX_CLAMP_U		0x00000008
@@ -182,7 +190,7 @@ struct drm_laguna_pkt_context {
 
 struct drm_laguna_pkt_texture {
 	__u32 bo;
-	__u32 offset;		/* 16 line, 32 byte aligned */
+	__u32 offset;		/* video memory: 16 line, 32 byte aligned */
 	__u32 control;		/* LAGUNA_TEX_* */
 	__u32 pad;
 };
@@ -190,8 +198,17 @@ struct drm_laguna_pkt_texture {
 /*
  * Hardware primitive packets (triangle 0x11, line 0x08, point 0x00), each a
  * header followed by its setup words as traced from the vendor driver.  The
- * kernel checks the word count against the header flags and that textured
- * triangles follow a texture packet.
+ * kernel checks the word count against the header flags, that textured
+ * primitives follow a texture packet and that every pixel lies inside the
+ * render target.
+ *
+ * Line: x, y of the start (16.16), r g b, dx, steps, dy, then with GOURAUD
+ * dr dg db, with Z z dz, with TEXTURE v u dv du (and the second differences
+ * ddv ddu with PERSPECTIVE), with ALPHA a da 0, with SPECULAR the second
+ * colour block as on triangles; positions x + i * dx, y + i * dy for
+ * i = 0..steps.
+ * Point: x, y (16.16, the pixel is the integer part), r g b, then z, v u,
+ * a 0 0 and the second colour block as enabled.
  */
 #define LAGUNA_PRIM_OPCODE_MASK		0xff000000
 #define LAGUNA_PRIM_POINT		0x00000000

@@ -12,6 +12,7 @@
 #ifndef __LAGUNA_DRV_H__
 #define __LAGUNA_DRV_H__
 
+#include <linux/agp_backend.h>
 #include <linux/dma-fence.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
@@ -72,6 +73,11 @@ struct lg_device {
 	u8 rev;
 	bool use_dl;
 
+	/* AGP aperture for linear textures, gtt_size 0 without */
+	struct agp_bridge_data *agp_bridge;
+	u32 agp_base;
+	u64 gtt_size;
+
 	/* Display list memory, LG_SLOTS slots, batch seq lives in seq % LG_SLOTS */
 	__le32 *dl_cpu;
 	dma_addr_t dl_bus;
@@ -98,6 +104,7 @@ struct lg_device {
 	struct work_struct reset_work;
 
 	struct mutex submit_lock;
+	bool locked_up;		/* engine did not stop, outstanding work held */
 
 	/* DRM master owning the MMIO engine */
 	struct drm_file *engine_owner;
@@ -106,6 +113,7 @@ struct lg_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct lg_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	u32 last_pitch;		/* of the display driver's mode */
 };
 
 struct lg_bo {
@@ -146,6 +154,12 @@ static inline struct lg_bo *ttm_to_lg_bo(struct ttm_buffer_object *tbo)
 static inline u32 lg_bo_vram_offset(struct lg_bo *bo)
 {
 	return bo->tbo.resource->start << PAGE_SHIFT;
+}
+
+/* AGP bus address of a buffer validated into the aperture */
+static inline u32 lg_bo_gtt_address(struct lg_device *ldev, struct lg_bo *bo)
+{
+	return ldev->agp_base + (bo->tbo.resource->start << PAGE_SHIFT);
 }
 
 				/* laguna_dma.c */
@@ -218,9 +232,11 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv);
 
 /* 3D engine (3D-NOTES.md) */
 #define LG_3D_PARAM		0x4000		/* triangle parameters, 0x40fc command */
+#define LG_3D_LINE_STEPS	0x4018		/* 0 before a point */
 #define LG_3D_RENDER		0x4104
 #	define LG_RENDER_DEPTH_MASK	0x7
-#define LG_3D_RT_X		0x4114		/* also bit 15: linear texture */
+#define LG_3D_RT_X		0x4114
+#	define LG_RT_X_TEX_LINEAR	0x8000
 #define LG_3D_BASE_Y		0x4118		/* Z y << 16 | RT y */
 #define LG_3D_TEX_CONTROL	0x4120
 #	define LG_TEX_ENABLE		0x00800000
@@ -228,7 +244,9 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv);
 #define LG_3D_CLIP_X		0x4160		/* bit 31 | max << 16 */
 #define LG_3D_CLIP_Y		0x4164
 #define LG_3D_CLIP_MIN		0x4168
-#define LG_3D_TEX_LINEAR	0x4240
+#define LG_3D_TEX_LIN_BASE	0x4210		/* bus address & ~0xfff */
+#define LG_3D_TEX_LIN_OFFSET	0x4214		/* bus address & 0xfff */
+#define LG_3D_TEX_LINEAR	0x4240		/* 1: linear texture addressing */
 #define LG_3D_PORT		0x4800
 
 /* Display list processor */
@@ -259,9 +277,12 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv);
 #define LG_DL_BRANCH		0x38000000
 #define LG_DL_HALT		0x68000000
 #define LG_DL_SKIP		0x68800000
-#define LG_DL_TEX_INVALIDATE	0x6c800000
+#define LG_DL_SLOT		0x6c800000	/* texture slot start, list end; meaning OPEN */
 #define LG_DL_WAIT		0x72000000	/* until status & mask == 0 */
 #define LG_DL_FENCE		0x88000000
-#define LG_PRIM_TEX_INVALIDATE	0x04000000	/* header bit 26 */
+#define LG_DL_DRAW9		0x10800009	/* 9 setup words, the flush draw */
+#define LG_PRIM_TEX_INVALIDATE	0x04000000	/* header bit 26, lists with AGP textures */
+/* Register path only, never reaches the engine: AGP texture cache flush */
+#define LG_PIO_TEX_FLUSH	0x7f000000
 
 #endif
