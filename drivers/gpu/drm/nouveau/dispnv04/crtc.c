@@ -1077,6 +1077,7 @@ struct nv04_page_flip_state {
 	struct drm_crtc *crtc;
 	int bpp, pitch;
 	u64 offset;
+	bool at_vblank;
 };
 
 static int
@@ -1098,7 +1099,19 @@ nv04_finish_page_flip(struct nouveau_channel *chan,
 	}
 
 	s = list_first_entry(&fctx->flip, struct nv04_page_flip_state, head);
-	if (s->event) {
+	if (s->at_vblank) {
+		/* the vblank handler latches the base, sends the event and
+		 * drops the vblank reference */
+		struct nouveau_crtc *nv_crtc = nouveau_crtc(s->crtc);
+
+		nv_crtc->flip.base = s->offset + s->crtc->y * s->pitch +
+				     s->crtc->x * s->bpp / 8;
+		nv_crtc->flip.pending = true;
+		if (s->event)
+			drm_crtc_arm_vblank_event(s->crtc, s->event);
+		else
+			nv_crtc->flip.put = true;
+	} else if (s->event) {
 		drm_crtc_arm_vblank_event(s->crtc, s->event);
 	} else {
 		/* Give up ownership of vblank for page-flipped crtc */
@@ -1122,7 +1135,7 @@ nv04_flip_complete(struct nvif_event *event, void *argv, u32 argc)
 	struct nouveau_channel *chan = drm->channel;
 	struct nv04_page_flip_state state;
 
-	if (!nv04_finish_page_flip(chan, &state)) {
+	if (!nv04_finish_page_flip(chan, &state) && !state.at_vblank) {
 		nv_set_crtc_base(drm->dev, drm_crtc_index(state.crtc),
 				 state.offset + state.crtc->y *
 				 state.pitch + state.crtc->x *
@@ -1235,13 +1248,15 @@ nv04_crtc_page_flip(struct drm_crtc *crtc, struct drm_framebuffer *fb,
 	/* Initialize a page flip struct */
 	*s = (struct nv04_page_flip_state)
 		{ { }, event, crtc, fb->format->cpp[0] * 8, fb->pitches[0],
-		  new_bo->offset };
+		  new_bo->offset,
+		  swap_interval && drm->client.device.info.chipset < 0x11 };
 
 	/* Keep vblanks on during flip, for the target crtc of this flip */
 	drm_crtc_vblank_get(crtc);
 
-	/* Emit a page flip */
-	if (swap_interval) {
+	/* Emit a page flip; the vblank wait uses the blit object, which
+	 * nouveau_accel_gr_init() binds on NV11 and later only */
+	if (swap_interval && drm->client.device.info.chipset >= 0x11) {
 		ret = PUSH_WAIT(push, 8);
 		if (ret)
 			goto fail_unreserve;
@@ -1327,8 +1342,22 @@ static int
 nv04_crtc_vblank_handler(struct nvif_event *event, void *repv, u32 repc)
 {
 	struct nouveau_crtc *nv_crtc = container_of(event, struct nouveau_crtc, vblank);
+	struct drm_device *dev = nv_crtc->base.dev;
+	bool put = false;
+
+	/* without a FIFO vblank wait (pre-NV11) synced flips latch here */
+	spin_lock(&dev->event_lock);
+	if (nv_crtc->flip.pending) {
+		nv_set_crtc_base(dev, nv_crtc->index, nv_crtc->flip.base);
+		nv_crtc->flip.pending = false;
+		put = nv_crtc->flip.put;
+		nv_crtc->flip.put = false;
+	}
+	spin_unlock(&dev->event_lock);
 
 	drm_crtc_handle_vblank(&nv_crtc->base);
+	if (put)
+		drm_crtc_vblank_put(&nv_crtc->base);
 	return NVIF_EVENT_KEEP;
 }
 

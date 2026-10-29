@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2008 Maarten Maathuis.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
@@ -45,6 +46,11 @@ struct nouveau_crtc {
 	int last_dpms;
 
 	int cursor_saved_x, cursor_saved_y;
+
+	struct {
+		u32 base;
+		bool pending, put;
+	} flip;
 
 	struct {
 		int cpp;
