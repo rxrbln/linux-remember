@@ -31,6 +31,7 @@
 #include "regsnv04.h"
 
 #include <core/ramht.h>
+#include <subdev/fb.h>
 #include <subdev/instmem.h>
 #include <subdev/mc.h>
 #include <subdev/timer.h>
@@ -216,14 +217,49 @@ static const u32 nv03_gr_format[] = {
 	0x00010001, 0x00020000, 0x00020001,
 };
 
+/* M2MF ctxdma binds (nv3rm.vxd fcn 0x4fd79/0x4ff3a/0x4f979): one data
+ * ctxdma, the VRAM side is implicit; dword1 = (in in VRAM ? out : in),
+ * dword2 = notify | in in VRAM << 16, PGRAPH 0x401400 = VRAM limit and the
+ * loaded copy if the object is current */
 static int
-nv03_fifo_sw_exec(struct nvkm_fifo *fifo, int chid, u32 ctx, u32 mthd, u32 data)
+nv03_fifo_m2mf_bind(struct nvkm_fifo *fifo, u32 ctx, u32 mthd, u32 dma, u16 *m2mf)
+{
+	struct nvkm_device *device = fifo->engine.subdev.device;
+	struct nvkm_instmem *imem = device->imem;
+	u32 inst = (ctx & 0xffff) << 4, data, in_vram;
+	int ret;
+
+	m2mf[(mthd - 0x300) / 4] = dma;
+	in_vram = m2mf[0] && !(nvkm_instmem_rd32(imem, m2mf[0] << 4) & 0xff000000);
+	data = in_vram ? m2mf[1] : m2mf[0];
+
+	ret = nv03_fifo_pio_idle(device);
+	if (ret)
+		return ret;
+	nvkm_instmem_wr32(imem, inst + 4, data);
+	nvkm_instmem_wr32(imem, inst + 8, m2mf[2] | in_vram << 16);
+	nvkm_wr32(device, 0x401400, device->fb->ram->size - imem->reserved - 1);
+	if ((nvkm_rd32(device, 0x400688) & 0xffff) == (ctx & 0xffff)) {
+		nvkm_wr32(device, 0x400680, data);
+		nvkm_mask(device, 0x400684, 0x0000ffff, m2mf[2]);
+	}
+	return 0;
+}
+
+static int
+nv03_fifo_sw_exec(struct nvkm_fifo *fifo, int chid, u32 ctx, u32 mthd, u32 data,
+		  u16 *m2mf)
 {
 	struct nvkm_subdev *subdev = &fifo->engine.subdev;
 	struct nvkm_device *device = subdev->device;
 	u32 hwclass = (ctx >> 16) & 0x7f, inst = (ctx & 0xffff) << 4;
 	u32 ctx0, fmt;
 	int ret;
+
+	if (hwclass == 0x4d && mthd >= 0x0300 && mthd <= 0x0308)
+		return nv03_fifo_m2mf_bind(fifo, ctx, mthd,
+					   nvkm_ramht_ctx(device->imem->ramht, chid,
+							  data) & 0xffff, m2mf);
 
 	if (hwclass == 0x5c && mthd == 0x0308) {
 		/* surface pitch: PGRAPH pitch register of the surface's slot,
@@ -290,6 +326,7 @@ nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
 	struct nvkm_device *device = fifo->engine.subdev.device;
 	struct nvkm_ramht *ramht = device->imem->ramht;
 	u32 user = NV03_USER(chid), free = 0, i = 0, cur, subc_ctx[8];
+	u16 m2mf[3];
 	struct nvkm_chan *chan;
 	unsigned long flags;
 	bool reload;
@@ -299,6 +336,7 @@ nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
 	if (!chan)
 		return -ENODEV;
 	memcpy(subc_ctx, chan->nv03_subc, sizeof(subc_ctx));
+	memcpy(m2mf, chan->nv03_m2mf, sizeof(m2mf));
 	reload = chan->nv03_reload;
 	chan->nv03_reload = false;
 	nvkm_chan_put(&chan, flags);
@@ -344,7 +382,7 @@ nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
 				goto next;
 			} else
 			if (nv03_fifo_sw_mthd((ctx >> 16) & 0x7f, mthd)) {
-				ret = nv03_fifo_sw_exec(fifo, chid, ctx, mthd, data);
+				ret = nv03_fifo_sw_exec(fifo, chid, ctx, mthd, data, m2mf);
 				goto next;
 			}
 
@@ -362,6 +400,7 @@ next:
 	chan = nvkm_chan_get_chid(&fifo->engine, chid, &flags);
 	if (chan) {
 		memcpy(chan->nv03_subc, subc_ctx, sizeof(subc_ctx));
+		memcpy(chan->nv03_m2mf, m2mf, sizeof(m2mf));
 		nvkm_chan_put(&chan, flags);
 	}
 	if (ret)

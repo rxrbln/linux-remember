@@ -1,5 +1,6 @@
 /*
  * Copyright 2007 Dave Airlied
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -43,6 +44,12 @@ nouveau_bo_mem_ctxdma(struct ttm_buffer_object *bo,
 	return chan->vram.handle;
 }
 
+/* NV03 M2MF binds its ctxdmas with the RM software methods 0x300 (in),
+ * 0x304 (out), 0x308 (notify) (nv3dd32.dll 0xb00b8d77); one side is always
+ * VRAM, the vendor never copies VRAM to VRAM */
+#define NV03_M2MF_SET_CONTEXT_DMA_BUFFER_IN	0x00000300
+#define NV03_M2MF_SET_CONTEXT_DMA_NOTIFIES	0x00000308
+
 int
 nv04_bo_move_m2mf(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
 		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
@@ -53,14 +60,24 @@ nv04_bo_move_m2mf(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
 	u32 dst_ctxdma = nouveau_bo_mem_ctxdma(bo, chan, new_reg);
 	u32 dst_offset = new_reg->start << PAGE_SHIFT;
 	u32 page_count = PFN_UP(new_reg->size);
+	bool nv03 = chan->cli->drm->client.device.info.chipset < 0x04;
 	int ret;
+
+	if (nv03 && (old_reg->mem_type == TTM_PL_VRAM) ==
+		    (new_reg->mem_type == TTM_PL_VRAM))
+		return -ENODEV;
 
 	ret = PUSH_WAIT(push, 3);
 	if (ret)
 		return ret;
 
-	PUSH_MTHD(push, NV039, SET_CONTEXT_DMA_BUFFER_IN, src_ctxdma,
-			       SET_CONTEXT_DMA_BUFFER_OUT, dst_ctxdma);
+	if (nv03)
+		PUSH_NVSQ(push, NV039, NV03_M2MF_SET_CONTEXT_DMA_BUFFER_IN,
+			  src_ctxdma, NV03_M2MF_SET_CONTEXT_DMA_BUFFER_IN + 4,
+			  dst_ctxdma);
+	else
+		PUSH_MTHD(push, NV039, SET_CONTEXT_DMA_BUFFER_IN, src_ctxdma,
+				       SET_CONTEXT_DMA_BUFFER_OUT, dst_ctxdma);
 
 	page_count = PFN_UP(new_reg->size);
 	while (page_count) {
@@ -83,7 +100,8 @@ nv04_bo_move_m2mf(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
 
 				       BUFFER_NOTIFY, NV039_BUFFER_NOTIFY_WRITE_ONLY);
 
-		PUSH_MTHD(push, NV039, NO_OPERATION, 0x00000000);
+		if (!nv03)	/* NV03 executes no NOP, the RM drops it */
+			PUSH_MTHD(push, NV039, NO_OPERATION, 0x00000000);
 
 		page_count -= line_count;
 		src_offset += (PAGE_SIZE * line_count);
@@ -104,6 +122,11 @@ nv04_bo_move_init(struct nouveau_channel *chan, u32 handle)
 		return ret;
 
 	PUSH_MTHD(push, NV039, SET_OBJECT, handle);
-	PUSH_MTHD(push, NV039, SET_CONTEXT_DMA_NOTIFIES, chan->cli->drm->ntfy.handle);
+	if (chan->cli->drm->client.device.info.chipset < 0x04)
+		PUSH_NVSQ(push, NV039, NV03_M2MF_SET_CONTEXT_DMA_NOTIFIES,
+			  chan->cli->drm->ntfy.handle);
+	else
+		PUSH_MTHD(push, NV039, SET_CONTEXT_DMA_NOTIFIES,
+			  chan->cli->drm->ntfy.handle);
 	return 0;
 }

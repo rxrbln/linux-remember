@@ -1622,7 +1622,9 @@ nv04_gr = {
 /* NV03 objects: hw class (RAMHT tag = 0x80 | hwclass, nv3rm.vxd class table)
  * and the instance words of rivafb's NVIDIA tables (riva_tbl.h, 15 bpp); the
  * four surface classes are rivafb's four surface slots.  The D3D triangle
- * uses the RM's word (fcn 0x2815b): no ROP, colour slot 2, zeta slot 3. */
+ * uses the RM's word (fcn 0x2815b): no ROP, colour slot 2, zeta slot 3, the
+ * rect the vendor depth clear's (no ROP, slot 2, raw 16 bit format 4), the
+ * M2MF's ctxdmas are bound by software methods (agent-nv3-m2mf-rect.md). */
 static const struct nv03_gr_class {
 	u16 oclass;
 	u8 hwclass;
@@ -1630,9 +1632,11 @@ static const struct nv03_gr_class {
 } nv03_gr_class[] = {
 	{ 0x0018, 0x46, 0x10110208 },			/* pattern */
 	{ 0x0019, 0x45, 0x10110200 },			/* clip */
+	{ 0x001e, 0x47, 0x17400004 },			/* rect: Z16 into slot 2 */
 	{ 0x001c, 0x4a, 0x10118200 },			/* lin */
 	{ 0x001f, 0x50, 0x10110200 },			/* blit */
 	{ 0x0021, 0x51, 0x10118200 },			/* ifc */
+	{ 0x0039, 0x4d, 0x00000000 },			/* m2mf */
 	{ 0x0043, 0x42, 0x10110200 },			/* rop */
 	{ 0x0048, 0x57, 0x17401000 },			/* d3d tri */
 	{ 0x004b, 0x4c, 0x10110200 },			/* gdi */
@@ -1701,8 +1705,10 @@ nv03_gr = {
 		{ -1, -1, 0x0018, &nv03_gr_object },
 		{ -1, -1, 0x0019, &nv03_gr_object },
 		{ -1, -1, 0x001c, &nv03_gr_object },
+		{ -1, -1, 0x001e, &nv03_gr_object },
 		{ -1, -1, 0x001f, &nv03_gr_object },
 		{ -1, -1, 0x0021, &nv03_gr_object },
+		{ -1, -1, 0x0039, &nv03_gr_object },
 		{ -1, -1, 0x0043, &nv03_gr_object },
 		{ -1, -1, 0x0048, &nv03_gr_object },
 		{ -1, -1, 0x004b, &nv03_gr_object },

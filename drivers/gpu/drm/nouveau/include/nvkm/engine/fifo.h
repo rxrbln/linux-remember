@@ -27,6 +27,7 @@ struct nvkm_chan {
 
 	u32 ramfc_offset;
 	u32 nv03_subc[8];	/* NV03: RAMHT context bound per subchannel */
+	u16 nv03_m2mf[3];	/* NV03: M2MF in, out, notify ctxdma units */
 	bool nv03_reload;	/* NV03: CACHE1 contexts must be reloaded */
 	struct nvkm_gpuobj *ramfc;
 	struct nvkm_gpuobj *cache;
