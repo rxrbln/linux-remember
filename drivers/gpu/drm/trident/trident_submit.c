@@ -33,7 +33,7 @@ struct trident_submit_bo {
 };
 
 struct trident_submit {
-	struct tr_enc enc;	/* first, see tr_out() */
+	struct tr_enc enc;	/* first, see trident_enc_out() */
 	struct trident_device *tdev;
 	struct trident_submit_bo *bos;
 	u32 nr_bos;
@@ -85,7 +85,7 @@ int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
  */
 #define TRIDENT_FIFO_BURST		8
 
-static void tr_out(struct tr_enc *e, u32 reg, u32 val)
+void trident_enc_out(struct tr_enc *e, u32 reg, u32 val)
 {
 	struct trident_submit *s = container_of(e, struct trident_submit, enc);
 	struct trident_device *tdev = s->tdev;
@@ -723,7 +723,7 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 	struct trident_device *tdev = to_trident(dev);
 	struct drm_trident_submit *args = data;
 	struct drm_trident_submit_bo *ubos = NULL;
-	struct trident_submit s = { .tdev = tdev, .enc.out = tr_out };
+	struct trident_submit s = { .tdev = tdev };
 	struct dma_fence *fence;
 	struct drm_exec exec;
 	u32 *cmds = NULL;

@@ -13,7 +13,12 @@
 #include "trident_encode.h"
 #include "trident_regs.h"
 
+/* a direct call in the kernel: no retpoline per register write */
+#ifdef __KERNEL__
+#define OUT(reg, val)	trident_enc_out(e, (reg), (val))
+#else
 #define OUT(reg, val)	e->out(e, (reg), (val))
+#endif
 
 u32 tr_enc_bpp_sel(u32 cpp)
 {

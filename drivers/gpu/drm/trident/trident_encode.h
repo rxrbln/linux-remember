@@ -23,8 +23,10 @@ typedef int32_t s32;
 #endif
 
 struct tr_enc {
-	void (*out)(struct tr_enc *e, u32 reg, u32 val);
+	void (*out)(struct tr_enc *e, u32 reg, u32 val);	/* host tests */
 };
+
+void trident_enc_out(struct tr_enc *e, u32 reg, u32 val);
 
 struct tr_enc_state {
 	u32 color_base;
