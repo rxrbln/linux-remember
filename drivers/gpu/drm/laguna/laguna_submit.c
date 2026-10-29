@@ -18,6 +18,10 @@
 
 #include "laguna_drv.h"
 
+static unsigned int lg_prim_wait = 1;
+module_param_named(prim_wait, lg_prim_wait, uint, 0644);
+MODULE_PARM_DESC(prim_wait, "Display lists: wait after textured primitives with 1 a mipmapped or linear texture (vendor port path), 2 texture alpha blending, 0 never (default: 1)");
+
 #define LG_RENDER_USER_MASK	(LAGUNA_RENDER_BLEND_MASK | LAGUNA_RENDER_ZFUNC_MASK | \
 				 LAGUNA_RENDER_ZWRITE_DISABLE | LAGUNA_RENDER_ZALWAYS)
 #define LG_RENDER_DEFAULT	LAGUNA_RENDER_ZFUNC_LEQUAL
@@ -750,8 +754,11 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			 * 0xb00b8c71, 0xb00b8d0c) in list form: the engine
 			 * stalled on back to back texture alpha blends of both
 			 */
-			if (!ret && tex && (s->tex_mipmap || s->tex_linear) &&
-			    s->ldev->use_dl) {
+			if (!ret && tex && s->ldev->use_dl &&
+			    (lg_prim_wait == 1 ? s->tex_mipmap || s->tex_linear :
+			     lg_prim_wait == 2 &&
+			     (s->render & LAGUNA_RENDER_BLEND_MASK) ==
+			     LAGUNA_RENDER_BLEND_TEXALPHA)) {
 				u32 w = LG_DL_WAIT | LG_ES_TEX_BUSY;
 
 				ret = lg_out(s, &w, 1);
