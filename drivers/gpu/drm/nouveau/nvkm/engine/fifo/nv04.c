@@ -231,9 +231,23 @@ static int
 nv04_eobj_ramht_add(struct nvkm_engn *engn, struct nvkm_object *eobj, struct nvkm_chan *chan)
 {
 	struct nvkm_fifo *fifo = chan->cgrp->runl->fifo;
-	struct nvkm_instmem *imem = fifo->engine.subdev.device->imem;
-	u32 context = 0x80000000 | chan->id << 24 | engn->id << 16;
+	struct nvkm_device *device = fifo->engine.subdev.device;
+	struct nvkm_instmem *imem = device->imem;
+	u32 context;
 	int hash;
+
+	if (device->card_type == NV_03) {
+		/* NV3 RAMHT ctx: [31]=software-object, [30:24]=chid, [23:16]=PGRAPH
+		 * class tag, [15:0]=instance (inst>>4, added by nvkm_ramht_update).
+		 * Only the SW object traps to software (bit31); gr/dmaobj leave it
+		 * clear.  Class tag is 0 for SW/dmaobj here; the 2D PGRAPH classes
+		 * (0x80|hwclass, see agent-2d-classes.md) are tagged when added. */
+		bool sw = engn->engine->subdev.type == NVKM_ENGINE_SW;
+
+		context = (sw ? 0x80000000 : 0) | chan->id << 24;
+	} else {
+		context = 0x80000000 | chan->id << 24 | engn->id << 16;
+	}
 
 	mutex_lock(&fifo->mutex);
 	hash = nvkm_ramht_insert(imem->ramht, eobj, chan->id, 4, eobj->handle, context);

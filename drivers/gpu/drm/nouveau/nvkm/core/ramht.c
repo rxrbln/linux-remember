@@ -28,6 +28,17 @@ nvkm_ramht_hash(struct nvkm_ramht *ramht, int chid, u32 handle)
 {
 	u32 hash = 0;
 
+	/* NV03 RAMHT is the NV1-style 256-bucket x NWAYS table: the hw folds the
+	 * handle to a byte and XORs the channel, then indexes bucket*NWAYS.  This
+	 * differs from the NV04 flat bits-fold below.  Verified against rivafb
+	 * nv3TablePRAMIN slot placement (handle 0x8000000N -> slot 0x100+N*2). */
+	if (ramht->device->card_type == NV_03) {
+		u32 h = handle ^ (handle >> 8) ^ (handle >> 16) ^ (handle >> 24);
+		u32 nways = ramht->size / 256;
+
+		return ((h & 0xff) ^ (chid & 0x7f)) * (nways ? nways : 1);
+	}
+
 	while (handle) {
 		hash ^= (handle & ((1 << ramht->bits) - 1));
 		handle >>= ramht->bits;
