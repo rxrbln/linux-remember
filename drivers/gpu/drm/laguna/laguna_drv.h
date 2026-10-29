@@ -179,6 +179,7 @@ static inline u32 lg_bo_gtt_address(struct lg_device *ldev, struct lg_bo *bo)
 int lg_dma_init(struct lg_device *ldev);
 void lg_dma_fini(struct lg_device *ldev);
 void lg_engine_setup(struct lg_device *ldev);
+bool lg_engine_intact(struct lg_device *ldev);
 void lg_engine_reset(struct lg_device *ldev);
 u32 lg_pitch(struct lg_device *ldev);
 int lg_emit(struct lg_device *ldev, const u32 *dw, u32 n);

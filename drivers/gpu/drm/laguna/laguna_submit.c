@@ -85,6 +85,7 @@ struct lg_submit {
 	u32 render;		/* user bits of LG_3D_RENDER */
 	bool tex_valid;
 	bool tex_linear;	/* AGP texture: cache flush after primitives */
+	bool tex_mipmap;	/* LAGUNA_TEXPKT_MIPMAP texture bound */
 	u64 cost;		/* pixels queued in the display list batch */
 	u64 prim_cost;		/* pixels of the primitive being checked */
 	u32 tex_control;	/* pending palette load bit clear */
@@ -227,6 +228,7 @@ static int lg_pkt_context(struct lg_submit *s, const u32 *data)
 	s->render = LG_RENDER_DEFAULT;
 	s->tex_valid = false;
 	s->tex_linear = false;
+	s->tex_mipmap = false;
 	s->tex_control = 0;
 	s->tex_filter = 0;
 	s->ckey_high = 0;
@@ -392,6 +394,7 @@ static int lg_pkt_texture(struct lg_submit *s, const u32 *data)
 
 	s->tex_valid = true;
 	s->tex_linear = linear;
+	s->tex_mipmap = pkt.flags & LAGUNA_TEXPKT_MIPMAP;
 	s->tex_filter = (pkt.control & LAGUNA_TEX_BILINEAR) ? 0x03000000 : 0;
 	s->tex_control = pkt.control & LAGUNA_TEX_PALETTE_LOAD;
 	if (s->tex_control)
@@ -742,6 +745,15 @@ static int lg_pkt_prim(struct lg_submit *s, u32 *data, u32 ndw)
 			ret = lg_out(s, &data[pos], n + 1);
 			data[pos] &= ~bit26;
 			s->dl_waited = false;
+			/* The port path's wait after every packet with a
+			 * mipmapped texture (CLVMD3D 0xb00b8c71) in list form:
+			 * the engine stalled on back to back mipmapped blends
+			 */
+			if (!ret && tex && s->tex_mipmap && s->ldev->use_dl) {
+				u32 w = LG_DL_WAIT | LG_ES_TEX_BUSY;
+
+				ret = lg_out(s, &w, 1);
+			}
 			if (!ret)
 				ret = lg_batch_cost(s, s->prim_cost);
 			if (ret)
@@ -903,6 +915,7 @@ static int lg_submit_parse(struct lg_submit *s, u32 *cmds, u32 ndw)
 	s->ctx_valid = false;
 	s->tex_valid = false;
 	s->tex_linear = false;
+	s->tex_mipmap = false;
 	s->tex_control = 0;
 	s->tex_filter = 0;
 	s->ckey_high = 0;
@@ -1177,14 +1190,16 @@ int lg_engine_ioctl(struct drm_device *dev, void *data,
 		if (ldev->engine_owner && ldev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
-			/* A reset lockup leaves the engine idle, a locked up one
-			 * may still run: the owner must not program it then
+			/* Only a drained, paused engine is handed over: a
+			 * locked up one may still run its lists
 			 */
-			if (!lg_kick(ldev))
-				lg_wait_idle_locked(ldev);
-			ldev->engine_owner = file_priv;
-			if (ldev->locked_up)
+			ret = lg_kick(ldev);
+			if (!ret)
+				ret = lg_wait_idle_locked(ldev);
+			if (!ret && ldev->locked_up)
 				ret = -EIO;
+			if (!ret)
+				ldev->engine_owner = file_priv;
 		}
 		mutex_unlock(&ldev->submit_lock);
 		drm_dev_exit(idx);
@@ -1206,9 +1221,12 @@ void lg_engine_release(struct lg_device *ldev, struct drm_file *file_priv)
 	mutex_lock(&ldev->submit_lock);
 	if (ldev->engine_owner == file_priv) {
 		ldev->engine_owner = NULL;
-		/* The X driver may have set a mode or reset the chip */
+		/* The paused list processor restarts with the next batch; set up
+		 * again only after the X driver set a mode or reset the chip
+		 */
 		if (drm_dev_enter(&ldev->drm, &idx)) {
-			lg_engine_setup(ldev);
+			if (!lg_engine_intact(ldev))
+				lg_engine_setup(ldev);
 			drm_dev_exit(idx);
 		}
 		ldev->pio_render = 0;

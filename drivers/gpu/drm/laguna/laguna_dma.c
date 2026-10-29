@@ -123,6 +123,16 @@ static void lg_dl_setup(struct lg_device *ldev)
 	ldev->dl_paused = false;
 }
 
+/* The engine clock and list base as programmed (CLGDD32 qmInit once) */
+bool lg_engine_intact(struct lg_device *ldev)
+{
+	u32 clk = LG_READ(LG_ENGINE_CLOCK);
+
+	return (clk & 0xff) == 0xc0 &&
+	       (ldev->rev < 2 || (clk & 0x03000000) == 0x03000000) &&
+	       (!ldev->use_dl || LG_READ(LG_DL_BASE) == ldev->dl_bus);
+}
+
 /* Called with the engine idle, after the X driver had it */
 void lg_engine_setup(struct lg_device *ldev)
 {
