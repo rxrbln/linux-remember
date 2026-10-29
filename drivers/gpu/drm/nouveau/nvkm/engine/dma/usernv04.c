@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -79,6 +80,13 @@ nv04_dmaobj_bind(struct nvkm_dmaobj *base, struct nvkm_gpuobj *parent,
 		u32 tgt = (dmaobj->base.target == NV_MEM_TARGET_VRAM) ? 2 : 3;
 		u32 npages = (u32)((adjust + length) >> 12) + 1;
 		u32 i;
+
+		/* target 2 addresses VRAM through its bus window: the RM writer
+		 * (nv3rm.vxd fcn 0x143ad) gets the ICD's whole-VRAM texture
+		 * ctxdma as the framebuffer bus base, VRAM offsets would hit
+		 * system memory (hw verified) */
+		if (tgt == 2)
+			offset += device->func->resource_addr(device, NVKM_BAR1_FB);
 
 		/* Always build the full per-page table (rivafb builds the whole-VRAM
 		 * table at PRAMIN[0x502+i]); the NV3 pusher TLB does per-page lookups,
