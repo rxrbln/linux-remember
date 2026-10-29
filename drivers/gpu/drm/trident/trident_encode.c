@@ -202,7 +202,7 @@ static u32 tr_enc_attrs(const struct tr_enc_state *s, u32 *words)
 /*
  * One Bresenham edge (start, step words) in canonical form; returns its
  * start row; fails (-1) unless its x stays on the target over the given
- * number of rows.
+ * number of rows (at least one).
  */
 static int tr_enc_edge(const struct tr_enc_state *s, const u32 *w, u32 rows,
 		       u32 *y0)
@@ -216,9 +216,13 @@ static int tr_enc_edge(const struct tr_enc_state *s, const u32 *w, u32 rows,
 	    w[2] != ((b << 16) | i) || x0 > s->width)
 		return -1;
 
-	/* whole steps plus the carries of the fraction, one more for rounding */
-	reach = i * rows + ((b * (rows + 1)) >> 11) + 1;
-	if (left ? reach > x0 + 1 : x0 + reach > s->width + 1)
+	/*
+	 * The error starts at -B (the DDX line setup), so the walked x carries
+	 * no earlier than the edge itself: whole steps plus the carries of the
+	 * fraction over the rows after the first.
+	 */
+	reach = i * (rows - 1) + ((b * (rows - 1)) >> 11);
+	if (left ? reach > x0 : x0 + reach > s->width)
 		return -1;
 	return 0;
 }

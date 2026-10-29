@@ -173,9 +173,17 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 		return TR_REJECT(s, "context %ux%u cpp %u flags 0x%x", pkt.width,
 				 pkt.height, pkt.cpp, pkt.flags);
 
+	/*
+	 * One pixel after the last row in case spans include their right end;
+	 * the engine also clips to the target (0x2130), not relied upon here.
+	 */
 	ret = tr_check_rect(s, pkt.color_bo, pkt.color_offset, pkt.color_pitch,
 			    pkt.cpp, 0, 0, pkt.width, pkt.height,
 			    TRIDENT_SUBMIT_BO_WRITE, &st.color_base);
+	if (!ret)
+		ret = tr_lookup_bo(s, pkt.color_bo, pkt.color_offset,
+				   (u64)pkt.height * pkt.color_pitch + pkt.cpp,
+				   TRIDENT_SUBMIT_BO_WRITE, &st.color_base);
 	if (ret)
 		return ret;
 	st.pitch_px = pkt.color_pitch / pkt.cpp;
@@ -208,6 +216,12 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 				    pkt.height, TRIDENT_SUBMIT_BO_READ |
 				    (st.zwrite ? TRIDENT_SUBMIT_BO_WRITE : 0),
 				    &st.depth_base);
+		if (!ret)
+			ret = tr_lookup_bo(s, pkt.depth_bo, pkt.depth_offset,
+					   (u64)pkt.height * st.pitch_px * 2 + 2,
+					   TRIDENT_SUBMIT_BO_READ |
+					   (st.zwrite ? TRIDENT_SUBMIT_BO_WRITE : 0),
+					   &st.depth_base);
 		if (ret)
 			return ret;
 		st.depth = true;

@@ -28,7 +28,7 @@
 #define TGE_CMD				0x2120	/* opcode FIFO */
 #define TGE_FIRE			0x2124	/* starts 2D ops, 3D batch mode */
 #define TGE_TEXCTRL			0x2128	/* palette control, 0 for RGB */
-#define TGE_EXTENT			0x2130	/* clip ((w-1) << 16) | (h-1) */
+#define TGE_EXTENT			0x2130	/* clip bottom right (y << 16 | x) */
 #define TGE_COLOR_FG			0x2144	/* fill colour, replicated */
 #define TGE_COLOR_BG			0x2148
 #define TGE_PAT0			0x2150
@@ -48,7 +48,7 @@
 #define TGE_STATUS_FIFO_FULL		0x00800000
 
 /* TGE_CMD opcodes */
-#define TGE_OP_COMMIT			0x10000000u	/* closes a surface setup */
+#define TGE_OP_COMMIT			0x10000000u	/* clip top left (y << 16 | x) */
 #define TGE_OP_DSTBPP(sel)		(0x40000000u | (sel))	/* 0 8, 1 16, 2 32 bpp */
 #define TGE_DSTBPP_DITHER		0x8
 #define TGE_OP_3D_SETUP			0x50000000u
