@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-2.0 OR MIT */
+/*
+ * Graphics engine register sequences of the Trident 3DImage 9750/9850.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Pure translation of validated operations into register writes, without
+ * kernel dependencies so tools/trident-encode-test.c checks it on the host.
+ * Addresses are video memory byte offsets resolved by the caller.
+ */
+#ifndef __TRIDENT_ENCODE_H__
+#define __TRIDENT_ENCODE_H__
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#else
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef int32_t s32;
+#endif
+
+struct tr_enc {
+	void (*out)(struct tr_enc *e, u32 reg, u32 val);
+};
+
+/* Window coordinates 12.4, the other fields as in struct drm_trident_vertex */
+struct tr_enc_vertex {
+	u32 x, y;
+	u32 z;
+	u32 argb;
+	s32 u, v;
+	u32 w;
+};
+
+struct tr_enc_state {
+	u32 color_base;
+	u32 pitch_px;
+	u32 width, height;
+	u32 cpp;
+	bool depth;
+	u32 depth_base;
+	u32 zfunc;
+	bool zwrite;
+	bool tex;
+	u32 tex_base;
+	u32 tex_log2w, tex_log2h;
+	bool perspective;
+	bool modulate;
+};
+
+u32 tr_enc_bpp_sel(u32 cpp);
+
+void tr_enc_surface_2d(struct tr_enc *e, u32 src_base, u32 src_pitch_px,
+		       u32 dst_base, u32 dst_pitch_px, u32 cpp);
+void tr_enc_fill(struct tr_enc *e, u32 x, u32 y, u32 w, u32 h, u32 color,
+		 u32 cpp);
+void tr_enc_copy(struct tr_enc *e, u32 sx, u32 sy, u32 dx, u32 dy, u32 w,
+		 u32 h, bool same_surface);
+
+void tr_enc_3d_state(struct tr_enc *e, const struct tr_enc_state *s);
+void tr_enc_tri_begin(struct tr_enc *e, const struct tr_enc_state *s);
+void tr_enc_tri(struct tr_enc *e, const struct tr_enc_state *s,
+		const struct tr_enc_vertex v[3]);
+void tr_enc_tri_end(struct tr_enc *e);
+
+#endif /* __TRIDENT_ENCODE_H__ */

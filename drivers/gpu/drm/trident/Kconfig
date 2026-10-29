@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_TRIDENT
-	tristate "Trident 3DImage 9750/9850 (render-only)"
-	depends on DRM && PCI && MMU
+	tristate "Trident 3DImage 9750/9850 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
 	help
-	  Render-only DRM driver for the Trident 3DImage 9750/9850 (PCI
-	  1023:9750/9850).  Provides VRAM buffer objects and graphics-engine
-	  command submission via a render node; modesetting is left to the
-	  xf86-video-trident UMS DDX.  Choose M for a module (trident.ko).
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the graphics engine of the Trident 3DImage
+	  9750 and 9850, used by the Mesa trident DRI2 driver. Display is
+	  left to the X driver.
+
+	  The same PCI IDs are claimed by tridentfb, only one of the two
+	  drivers can bind to a card.
+
+	  If M is selected, the module will be called trident.

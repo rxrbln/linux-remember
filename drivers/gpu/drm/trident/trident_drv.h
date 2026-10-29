@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0 OR MIT */
 /*
- * Trident 3DImage 9750/9850 render-only DRM driver.
+ * Trident 3DImage 9750/9850 render driver.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -9,67 +9,123 @@
 
 #include <linux/io.h>
 #include <linux/mutex.h>
+#include <linux/wait.h>
+
 #include <drm/drm_device.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem.h>
-#include <drm/drm_mm.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
+#include <drm/trident_drm.h>
+#include <drm/ttm/ttm_bo.h>
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_placement.h>
 
 #include "trident_regs.h"
 
+#define DRIVER_AUTHOR		"René Rebe"
+#define DRIVER_NAME		"trident"
+#define DRIVER_DESC		"Trident 3DImage 3D"
+
+#define DRIVER_MAJOR		1
+#define DRIVER_MINOR		0
+#define DRIVER_PATCHLEVEL	0
+
+#define TRIDENT_MAX_SUBMIT_BOS		65536
+#define TRIDENT_MAX_SUBMIT_SIZE		(4 * 1024 * 1024)
+#define TRIDENT_MAX_COORD		2048
+#define TRIDENT_MAX_PITCH_PX		4096
+#define TRIDENT_MAX_TEX_LOG2		10
+
 struct trident_device {
 	struct drm_device drm;
-	struct pci_dev *pdev;
+	struct ttm_device bdev;
 
-	void __iomem *mmio;		/* BAR1: VGA + graphics engine	*/
-	void __iomem *mmio_vram;	/* BAR0: VRAM, CPU WC mapping	*/
-	resource_size_t vram_base;	/* BAR0 physical		*/
-	resource_size_t vram_size;	/* detected usable VRAM		*/
+	void __iomem *mmio;		/* BAR1: VGA + graphics engine */
+	resource_size_t fb_base;	/* BAR0 */
+	resource_size_t vram_size;	/* installed */
+	resource_size_t managed_size;	/* for buffer objects */
+	u16 chip;
+	int wc_cookie;
 
-	struct drm_mm vram_mm;		/* VRAM range allocator		*/
-	struct mutex vram_lock;
+	/* Serialises engine access, the reservation and the engine owner */
+	struct mutex submit_lock;
+	bool dead;			/* the engine did not recover */
 
-	struct mutex fifo_lock;		/* serialises engine submits	*/
-	u32 fence_seqno;		/* last submitted/completed	*/
+	/* DRM master owning the MMIO engine */
+	struct drm_file *engine_owner;
+	wait_queue_head_t engine_queue;
+
+	/* Scanout or console area pinned at the start of video memory */
+	struct trident_bo *reserve_bo;
+	struct drm_file *reserve_owner;
 };
 
-#define to_trident(ddev) container_of(ddev, struct trident_device, drm)
-
-/* VRAM-backed GEM object */
 struct trident_bo {
-	struct drm_gem_object base;
-	struct drm_mm_node vram;	/* offset/size within BAR0	*/
-	bool pinned;
+	struct ttm_buffer_object tbo;
+	struct ttm_placement placement;
+	struct ttm_place place;
+	u32 domain;
 };
 
-#define to_trident_bo(obj) container_of(obj, struct trident_bo, base)
-
-/* register access (BAR1) */
-static inline u32 tr_rd(struct trident_device *tdev, u32 reg)
+static inline struct trident_device *to_trident(struct drm_device *dev)
 {
-	return ioread32(tdev->mmio + reg);
+	return container_of(dev, struct trident_device, drm);
 }
 
-static inline void tr_wr(struct trident_device *tdev, u32 reg, u32 val)
+static inline struct trident_device *bdev_to_trident(struct ttm_device *bdev)
 {
-	iowrite32(val, tdev->mmio + reg);
+	return container_of(bdev, struct trident_device, bdev);
 }
 
-/* VGA-extension register helpers (SR/CR/GR index+data in the BAR1 window) */
-u8 trident_vga_rd(struct trident_device *tdev, u16 port);
-void trident_vga_wr(struct trident_device *tdev, u16 port, u8 val);
-u8 trident_sr_rd(struct trident_device *tdev, u8 idx);
-void trident_sr_wr(struct trident_device *tdev, u8 idx, u8 val);
+static inline struct trident_bo *to_trident_bo(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct trident_bo, tbo.base);
+}
 
-/* engine */
-int trident_engine_idle(struct trident_device *tdev, long timeout_us);
+static inline struct trident_bo *ttm_to_trident_bo(struct ttm_buffer_object *tbo)
+{
+	return container_of(tbo, struct trident_bo, tbo);
+}
 
-/* bo */
-struct trident_bo *trident_bo_create(struct trident_device *tdev, u64 size,
-				     u32 align, u32 domain);
-int trident_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
-			    struct drm_mode_create_dumb *args);
+/* Video memory address of a buffer validated into VRAM */
+static inline u32 trident_bo_vram_offset(struct trident_bo *bo)
+{
+	return bo->tbo.resource->start << PAGE_SHIFT;
+}
 
-/* ioctls */
-extern const struct drm_ioctl_desc trident_ioctls[];
-extern const int trident_num_ioctls;
+#define TR_READ(reg)		readl(tdev->mmio + (reg))
+#define TR_WRITE(reg, val)	writel(val, tdev->mmio + (reg))
+
+				/* trident_drv.c */
+void trident_enable_mmio(struct trident_device *tdev);
+
+				/* trident_ttm.c */
+int trident_ttm_init(struct trident_device *tdev);
+void trident_ttm_fini(struct trident_device *tdev);
+int trident_bo_create(struct trident_device *tdev, u64 size, u32 domain,
+		      struct trident_bo **pbo);
+void trident_bo_put(struct trident_bo *bo);
+void trident_bo_placement(struct trident_bo *bo, u32 domain);
+int trident_gem_create_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file_priv);
+int trident_gem_mmap_ioctl(struct drm_device *dev, void *data,
+			   struct drm_file *file_priv);
+int trident_gem_wait_ioctl(struct drm_device *dev, void *data,
+			   struct drm_file *file_priv);
+int trident_fb_reserve_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file_priv);
+int trident_reserve_console(struct trident_device *tdev);
+void trident_reserve_file_close(struct trident_device *tdev,
+				struct drm_file *file_priv);
+
+				/* trident_submit.c */
+int trident_submit_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+int trident_engine_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+void trident_engine_release(struct trident_device *tdev,
+			    struct drm_file *file_priv);
+int trident_wait_idle_locked(struct trident_device *tdev);
 
 #endif /* __TRIDENT_DRV_H__ */
