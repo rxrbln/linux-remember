@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -34,7 +35,17 @@
 struct nv04_sw_chan {
 	struct nvkm_sw_chan base;
 	atomic_t ref;
+	atomic_t pending;	/* NV03: last fence submitted by PIO */
 };
+
+/* NV03 fences complete lazily: the PIO submitter has written everything a
+ * fence follows into the FIFO, so the hw being idle retires them */
+static bool
+nv03_sw_idle(struct nvkm_device *device)
+{
+	return (nvkm_rd32(device, 0x003214) & 0x00000010) &&
+	       !(nvkm_rd32(device, 0x4006b0) & 0x00000001);
+}
 
 /*******************************************************************************
  * software object classes
@@ -50,6 +61,12 @@ nv04_nvsw_mthd_get_ref(struct nvkm_nvsw *nvsw, void *data, u32 size)
 	int ret = -ENOSYS;
 
 	if (!(ret = nvif_unpack(ret, &data, &size, args->v0, 0, 0, false))) {
+		struct nvkm_device *device = chan->base.sw->engine.subdev.device;
+
+		if (device->card_type == NV_03 &&
+		    atomic_read(&chan->pending) != atomic_read(&chan->ref) &&
+		    nv03_sw_idle(device))
+			atomic_set(&chan->ref, atomic_read(&chan->pending));
 		args->v0.ref = atomic_read(&chan->ref);
 	}
 
@@ -91,7 +108,10 @@ nv04_sw_chan_mthd(struct nvkm_sw_chan *base, int subc, u32 mthd, u32 data)
 
 	switch (mthd) {
 	case 0x0150:
-		atomic_set(&chan->ref, data);
+		if (chan->base.sw->engine.subdev.device->card_type == NV_03)
+			atomic_set(&chan->pending, data);
+		else
+			atomic_set(&chan->ref, data);
 		return true;
 	default:
 		break;

@@ -338,10 +338,8 @@ nv03_fifo_pio_submit(struct nvkm_fifo *fifo, int chid, const u32 *push,
 					goto next;
 			} else
 			if (ctx & 0x80000000) {
-				/* fences must not signal before the queued hw work */
-				ret = nv03_fifo_pio_idle(device);
-				if (ret)
-					break;
+				/* fences only record, sw/nv04 completes them once
+				 * the hw is idle */
 				nvkm_sw_mthd(device->sw, chid, subc, mthd, data);
 				goto next;
 			} else
