@@ -51,6 +51,20 @@ static u32 trident_cmd_status(struct trident_device *tdev)
 	       TR_READ(TGE_DMA_STATUS) | TR_READ(TGE_DMA_STATUS);
 }
 
+/* The list finished: spin first, as the engine waits (trident_wait_status) */
+static int trident_cmd_wait(struct trident_device *tdev)
+{
+	u32 status;
+
+	if (!read_poll_timeout_atomic(trident_cmd_status, status,
+				      !(status & TGE_DMA_BUSY), 1, 5000, false,
+				      tdev))
+		return 0;
+	return read_poll_timeout(trident_cmd_status, status,
+				 !(status & TGE_DMA_BUSY), 100,
+				 TRIDENT_CMD_TIMEOUT_US, false, tdev);
+}
+
 int trident_cmd_init(struct trident_device *tdev)
 {
 	struct pci_dev *pdev = to_pci_dev(tdev->drm.dev);
@@ -138,11 +152,10 @@ int trident_cmd_flush(struct trident_device *tdev)
 
 	/* the list is written before the engine fetches it */
 	wmb();
-	if (readx_poll_timeout(trident_cmd_status, tdev, status,
-			       !(status & TGE_DMA_BUSY), 1, TRIDENT_CMD_TIMEOUT_US) ||
-	    readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
-			       !(status & (TGE_STATUS_BUSY_MASK | TGE_STATUS_FLIP)),
-			       1, TRIDENT_CMD_TIMEOUT_US))
+	if (trident_cmd_wait(tdev) ||
+	    trident_wait_status(tdev, TGE_STATUS,
+				TGE_STATUS_BUSY_MASK | TGE_STATUS_FLIP, 0,
+				TRIDENT_CMD_TIMEOUT_US, &status))
 		goto stuck;
 
 	TR_WRITE(TGE_DMA_CTRL, 0xffffffff);
@@ -151,8 +164,7 @@ int trident_cmd_flush(struct trident_device *tdev)
 	TR_WRITE(TGE_DMA_BLEN, blen);
 	TR_WRITE(TGE_DMA_START, TGE_DMA_GO);
 
-	if (readx_poll_timeout(trident_cmd_status, tdev, status,
-			       !(status & TGE_DMA_BUSY), 1, TRIDENT_CMD_TIMEOUT_US))
+	if (trident_cmd_wait(tdev))
 		goto stuck;
 	return 0;
 

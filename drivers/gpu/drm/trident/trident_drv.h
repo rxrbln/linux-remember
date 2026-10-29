@@ -142,6 +142,8 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 void trident_engine_release(struct trident_device *tdev,
 			    struct drm_file *file_priv);
 int trident_wait_idle_locked(struct trident_device *tdev);
+int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
+			u32 want, u32 timeout_us, u32 *status);
 int trident_cmd_init(struct trident_device *tdev);
 int trident_cmd_out(struct trident_device *tdev, u32 reg, u32 val);
 int trident_cmd_flush(struct trident_device *tdev);

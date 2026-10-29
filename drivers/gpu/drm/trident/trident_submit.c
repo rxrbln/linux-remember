@@ -59,6 +59,24 @@ struct trident_submit {
  * Engine access
  */
 
+/*
+ * Engine status waits spin first, as the vendor HAL does: with a periodic
+ * tick every sleep of a sleeping poll lasts a whole tick (3.3 ms at 300 Hz).
+ * Waits longer than TRIDENT_SPIN_US (large fills) sleep.
+ */
+#define TRIDENT_SPIN_US			5000
+
+int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
+			u32 want, u32 timeout_us, u32 *status)
+{
+	if (!readl_poll_timeout_atomic(tdev->mmio + reg, *status,
+				       (*status & mask) == want, 1,
+				       TRIDENT_SPIN_US))
+		return 0;
+	return readl_poll_timeout(tdev->mmio + reg, *status,
+				  (*status & mask) == want, 100, timeout_us);
+}
+
 static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 {
 	struct trident_submit *s = container_of(e, struct trident_submit, enc);
@@ -72,9 +90,8 @@ static void tr_out(struct tr_enc *e, u32 reg, u32 val)
 		s->err = trident_cmd_out(tdev, reg, val);
 		return;
 	}
-	if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
-			       (status & TGE_STATUS_FIFO) == room, 1,
-			       TRIDENT_FIFO_TIMEOUT_US)) {
+	if (trident_wait_status(tdev, TGE_STATUS, TGE_STATUS_FIFO, room,
+				TRIDENT_FIFO_TIMEOUT_US, &status)) {
 		s->err = -EIO;
 		return;
 	}
@@ -96,9 +113,8 @@ int trident_wait_idle_locked(struct trident_device *tdev)
 	if (tdev->dead)
 		return -EIO;
 	for (i = 0; i < TRIDENT_IDLE_CONFIRM; i++) {
-		if (readl_poll_timeout(tdev->mmio + TGE_STATUS, status,
-				       !(status & TGE_STATUS_BUSY_MASK), 10,
-				       TRIDENT_IDLE_TIMEOUT_US)) {
+		if (trident_wait_status(tdev, TGE_STATUS, TGE_STATUS_BUSY_MASK, 0,
+					TRIDENT_IDLE_TIMEOUT_US, &status)) {
 			drm_err(&tdev->drm, "engine lockup (status 0x%08x)\n",
 				status);
 			tdev->dead = true;
