@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -129,6 +130,10 @@ nvkm_lockvgac(struct nvkm_device *device, bool lock)
 {
 	bool locked = !nvkm_rdvgac(device, 0, 0x1f);
 	u8 data = lock ? 0x99 : 0x57;
+	/* NV03 locks its extended crtc regs through SR06 (rivafb nv3LockUnlock) */
+	if (device->card_type == NV_03)
+		nvkm_wrvgas(device, 0, 0x06, data);
+	else
 	if (device->card_type < NV_50)
 		nvkm_wrvgac(device, 0, 0x1f, data);
 	else

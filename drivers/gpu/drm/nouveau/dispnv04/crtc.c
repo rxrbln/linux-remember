@@ -127,6 +127,37 @@ static void nv_crtc_calc_state_ext(struct drm_crtc *crtc, struct drm_display_mod
 	struct nvkm_pll_vals *pv = &regp->pllvals;
 	struct nvbios_pll pll_lim;
 
+	/* NV03: rivafb CalcVClock with the NV3 limits (M max 12/13, P max 3,
+	 * VCO 128-256 MHz), pllsel 0x10010100 (CalcStateExt NV_ARCH_03) */
+	if (drm->client.device.info.chipset < 0x04) {
+		struct nvif_object *device = &drm->client.device.object;
+		unsigned crystal = (nvif_rd32(device, NV_PEXTDEV_BOOT_0) & 0x40) ?
+				   14318 : 13500;
+		unsigned lowM = crystal == 13500 ? 7 : 8;
+		unsigned highM = lowM + 5, M, N, P, freq, delta, best = ~0;
+
+		for (P = 0; P <= 3; P++) {
+			if ((dot_clock << P) < 128000 || (dot_clock << P) > 256000)
+				continue;
+			for (M = lowM; M <= highM; M++) {
+				N = (dot_clock << P) * M / crystal;
+				if (N > 255)
+					continue;
+				freq = (crystal * N / M) >> P;
+				delta = freq > dot_clock ? freq - dot_clock : dot_clock - freq;
+				if (delta < best) {
+					best = delta;
+					pv->M1 = M;
+					pv->N1 = N;
+					pv->log2P = P;
+				}
+			}
+		}
+		pv->NM2 = 0;
+		state->pllsel = 0x10010100;
+		return;
+	}
+
 	if (nvbios_pll_parse(bios, nv_crtc->index ? PLL_VPLL1 : PLL_VPLL0,
 			    &pll_lim))
 		return;
@@ -588,8 +619,10 @@ nv_crtc_mode_set_regs(struct drm_crtc *crtc, struct drm_display_mode * mode)
 		regp->nv10_cursync = (1 << 25);
 
 	regp->ramdac_gen_ctrl = NV_PRAMDAC_GENERAL_CONTROL_BPC_8BITS |
-				NV_PRAMDAC_GENERAL_CONTROL_VGA_STATE_SEL |
-				NV_PRAMDAC_GENERAL_CONTROL_PIXMIX_ON;
+				NV_PRAMDAC_GENERAL_CONTROL_VGA_STATE_SEL;
+	/* rivafb: no DirectColor pixmix on NV03 (general = 0x00100100) */
+	if (drm->client.device.info.chipset >= 0x04)
+		regp->ramdac_gen_ctrl |= NV_PRAMDAC_GENERAL_CONTROL_PIXMIX_ON;
 	if (fb->format->depth == 16)
 		regp->ramdac_gen_ctrl |= NV_PRAMDAC_GENERAL_CONTROL_ALT_MODE_SEL;
 	if (drm->client.device.info.chipset >= 0x11)
@@ -884,6 +917,16 @@ nv04_crtc_do_mode_set_base(struct drm_crtc *crtc,
 	crtc_wr_cio_state(crtc, regp, NV_CIO_CRE_RPC0_INDEX);
 	crtc_wr_cio_state(crtc, regp, NV_CIO_CR_OFFSET_INDEX);
 	crtc_wr_cio_state(crtc, regp, NV_CIO_CRE_42);
+
+	/* NV03 scans out with the width (32 pixel units) and depth set in
+	 * PFB_CONFIG (rivafb CalcStateExt NV_ARCH_03 config) */
+	if (drm->client.device.info.chipset < 0x04) {
+		int cpp = drm_fb->format->cpp[0];
+
+		nvif_wr32(&drm->client.device.object, 0x100200,
+			  ((drm_fb->pitches[0] / cpp + 31) / 32) |
+			  min(cpp, 3) << 8 | 0x1000);
+	}
 
 	/* Update the framebuffer location. */
 	regp->fb_start = nv_crtc->fb.offset & ~3;

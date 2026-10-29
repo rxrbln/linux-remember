@@ -1,5 +1,6 @@
 /*
  * Copyright 2008 Stuart Bennett
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -353,6 +354,22 @@ static inline void
 nv_set_crtc_base(struct drm_device *dev, int head, uint32_t offset)
 {
 	struct nouveau_drm *drm = nouveau_drm(dev);
+
+	/* NV03 has no PCRTC_START: dword start address in the VGA CRTC
+	 * 0x0d/0x0c, 0x19[4:0] and 0x2d[6:5] (rivafb SetStartAddress3) */
+	if (drm->client.device.info.chipset < 0x04) {
+		uint32_t start = offset >> 2;
+		int rpc0 = NVReadVgaCrtc(dev, head, NV_CIO_CRE_RPC0_INDEX);
+		int heb = NVReadVgaCrtc(dev, head, NV_CIO_CRE_HEB__INDEX);
+
+		NVWriteVgaCrtc(dev, head, NV_CIO_CR_SA_LO_INDEX, start & 0xff);
+		NVWriteVgaCrtc(dev, head, NV_CIO_CR_SA_HI_INDEX, (start >> 8) & 0xff);
+		NVWriteVgaCrtc(dev, head, NV_CIO_CRE_RPC0_INDEX,
+			       (rpc0 & ~0x1f) | ((start >> 16) & 0x1f));
+		NVWriteVgaCrtc(dev, head, NV_CIO_CRE_HEB__INDEX,
+			       (heb & ~0x60) | ((start >> 16) & 0x60));
+		return;
+	}
 
 	NVWriteCRTC(dev, head, NV_PCRTC_START, offset);
 

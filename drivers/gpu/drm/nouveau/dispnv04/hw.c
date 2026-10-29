@@ -1,5 +1,6 @@
 /*
  * Copyright 2006 Dave Airlie
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * Copyright 2007 Maarten Maathuis
  * Copyright 2007-2009 Stuart Bennett
  *
@@ -774,7 +775,10 @@ nv_load_state_ext(struct drm_device *dev, int head,
 		wr_cio_state(dev, head, regp, NV_CIO_CRE_86);
 	}
 
-	NVWriteCRTC(dev, head, NV_PCRTC_START, regp->fb_start);
+	if (drm->client.device.info.chipset < 0x04)
+		nv_set_crtc_base(dev, head, regp->fb_start);
+	else
+		NVWriteCRTC(dev, head, NV_PCRTC_START, regp->fb_start);
 }
 
 static void
