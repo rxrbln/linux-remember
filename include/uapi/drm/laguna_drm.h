@@ -152,8 +152,9 @@ struct drm_laguna_pkt_context {
  */
 #define LAGUNA_REG_RENDER		0x4104
 #	define LAGUNA_RENDER_BLEND_SRCALPHA	0x00009000	/* src alpha, 1 - src alpha */
+#	define LAGUNA_RENDER_BLEND_TEXALPHA	0x00008800	/* the same, alpha of 4444 / 8888 textures */
 #	define LAGUNA_RENDER_FOG		0x0000b000
-#	define LAGUNA_RENDER_BLEND_MASK		0x0000f000
+#	define LAGUNA_RENDER_BLEND_MASK		0x0000f800
 #	define LAGUNA_RENDER_ZFUNC_SHIFT	20
 #	define LAGUNA_RENDER_ZFUNC_MASK		(0x7 << 20)
 #	define LAGUNA_RENDER_ZFUNC_GEQUAL	(0x0 << 20)
@@ -188,6 +189,7 @@ struct drm_laguna_pkt_context {
 #define LAGUNA_TEX_FORMAT_ARGB8888	(0x6 << 8)
 #define LAGUNA_TEX_FORMAT_ARGB4444	(0xc << 8)
 #define LAGUNA_TEX_PALETTE_LOAD		0x00010000	/* after a palette packet */
+#define LAGUNA_TEX_ALPHA1		0x00300000	/* 1555 alpha bit in blending */
 #define LAGUNA_TEX_BILINEAR		0x00040000
 
 struct drm_laguna_pkt_texture {

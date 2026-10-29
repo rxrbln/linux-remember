@@ -25,7 +25,7 @@
 #define LG_TEX_USER_MASK	(0x7 << LAGUNA_TEX_WIDTH_SHIFT | LAGUNA_TEX_CLAMP_U | \
 				 0x7 << LAGUNA_TEX_HEIGHT_SHIFT | LAGUNA_TEX_CLAMP_V | \
 				 LAGUNA_TEX_FORMAT_MASK | LAGUNA_TEX_PALETTE_LOAD | \
-				 LAGUNA_TEX_BILINEAR)
+				 LAGUNA_TEX_BILINEAR | LAGUNA_TEX_ALPHA1)
 #define LG_TEX_MAX_CODE		5	/* 512 texels */
 
 /* Header flags seen per primitive in the vendor packets */
@@ -275,9 +275,12 @@ static int lg_pkt_state(struct lg_submit *s, const u32 *data, u32 ndw)
 		if (reg == LAGUNA_REG_RENDER) {
 			u32 blend = val & LAGUNA_RENDER_BLEND_MASK;
 
-			/* Blend modes of the HAL: alpha blend, fog */
+			/* Blend modes of the HAL: alpha blend by the iterated or
+			 * the texture alpha, fog
+			 */
 			if ((val & ~LG_RENDER_USER_MASK) ||
 			    (blend && blend != LAGUNA_RENDER_BLEND_SRCALPHA &&
+			     blend != LAGUNA_RENDER_BLEND_TEXALPHA &&
 			     blend != LAGUNA_RENDER_FOG))
 				return LG_REJECT(s, "render 0x%x", val);
 			s->render = val;
