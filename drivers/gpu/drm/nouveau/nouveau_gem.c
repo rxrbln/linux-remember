@@ -328,8 +328,9 @@ nouveau_gem_info(struct drm_file *file_priv, struct drm_gem_object *gem,
 
 		rep->offset = vma->addr;
 		ttm_bo_unreserve(&nvbo->bo);
-	} else
+	} else if (vmm->vmm.object.oclass >= NVIF_CLASS_VMM_NV50) {
 		rep->offset = 0;
+	}
 
 	rep->size = nvbo->bo.base.size;
 	rep->map_handle = drm_vma_node_offset_addr(&nvbo->bo.base.vma_node);
