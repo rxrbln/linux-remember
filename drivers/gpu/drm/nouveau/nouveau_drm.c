@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -911,7 +912,11 @@ static int nouveau_drm_probe(struct pci_dev *pdev,
 	if (ret)
 		goto fail_pci;
 
-	if (drm->client.device.info.ram_size <= 32 * 1024 * 1024)
+	/* NV03: no C8 scanout here, its native 15 bit format keeps the
+	 * console within the 2-8 MiB */
+	if (drm->client.device.info.chipset < 0x04)
+		format = drm_format_info(DRM_FORMAT_XRGB1555);
+	else if (drm->client.device.info.ram_size <= 32 * 1024 * 1024)
 		format = drm_format_info(DRM_FORMAT_C8);
 	else
 		format = NULL;

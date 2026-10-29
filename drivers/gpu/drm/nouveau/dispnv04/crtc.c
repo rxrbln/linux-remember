@@ -1,5 +1,6 @@
 /*
  * Copyright 1993-2003 NVIDIA, Corporation
+ * Copyright 2026 René Rebe <rene@exactco.de>
  * Copyright 2006 Dave Airlie
  * Copyright 2007 Maarten Maathuis
  *
@@ -1269,6 +1270,12 @@ static const uint32_t modeset_formats[] = {
         DRM_FORMAT_XRGB1555,
 };
 
+/* RIVA 128 scans out RGB555 only, no RGB565 (rivafb) */
+static const uint32_t nv03_modeset_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XRGB1555,
+};
+
 static const struct drm_plane_funcs nv04_primary_plane_funcs = {
 	DRM_PLANE_NON_ATOMIC_FUNCS,
 };
@@ -1303,11 +1310,18 @@ nv04_crtc_create(struct drm_device *dev, int crtc_num)
 	nv_crtc->save = nv_crtc_save;
 	nv_crtc->restore = nv_crtc_restore;
 
-	primary = __drm_universal_plane_alloc(dev, sizeof(*primary), 0, 0,
-					      &nv04_primary_plane_funcs,
-					      modeset_formats,
-					      ARRAY_SIZE(modeset_formats), NULL,
-					      DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (cli->device.info.chipset < 0x04)
+		primary = __drm_universal_plane_alloc(dev, sizeof(*primary), 0, 0,
+						      &nv04_primary_plane_funcs,
+						      nv03_modeset_formats,
+						      ARRAY_SIZE(nv03_modeset_formats),
+						      NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
+	else
+		primary = __drm_universal_plane_alloc(dev, sizeof(*primary), 0, 0,
+						      &nv04_primary_plane_funcs,
+						      modeset_formats,
+						      ARRAY_SIZE(modeset_formats), NULL,
+						      DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(primary)) {
 		ret = PTR_ERR(primary);
 		kfree(nv_crtc);

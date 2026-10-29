@@ -241,6 +241,21 @@ nv03_fifo_sw_exec(struct nvkm_fifo *fifo, int chid, u32 ctx, u32 mthd, u32 data)
 		return 0;
 	}
 
+	if ((hwclass == 0x57 || hwclass == 0x58) && mthd == 0x0300) {
+		/* D3D texture ctxdma: instance dword1 low half = DMA unit, and
+		 * the loaded copy if this object is current (RM fcn 0x37da3) */
+		u32 dma = nvkm_ramht_ctx(device->imem->ramht, chid, data) & 0xffff;
+
+		ret = nv03_fifo_pio_idle(device);
+		if (ret)
+			return ret;
+		ctx0 = nvkm_instmem_rd32(device->imem, inst + 4);
+		nvkm_instmem_wr32(device->imem, inst + 4, (ctx0 & 0xffff0000) | dma);
+		if ((nvkm_rd32(device, 0x400688) & 0xffff) == (ctx & 0xffff))
+			nvkm_wr32(device, 0x400680, dma);
+		return 0;
+	}
+
 	if (mthd == 0x0300) {
 		for (fmt = 0; fmt < ARRAY_SIZE(nv03_gr_format); fmt++) {
 			if (nv03_gr_format[fmt] == (data & 0xfeefffff))

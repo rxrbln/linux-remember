@@ -242,6 +242,13 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 		}
 	}
 
+	/* NV03 submits the ring by PIO, the ctxdma is never fetched through:
+	 * cover only the pushbuf, an NV3 ctxdma carries a page table */
+	if (device->info.chipset < 0x04) {
+		args.start += chan->push.addr;
+		args.limit = args.start + chan->push.buffer->bo.base.size - 1;
+	}
+
 	ret = nvif_object_ctor(&device->object, "abi16PushCtxDma", 0,
 			       NV_DMA_FROM_MEMORY, &args, sizeof(args),
 			       &chan->push.ctxdma);

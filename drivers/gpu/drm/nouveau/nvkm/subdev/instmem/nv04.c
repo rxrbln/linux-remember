@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -234,7 +235,8 @@ nv04_instmem_oneinit(struct nvkm_instmem *base)
 	 * first and keep them small; the vbios shadow follows above them.
 	 */
 	if (device->card_type == NV_03) {
-		ret = nvkm_ramht_new(device, 0x01000, 0, NULL, &imem->base.ramht);
+		/* 16 KiB = 256 buckets x 8 ways, hw only searches a bucket */
+		ret = nvkm_ramht_new(device, 0x04000, 0x1000, NULL, &imem->base.ramht);
 		if (ret)
 			return ret;
 		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST, 0x00200, 0, false,

@@ -148,6 +148,19 @@ nvkm_ramht_insert(struct nvkm_ramht *ramht, struct nvkm_object *object,
 		return -EEXIST;
 
 	co = ho = nvkm_ramht_hash(ramht, chid, handle);
+
+	/* NV03 hw searches only the ways of the hashed bucket (RM 0x1ba35) */
+	if (ramht->device->card_type == NV_03) {
+		u32 ways = ramht->size / 256, way;
+
+		for (way = 0; way < ways; way++) {
+			if (ramht->data[ho + way].chid < 0)
+				return nvkm_ramht_update(ramht, ho + way, object,
+							 chid, addr, handle, context);
+		}
+		return -ENOSPC;
+	}
+
 	do {
 		if (ramht->data[co].chid < 0) {
 			return nvkm_ramht_update(ramht, co, object, chid,

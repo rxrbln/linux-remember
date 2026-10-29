@@ -1565,7 +1565,8 @@ nv04_gr = {
 
 /* NV03 objects: hw class (RAMHT tag = 0x80 | hwclass, nv3rm.vxd class table)
  * and the instance words of rivafb's NVIDIA tables (riva_tbl.h, 15 bpp); the
- * four surface classes are rivafb's four surface slots */
+ * four surface classes are rivafb's four surface slots.  The D3D triangle
+ * uses the RM's word (fcn 0x2815b): no ROP, colour slot 2, zeta slot 3. */
 static const struct nv03_gr_class {
 	u16 oclass;
 	u8 hwclass;
@@ -1577,7 +1578,7 @@ static const struct nv03_gr_class {
 	{ 0x001f, 0x50, 0x10110200 },			/* blit */
 	{ 0x0021, 0x51, 0x10118200 },			/* ifc */
 	{ 0x0043, 0x42, 0x10110200 },			/* rop */
-	{ 0x0048, 0x57, 0x10419208, 0x00000140 },	/* d3d tri */
+	{ 0x0048, 0x57, 0x17401000 },			/* d3d tri */
 	{ 0x004b, 0x4c, 0x10110200 },			/* gdi */
 	{ 0x0058, 0x5c, 0x10100200 },			/* surface slot 0 */
 	{ 0x0059, 0x5c, 0x10210200 },			/* surface slot 1 */

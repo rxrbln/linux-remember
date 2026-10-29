@@ -1,5 +1,6 @@
 /*
  * Copyright 2013 Red Hat Inc.
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -35,6 +36,23 @@ nv04_ram_new(struct nvkm_fb *fb, struct nvkm_ram **pram)
 	u32 boot0 = nvkm_rd32(device, NV04_PFB_BOOT_0);
 	u64 size;
 	enum nvkm_ram_type type;
+
+	/* NV03 encodes PFB_BOOT_0 differently (rivafb nv3GetConfig): bit 5 =
+	 * SDRAM, [1:0] the amount; only the 128 ZX has a 2/4 MB SDRAM decode */
+	if (device->card_type == NV_03) {
+		u32 pmc = nvkm_rd32(device, 0x000000);
+
+		if (boot0 & 0x00000020) {
+			type = NVKM_RAM_TYPE_SDRAM;
+			size = 8;
+			if ((pmc & 0xf0) == 0x20 && (pmc & 0x0f) >= 0x02)
+				size = (boot0 & 3) == 2 ? 4 : (boot0 & 3) == 1 ? 2 : 8;
+		} else {
+			type = NVKM_RAM_TYPE_SGRAM;
+			size = (boot0 & 3) == 0 ? 8 : (boot0 & 3) == 2 ? 4 : 2;
+		}
+		return nvkm_ram_new_(&nv04_ram_func, fb, type, size << 20, pram);
+	}
 
 	if (boot0 & 0x00000100) {
 		size  = ((boot0 >> 12) & 0xf) * 2 + 2;
