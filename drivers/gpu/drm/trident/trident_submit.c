@@ -45,6 +45,7 @@ struct trident_submit {
 	bool st_dirty;		/* 3D state lost to a 2D operation */
 	bool batch;		/* triangles sent since the last list end */
 	bool key_on;		/* texture key enabled in the engine */
+	bool pixel_on;		/* 3D left its C8 word in the engine */
 	bool strip_ready;	/* a two pass draw left what the next one needs */
 };
 
@@ -182,13 +183,17 @@ static void tr_batch_close(struct trident_submit *s)
 	}
 }
 
-/* Close the triangle list and switch the texture key off */
+/* Close the triangle list, switch the texture key and C8 off */
 static void tr_end_3d(struct trident_submit *s)
 {
 	tr_batch_close(s);
 	if (s->key_on) {
 		tr_enc_key_off(&s->enc);
 		s->key_on = false;
+	}
+	if (s->pixel_on) {
+		tr_enc_pixel_off(&s->enc);
+		s->pixel_on = false;
 	}
 }
 
@@ -378,6 +383,7 @@ static int tr_pkt_tri(struct trident_submit *s, const u32 *data, u32 ndw)
 		tr_enc_tri(&s->enc, &s->st, &data[pos], len);
 	}
 	s->batch = true;
+	s->pixel_on = true;
 	return 0;
 }
 
@@ -429,6 +435,7 @@ static int tr_pkt_strip(struct trident_submit *s, const u32 *data, u32 ndw)
 	s->st_dirty = true;
 	s->strip_ready = true;
 	s->batch = true;
+	s->pixel_on = true;
 	return 0;
 }
 
@@ -468,6 +475,7 @@ static int tr_pkt_multi(struct trident_submit *s, const u32 *data, u32 ndw)
 	s->st_dirty = true;
 	s->strip_ready = true;
 	s->batch = true;
+	s->pixel_on = true;
 	return 0;
 }
 
@@ -499,6 +507,7 @@ static int tr_pkt_vtx(struct trident_submit *s, const u32 *data, u32 ndw)
 	}
 	tr_enc_vtx(&s->enc, &s->st, data, ndw);
 	s->batch = true;
+	s->pixel_on = true;
 	return 0;
 }
 
@@ -530,6 +539,7 @@ static int tr_pkt_lines(struct trident_submit *s, const u32 *data, u32 ndw)
 	}
 	tr_enc_lines(&s->enc, &s->st, &data[1], ndw - 1, point);
 	s->batch = true;
+	s->pixel_on = true;
 	return 0;
 }
 

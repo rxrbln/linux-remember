@@ -88,6 +88,7 @@
 #define TGE_OP_PIXEL_ADD		0xB2000011u	/* blend ONE, ONE */
 #define TGE_OP_ZFUNC_EQUAL		0x2
 #define TGE_OP_PIXEL_MODULATE		0xB0800008u	/* replaces C8 for texture modulate */
+#define TGE_OP_PIXEL_PLAIN		0xB0800001u	/* the vendor's decal word: no blend, test or fog */
 #define TGE_OP_TEXFMT			0xD0000000u	/* E0 */
 #define TGE_TEXFMT_WRAP			0x01400000u
 #define TGE_TEXFMT_CLAMP		0x02800000u

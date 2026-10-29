@@ -104,5 +104,6 @@ void tr_enc_strip(struct tr_enc *e, const struct tr_enc_state *s,
 		  const struct tr_enc_strip *k, const u32 *w1, u32 n1,
 		  const u32 *w2, u32 n2);
 void tr_enc_key_off(struct tr_enc *e);
+void tr_enc_pixel_off(struct tr_enc *e);
 
 #endif /* __TRIDENT_ENCODE_H__ */

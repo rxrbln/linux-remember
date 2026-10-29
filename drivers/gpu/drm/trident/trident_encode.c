@@ -443,6 +443,14 @@ void tr_enc_key_off(struct tr_enc *e)
 	OUT(TGE_CMD, TGE_OP_TEXKEY);
 }
 
+/* C8 also applies to 2D fills (fog tints them, seen on a 9750) and the X
+ * driver never writes it: plain again before 2D
+ */
+void tr_enc_pixel_off(struct tr_enc *e)
+{
+	OUT(TGE_CMD, TGE_OP_PIXEL_PLAIN);
+}
+
 /* After the last triangle: the fog colour six times pushes the pipeline */
 void tr_enc_tri_end(struct tr_enc *e, const struct tr_enc_state *s)
 {
