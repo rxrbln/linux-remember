@@ -1330,6 +1330,37 @@ nv04_gr_init(struct nvkm_gr *base)
 	struct nv04_gr *gr = nv04_gr(base);
 	struct nvkm_device *device = gr->base.engine.subdev.device;
 
+	/* NV03 PGRAPH is not NV04: the NV04 DEBUG values below mis-initialise it,
+	 * and enabling all PGRAPH interrupts (INTR_EN=~0) on it storms and silently
+	 * hard-locks the machine.  Port rivafb's exact NV3 init (nv3TablePGRAPH,
+	 * riva_tbl.h), applied in order; INTR_EN (0x400140) stays masked (0). */
+	if (device->card_type == NV_03) {
+		static const struct { u32 reg, val; } nv3[] = {
+			{ 0x400080, 0x1230001f }, { 0x400084, 0x10113000 },
+			{ 0x400088, 0x1131f101 }, { 0x40008c, 0x0100f531 },
+			{ 0x400180, 0x00000000 }, { 0x400194, 0x00000000 },
+			{ 0x4001a0, 0x00000000 }, { 0x4001a4, 0x00000000 },
+			{ 0x4001a8, 0x00000000 }, { 0x4001ac, 0x00000000 },
+			{ 0x4001b0, 0x00000000 }, { 0x4001b4, 0x00000000 },
+			{ 0x4001b8, 0x00000000 }, { 0x4001bc, 0x00000000 },
+			{ 0x4006a0, 0x00000000 }, { 0x401100, 0xffffffff },
+			{ 0x401200, 0x00000001 }, { 0x400680, 0x00000000 },
+			{ 0x400688, 0x00000000 }, { 0x400628, 0xffffffff },
+			{ 0x400640, 0x00000000 }, { 0x400508, 0x00000000 },
+			{ 0x400550, 0x00000000 }, { 0x400554, 0xffffffff },
+			{ 0x400558, 0x00000000 }, { 0x40055c, 0xffffffff },
+			{ 0x400190, 0x10010002 }, { 0x400140, 0x00000000 },
+			{ 0x400144, 0x00000000 }, { 0x400100, 0xffffffff },
+			{ 0x400104, 0xffffffff }, { 0x401100, 0xffffffff },
+			{ 0x4006a4, 0x00000001 },
+		};
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(nv3); i++)
+			nvkm_wr32(device, nv3[i].reg, nv3[i].val);
+		return 0;
+	}
+
 	/* Enable PGRAPH interrupts */
 	nvkm_wr32(device, NV03_PGRAPH_INTR, 0xFFFFFFFF);
 	nvkm_wr32(device, NV03_PGRAPH_INTR_EN, 0xFFFFFFFF);
