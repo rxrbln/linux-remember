@@ -48,6 +48,8 @@ struct wc2_device {
 	u32 fifo_pos;			/* byte offset in the FIFO window */
 	u32 fifo_free;			/* entries known free */
 	bool ucode;			/* geometry microcode loaded */
+	u32 ucode_words;		/* main segment length: identifies the build */
+	int displayed;			/* screen the select planes show: 0 A, 1 B, -1 unknown */
 
 	struct drm_mm vram_mm;		/* aperture above the layout reservation */
 	struct mutex vram_lock;
@@ -57,6 +59,8 @@ struct wc2_device {
 struct wc2_bo {
 	struct drm_gem_object base;
 	struct drm_mm_node node;	/* offset in the aperture */
+	u32 region;			/* WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */
+	u64 offset;			/* aperture offset of a layout region */
 };
 
 static inline struct wc2_bo *to_wc2_bo(struct drm_gem_object *obj)
@@ -89,6 +93,7 @@ int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);
 bool wc2_is_bo(struct drm_gem_object *obj);
 struct wc2_bo *wc2_bo_create(struct wc2_device *wdev, size_t size);
 u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo);
+u64 wc2_bo_offset(struct wc2_bo *bo);
 int wc2_vram_init(struct wc2_device *wdev, u64 reserved);
 void wc2_vram_fini(struct wc2_device *wdev);
 int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);

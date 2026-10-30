@@ -181,6 +181,7 @@ static int wc2_ucode_load(struct wc2_device *wdev)
 		kvfree(buf);
 		if (ret)
 			goto out;
+		wdev->ucode_words = n;
 		drm_info(&wdev->drm, "geometry microcode: %u words at %#x\n", n, addr);
 	}
 	ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
@@ -236,6 +237,7 @@ static int wc2_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fil
 	case WILDCAT2_PARAM_MEMSIZE: gp->value = wdev->hw.cfg.memsize; break;
 	case WILDCAT2_PARAM_UNITS: gp->value = wdev->hw.cfg.units; break;
 	case WILDCAT2_PARAM_UCODE: gp->value = wdev->ucode; break;
+	case WILDCAT2_PARAM_UCODE_WORDS: gp->value = wdev->ucode ? wdev->ucode_words : 0; break;
 	case WILDCAT2_PARAM_LAYOUT_FRONT: gp->value = l->base; break;
 	case WILDCAT2_PARAM_LAYOUT_BACK: gp->value = l->back; break;
 	case WILDCAT2_PARAM_LAYOUT_DEPTH: gp->value = l->depth; break;

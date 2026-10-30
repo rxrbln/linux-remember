@@ -8,7 +8,8 @@
  * (frame buffer layout registers 0x8078..0x8090), so buffers the engine
  * renders into or the display scans out live in the BAR0 aperture.  The
  * start of the aperture is kept for the frame buffer layout of the KMS
- * mode; buffer objects are allocated above it.
+ * mode; buffer objects are allocated above it.  Objects of a layout region
+ * alias the screens and the depth/stencil buffer of the mode at creation.
  */
 #include <linux/io.h>
 #include <linux/mm.h>
@@ -28,9 +29,11 @@ static void wc2_bo_free(struct drm_gem_object *obj)
 	struct wc2_device *wdev = to_wc2(obj->dev);
 	struct wc2_bo *bo = to_wc2_bo(obj);
 
-	mutex_lock(&wdev->vram_lock);
-	drm_mm_remove_node(&bo->node);
-	mutex_unlock(&wdev->vram_lock);
+	if (!bo->region) {
+		mutex_lock(&wdev->vram_lock);
+		drm_mm_remove_node(&bo->node);
+		mutex_unlock(&wdev->vram_lock);
+	}
 	drm_gem_object_release(obj);
 	kfree(bo);
 }
@@ -39,7 +42,7 @@ static int wc2_bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct wc2_device *wdev = to_wc2(obj->dev);
 	struct wc2_bo *bo = to_wc2_bo(obj);
-	resource_size_t phys = pci_resource_start(wdev->pdev, wdev->bar_fb) + bo->node.start;
+	resource_size_t phys = pci_resource_start(wdev->pdev, wdev->bar_fb) + wc2_bo_offset(bo);
 
 	if (vma->vm_end - vma->vm_start > obj->size)
 		return -EINVAL;
@@ -53,7 +56,7 @@ static int wc2_bo_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
 	struct wc2_device *wdev = to_wc2(obj->dev);
 
-	iosys_map_set_vaddr_iomem(map, wdev->vram + to_wc2_bo(obj)->node.start);
+	iosys_map_set_vaddr_iomem(map, wdev->vram + wc2_bo_offset(to_wc2_bo(obj)));
 	return 0;
 }
 
@@ -103,9 +106,54 @@ struct wc2_bo *wc2_bo_create(struct wc2_device *wdev, size_t size)
 	return bo;
 }
 
+u64 wc2_bo_offset(struct wc2_bo *bo)
+{
+	return bo->region ? bo->offset : bo->node.start;
+}
+
 u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo)
 {
-	return wdev->vram_bus + bo->node.start;
+	return wdev->vram_bus + wc2_bo_offset(bo);
+}
+
+static struct wc2_bo *wc2_bo_create_region(struct wc2_device *wdev, u32 region)
+{
+	struct wc2_layout *l = &wdev->layout;
+	struct wc2_bo *bo;
+	u64 offset, size;
+	int ret;
+
+	if (!l->pitch)
+		return ERR_PTR(-ENODEV);
+	switch (region) {
+	case WILDCAT2_GEM_SCREEN_A:
+		offset = 0;
+		size = l->back - l->base;
+		break;
+	case WILDCAT2_GEM_SCREEN_B:
+		offset = l->back - l->base;
+		size = l->depth - l->back;
+		break;
+	case WILDCAT2_GEM_DEPTH:
+		offset = l->depth - l->base;
+		size = l->aux - l->depth;
+		break;
+	default:
+		return ERR_PTR(-EINVAL);
+	}
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo)
+		return ERR_PTR(-ENOMEM);
+	bo->region = region;
+	bo->offset = offset;
+	bo->base.funcs = &wc2_bo_funcs;
+	drm_gem_private_object_init(&wdev->drm, &bo->base, PAGE_ALIGN(size));
+	ret = drm_gem_create_mmap_offset(&bo->base);
+	if (ret) {
+		drm_gem_object_put(&bo->base);
+		return ERR_PTR(ret);
+	}
+	return bo;
 }
 
 /* the aperture above the layout reservation of the largest mode */
@@ -129,9 +177,12 @@ int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *fi
 	struct wc2_bo *bo;
 	int ret;
 
-	if (gc->flags || gc->size > wdev->vram_size)
+	if (gc->flags)
+		bo = wc2_bo_create_region(wdev, gc->flags);
+	else if (gc->size > wdev->vram_size)
 		return -EINVAL;
-	bo = wc2_bo_create(wdev, gc->size);
+	else
+		bo = wc2_bo_create(wdev, gc->size);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 	ret = drm_gem_handle_create(file, &bo->base, &gc->handle);

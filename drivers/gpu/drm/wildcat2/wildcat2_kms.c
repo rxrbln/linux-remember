@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * 3Dlabs Wildcat II KMS: one head, the primary plane is a shadow buffer
- * copied into the front buffer of the frame buffer layout.
+ * copied into screen A of the frame buffer layout, or one of the screens
+ * A and B the 3D engine renders into, presented by the buffer select planes.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -23,6 +24,8 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
+
+#include <drm/wildcat2_drm.h>
 
 #include "wildcat2_drv.h"
 
@@ -79,6 +82,18 @@ static int wc2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_com
 		return ret;
 	if (ps->fb->format->format != DRM_FORMAT_XRGB8888)
 		return -EINVAL;
+	if (to_wc2_bo(ps->fb->obj[0])->region) {
+		struct wc2_device *wdev = to_wc2(plane->dev);
+		u32 region = to_wc2_bo(ps->fb->obj[0])->region;
+
+		/* a screen of the layout of this mode, shown through the select planes */
+		if ((region != WILDCAT2_GEM_SCREEN_A && region != WILDCAT2_GEM_SCREEN_B) ||
+		    !wdev->ucode || ps->src.x1 || ps->src.y1 || ps->fb->offsets[0] ||
+		    ps->fb->width != cs->mode.hdisplay || ps->fb->height != cs->mode.vdisplay ||
+		    ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4)
+			return -EINVAL;
+		return 0;
+	}
 	/* in place: the display's pitch and a 4 KiB aligned start */
 	if (wc2_scanout_addr &&
 	    (ps->src.x1 || ps->src.y1 || (ps->fb->offsets[0] & 0xfff) ||
@@ -96,13 +111,40 @@ static void wc2_scanout(struct wc2_device *wdev, u64 bus)
 	mutex_unlock(&wdev->hw_lock);
 }
 
+/*
+ * wcgdd 0x3608c flip packet (GL3D-NOTES): a control plane fill with mask 1
+ * over the CRTC selects screen A (0) or B (1) per pixel.  The header words
+ * behind the 51000008 skip are not used (the vendor's plain flip).
+ */
+static int wc2_select_screen(struct wc2_device *wdev, int screen)
+{
+	u32 w[18] = {
+		0x00400011, 0x51000008, 0, 0, 0, 0, 0, 0, 0, 0,
+		0x54ff00ff, 0x64000200, 0, 0x54ff0101,
+		0x13010000 | screen << 8, 0,
+		wdev->layout.height << 16 | wdev->layout.width,
+		0x5b000003,
+	};
+	int ret;
+
+	if (wdev->displayed == screen)
+		return 0;
+	if (!wdev->ucode)
+		return -ENODEV;
+	mutex_lock(&wdev->hw_lock);
+	ret = wc2_fifo_write(wdev, w, ARRAY_SIZE(w));
+	mutex_unlock(&wdev->hw_lock);
+	wdev->displayed = ret ? -1 : screen;
+	return ret;
+}
+
 /* a buffer object in the aperture into the front buffer, line by line through system memory */
 static void wc2_copy_bo(struct wc2_device *wdev, struct drm_framebuffer *fb,
 			const struct drm_rect *clip)
 {
 	struct wc2_bo *bo = to_wc2_bo(fb->obj[0]);
 	unsigned int len = drm_rect_width(clip) * 4, pitch = wdev->layout.pitch * 4;
-	void __iomem *src = wdev->vram + bo->node.start + fb->offsets[0] +
+	void __iomem *src = wdev->vram + wc2_bo_offset(bo) + fb->offsets[0] +
 			    clip->y1 * fb->pitches[0] + clip->x1 * 4;
 	void __iomem *dst = wdev->vram + clip->y1 * pitch + clip->x1 * 4;
 	void *line = kmalloc(len, GFP_KERNEL);
@@ -132,6 +174,13 @@ static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_c
 
 	if (!fb || !wdev->layout.pitch)
 		return;
+	if (wc2_is_bo(fb->obj[0]) && to_wc2_bo(fb->obj[0])->region) {
+		wc2_select_screen(wdev, to_wc2_bo(fb->obj[0])->region == WILDCAT2_GEM_SCREEN_B);
+		return;
+	}
+	/* everything else is copied into screen A */
+	if (wdev->ucode)
+		wc2_select_screen(wdev, 0);
 	if (wc2_is_bo(fb->obj[0]) && wc2_scanout_addr) {
 		wc2_scanout(wdev, wc2_bo_bus(wdev, to_wc2_bo(fb->obj[0])) + fb->offsets[0]);
 		return;
@@ -222,6 +271,8 @@ static void wc2_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	wc2_display_lut(&wdev->hw, ramp, ramp, ramp);
 	mutex_unlock(&wdev->hw_lock);
 	wdev->fw_running = false;
+	/* the select planes after a mode set are unknown (all A after the memory clear, inf) */
+	wdev->displayed = wdev->ucode ? -1 : 0;
 	memset_io(wdev->vram, 0, wdev->layout.pitch * 4 * dm->vdisplay);
 }
 

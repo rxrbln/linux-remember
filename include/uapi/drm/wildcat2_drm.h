@@ -30,6 +30,7 @@ extern "C" {
 #define WILDCAT2_PARAM_LAYOUT_AUX	9	/* role unknown */
 #define WILDCAT2_PARAM_LAYOUT_PITCH	10	/* pixels */
 #define WILDCAT2_PARAM_LAYOUT_SIZE	11	/* width << 16 | height */
+#define WILDCAT2_PARAM_UCODE_WORDS	12	/* main segment words: the build (3543 XP, 3545 W2K) */
 
 struct drm_wildcat2_getparam {
 	__u32 param;
@@ -66,13 +67,19 @@ struct drm_wildcat2_read {
 };
 
 /*
- * A buffer in the frame buffer aperture: render target, texture or scanout
- * (a KMS frame buffer of such a buffer, XRGB8888 with the pitch of the mode
- * layout, is scanned out directly).
+ * A buffer in the frame buffer aperture.  flags 0 allocates above the
+ * frame buffer layout; a region selects a buffer of the current layout
+ * instead (size ignored): the two screens the 3D engine renders into and
+ * the display shows (a KMS frame buffer of one is presented by switching
+ * the buffer select planes), or the 32 bit depth/stencil buffer.
  */
+#define WILDCAT2_GEM_SCREEN_A	1
+#define WILDCAT2_GEM_SCREEN_B	2
+#define WILDCAT2_GEM_DEPTH	3
+
 struct drm_wildcat2_gem_create {
 	__u64 size;		/* in: bytes, out: rounded */
-	__u32 flags;		/* 0 */
+	__u32 flags;		/* 0 or WILDCAT2_GEM_SCREEN_A/B, WILDCAT2_GEM_DEPTH */
 	__u32 handle;		/* out */
 	__u64 bus;		/* out: address for the engine and the display */
 	__u64 mmap_offset;	/* out: for mmap on the DRM fd */
