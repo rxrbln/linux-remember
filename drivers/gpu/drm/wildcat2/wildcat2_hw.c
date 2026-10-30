@@ -179,9 +179,9 @@ int wc2_cfg_decode(struct wc2_hw *hw)
 	case 4: c->memsize = 0x800000; break;
 	case 5: case 0x14: c->memsize = 0x1000000; break;
 	case 0x18: c->memsize = 0x2000000; break;
-	case 0x19: case 0x1b: c->memsize = 0x4000000; break;
-	case 0x1a: case 0x1c: c->memsize = 0x8000000; break;
-	case 0x1d: c->memsize = 0x10000000; break;
+	case 0x19: case 0x1c: c->memsize = 0x4000000; break;
+	case 0x1a: case 0x1d: c->memsize = 0x8000000; break;
+	case 0x1e: c->memsize = 0x10000000; break;
 	default:
 		c->memsize = 0;
 		return -1;
