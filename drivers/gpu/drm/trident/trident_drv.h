@@ -37,7 +37,9 @@
 #define TRIDENT_MAX_SUBMIT_SIZE		(4 * 1024 * 1024)
 #define TRIDENT_MAX_COORD		2048
 #define TRIDENT_MAX_PITCH_PX		4096
-#define TRIDENT_MAX_TEX_LOG2		10
+/* 256 texels per side: larger ones address wrong (tools/gl-texsize-test.c),
+ * the vendor scales them down to 256 */
+#define TRIDENT_MAX_TEX_LOG2		8
 
 /* Command list in bus memory, see trident_cmd.c */
 struct trident_cmd {
