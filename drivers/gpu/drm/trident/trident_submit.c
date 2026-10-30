@@ -173,7 +173,9 @@ static int tr_check_rect(struct trident_submit *s, u32 index, u32 offset,
 	if (!tr_cpp_ok(cpp) || !w || !h || (u64)x + w > TRIDENT_MAX_COORD ||
 	    (u64)y + h > TRIDENT_MAX_COORD)
 		return TR_REJECT(s, "rect %u,%u %ux%u cpp %u", x, y, w, h, cpp);
-	if (offset % 8 || !pitch || pitch % 8 || pitch % cpp ||
+	/* the engine drops the low 3 bits of the pixel pitch (a 500 pixel
+	 * pitch draws as 496, measured on a 9750) */
+	if (offset % 8 || !pitch || pitch % cpp || (pitch / cpp) % 8 ||
 	    pitch / cpp > TRIDENT_MAX_PITCH_PX || (u64)(x + w) * cpp > pitch)
 		return TR_REJECT(s, "surface offset 0x%x pitch %u cpp %u", offset,
 				 pitch, cpp);
@@ -287,6 +289,7 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 		if (lw > TRIDENT_MAX_TEX_LOG2 || lh > TRIDENT_MAX_TEX_LOG2 ||
 		    max(lw, lh) < 4 || pkt.tex_offset % 8 || !st.tex_levels ||
 		    st.tex_levels > max(lw, lh) + 1 ||
+		    st.tex_levels > TRIDENT_MAX_TEX_LEVELS ||
 		    (st.mipmap && !(pkt.flags & TRIDENT_CTX_PERSPECTIVE)))
 			return TR_REJECT(s, "texture 2^%u x 2^%u, %u levels at 0x%x",
 					 lw, lh, pkt.tex_levels, pkt.tex_offset);
@@ -882,7 +885,7 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 			ret = -EBUSY;
 		} else {
 			/* the display driver expects an idle engine */
-			trident_fence_wait_idle_locked(tdev);
+			trident_fence_wait_idle(tdev, false);
 			tdev->engine_owner = file_priv;
 		}
 		mutex_unlock(&tdev->submit_lock);

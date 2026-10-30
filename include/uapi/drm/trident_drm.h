@@ -78,7 +78,8 @@ struct drm_trident_gem_mmap {
 #define TRIDENT_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
 
 /* SUBMIT returns while the engine still works on it: wait before CPU
- * access to a buffer the engine reads or writes.
+ * access to a buffer.  The wait also lets the whole engine run idle, as
+ * the vendor driver does before any CPU access to video memory.
  */
 struct drm_trident_gem_wait {
 	__u32 handle;
@@ -142,6 +143,8 @@ struct drm_trident_gem_wait {
 #define TRIDENT_CTX_ALPHA_TEST		0x010	/* alpha_func, alpha_ref */
 #define TRIDENT_CTX_BILINEAR		0x020	/* texture filter */
 #define TRIDENT_CTX_MIPMAP		0x040	/* tex_levels levels, with PERSPECTIVE */
+/* level bases 0x2180..0x219C: the vendor clamps longer chains to 8 levels */
+#define TRIDENT_MAX_TEX_LEVELS		8
 #define TRIDENT_CTX_CLAMP		0x080	/* clamp texture coordinates, else wrap */
 #define TRIDENT_CTX_DITHER		0x100
 #define TRIDENT_CTX_TEX_KEY		0x200	/* texels equal to tex_key are not drawn, 16 bpp */
@@ -153,7 +156,8 @@ struct drm_trident_gem_wait {
 /*
  * Render target, depth buffer, texture and fragment state of the following
  * triangles.  Offsets are byte offsets inside the buffer objects and 8 byte
- * aligned, pitches are in bytes and multiples of 8.  The depth buffer holds
+ * aligned, pitches are in bytes and multiples of 8 pixels (the engine drops
+ * the low 3 bits of the pixel pitch).  The depth buffer holds
  * 16 bit values with the pixel pitch of the colour buffer (2 * color_pitch /
  * cpp bytes per line).  Textures are 2^log2_width x 2^log2_height texels in
  * the colour buffer's format (the engine reads texels in the render target
@@ -178,7 +182,7 @@ struct drm_trident_pkt_context {
 	__u32 tex_offset;
 	__u32 tex_log2_width;	/* 0..10 */
 	__u32 tex_log2_height;	/* 0..10 */
-	__u32 tex_levels;	/* 1..11, more than one with TRIDENT_CTX_MIPMAP */
+	__u32 tex_levels;	/* 1..TRIDENT_MAX_TEX_LEVELS, more than one with TRIDENT_CTX_MIPMAP */
 	__u32 blend_src;	/* TRIDENT_BLEND_* */
 	__u32 blend_dst;
 	__u32 alpha_func;	/* TRIDENT_ZCMP_* */

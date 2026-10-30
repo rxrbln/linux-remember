@@ -157,7 +157,7 @@ void trident_fence_init(struct trident_device *tdev);
 void trident_fence_fini(struct trident_device *tdev);
 void trident_fence_process(struct trident_device *tdev);
 struct dma_fence *trident_fence_emit(struct trident_device *tdev);
-int trident_fence_wait_idle_locked(struct trident_device *tdev);
+int trident_fence_wait_idle(struct trident_device *tdev, bool intr);
 int trident_wait_status(struct trident_device *tdev, u32 reg, u32 mask,
 			u32 want, u32 timeout_us, u32 *status);
 int trident_cmd_init(struct trident_device *tdev);

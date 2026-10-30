@@ -225,8 +225,11 @@ struct dma_fence *trident_fence_emit(struct trident_device *tdev)
 	return &f->base;
 }
 
-/* Everything emitted so far completed; submit_lock held */
-int trident_fence_wait_idle_locked(struct trident_device *tdev)
+/*
+ * Everything emitted so far completed: the engine idle, as the vendor HAL
+ * waits before any CPU access to video memory (0xB00C5B4F)
+ */
+int trident_fence_wait_idle(struct trident_device *tdev, bool intr)
 {
 	u64 emitted = atomic64_read(&tdev->fence_emitted);
 	struct dma_fence *last = NULL;
@@ -242,7 +245,7 @@ int trident_fence_wait_idle_locked(struct trident_device *tdev)
 
 	if (!last)
 		return READ_ONCE(tdev->dead) ? -EIO : 0;
-	ret = dma_fence_wait(last, false);
+	ret = dma_fence_wait(last, intr);
 	dma_fence_put(last);
 	if (ret)
 		return ret;
