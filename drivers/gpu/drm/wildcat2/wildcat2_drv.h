@@ -1,0 +1,64 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * 3Dlabs Wildcat II DRM driver
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef WILDCAT2_DRV_H
+#define WILDCAT2_DRV_H
+
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_plane.h>
+
+#include "wildcat2_hw.h"
+
+#define DRIVER_NAME	"wildcat2"
+#define DRIVER_DESC	"3Dlabs Wildcat II"
+
+struct wc2_device {
+	struct drm_device drm;
+	struct pci_dev *pdev;
+
+	void __iomem *regs;		/* register BAR */
+	void __iomem *vram;		/* frame buffer aperture, write combined */
+	resource_size_t vram_size;	/* aperture bytes */
+	pci_bus_addr_t vram_bus;	/* bus address the display engine uses */
+	int bar_fb, bar_regs, bar_burst;
+
+	struct wc2_hw hw;
+	bool fw_running;		/* firmware or a previous load left a mode up */
+
+	struct drm_plane primary;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+
+	struct wc2_layout layout;	/* the buffers of the current mode */
+	struct mutex hw_lock;		/* unit select, FIFO */
+};
+
+static inline struct wc2_device *to_wc2(struct drm_device *drm)
+{
+	return container_of(drm, struct wc2_device, drm);
+}
+
+static inline u32 wc2_rd(struct wc2_device *wdev, u32 off)
+{
+	return readl(wdev->regs + off);
+}
+
+static inline void wc2_wr(struct wc2_device *wdev, u32 off, u32 val)
+{
+	writel(val, wdev->regs + off);
+}
+
+int wc2_kms_init(struct wc2_device *wdev);
+
+#endif

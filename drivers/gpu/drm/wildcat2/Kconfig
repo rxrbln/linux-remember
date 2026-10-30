@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_WILDCAT2
+	tristate "3Dlabs Wildcat II"
+	depends on DRM && PCI && MMU
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	help
+	  KMS driver for the Intergraph/3Dlabs Wildcat II family: Wildcat II
+	  5110 and 5000, the Sun XVR-500 and the Wildcat II PCI Lite.  The
+	  driver brings the board up itself unless firmware already did.
+
+	  If M is selected the module will be called wildcat2.

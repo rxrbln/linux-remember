@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * 3Dlabs Wildcat II KMS: one head, the primary plane is a shadow buffer
+ * copied into the front buffer of the frame buffer layout.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/iosys-map.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_edid.h>
+#include <drm/drm_format_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_panic.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
+
+#include "wildcat2_drv.h"
+
+static bool wc2_modeset = true;
+module_param_named(modeset, wc2_modeset, bool, 0444);
+MODULE_PARM_DESC(modeset, "Program display timings; off keeps the firmware timing (default on)");
+
+/* the display reads B, G, R, X bytes: XRGB8888, swapped for the host order formats */
+static const u32 wc2_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_BGRX8888,
+};
+
+static void wc2_firmware_size(struct wc2_device *wdev, u32 *w, u32 *h)
+{
+	*w = (wc2_rd(wdev, 0x80f8) & 0xffff) * 2;
+	*h = (wc2_rd(wdev, 0x8118) & 0xffff) / 2;
+}
+
+static int wc2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING, false, false);
+}
+
+static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct wc2_device *wdev = to_wc2(plane->dev);
+	struct drm_plane_state *ps = plane->state;
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_shadow_plane_state *sps = to_drm_shadow_plane_state(ps);
+	struct drm_framebuffer *fb = ps->fb;
+	unsigned int pitch = wdev->layout.pitch * 4;
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_rect damage;
+
+	if (!fb || !wdev->layout.pitch)
+		return;
+	drm_atomic_helper_damage_iter_init(&iter, old, ps);
+	drm_atomic_for_each_plane_damage(&iter, &damage) {
+		struct iosys_map dst = IOSYS_MAP_INIT_VADDR_IOMEM(wdev->vram);
+
+		iosys_map_incr(&dst, damage.y1 * pitch + damage.x1 * 4);
+		if (fb->format->format == DRM_FORMAT_XRGB8888)
+			drm_fb_memcpy(&dst, &pitch, sps->data, fb, &damage);
+		else
+			drm_fb_swab(&dst, &pitch, sps->data, fb, &damage, false, &sps->fmtcnv_state);
+	}
+}
+
+static int wc2_plane_get_scanout_buffer(struct drm_plane *plane, struct drm_scanout_buffer *sb)
+{
+	struct wc2_device *wdev = to_wc2(plane->dev);
+
+	if (!plane->state || !plane->state->fb || !wdev->layout.pitch)
+		return -ENODEV;
+	sb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	sb->width = plane->state->fb->width;
+	sb->height = plane->state->fb->height;
+	sb->pitch[0] = wdev->layout.pitch * 4;
+	iosys_map_set_vaddr_iomem(&sb->map[0], wdev->vram);
+	return 0;
+}
+
+static const struct drm_plane_helper_funcs wc2_plane_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check = wc2_plane_atomic_check,
+	.atomic_update = wc2_plane_atomic_update,
+	.get_scanout_buffer = wc2_plane_get_scanout_buffer,
+};
+
+static const struct drm_plane_funcs wc2_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
+static void wc2_drm_mode(struct wc2_mode *m, const struct drm_display_mode *dm)
+{
+	m->hdisplay = dm->hdisplay;
+	m->hsync_start = dm->hsync_start;
+	m->hsync_end = dm->hsync_end;
+	m->htotal = dm->htotal;
+	m->vdisplay = dm->vdisplay;
+	m->vsync_start = dm->vsync_start;
+	m->vsync_end = dm->vsync_end;
+	m->vtotal = dm->vtotal;
+	m->clock = dm->clock;
+	m->hsync_pos = dm->flags & DRM_MODE_FLAG_PHSYNC;
+	m->vsync_pos = dm->flags & DRM_MODE_FLAG_PVSYNC;
+}
+
+static void wc2_crtc_mode_set_nofb(struct drm_crtc *crtc)
+{
+	struct wc2_device *wdev = to_wc2(crtc->dev);
+	struct drm_display_mode *dm = &crtc->state->mode;
+	static u16 ramp[256];
+	struct wc2_mode m;
+	int i;
+
+	for (i = 0; i < 256; i++)
+		ramp[i] = i << 8 | i;
+	wc2_drm_mode(&m, dm);
+	mutex_lock(&wdev->hw_lock);
+	if (wc2_modeset && wc2_display_mode(&wdev->hw, &m))
+		drm_err(&wdev->drm, "no pixel clock for %u kHz\n", dm->clock);
+	wdev->layout = (struct wc2_layout) {
+		.base = wdev->vram_bus,
+		.width = dm->hdisplay,
+		.height = dm->vdisplay,
+		.cpp = 4,
+	};
+	wc2_display_layout(&wdev->hw, &wdev->layout);
+	wc2_display_lut(&wdev->hw, ramp, ramp, ramp);
+	mutex_unlock(&wdev->hw_lock);
+	wdev->fw_running = false;
+	memset_io(wdev->vram, 0, wdev->layout.pitch * 4 * dm->vdisplay);
+}
+
+static int wc2_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (!cs->enable)
+		return 0;
+	return drm_atomic_helper_check_crtc_primary_plane(cs);
+}
+
+static void wc2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	drm_crtc_vblank_on(crtc);
+}
+
+static void wc2_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	drm_crtc_vblank_off(crtc);
+}
+
+static const struct drm_crtc_helper_funcs wc2_crtc_helper_funcs = {
+	.mode_set_nofb = wc2_crtc_mode_set_nofb,
+	.atomic_check = wc2_crtc_atomic_check,
+	.atomic_flush = drm_crtc_vblank_atomic_flush,
+	.atomic_enable = wc2_crtc_atomic_enable,
+	.atomic_disable = wc2_crtc_atomic_disable,
+};
+
+static const struct drm_crtc_funcs wc2_crtc_funcs = {
+	.reset = drm_atomic_helper_crtc_reset,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_encoder_funcs wc2_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
+/* No DDC yet (MINIPORT-NOTES.md: bit-banged on 0x31b0): standard modes */
+static int wc2_connector_get_modes(struct drm_connector *connector)
+{
+	struct wc2_device *wdev = to_wc2(connector->dev);
+	u32 w = 1024, h = 768;
+	int count;
+
+	count = drm_add_modes_noedid(connector, 2048, 1536);
+	if (!wc2_modeset || wdev->fw_running)
+		wc2_firmware_size(wdev, &w, &h);
+	drm_set_preferred_mode(connector, w, h);
+	return count;
+}
+
+static const struct drm_connector_helper_funcs wc2_connector_helper_funcs = {
+	.get_modes = wc2_connector_get_modes,
+};
+
+static const struct drm_connector_funcs wc2_connector_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+/* wcgdd mode filter 0x61dde (pixel clock range, line time) and the memory */
+static enum drm_mode_status wc2_mode_valid(struct drm_device *drm, const struct drm_display_mode *dm)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	const u8 *b = wdev->hw.cfg.blk;
+	u32 pclk = wc2_khz_to_mhz16(dm->clock), units = wc2_units_per_head(&wdev->hw);
+	u32 pitch, w, h;
+
+	if (dm->flags & DRM_MODE_FLAG_INTERLACE || dm->hdisplay & 1)
+		return MODE_BAD;
+	if (!wc2_modeset) {
+		wc2_firmware_size(wdev, &w, &h);
+		return dm->hdisplay == w && dm->vdisplay == h ? MODE_OK : MODE_BAD;
+	}
+	if (b[0x2f] && (pclk < (u32)b[0x2e] << 16 || pclk > ((u32)b[0x2f] + 100) << 16))
+		return MODE_CLOCK_RANGE;
+	if (b[0x12] && dm->htotal / 2 <= (u32)(((u64)pclk * 0x4c) >> 16) / b[0x12] + units * 160)
+		return MODE_HSYNC_NARROW;
+	if (!wc2_pclk_word(pclk))
+		return MODE_CLOCK_RANGE;
+	for (pitch = 1024; pitch < dm->hdisplay; pitch <<= 1)
+		;
+	if (pitch > 4096)
+		return MODE_BAD_WIDTH;
+	/* front, back, third and 32 bit buffers */
+	if (2 * (dm->vdisplay * pitch * 4 + 0x1000) * 2 > wdev->hw.cfg.memsize ||
+	    dm->vdisplay * pitch * 4 > wdev->vram_size)
+		return MODE_MEM;
+	return MODE_OK;
+}
+
+static const struct drm_mode_config_funcs wc2_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create_with_dirty,
+	.mode_valid = wc2_mode_valid,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+int wc2_kms_init(struct wc2_device *wdev)
+{
+	struct drm_device *drm = &wdev->drm;
+	int ret;
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		return ret;
+	drm->mode_config.max_width = 2048;
+	drm->mode_config.max_height = 2048;
+	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
+	drm->mode_config.funcs = &wc2_mode_config_funcs;
+
+	ret = drm_universal_plane_init(drm, &wdev->primary, 0, &wc2_plane_funcs,
+				       wc2_formats, ARRAY_SIZE(wc2_formats), NULL,
+				       DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&wdev->primary, &wc2_plane_helper_funcs);
+	drm_plane_enable_fb_damage_clips(&wdev->primary);
+
+	ret = drm_crtc_init_with_planes(drm, &wdev->crtc, &wdev->primary, NULL,
+					&wc2_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&wdev->crtc, &wc2_crtc_helper_funcs);
+
+	ret = drm_encoder_init(drm, &wdev->encoder, &wc2_encoder_funcs, DRM_MODE_ENCODER_DAC, NULL);
+	if (ret)
+		return ret;
+	wdev->encoder.possible_crtcs = drm_crtc_mask(&wdev->crtc);
+
+	ret = drm_connector_init(drm, &wdev->connector, &wc2_connector_funcs,
+				 DRM_MODE_CONNECTOR_DVII);
+	if (ret)
+		return ret;
+	drm_connector_helper_add(&wdev->connector, &wc2_connector_helper_funcs);
+	drm_connector_attach_encoder(&wdev->connector, &wdev->encoder);
+
+	ret = drm_vblank_init(drm, 1);
+	if (ret)
+		return ret;
+	drm_mode_config_reset(drm);
+	return 0;
+}
