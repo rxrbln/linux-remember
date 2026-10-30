@@ -49,6 +49,7 @@ struct wc2_device {
 	u32 fifo_free;			/* entries known free */
 	bool ucode;			/* geometry microcode loaded */
 	u32 ucode_words;		/* main segment length: identifies the build */
+	bool open2d;			/* the 2D bracket of the kernel's context is open */
 	int displayed;			/* screen the select planes show: 0 A, 1 B, -1 unknown */
 
 	struct drm_mm vram_mm;		/* aperture above the layout reservation */
@@ -88,6 +89,7 @@ static inline void wc2_wr(struct wc2_device *wdev, u32 off, u32 val)
 
 int wc2_kms_init(struct wc2_device *wdev);
 int wc2_engine_init(struct wc2_device *wdev);
+int wc2_engine_surface(struct wc2_device *wdev, u32 w, u32 h);
 int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n);
 int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);
 bool wc2_is_bo(struct drm_gem_object *obj);

@@ -103,14 +103,25 @@ static int wc2_fifo_read(struct wc2_device *wdev, u32 *dst, u32 n)
 	return 0;
 }
 
-/* 2D context of wcgdd EnableSurface (0x3bc74): COPY, all planes, 2D defaults */
+/*
+ * 2D context of wcgdd (0x3bc74): the 2D bracket opened, COPY, all planes, 2D
+ * defaults.  The bracket stays open while the display driver draws; 0x3bcce
+ * closes it first when the state is not known.
+ */
+static const u32 wc2_2d_close[] = { 0x00400002, 0x5a000001, 0x5b000001 };
+static const u32 wc2_2d_open[] = { 0x00400002, 0x5b000002, 0x5a000000 };
 static const u32 wc2_ctx2d[] = {
-	0x00400002, 0x5b000002, 0x5a000000,
 	0x0040000e, 0x54ff01ff, 0x61000001, 0x00000000, 0x6301c280, 0x00000000, 0x00000000,
 	0x00330000, 0xffffffff, 0x00000000, 0x64000303, 0x00000000, 0x00000000, 0x00030000,
 	0x02000104,
-	0x00400002, 0x5a000001, 0x5b000001,
 };
+
+/* pipeline sync (0x383b8): a 1x1 read at (0, 0) collected, then fg = 0 */
+static const u32 wc2_sync_rd[] = {
+	0x00400007, 0x41001000, 0x00000000, 0x00010001,
+	0x51000000, 0x51000000, 0x51000000, 0x51000000,
+};
+static const u32 wc2_sync_fg[] = { 0x00400002, 0x61080000, 0x00000000 };
 
 /* GA init blocks of wcgdd 0x5e5e8 for Wildcat II (0x6ebb0, 0x6ec88) */
 static const u32 wc2_ga_init[] = {
@@ -196,7 +207,77 @@ out:
 	return ret;
 }
 
-/* wcgdd 0x5ffd8 after the microcode, then the 2D context */
+static int wc2_2d_context(struct wc2_device *wdev, bool reenter)
+{
+	int ret = 0;
+
+	if (reenter)
+		ret = wc2_fifo_write(wdev, wc2_2d_close, ARRAY_SIZE(wc2_2d_close));
+	if (!ret)
+		ret = wc2_fifo_write(wdev, wc2_2d_open, ARRAY_SIZE(wc2_2d_open));
+	if (!ret)
+		ret = wc2_fifo_write(wdev, wc2_ctx2d, ARRAY_SIZE(wc2_ctx2d));
+	return ret;
+}
+
+static int wc2_sync_read(struct wc2_device *wdev)
+{
+	u32 v;
+	int ret;
+
+	ret = wc2_fifo_write(wdev, wc2_sync_rd, ARRAY_SIZE(wc2_sync_rd));
+	if (!ret)
+		ret = wc2_fifo_read(wdev, &v, 1);
+	if (!ret)
+		ret = wc2_fifo_write(wdev, wc2_sync_fg, ARRAY_SIZE(wc2_sync_fg));
+	return ret;
+}
+
+/*
+ * The tail of the wcgdd mode set (0x3949a..0x395e7), hw_lock held: unit 0
+ * window opened, the FIFO clear block (g4[10] = 0x2000 / (units * 64) << 16,
+ * all memory filled with 0), the 2D context re-entered, a pipeline sync and
+ * the window and size of the w x h mode.
+ */
+int wc2_engine_surface(struct wc2_device *wdev, u32 w, u32 h)
+{
+	struct wc2_hw *hw = &wdev->hw;
+	u32 units = hw->cfg.units;
+	u32 clear[] = {
+		0x0040000d, 0x61081000, 0x00000000, 0x00000000,
+		0x64000600, 0x00000018, (0x2000 / (units * 64)) << 16,
+		0x54ff0101, 0x11000000, 0x00000000, hw->cfg.memfill | 0x2000,
+		0x54ff01ff, 0x64000200, 0x02000104,
+	};
+	int ret;
+
+	/* only the one unit clear is traced */
+	if (units != 1)
+		return -EOPNOTSUPP;
+	if (!wdev->open2d) {
+		ret = wc2_2d_context(wdev, true);
+		if (ret)
+			return ret;
+	}
+	wc2_unit_select(hw, WC2_UNIT(0));
+	wc2_wr(wdev, 0x8068, 0);
+	wc2_wr(wdev, 0x806c, 0xffffffff);
+	ret = wc2_fifo_write(wdev, clear, ARRAY_SIZE(clear));
+	wc2_unit_select(hw, WC2_UNIT_ALL);
+	if (!ret)
+		ret = wc2_2d_context(wdev, true);
+	if (!ret)
+		ret = wc2_sync_read(wdev);
+	wc2_unit_select(hw, WC2_UNIT(0));
+	wc2_wr(wdev, 0x8068, 0);
+	wc2_wr(wdev, 0x806c, h << 16 | (w - 1));
+	wc2_wr(wdev, WC2_DISP_WH, (h - 1) << 16 | (w - 1));
+	wc2_unit_select(hw, WC2_UNIT_ALL);
+	wdev->open2d = !ret;
+	return ret;
+}
+
+/* wcgdd 0x5ffd8 after the microcode, the 2D context and a sync (0x3bc74) */
 int wc2_engine_init(struct wc2_device *wdev)
 {
 	struct wc2_hw *hw = &wdev->hw;
@@ -221,7 +302,19 @@ int wc2_engine_init(struct wc2_device *wdev)
 	wc2_wr(wdev, WC2_CTL3188, 0x10);
 	wc2_wr(wdev, 0x8138, 0);
 	wc2_wr(wdev, 0x813c, 0);
-	ret = wc2_fifo_write(wdev, wc2_ctx2d, ARRAY_SIZE(wc2_ctx2d));
+	ret = wc2_2d_context(wdev, false);
+	if (!ret)
+		ret = wc2_sync_read(wdev);
+	wdev->open2d = !ret;
+	/* the firmware's mode: its size from the display registers */
+	if (!ret && wdev->fw_running) {
+		u32 wh;
+
+		wc2_unit_select(hw, WC2_UNIT(0));
+		wh = wc2_rd(wdev, WC2_DISP_WH);
+		wc2_unit_select(hw, WC2_UNIT_ALL);
+		ret = wc2_engine_surface(wdev, (wh & 0xffff) + 1, (wh >> 16 & 0x7fff) + 1);
+	}
 	if (!ret)
 		ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
 	wdev->ucode = !ret;
@@ -284,6 +377,7 @@ static int wc2_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		return PTR_ERR(w);
 	mutex_lock(&wdev->hw_lock);
 	ret = wc2_fifo_write(wdev, w, s->count);
+	wdev->open2d = false;
 	mutex_unlock(&wdev->hw_lock);
 	kvfree(w);
 	return ret;
@@ -320,6 +414,7 @@ static int wc2_ioctl_read(struct drm_device *drm, void *data, struct drm_file *f
 	if (!ret) {
 		mutex_lock(&wdev->hw_lock);
 		ret = wc2_fifo_write(wdev, w, rd->count);
+		wdev->open2d = false;
 		if (!ret)
 			ret = wc2_fifo_read(wdev, out, rd->nread);
 		mutex_unlock(&wdev->hw_lock);

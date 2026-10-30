@@ -268,6 +268,9 @@ static void wc2_crtc_mode_set_nofb(struct drm_crtc *crtc)
 		.cpp = 4,
 	};
 	wc2_display_layout(&wdev->hw, &wdev->layout);
+	/* the engine's window and memory clear follow the layout (wcgdd 0x3949a) */
+	if (wdev->ucode && wc2_engine_surface(wdev, dm->hdisplay, dm->vdisplay))
+		drm_err(&wdev->drm, "2D surface setup failed\n");
 	wc2_display_lut(&wdev->hw, ramp, ramp, ramp);
 	mutex_unlock(&wdev->hw_lock);
 	wdev->fw_running = false;
