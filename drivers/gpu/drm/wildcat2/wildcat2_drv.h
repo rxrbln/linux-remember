@@ -31,17 +31,22 @@
 struct wc2_dma_buf {
 	__le32 *cpu;			/* command words, little-endian */
 	dma_addr_t bus;
-	__le32 *desc;			/* its descriptor */
-	dma_addr_t desc_bus;
 };
 
 struct wc2_dma {
-	bool on;
+	bool ready;			/* memory and engine set up (self test included) */
+	bool on;			/* SUBMIT goes by DMA */
+	bool dead;			/* a chain stalled: no engine access until a bus reset */
+	bool since_pio;			/* DMA went out since the last flush */
+	bool resync;			/* PIO went out since the last DMA */
 	struct wc2_dma_buf buf[WC2_DMA_BUFS];
-	void *desc;
+	void *desc;			/* descriptors: per buffer, resync, flush */
 	dma_addr_t desc_bus;
+	__le32 *scratch;		/* target of the 0x4010 transfers */
+	dma_addr_t scratch_bus;
 	unsigned int next;		/* buffer filled last */
 	int busy;			/* buffer in flight, -1 none */
+	u32 busy_last;			/* its last descriptor */
 };
 
 struct wc2_device {
@@ -119,6 +124,7 @@ static inline void wc2_wr(struct wc2_device *wdev, u32 off, u32 val)
 
 int wc2_kms_init(struct wc2_device *wdev);
 int wc2_engine_init(struct wc2_device *wdev);
+int wc2_sync_read(struct wc2_device *wdev);
 
 /* wildcat2_dma.c */
 int wc2_dma_init(struct wc2_device *wdev);

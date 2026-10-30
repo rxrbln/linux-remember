@@ -232,7 +232,7 @@ static int wc2_2d_context(struct wc2_device *wdev, bool reenter)
 	return ret;
 }
 
-static int wc2_sync_read(struct wc2_device *wdev)
+int wc2_sync_read(struct wc2_device *wdev)
 {
 	u32 v;
 	int ret;

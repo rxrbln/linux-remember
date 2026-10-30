@@ -37,12 +37,11 @@ static inline u64 div_u64(u64 a, u32 b) { return a / b; }
 #define WC2_FIFO_STATUS		0x3014	/* 9:0 free (0x100 empty), 15 idle, 31:16 read-back words */
 #define WC2_FIFO_READBACK	0x3018	/* byte count of a read-back */
 /* bus-master DMA (MINIPORT-NOTES "DMA") */
-#define WC2_DMA_CTL		0x3040	/* 3: engine on; bit 2 busy (inf) */
+#define WC2_DMA_CTL		0x3040	/* 3 after each 0x3048 write; bit 2 busy */
 #define WC2_DMA_CTL_BUSY	(1u << 2)
 #define WC2_DMA_CURRENT		0x3044	/* descriptor of the buffer taken last */
-#define WC2_DMA_START		0x3048	/* descriptor bus address; reads 0 once taken */
+#define WC2_DMA_START		0x3048	/* first descriptor; reads 0 at the end of the chain */
 #define WC2_DMA_DEST_FIFO	0x6000	/* descriptor +0x18: the command stream */
-#define WC2_DMA_COUNT_FLAGS	0	/* descriptor +0x08 bits 25..31 (pending RE) */
 #define WC2_CTL301C		0x301c
 #define WC2_CLKCTL		0x3020
 #define WC2_CTL302C		0x302c
