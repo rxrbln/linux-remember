@@ -1069,8 +1069,9 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 }
 
 /*
- * wcgdd 0x38fa2: the four buffers of the "96 planes" (front, back, third and
- * a 32 bit buffer) follow each other with a 4 KiB gap; the pitch is a power
+ * wcgdd 0x38fa2: the four buffers of the "96 planes" follow each other with
+ * a 4 KiB gap: front, back, the 32 bit depth/stencil buffer (inferred from
+ * the line budget, GL3D-NOTES) and one of unknown role; the pitch is a power
  * of two.  Bus addresses are taken modulo 512 MiB by the hardware.
  */
 void wc2_display_layout(struct wc2_hw *hw, struct wc2_layout *l)
@@ -1086,8 +1087,8 @@ void wc2_display_layout(struct wc2_hw *hw, struct wc2_layout *l)
 	b = l->height * l->pitch * l->cpp + 0x1000;
 	c = l->height * l->pitch * 4 + 0x1000;
 	l->back = l->base + b;
-	l->third = l->base + 2 * b;
-	l->depth = l->base + 2 * b + c;
+	l->depth = l->base + 2 * b;
+	l->aux = l->base + 2 * b + c;
 	l->size = 2 * b + 2 * c;
 
 	wc2_unit_select(hw, WC2_UNIT(0));
@@ -1095,11 +1096,11 @@ void wc2_display_layout(struct wc2_hw *hw, struct wc2_layout *l)
 	WR(WC2_DISP_CFG, 0x1a000000 | log2 << 16 | (l->cpp == 4 ? 0x88 : 0x44) | 0x11);
 	WR(WC2_DISP_FRONT, l->base & 0x1fffffff);
 	WR(0x807c, l->back & 0x1fffffff);
-	WR(0x8080, l->third & 0x1fffffff);
-	WR(0x8084, l->third & 0x1fffffff);
-	WR(0x8088, l->third & 0x1fffffff);
-	WR(0x808c, l->depth & 0x1fffffff);
-	WR(0x8090, l->depth & 0x1fffffff);
+	WR(0x8080, l->depth & 0x1fffffff);
+	WR(0x8084, l->depth & 0x1fffffff);
+	WR(0x8088, l->depth & 0x1fffffff);
+	WR(0x808c, l->aux & 0x1fffffff);
+	WR(0x8090, l->aux & 0x1fffffff);
 	wc2_unit_select(hw, WC2_UNIT_ALL);
 	WR(0x8068, 0);
 	WR(0x806c, l->height << 16 | (l->width - 1));

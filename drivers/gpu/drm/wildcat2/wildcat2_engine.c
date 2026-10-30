@@ -238,8 +238,8 @@ static int wc2_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fil
 	case WILDCAT2_PARAM_UCODE: gp->value = wdev->ucode; break;
 	case WILDCAT2_PARAM_LAYOUT_FRONT: gp->value = l->base; break;
 	case WILDCAT2_PARAM_LAYOUT_BACK: gp->value = l->back; break;
-	case WILDCAT2_PARAM_LAYOUT_THIRD: gp->value = l->third; break;
 	case WILDCAT2_PARAM_LAYOUT_DEPTH: gp->value = l->depth; break;
+	case WILDCAT2_PARAM_LAYOUT_AUX: gp->value = l->aux; break;
 	case WILDCAT2_PARAM_LAYOUT_PITCH: gp->value = l->pitch; break;
 	case WILDCAT2_PARAM_LAYOUT_SIZE: gp->value = l->width << 16 | l->height; break;
 	default: return -EINVAL;

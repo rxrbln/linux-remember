@@ -162,12 +162,12 @@ struct wc2_mode {
 	bool hsync_pos, vsync_pos;
 };
 
-/* frame buffer layout: front at base, then back, third and 32 bit buffers */
+/* frame buffer layout: front at base, then back, depth/stencil (32 bit) and auxiliary buffers */
 struct wc2_layout {
 	u32 base;			/* bus address of the front buffer */
 	u32 width, height, cpp;		/* cpp 4 or 2 */
 	u32 pitch;			/* pixels, power of two */
-	u32 back, third, depth;		/* bus addresses */
+	u32 back, depth, aux;		/* bus addresses */
 	u32 size;			/* bytes of all four buffers */
 };
 

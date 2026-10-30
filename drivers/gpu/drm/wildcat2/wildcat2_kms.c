@@ -5,7 +5,9 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
+#include <linux/io.h>
 #include <linux/iosys-map.h>
+#include <linux/slab.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -28,6 +30,10 @@ static bool wc2_modeset = true;
 module_param_named(modeset, wc2_modeset, bool, 0444);
 MODULE_PARM_DESC(modeset, "Program display timings; off keeps the firmware timing (default on)");
 
+static bool wc2_scanout_addr;
+module_param_named(scanout_addr, wc2_scanout_addr, bool, 0444);
+MODULE_PARM_DESC(scanout_addr, "Scan buffer objects out in place by moving 0x8078, which the vendor driver never does (default off: copy)");
+
 /* the display reads B, G, R, X bytes: XRGB8888, swapped for the host order formats */
 static const u32 wc2_formats[] = {
 	DRM_FORMAT_XRGB8888,
@@ -44,7 +50,7 @@ static u32 wc2_layout_pitch(u32 width)
 	return pitch;
 }
 
-/* front, back, third and 32 bit buffers with their 4 KiB gaps (wcgdd 0x38fa2) */
+/* front, back, depth/stencil and auxiliary buffers with their 4 KiB gaps (wcgdd 0x38fa2) */
 static u64 wc2_layout_bytes(u32 width, u32 height)
 {
 	u64 b = (u64)height * wc2_layout_pitch(width) * 4 + 0x1000;
@@ -71,10 +77,12 @@ static int wc2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_com
 						  DRM_PLANE_NO_SCALING, false, false);
 	if (ret || !ps->visible || !wc2_is_bo(ps->fb->obj[0]))
 		return ret;
-	/* a buffer object is scanned out in place: the display's format and pitch */
-	if (ps->fb->format->format != DRM_FORMAT_XRGB8888 || ps->src.x1 || ps->src.y1 ||
-	    ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4 ||
-	    (ps->fb->offsets[0] & 0xfff))
+	if (ps->fb->format->format != DRM_FORMAT_XRGB8888)
+		return -EINVAL;
+	/* in place: the display's pitch and a 4 KiB aligned start */
+	if (wc2_scanout_addr &&
+	    (ps->src.x1 || ps->src.y1 || (ps->fb->offsets[0] & 0xfff) ||
+	     ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4))
 		return -EINVAL;
 	return 0;
 }
@@ -86,6 +94,29 @@ static void wc2_scanout(struct wc2_device *wdev, u64 bus)
 	wc2_wr(wdev, WC2_DISP_FRONT, bus & 0x1fffffff);
 	wc2_unit_select(&wdev->hw, WC2_UNIT_ALL);
 	mutex_unlock(&wdev->hw_lock);
+}
+
+/* a buffer object in the aperture into the front buffer, line by line through system memory */
+static void wc2_copy_bo(struct wc2_device *wdev, struct drm_framebuffer *fb,
+			const struct drm_rect *clip)
+{
+	struct wc2_bo *bo = to_wc2_bo(fb->obj[0]);
+	unsigned int len = drm_rect_width(clip) * 4, pitch = wdev->layout.pitch * 4;
+	void __iomem *src = wdev->vram + bo->node.start + fb->offsets[0] +
+			    clip->y1 * fb->pitches[0] + clip->x1 * 4;
+	void __iomem *dst = wdev->vram + clip->y1 * pitch + clip->x1 * 4;
+	void *line = kmalloc(len, GFP_KERNEL);
+	int y;
+
+	if (!line)
+		return;
+	for (y = clip->y1; y < clip->y2; y++) {
+		memcpy_fromio(line, src, len);
+		memcpy_toio(dst, line, len);
+		src += fb->pitches[0];
+		dst += pitch;
+	}
+	kfree(line);
 }
 
 static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -101,15 +132,20 @@ static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_c
 
 	if (!fb || !wdev->layout.pitch)
 		return;
-	if (wc2_is_bo(fb->obj[0])) {
+	if (wc2_is_bo(fb->obj[0]) && wc2_scanout_addr) {
 		wc2_scanout(wdev, wc2_bo_bus(wdev, to_wc2_bo(fb->obj[0])) + fb->offsets[0]);
 		return;
 	}
-	if (old->fb && wc2_is_bo(old->fb->obj[0]))
+	if (old->fb && wc2_is_bo(old->fb->obj[0]) && wc2_scanout_addr)
 		wc2_scanout(wdev, wdev->layout.base);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
 		struct iosys_map dst = IOSYS_MAP_INIT_VADDR_IOMEM(wdev->vram);
+
+		if (wc2_is_bo(fb->obj[0])) {
+			wc2_copy_bo(wdev, fb, &damage);
+			continue;
+		}
 
 		iosys_map_incr(&dst, damage.y1 * pitch + damage.x1 * 4);
 		if (fb->format->format == DRM_FORMAT_XRGB8888)

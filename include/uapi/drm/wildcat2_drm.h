@@ -26,8 +26,8 @@ extern "C" {
 #define WILDCAT2_PARAM_UCODE		5	/* 1: geometry microcode loaded */
 #define WILDCAT2_PARAM_LAYOUT_FRONT	6	/* frame buffer layout of the current mode, bus addresses */
 #define WILDCAT2_PARAM_LAYOUT_BACK	7
-#define WILDCAT2_PARAM_LAYOUT_THIRD	8
-#define WILDCAT2_PARAM_LAYOUT_DEPTH	9
+#define WILDCAT2_PARAM_LAYOUT_DEPTH	8	/* 32 bit depth/stencil */
+#define WILDCAT2_PARAM_LAYOUT_AUX	9	/* role unknown */
 #define WILDCAT2_PARAM_LAYOUT_PITCH	10	/* pixels */
 #define WILDCAT2_PARAM_LAYOUT_SIZE	11	/* width << 16 | height */
 
