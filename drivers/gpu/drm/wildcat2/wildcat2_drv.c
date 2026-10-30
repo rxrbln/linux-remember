@@ -145,7 +145,11 @@ static int wc2_hw_setup(struct wc2_device *wdev)
 		break;
 	}
 
-	wdev->fw_running = wc2_hw_running(hw);
+	/*
+	 * Display registers answer reads with a bus error until the board is
+	 * initialized (after a bus reset): init=1 does not look at them.
+	 */
+	wdev->fw_running = wc2_init != 1 && wc2_hw_running(hw);
 	if (wc2_init == 1 || (wc2_init == -1 && !wdev->fw_running)) {
 		drm_info(&wdev->drm, "bringing up the board\n");
 		if (wc2_hw_init(hw))
