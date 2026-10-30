@@ -226,6 +226,23 @@ struct dma_fence *trident_fence_emit(struct trident_device *tdev)
 }
 
 /*
+ * Before CPU access to video memory: the submissions done and the engine
+ * idle in hardware, which also covers what the display driver wrote to the
+ * engine itself while owning it (XAA, not fenced).  The X server's own GL
+ * driver creating and moving buffers ran into its unfinished 2D commands.
+ */
+int trident_cpu_access_wait(struct trident_device *tdev, bool intr)
+{
+	int ret = trident_fence_wait_idle(tdev, intr);
+
+	if (!ret)
+		ret = trident_check_mmio(tdev);
+	if (!ret)
+		ret = trident_wait_idle_locked(tdev);
+	return ret;
+}
+
+/*
  * Everything emitted so far completed: the engine idle, as the vendor HAL
  * waits before any CPU access to video memory (0xB00C5B4F)
  */

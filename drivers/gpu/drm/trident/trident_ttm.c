@@ -75,10 +75,8 @@ static int trident_bo_move(struct ttm_buffer_object *bo, bool evict,
 
 	/* the copies below go through the aperture, with the engine idle */
 	if (old_mem->mem_type == TTM_PL_VRAM || new_mem->mem_type == TTM_PL_VRAM) {
-		ret = trident_check_mmio(bdev_to_trident(bo->bdev));
-		if (!ret)
-			ret = trident_fence_wait_idle(bdev_to_trident(bo->bdev),
-						      ctx->interruptible);
+		ret = trident_cpu_access_wait(bdev_to_trident(bo->bdev),
+					      ctx->interruptible);
 		if (ret)
 			return ret;
 	}
@@ -461,7 +459,7 @@ int trident_gem_wait_ioctl(struct drm_device *dev, void *data,
 		if (ret == 0)
 			ret = -ETIME;
 		else if (ret > 0)
-			ret = trident_fence_wait_idle(to_trident(dev), true);
+			ret = trident_cpu_access_wait(to_trident(dev), true);
 	}
 
 	drm_gem_object_put(gem);
