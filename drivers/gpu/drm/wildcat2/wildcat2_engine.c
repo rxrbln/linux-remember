@@ -68,16 +68,21 @@ int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n)
 	return 0;
 }
 
-/* FIFO drained (0x100 free), idle (bit 15) and the unit ready (0x4010 bit 2) */
+/*
+ * FIFO drained (0x100 free), idle (bit 15) and the unit ready (0x4010 bit 2).
+ * The display driver reads 0x4010 as a byte (wcgdd traces): a 32 bit read
+ * while the geometry processor works ends in a bus error on the XVR-500.
+ */
 int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us)
 {
 	u32 v;
+	u8 b;
 
 	if (readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, (v & 0x3ff) == 0x100, 1, timeout_us) ||
 	    readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, v & 0x8000, 1, timeout_us) ||
-	    readl_poll_timeout(wdev->regs + WC2_STATUS4010, v, v & 4, 1, timeout_us)) {
-		drm_err(&wdev->drm, "engine busy (0x3014 %08x 0x4010 %08x)\n",
-			wc2_rd(wdev, WC2_FIFO_STATUS), wc2_rd(wdev, WC2_STATUS4010));
+	    readb_poll_timeout(wdev->regs + WC2_STATUS4010, b, b & 4, 1, timeout_us)) {
+		drm_err(&wdev->drm, "engine busy (0x3014 %08x 0x4010 %02x)\n",
+			wc2_rd(wdev, WC2_FIFO_STATUS), readb(wdev->regs + WC2_STATUS4010));
 		return -ETIMEDOUT;
 	}
 	wdev->fifo_free = 0x100;
