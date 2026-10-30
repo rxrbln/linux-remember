@@ -241,10 +241,29 @@ static void wc2_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_com
 	drm_crtc_vblank_off(crtc);
 }
 
+/*
+ * An async flip between the screens is the select plane fill of the plane
+ * update: it takes effect in FIFO order with the drawing, so its event is
+ * sent now instead of at the next (timer) vblank.
+ */
+static void wc2_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (!cs->async_flip || !cs->event) {
+		drm_crtc_vblank_atomic_flush(crtc, state);
+		return;
+	}
+	spin_lock_irq(&crtc->dev->event_lock);
+	drm_crtc_send_vblank_event(crtc, cs->event);
+	cs->event = NULL;
+	spin_unlock_irq(&crtc->dev->event_lock);
+}
+
 static const struct drm_crtc_helper_funcs wc2_crtc_helper_funcs = {
 	.mode_set_nofb = wc2_crtc_mode_set_nofb,
 	.atomic_check = wc2_crtc_atomic_check,
-	.atomic_flush = drm_crtc_vblank_atomic_flush,
+	.atomic_flush = wc2_crtc_atomic_flush,
 	.atomic_enable = wc2_crtc_atomic_enable,
 	.atomic_disable = wc2_crtc_atomic_disable,
 };
@@ -357,6 +376,7 @@ int wc2_kms_init(struct wc2_device *wdev)
 		return ret;
 	drm->mode_config.preferred_depth = 24;
 	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
+	drm->mode_config.async_page_flip = true;
 	drm->mode_config.funcs = &wc2_mode_config_funcs;
 
 	ret = drm_universal_plane_init(drm, &wdev->primary, 0, &wc2_plane_funcs,
