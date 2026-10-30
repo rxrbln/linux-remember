@@ -191,6 +191,8 @@ static int wc2_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return PTR_ERR(wdev);
 	wdev->pdev = pdev;
 	ret = drmm_mutex_init(&wdev->drm, &wdev->hw_lock);
+	if (!ret)
+		ret = drmm_mutex_init(&wdev->drm, &wdev->vram_lock);
 	if (ret)
 		return ret;
 	ret = pcim_enable_device(pdev);
@@ -220,6 +222,7 @@ static void wc2_pci_remove(struct pci_dev *pdev)
 
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
+	wc2_vram_fini(to_wc2(drm));
 }
 
 static void wc2_pci_shutdown(struct pci_dev *pdev)

@@ -17,6 +17,7 @@ extern "C" {
 #define DRM_WILDCAT2_SUBMIT	0x01
 #define DRM_WILDCAT2_WAIT	0x02
 #define DRM_WILDCAT2_READ	0x03
+#define DRM_WILDCAT2_GEM_CREATE	0x04
 
 #define WILDCAT2_PARAM_FAMILY		1	/* configuration block family: 0..2 Wildcat II */
 #define WILDCAT2_PARAM_CLASS		2	/* 1 Wildcat Pro, 2 07a1, 3 07a2 (XVR-500) */
@@ -64,6 +65,19 @@ struct drm_wildcat2_read {
 	__u64 data;		/* user pointer to __u32[nread] */
 };
 
+/*
+ * A buffer in the frame buffer aperture: render target, texture or scanout
+ * (a KMS frame buffer of such a buffer, XRGB8888 with the pitch of the mode
+ * layout, is scanned out directly).
+ */
+struct drm_wildcat2_gem_create {
+	__u64 size;		/* in: bytes, out: rounded */
+	__u32 flags;		/* 0 */
+	__u32 handle;		/* out */
+	__u64 bus;		/* out: address for the engine and the display */
+	__u64 mmap_offset;	/* out: for mmap on the DRM fd */
+};
+
 #define DRM_IOCTL_WILDCAT2_GETPARAM \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GETPARAM, struct drm_wildcat2_getparam)
 #define DRM_IOCTL_WILDCAT2_SUBMIT \
@@ -72,6 +86,8 @@ struct drm_wildcat2_read {
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT2_WAIT, struct drm_wildcat2_wait)
 #define DRM_IOCTL_WILDCAT2_READ \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT2_READ, struct drm_wildcat2_read)
+#define DRM_IOCTL_WILDCAT2_GEM_CREATE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_CREATE, struct drm_wildcat2_gem_create)
 
 #if defined(__cplusplus)
 }

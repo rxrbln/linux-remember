@@ -34,6 +34,24 @@ static const u32 wc2_formats[] = {
 	DRM_FORMAT_BGRX8888,
 };
 
+/* pitch in pixels of the frame buffer layout: a power of two (wcgdd 0x39eac) */
+static u32 wc2_layout_pitch(u32 width)
+{
+	u32 pitch;
+
+	for (pitch = 1024; pitch < width; pitch <<= 1)
+		;
+	return pitch;
+}
+
+/* front, back, third and 32 bit buffers with their 4 KiB gaps (wcgdd 0x38fa2) */
+static u64 wc2_layout_bytes(u32 width, u32 height)
+{
+	u64 b = (u64)height * wc2_layout_pitch(width) * 4 + 0x1000;
+
+	return 4 * b;
+}
+
 static void wc2_firmware_size(struct wc2_device *wdev, u32 *w, u32 *h)
 {
 	*w = (wc2_rd(wdev, 0x80f8) & 0xffff) * 2;
@@ -47,8 +65,27 @@ static int wc2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_com
 
 	if (ps->crtc)
 		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
-	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
-						   DRM_PLANE_NO_SCALING, false, false);
+	int ret;
+
+	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING, false, false);
+	if (ret || !ps->visible || !wc2_is_bo(ps->fb->obj[0]))
+		return ret;
+	/* a buffer object is scanned out in place: the display's format and pitch */
+	if (ps->fb->format->format != DRM_FORMAT_XRGB8888 || ps->src.x1 || ps->src.y1 ||
+	    ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4 ||
+	    (ps->fb->offsets[0] & 0xfff))
+		return -EINVAL;
+	return 0;
+}
+
+static void wc2_scanout(struct wc2_device *wdev, u64 bus)
+{
+	mutex_lock(&wdev->hw_lock);
+	wc2_unit_select(&wdev->hw, WC2_UNIT(0));
+	wc2_wr(wdev, WC2_DISP_FRONT, bus & 0x1fffffff);
+	wc2_unit_select(&wdev->hw, WC2_UNIT_ALL);
+	mutex_unlock(&wdev->hw_lock);
 }
 
 static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -64,6 +101,12 @@ static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_c
 
 	if (!fb || !wdev->layout.pitch)
 		return;
+	if (wc2_is_bo(fb->obj[0])) {
+		wc2_scanout(wdev, wc2_bo_bus(wdev, to_wc2_bo(fb->obj[0])) + fb->offsets[0]);
+		return;
+	}
+	if (old->fb && wc2_is_bo(old->fb->obj[0]))
+		wc2_scanout(wdev, wdev->layout.base);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
 		struct iosys_map dst = IOSYS_MAP_INIT_VADDR_IOMEM(wdev->vram);
@@ -219,7 +262,7 @@ static enum drm_mode_status wc2_mode_valid(struct drm_device *drm, const struct 
 	struct wc2_device *wdev = to_wc2(drm);
 	const u8 *b = wdev->hw.cfg.blk;
 	u32 pclk = wc2_khz_to_mhz16(dm->clock), units = wc2_units_per_head(&wdev->hw);
-	u32 pitch, w, h;
+	u32 w, h;
 
 	if (dm->flags & DRM_MODE_FLAG_INTERLACE || dm->hdisplay & 1)
 		return MODE_BAD;
@@ -233,13 +276,9 @@ static enum drm_mode_status wc2_mode_valid(struct drm_device *drm, const struct 
 		return MODE_HSYNC_NARROW;
 	if (!wc2_pclk_word(pclk))
 		return MODE_CLOCK_RANGE;
-	for (pitch = 1024; pitch < dm->hdisplay; pitch <<= 1)
-		;
-	if (pitch > 4096)
+	if (wc2_layout_pitch(dm->hdisplay) > 4096)
 		return MODE_BAD_WIDTH;
-	/* front, back, third and 32 bit buffers */
-	if (2 * (dm->vdisplay * pitch * 4 + 0x1000) * 2 > wdev->hw.cfg.memsize ||
-	    dm->vdisplay * pitch * 4 > wdev->vram_size)
+	if (wc2_layout_bytes(dm->hdisplay, dm->vdisplay) > wdev->layout_reserved)
 		return MODE_MEM;
 	return MODE_OK;
 }
@@ -251,6 +290,30 @@ static const struct drm_mode_config_funcs wc2_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
+/*
+ * The layout of the largest standard mode that fits in half the aperture and
+ * the board memory is reserved; buffer objects get the rest.
+ */
+static int wc2_layout_reserve(struct wc2_device *wdev)
+{
+	static const u16 sizes[][2] = {
+		{ 2048, 1536 }, { 1920, 1200 }, { 1600, 1200 }, { 1280, 1024 },
+		{ 1024, 768 }, { 800, 600 }, { 640, 480 },
+	};
+	u64 limit = min_t(u64, wdev->vram_size, wdev->hw.cfg.memsize) / 2;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		if (wc2_layout_bytes(sizes[i][0], sizes[i][1]) <= limit) {
+			wdev->drm.mode_config.max_width = sizes[i][0];
+			wdev->drm.mode_config.max_height = sizes[i][1];
+			wdev->layout_reserved = PAGE_ALIGN(wc2_layout_bytes(sizes[i][0], sizes[i][1]));
+			return wc2_vram_init(wdev, wdev->layout_reserved);
+		}
+	}
+	return -ENOSPC;
+}
+
 int wc2_kms_init(struct wc2_device *wdev)
 {
 	struct drm_device *drm = &wdev->drm;
@@ -259,8 +322,9 @@ int wc2_kms_init(struct wc2_device *wdev)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	drm->mode_config.max_width = 2048;
-	drm->mode_config.max_height = 2048;
+	ret = wc2_layout_reserve(wdev);
+	if (ret)
+		return ret;
 	drm->mode_config.preferred_depth = 24;
 	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
 	drm->mode_config.funcs = &wc2_mode_config_funcs;

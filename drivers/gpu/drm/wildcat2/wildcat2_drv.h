@@ -15,7 +15,9 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
 #include <drm/drm_encoder.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_mm.h>
 #include <drm/drm_plane.h>
 
 #include "wildcat2_hw.h"
@@ -46,9 +48,23 @@ struct wc2_device {
 	u32 fifo_pos;			/* byte offset in the FIFO window */
 	u32 fifo_free;			/* entries known free */
 	bool ucode;			/* geometry microcode loaded */
+
+	struct drm_mm vram_mm;		/* aperture above the layout reservation */
+	struct mutex vram_lock;
+	u64 layout_reserved;		/* bytes kept for the KMS frame buffer layout */
 };
 
-#define WC2_NUM_IOCTLS	4
+struct wc2_bo {
+	struct drm_gem_object base;
+	struct drm_mm_node node;	/* offset in the aperture */
+};
+
+static inline struct wc2_bo *to_wc2_bo(struct drm_gem_object *obj)
+{
+	return container_of(obj, struct wc2_bo, base);
+}
+
+#define WC2_NUM_IOCTLS	5
 extern const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS];
 
 static inline struct wc2_device *to_wc2(struct drm_device *drm)
@@ -70,5 +86,11 @@ int wc2_kms_init(struct wc2_device *wdev);
 int wc2_engine_init(struct wc2_device *wdev);
 int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n);
 int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);
+bool wc2_is_bo(struct drm_gem_object *obj);
+struct wc2_bo *wc2_bo_create(struct wc2_device *wdev, size_t size);
+u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo);
+int wc2_vram_init(struct wc2_device *wdev, u64 reserved);
+void wc2_vram_fini(struct wc2_device *wdev);
+int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
 
 #endif
