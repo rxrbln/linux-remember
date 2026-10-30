@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 
@@ -46,6 +47,8 @@ struct trident_submit {
 	bool st_dirty;		/* 3D state lost to a 2D operation */
 	bool batch;		/* triangles sent since the last list end */
 	bool key_on;		/* texture key enabled in the engine */
+	bool master;		/* may flip */
+	struct trident_bo *flip_bo;	/* flipped to by this submission */
 	bool pixel_on;		/* 3D left its C8 word in the engine */
 	bool strip_ready;	/* a two pass draw left what the next one needs */
 };
@@ -134,6 +137,25 @@ int trident_wait_idle_locked(struct trident_device *tdev)
 		}
 	}
 	return 0;
+}
+
+/*
+ * A queued flip is done once the engine executed it and the display start
+ * latched at the retrace (0x2164 bit 21 clear, as the vendor's flip status
+ * reads it).  Called with submit_lock held.
+ */
+#define TRIDENT_FLIP_TIMEOUT_US		100000
+
+void trident_flip_wait_locked(struct trident_device *tdev)
+{
+	u32 status;
+
+	if (!trident_fence_wait_idle(tdev, false) &&
+	    trident_wait_status(tdev, TGE_STATUS, TGE_STATUS_FLIP, 0,
+				TRIDENT_FLIP_TIMEOUT_US, &status))
+		drm_warn_once(&tdev->drm, "flip did not latch (status 0x%08x)\n",
+			      status);
+	tdev->flip_pending = false;
 }
 
 /* ================================================================
@@ -613,10 +635,37 @@ static int tr_pkt_blit(struct trident_submit *s, const u32 *data)
 	return 0;
 }
 
+static int tr_pkt_flip(struct trident_submit *s, const u32 *data)
+{
+	struct drm_trident_pkt_flip pkt;
+	u32 addr;
+	int ret;
+
+	memcpy(&pkt, data, sizeof(pkt));
+	if (!s->master)
+		return TR_REJECT(s, "flip without being DRM master");
+	if (pkt.offset % 8 || !pkt.pitch || pkt.pitch % 8 || !pkt.height)
+		return TR_REJECT(s, "flip offset 0x%x pitch %u height %u",
+				 pkt.offset, pkt.pitch, pkt.height);
+	ret = tr_lookup_bo(s, pkt.bo, pkt.offset, (u64)pkt.pitch * pkt.height,
+			   TRIDENT_SUBMIT_BO_READ, &addr);
+	if (ret || !s->emit)
+		return ret;
+
+	tr_end_3d(s);
+	trident_enc_out(&s->enc, TGE_DISPLAY_START,
+			(addr >> 2) | TGE_DISPLAY_START_GO);
+	drm_dbg_driver(&s->tdev->drm, "flip to 0x%x\n", addr);
+	s->flip_bo = s->bos[pkt.bo].bo;
+	s->st_dirty = true;
+	return 0;
+}
+
 static const u32 tr_pkt_size[] = {
 	[TRIDENT_PKT_CONTEXT] = sizeof(struct drm_trident_pkt_context) / 4,
 	[TRIDENT_PKT_FILL] = sizeof(struct drm_trident_pkt_fill) / 4,
 	[TRIDENT_PKT_BLIT] = sizeof(struct drm_trident_pkt_blit) / 4,
+	[TRIDENT_PKT_FLIP] = sizeof(struct drm_trident_pkt_flip) / 4,
 };
 
 static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
@@ -673,6 +722,9 @@ static int tr_submit_parse(struct trident_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case TRIDENT_PKT_VTX:
 			ret = tr_pkt_vtx(s, data, len);
+			break;
+		case TRIDENT_PKT_FLIP:
+			ret = tr_pkt_flip(s, data);
 			break;
 		}
 		if (ret)
@@ -820,9 +872,17 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 		s.bos[i].offset = trident_bo_vram_offset(s.bos[i].bo);
 
 	/* Validate the whole stream before anything reaches the engine */
+	s.master = drm_is_current_master(file_priv);
 	ret = tr_submit_parse(&s, cmds, args->cmds_size / 4);
 	if (ret)
 		goto out_unlock;
+
+	/* the buffer shown before a flip stays on screen until the flip
+	 * latches: no rendering into it before */
+	for (i = 0; tdev->flip_pending && i < s.nr_bos; i++)
+		if ((s.bos[i].flags & TRIDENT_SUBMIT_BO_WRITE) &&
+		    s.bos[i].bo == tdev->flip_prev_bo)
+			trident_flip_wait_locked(tdev);
 
 	s.emit = true;
 	s.fifo_writes = TRIDENT_FIFO_BURST;
@@ -831,6 +891,11 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 		ret = trident_cmd_flush(tdev);
 	if (ret == -EIO)
 		drm_err(dev, "command FIFO stalled\n");
+	if (!ret && s.flip_bo) {
+		tdev->flip_prev_bo = tdev->scanout_bo;
+		tdev->scanout_bo = s.flip_bo;
+		tdev->flip_pending = true;
+	}
 
 	/* the engine works on while the caller prepares the next batch */
 	fence = trident_fence_emit(tdev);

@@ -192,7 +192,11 @@ static const struct drm_gem_object_funcs trident_gem_funcs = {
 static void trident_bo_destroy(struct ttm_buffer_object *tbo)
 {
 	struct trident_bo *bo = ttm_to_trident_bo(tbo);
+	struct trident_device *tdev = bdev_to_trident(tbo->bdev);
 
+	/* the flip bookkeeping compares pointers: no stale match */
+	cmpxchg(&tdev->scanout_bo, bo, NULL);
+	cmpxchg(&tdev->flip_prev_bo, bo, NULL);
 	drm_gem_object_release(&tbo->base);
 	kfree(bo);
 }

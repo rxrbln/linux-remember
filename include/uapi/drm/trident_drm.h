@@ -110,6 +110,7 @@ struct drm_trident_gem_wait {
 #define TRIDENT_PKT_MULTI_TRI		0x6	/* struct drm_trident_pkt_multi_tri + setups */
 #define TRIDENT_PKT_LINES		0x7	/* TRIDENT_LINES_* then line or point blocks */
 #define TRIDENT_PKT_VTX			0x8	/* small triangles, vertex setup */
+#define TRIDENT_PKT_FLIP		0x9	/* struct drm_trident_pkt_flip */
 
 #define TRIDENT_NO_BO			0xffffffff
 
@@ -315,6 +316,19 @@ struct drm_trident_pkt_fill {
 	__u32 x, y;
 	__u32 width, height;	/* x + width, y + height <= 2048 */
 	__u32 color;
+};
+
+/*
+ * Display start at the buffer (page flip), DRM master only: queued behind
+ * the preceding packets as the vendor driver flips (engine register
+ * 0x2178).  The buffer shown before stays on screen until the next
+ * vertical retrace; a later submission writing it waits for that.
+ */
+struct drm_trident_pkt_flip {
+	__u32 bo;
+	__u32 offset;		/* 8 byte aligned */
+	__u32 pitch;		/* bytes, the display's */
+	__u32 height;		/* lines shown */
 };
 
 /* Screen to screen copy, source and destination may overlap */

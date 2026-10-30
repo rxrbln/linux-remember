@@ -37,6 +37,8 @@
 #define TGE_SRC_BASE			0x216C	/* 2D source base */
 #define TGE_Z_BASE			0x2170	/* 3D depth buffer base */
 #define TGE_PALETTE			0x2174
+#define TGE_DISPLAY_START		0x2178	/* (address >> 2) | GO, a page flip */
+#define TGE_DISPLAY_START_GO		0x80000000u
 #define TGE_DST_BASE			0x217C	/* 2D destination / 3D render target */
 #define TGE_TEX_BASE			0x2180	/* + 4 * mip level */
 #define TGE_SETUP			0x21FC	/* edge setup header, data from 0x2100 */
@@ -62,6 +64,7 @@
 #define TGE_STATUS_BUSY_MASK		0xF0000000	/* sub-engines busy */
 /* command FIFO: room on the 9750, full on the 9850 (vendor fn 0xB00D3900) */
 #define TGE_STATUS_FIFO			0x00800000
+#define TGE_STATUS_FLIP			0x00200000	/* display start update pending */
 
 /* TGE_CMD opcodes */
 #define TGE_OP_COMMIT			0x10000000u	/* clip top left (y << 16 | x) */

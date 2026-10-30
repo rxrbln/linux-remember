@@ -41,7 +41,6 @@ module_param_named(cmd_dma, trident_cmd_dma, bool, 0444);
 #define TGE_DMA_STATUS		0x2370
 #define TGE_DMA_BUSY		0x00000100
 #define TGE_DMA_GO		0x000B0000	/* without completion interrupt */
-#define TGE_STATUS_FLIP		0x00200000	/* display start update pending */
 #define TGE_DMA_BLOCK_QW	0x80		/* 1 KB blocks of long lists */
 #define TGE_DMA_ONE_BLOCK_QW	0x200
 

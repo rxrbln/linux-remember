@@ -80,6 +80,12 @@ struct trident_device {
 	atomic64_t fence_emitted;
 	atomic64_t fence_done;
 
+	/* Page flips: the buffer shown, the one shown before until the flip
+	 * latches at the next retrace (compared only, no reference held) */
+	struct trident_bo *scanout_bo;
+	struct trident_bo *flip_prev_bo;
+	bool flip_pending;
+
 	/* Scanout or console area pinned at the start of video memory */
 	struct trident_bo *reserve_bo;
 	struct drm_file *reserve_owner;
@@ -152,6 +158,7 @@ int trident_engine_ioctl(struct drm_device *dev, void *data,
 void trident_engine_release(struct trident_device *tdev,
 			    struct drm_file *file_priv);
 int trident_wait_idle_locked(struct trident_device *tdev);
+void trident_flip_wait_locked(struct trident_device *tdev);
 
 void trident_fence_init(struct trident_device *tdev);
 void trident_fence_fini(struct trident_device *tdev);
