@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * 3Dlabs Wildcat II command FIFO, geometry microcode and the ioctls
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The FIFO is written through the 1 KiB window at BAR1+0x1000 with the free
+ * count from 0x3014 (wcgdd 0x38404).  The geometry accelerator microcode
+ * comes from the vendor driver's image (wcgga2.img, TCAT format,
+ * docs/wildcat2/OVERVIEW.md) as firmware and is loaded with the 0xa0 packet
+ * that wcgdd 0x5e6a2 sends by DMA.
+ */
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/iopoll.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
+#include <drm/wildcat2_drm.h>
+
+#include "wildcat2_drv.h"
+
+#define WC2_FIFO_WINDOW		0x400
+#define WC2_TIMEOUT_US		1000000
+#define WC2_UCODE		"wildcat2/wcgga2.img"
+#define WC2_SUBMIT_MAX		(1 << 20)	/* words per ioctl */
+
+MODULE_FIRMWARE(WC2_UCODE);
+
+static int wc2_fifo_room(struct wc2_device *wdev, u32 want)
+{
+	u32 v;
+
+	if (wdev->fifo_free >= want)
+		return 0;
+	if (readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, (v & 0x3ff) >= want, 1, WC2_TIMEOUT_US)) {
+		drm_err(&wdev->drm, "FIFO stalled (status %08x)\n", v);
+		return -ETIMEDOUT;
+	}
+	wdev->fifo_free = v & 0x3ff;
+	return 0;
+}
+
+/* Words into the FIFO window in runs of at most the free count */
+int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n)
+{
+	u32 k, i;
+	int ret;
+
+	while (n) {
+		k = min_t(u32, n, 0x40);
+		ret = wc2_fifo_room(wdev, k);
+		if (ret)
+			return ret;
+		if ((wdev->fifo_pos & (WC2_FIFO_WINDOW - 1)) + 4 * k >= WC2_FIFO_WINDOW)
+			wdev->fifo_pos &= ~(WC2_FIFO_WINDOW - 1);
+		for (i = 0; i < k; i++)
+			writel(w[i], wdev->regs + WC2_FIFO + (wdev->fifo_pos + 4 * i) % WC2_FIFO_WINDOW);
+		wdev->fifo_pos = (wdev->fifo_pos + 4 * k) % WC2_FIFO_WINDOW;
+		wdev->fifo_free -= k;
+		w += k;
+		n -= k;
+	}
+	return 0;
+}
+
+/* FIFO drained (0x100 free), idle (bit 15) and the unit ready (0x4010 bit 2) */
+int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us)
+{
+	u32 v;
+
+	if (readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, (v & 0x3ff) == 0x100, 1, timeout_us) ||
+	    readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, v & 0x8000, 1, timeout_us) ||
+	    readl_poll_timeout(wdev->regs + WC2_STATUS4010, v, v & 4, 1, timeout_us)) {
+		drm_err(&wdev->drm, "engine busy (0x3014 %08x 0x4010 %08x)\n",
+			wc2_rd(wdev, WC2_FIFO_STATUS), wc2_rd(wdev, WC2_STATUS4010));
+		return -ETIMEDOUT;
+	}
+	wdev->fifo_free = 0x100;
+	return 0;
+}
+
+/* wcgdd 0x391a2: byte count to 0x3018, then 0x3014 >> 16 words at a time */
+static int wc2_fifo_read(struct wc2_device *wdev, u32 *dst, u32 n)
+{
+	u32 avail, v;
+	int ret;
+
+	ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+	if (ret)
+		return ret;
+	wc2_wr(wdev, WC2_FIFO_READBACK, n * 4);
+	while (n) {
+		if (readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, v >> 16, 1, WC2_TIMEOUT_US))
+			return -ETIMEDOUT;
+		for (avail = min(v >> 16, n); avail; avail--, n--)
+			*dst++ = readl(wdev->regs + WC2_FIFO);
+	}
+	return 0;
+}
+
+/* 2D context of wcgdd EnableSurface (0x3bc74): COPY, all planes, 2D defaults */
+static const u32 wc2_ctx2d[] = {
+	0x00400002, 0x5b000002, 0x5a000000,
+	0x0040000e, 0x54ff01ff, 0x61000001, 0x00000000, 0x6301c280, 0x00000000, 0x00000000,
+	0x00330000, 0xffffffff, 0x00000000, 0x64000303, 0x00000000, 0x00000000, 0x00030000,
+	0x02000104,
+	0x00400002, 0x5a000001, 0x5b000001,
+};
+
+/* GA init blocks of wcgdd 0x5e5e8 for Wildcat II (0x6ebb0, 0x6ec88) */
+static const u32 wc2_ga_init[] = {
+	0x1140001a, 0x00000000, 0x00000000, 0x00000027, 0x00000000, 0x00000088, 0x00000000,
+	0x42000000, 0xf0000000, 0x42000000, 0x60000000, 0x40000000, 0x60000000, 0x00000016,
+	0x00000000, 0x80009800, 0x7f000000, 0x00000013, 0x00000000, 0x00003f00, 0x00000000,
+	0x000000d9, 0x00000000, 0x00000f80, 0x00000000, 0xffc00000, 0xc4000000,
+};
+
+/* sin/cos of k * 7.5 degrees for the GA (address 0x1e80) */
+static const u32 wc2_ga_sincos[] = {
+	0x109e8018, 0x00000000, 0x3f800000, 0x3e05a8a8, 0x3f7dcf55, 0x3e8483ee, 0x3f7746ea,
+	0x3ec3ef15, 0x3f6c835e, 0x3f000000, 0x3f5db3d7, 0x3f1bd7ca, 0x3f4b1934, 0x3f3504f3,
+	0x3f3504f3, 0x3f4b1934, 0x3f1bd7ca, 0x3f5db3d7, 0x3f000000, 0x3f6c835e, 0x3ec3ef15,
+	0x3f7746ea, 0x3e8483ee, 0x3f7dcf55, 0x3e05a8a8,
+};
+
+/*
+ * Submissions are open to authenticated clients (DRM_AUTH).  The FIFO
+ * reaches the board only: host memory is touched by kernel built DMA
+ * descriptors alone.
+ *
+ * TCAT: 16 byte header {"TCAT", u32, u32, version << 8 | segments}, then
+ * segments {id, class, load address, n} followed by n 256 bit words.  The
+ * main segment (id 0) is resident; overlays are loaded per context.
+ */
+static int wc2_ucode_load(struct wc2_device *wdev)
+{
+	const struct firmware *fw;
+	const __le32 *p, *end;
+	u32 id, addr, n, i, *buf;
+	int ret;
+
+	ret = request_firmware(&fw, WC2_UCODE, wdev->drm.dev);
+	if (ret) {
+		drm_info(&wdev->drm, "no %s, 2D and 3D acceleration off\n", WC2_UCODE);
+		return ret;
+	}
+	p = (const __le32 *)fw->data;
+	end = p + fw->size / 4;
+	if (fw->size < 32 || memcmp(fw->data, "TCAT", 4) || (le32_to_cpu(p[3]) >> 8) > 3) {
+		drm_err(&wdev->drm, "%s: not a TCAT image\n", WC2_UCODE);
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+	if (ret)
+		goto out;
+	for (p += 4; p + 4 <= end; p += 4 + 8 * n) {
+		id = le32_to_cpu(p[0]);
+		addr = le32_to_cpu(p[2]);
+		n = le32_to_cpu(p[3]);
+		if (p + 4 + 8 * n > end) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (id)
+			continue;
+		buf = kvmalloc_array(8 * n + 1, sizeof(*buf), GFP_KERNEL);
+		if (!buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		buf[0] = 0xa0000000 | addr << 12 | n;
+		for (i = 0; i < 8 * n; i++)
+			buf[1 + i] = le32_to_cpu(p[4 + i]);
+		ret = wc2_fifo_write(wdev, buf, 8 * n + 1);
+		kvfree(buf);
+		if (ret)
+			goto out;
+		drm_info(&wdev->drm, "geometry microcode: %u words at %#x\n", n, addr);
+	}
+	ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+	if (!ret)
+		ret = wc2_fifo_write(wdev, wc2_ga_init, ARRAY_SIZE(wc2_ga_init));
+	if (!ret)
+		ret = wc2_fifo_write(wdev, wc2_ga_sincos, ARRAY_SIZE(wc2_ga_sincos));
+	if (!ret)
+		ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/* wcgdd 0x5ffd8 after the microcode, then the 2D context */
+int wc2_engine_init(struct wc2_device *wdev)
+{
+	struct wc2_hw *hw = &wdev->hw;
+	int ret;
+
+	mutex_lock(&wdev->hw_lock);
+	wdev->fifo_pos = 0;
+	wdev->fifo_free = 0;
+	ret = wc2_ucode_load(wdev);
+	if (ret)
+		goto out;
+	wc2_unit_select(hw, WC2_UNIT(0));
+	wc2_wr(wdev, 0x8134, 0x80000000);
+	wc2_unit_select(hw, 0x010f01fe);
+	wc2_wr(wdev, 0x8134, 0);
+	wc2_unit_select(hw, WC2_UNIT_ALL);
+	wc2_wr(wdev, WC2_CTL3188, 0x10);
+	wc2_wr(wdev, 0x8138, 0);
+	wc2_wr(wdev, 0x813c, 0);
+	ret = wc2_fifo_write(wdev, wc2_ctx2d, ARRAY_SIZE(wc2_ctx2d));
+	if (!ret)
+		ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+	wdev->ucode = !ret;
+out:
+	mutex_unlock(&wdev->hw_lock);
+	return ret;
+}
+
+static int wc2_ioctl_getparam(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	struct drm_wildcat2_getparam *gp = data;
+	struct wc2_layout *l = &wdev->layout;
+
+	switch (gp->param) {
+	case WILDCAT2_PARAM_FAMILY: gp->value = wdev->hw.cfg.family; break;
+	case WILDCAT2_PARAM_CLASS: gp->value = wdev->hw.cls; break;
+	case WILDCAT2_PARAM_MEMSIZE: gp->value = wdev->hw.cfg.memsize; break;
+	case WILDCAT2_PARAM_UNITS: gp->value = wdev->hw.cfg.units; break;
+	case WILDCAT2_PARAM_UCODE: gp->value = wdev->ucode; break;
+	case WILDCAT2_PARAM_LAYOUT_FRONT: gp->value = l->base; break;
+	case WILDCAT2_PARAM_LAYOUT_BACK: gp->value = l->back; break;
+	case WILDCAT2_PARAM_LAYOUT_THIRD: gp->value = l->third; break;
+	case WILDCAT2_PARAM_LAYOUT_DEPTH: gp->value = l->depth; break;
+	case WILDCAT2_PARAM_LAYOUT_PITCH: gp->value = l->pitch; break;
+	case WILDCAT2_PARAM_LAYOUT_SIZE: gp->value = l->width << 16 | l->height; break;
+	default: return -EINVAL;
+	}
+	return 0;
+}
+
+static u32 *wc2_copy_words(u64 uptr, u32 n)
+{
+	u32 *w;
+
+	if (!n || n > WC2_SUBMIT_MAX)
+		return ERR_PTR(-EINVAL);
+	w = kvmalloc_array(n, sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return ERR_PTR(-ENOMEM);
+	if (copy_from_user(w, u64_to_user_ptr(uptr), n * sizeof(*w))) {
+		kvfree(w);
+		return ERR_PTR(-EFAULT);
+	}
+	return w;
+}
+
+static int wc2_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	struct drm_wildcat2_submit *s = data;
+	u32 *w;
+	int ret;
+
+	if (!wdev->ucode || s->flags)
+		return -EINVAL;
+	w = wc2_copy_words(s->words, s->count);
+	if (IS_ERR(w))
+		return PTR_ERR(w);
+	mutex_lock(&wdev->hw_lock);
+	ret = wc2_fifo_write(wdev, w, s->count);
+	mutex_unlock(&wdev->hw_lock);
+	kvfree(w);
+	return ret;
+}
+
+static int wc2_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	struct drm_wildcat2_wait *wt = data;
+	int ret;
+
+	if (wt->flags != WILDCAT2_WAIT_IDLE)
+		return -EINVAL;
+	mutex_lock(&wdev->hw_lock);
+	ret = wc2_wait_idle(wdev, (wt->timeout_ms ? wt->timeout_ms : 1000) * 1000);
+	mutex_unlock(&wdev->hw_lock);
+	return ret;
+}
+
+static int wc2_ioctl_read(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	struct drm_wildcat2_read *rd = data;
+	u32 *w, *out;
+	int ret;
+
+	if (!wdev->ucode || !rd->nread || rd->nread > WC2_SUBMIT_MAX)
+		return -EINVAL;
+	w = wc2_copy_words(rd->words, rd->count);
+	if (IS_ERR(w))
+		return PTR_ERR(w);
+	out = kvmalloc_array(rd->nread, sizeof(*out), GFP_KERNEL);
+	ret = out ? 0 : -ENOMEM;
+	if (!ret) {
+		mutex_lock(&wdev->hw_lock);
+		ret = wc2_fifo_write(wdev, w, rd->count);
+		if (!ret)
+			ret = wc2_fifo_read(wdev, out, rd->nread);
+		mutex_unlock(&wdev->hw_lock);
+	}
+	if (!ret && copy_to_user(u64_to_user_ptr(rd->data), out, rd->nread * sizeof(*out)))
+		ret = -EFAULT;
+	kvfree(out);
+	kvfree(w);
+	return ret;
+}
+
+const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS] = {
+	DRM_IOCTL_DEF_DRV(WILDCAT2_GETPARAM, wc2_ioctl_getparam, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_SUBMIT, wc2_ioctl_submit, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_WAIT, wc2_ioctl_wait, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_READ, wc2_ioctl_read, DRM_AUTH),
+};

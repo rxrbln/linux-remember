@@ -21,6 +21,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
 #include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_module.h>
 #include <drm/drm_print.h>
@@ -171,6 +172,8 @@ static const struct drm_driver wc2_driver = {
 	.desc = DRIVER_DESC,
 	.major = 1,
 	.minor = 0,
+	.ioctls = wc2_ioctls,
+	.num_ioctls = WC2_NUM_IOCTLS,
 	DRM_GEM_SHMEM_DRIVER_OPS,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 };
@@ -202,6 +205,8 @@ static int wc2_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	ret = wc2_kms_init(wdev);
 	if (ret)
 		return ret;
+	/* without microcode the display still works */
+	wc2_engine_init(wdev);
 	ret = drm_dev_register(&wdev->drm, 0);
 	if (ret)
 		return ret;

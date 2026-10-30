@@ -15,6 +15,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
 #include <drm/drm_encoder.h>
+#include <drm/drm_ioctl.h>
 #include <drm/drm_plane.h>
 
 #include "wildcat2_hw.h"
@@ -42,7 +43,13 @@ struct wc2_device {
 
 	struct wc2_layout layout;	/* the buffers of the current mode */
 	struct mutex hw_lock;		/* unit select, FIFO */
+	u32 fifo_pos;			/* byte offset in the FIFO window */
+	u32 fifo_free;			/* entries known free */
+	bool ucode;			/* geometry microcode loaded */
 };
+
+#define WC2_NUM_IOCTLS	4
+extern const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS];
 
 static inline struct wc2_device *to_wc2(struct drm_device *drm)
 {
@@ -60,5 +67,8 @@ static inline void wc2_wr(struct wc2_device *wdev, u32 off, u32 val)
 }
 
 int wc2_kms_init(struct wc2_device *wdev);
+int wc2_engine_init(struct wc2_device *wdev);
+int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n);
+int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);
 
 #endif
