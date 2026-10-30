@@ -25,6 +25,25 @@
 #define DRIVER_NAME	"wildcat2"
 #define DRIVER_DESC	"3Dlabs Wildcat II"
 
+#define WC2_DMA_BUFS	4
+#define WC2_DMA_BYTES	(256 * 1024)
+
+struct wc2_dma_buf {
+	__le32 *cpu;			/* command words, little-endian */
+	dma_addr_t bus;
+	__le32 *desc;			/* its descriptor */
+	dma_addr_t desc_bus;
+};
+
+struct wc2_dma {
+	bool on;
+	struct wc2_dma_buf buf[WC2_DMA_BUFS];
+	void *desc;
+	dma_addr_t desc_bus;
+	unsigned int next;		/* buffer filled last */
+	int busy;			/* buffer in flight, -1 none */
+};
+
 struct wc2_device {
 	struct drm_device drm;
 	struct pci_dev *pdev;
@@ -39,6 +58,7 @@ struct wc2_device {
 	bool fw_running;		/* firmware or a previous load left a mode up */
 
 	struct drm_plane primary;
+	struct drm_plane cursor;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -56,7 +76,8 @@ struct wc2_device {
 	u64 tex_used[2];
 	bool tex_mm_ready;
 	struct mutex tex_lock;
-	u64 layout_reserved;		/* bytes kept for the KMS frame buffer layout */
+
+	struct wc2_dma dma;		/* command DMA (wildcat2_dma.c) */
 };
 
 struct wc2_bo {
@@ -98,6 +119,13 @@ static inline void wc2_wr(struct wc2_device *wdev, u32 off, u32 val)
 
 int wc2_kms_init(struct wc2_device *wdev);
 int wc2_engine_init(struct wc2_device *wdev);
+
+/* wildcat2_dma.c */
+int wc2_dma_init(struct wc2_device *wdev);
+void wc2_dma_fini(struct wc2_device *wdev);
+int wc2_dma_idle(struct wc2_device *wdev);
+int wc2_dma_submit(struct wc2_device *wdev, const u32 *w, u32 n);
+int wc2_dma_submit_user(struct wc2_device *wdev, u64 uptr, u32 n);
 int wc2_engine_surface(struct wc2_device *wdev, u32 w, u32 h);
 int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n);
 int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);

@@ -51,6 +51,11 @@ int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n)
 	u32 k, i;
 	int ret;
 
+	/* PIO words follow a DMA buffer only after the engine took all of it */
+	ret = wc2_dma_idle(wdev);
+	if (ret)
+		return ret;
+
 	while (n) {
 		k = min_t(u32, n, 0x40);
 		ret = wc2_fifo_room(wdev, k);
@@ -78,6 +83,8 @@ int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us)
 	u32 v;
 	u8 b;
 
+	if (wc2_dma_idle(wdev))
+		return -ETIMEDOUT;
 	if (readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, (v & 0x3ff) == 0x100, 1, timeout_us) ||
 	    readl_poll_timeout(wdev->regs + WC2_FIFO_STATUS, v, v & 0x8000, 1, timeout_us) ||
 	    readb_poll_timeout(wdev->regs + WC2_STATUS4010, b, b & 4, 1, timeout_us)) {
@@ -354,6 +361,8 @@ static int wc2_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fil
 	case WILDCAT2_PARAM_LAYOUT_AUX: gp->value = l->aux; break;
 	case WILDCAT2_PARAM_LAYOUT_PITCH: gp->value = l->pitch; break;
 	case WILDCAT2_PARAM_LAYOUT_SIZE: gp->value = l->width << 16 | l->height; break;
+	case WILDCAT2_PARAM_ACCUM: gp->value = l->accum; break;
+	case WILDCAT2_PARAM_PLANES: gp->value = wdev->hw.fb96 ? 96 : 128; break;
 	default: return -EINVAL;
 	}
 	return 0;
@@ -416,6 +425,17 @@ static int wc2_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 
 	if (!wdev->ucode || s->flags)
 		return -EINVAL;
+	if (wdev->dma.on) {
+		if (!s->count || s->count > WC2_SUBMIT_MAX)
+			return -EINVAL;
+		mutex_lock(&wdev->hw_lock);
+		ret = wc2_dma_submit_user(wdev, s->words, s->count);
+		wdev->open2d = false;
+		if (!ret && wf->query)
+			ret = wc2_occlusion_read(wdev, &wf->passed);
+		mutex_unlock(&wdev->hw_lock);
+		return ret;
+	}
 	w = wc2_copy_words(s->words, s->count);
 	if (IS_ERR(w))
 		return PTR_ERR(w);

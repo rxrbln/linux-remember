@@ -33,6 +33,8 @@ extern "C" {
 #define WILDCAT2_PARAM_LAYOUT_PITCH	10	/* pixels */
 #define WILDCAT2_PARAM_LAYOUT_SIZE	11	/* width << 16 | height */
 #define WILDCAT2_PARAM_UCODE_WORDS	12	/* main segment words: the build (3543 XP, 3545 W2K) */
+#define WILDCAT2_PARAM_ACCUM		13	/* location word of the screen sized accumulation buffer, 0: none */
+#define WILDCAT2_PARAM_PLANES		14	/* frame buffer planes per pixel: 128, or 96 without alpha */
 
 struct drm_wildcat2_getparam {
 	__u32 param;

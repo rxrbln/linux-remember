@@ -227,6 +227,8 @@ static int wc2_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return ret;
 	/* without microcode the display still works */
 	wc2_engine_init(wdev);
+	if (wdev->ucode && wc2_dma_init(wdev))
+		drm_warn(&wdev->drm, "no command DMA buffers, PIO\n");
 	wc2_tex_init(wdev);
 	ret = drm_dev_register(&wdev->drm, 0);
 	if (ret)
@@ -241,6 +243,7 @@ static void wc2_pci_remove(struct pci_dev *pdev)
 
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
+	wc2_dma_fini(to_wc2(drm));
 	wc2_tex_fini(to_wc2(drm));
 }
 

@@ -1022,7 +1022,7 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 	ratio = fixdiv(fixdiv(pclk, units << 18), hw->cfg.f_fb);
 	rc = (u32)((ratio * 0x41 + 0xffff) >> 16) + 6;
 	c16 = (u32)((ratio * 0x10 + 0xffff) >> 16);
-	ra = (u32)((ratio * 0x3c + 0xffff) >> 16) + 6;
+	ra = (u32)((ratio * (hw->fb96 ? 0x37 : 0x3c) + 0xffff) >> 16) + 6;
 
 	sync = 2 | ((units * 4 + 1 + (units != 1 ? 0xc : 0)) << 8);
 	if (m->hsync_pos)
@@ -1035,8 +1035,8 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 	if (units == 1 && pll)
 		ctl |= 2;
 
-	n32 = ((m->hdisplay + units - 1) / units + 0x1f) >> 5;
-	rem = m->hdisplay - (n32 - 1) * units * 32;
+	n32 = DIV_ROUND_UP((m->hdisplay + units - 1) / units, wc2_tile_px(hw));
+	rem = m->hdisplay - (n32 - 1) * units * wc2_tile_px(hw);
 	hround = (m->hdisplay + 4 * units - 1) / (4 * units) * units * 2;
 
 	if (hw->cls != WC2_CLASS_PRO)
@@ -1065,9 +1065,11 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 	wc2_mdelay(hw, 1);
 	WR(0x80e4, 3);
 	WR(WC2_CTL80F4, ctl | 0x2000000);
-	WR(0x805c, ((((rem + 4 * units - 1) / (4 * units)) << 12 | (m->vdisplay - 1)) << 8 | n32) << 8);
+	WR(0x805c, ((((rem + 4 * units - 1) / (4 * units)) << 12 | (m->vdisplay - 1)) << 8 | n32) << 8 |
+		   hw->fb96);
 	WR(0x80d0, (0x80 | (c16 + ra)) << 24 | ra << 16 | (c16 + rc) << 8 | rc);
-	WR(0x80d4, 0x3b << 24 | (c16 + ra) << 16 | 0x3b << 8 | (c16 + rc));
+	t = hw->fb96 ? 0x3a : 0x3b;
+	WR(0x80d4, t << 24 | (c16 + ra) << 16 | t << 8 | (c16 + rc));
 	WR(0x80ac, RD(0x80ac) & ~0x80000);
 	WR(0x80fc, hse << 16 | hss);
 	WR(0x80f8, htot << 16 | hvis);
@@ -1102,12 +1104,33 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 
 	/* 0x46d34 */
 	wc2_unit_select(hw, head);
-	WR(0x809c, 0x10401);
-	WR(0x80a0, 0x10401);
-	WR(0x80a4, 0x80401);
-	WR(0x80a8, 0x10401);
+	/* 128 planes add 0x400 (W2K 0x7ad0b) */
+	t = hw->fb96 ? 0 : 0x400;
+	WR(0x809c, 0x10001 | t);
+	WR(0x80a0, 0x10001 | t);
+	WR(0x80a4, 0x80001 | t);
+	WR(0x80a8, 0x10001 | t);
 	wc2_unit_select(hw, WC2_UNIT_ALL);
 	return 0;
+}
+
+/*
+ * Screen sized accumulation buffer, the first allocation of the offscreen
+ * tile heap (FEATURES-NOTES 6, wcgdd 0x140b4/0x3f3ee): 8 KiB
+ * tiles, the screen in [0, start), top-down from end; 0 when it does not fit.
+ */
+u32 wc2_heap_accum(const struct wc2_hw *hw, u32 w, u32 h)
+{
+	const struct wc2_cfg *c = &hw->cfg;
+	u32 units = max(c->heads, 1u);
+	u32 end = (c->memfill / units) >> 13;
+	u32 start = (h / 16 + 1) * DIV_ROUND_UP(DIV_ROUND_UP(w, units), wc2_tile_px(hw));
+	u32 rt = DIV_ROUND_UP(w, units * 64);
+	u32 size = ALIGN(rt * DIV_ROUND_UP(h, 16), 2);
+
+	if (start >= end || size > ((end - start) & ~1u))
+		return 0;
+	return rt << 16 | (end - size);
 }
 
 /*

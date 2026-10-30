@@ -36,6 +36,13 @@ static inline u64 div_u64(u64 a, u32 b) { return a / b; }
 #define WC2_CTL3010		0x3010
 #define WC2_FIFO_STATUS		0x3014	/* 9:0 free (0x100 empty), 15 idle, 31:16 read-back words */
 #define WC2_FIFO_READBACK	0x3018	/* byte count of a read-back */
+/* bus-master DMA (MINIPORT-NOTES "DMA") */
+#define WC2_DMA_CTL		0x3040	/* 3: engine on; bit 2 busy (inf) */
+#define WC2_DMA_CTL_BUSY	(1u << 2)
+#define WC2_DMA_CURRENT		0x3044	/* descriptor of the buffer taken last */
+#define WC2_DMA_START		0x3048	/* descriptor bus address; reads 0 once taken */
+#define WC2_DMA_DEST_FIFO	0x6000	/* descriptor +0x18: the command stream */
+#define WC2_DMA_COUNT_FLAGS	0	/* descriptor +0x08 bits 25..31 (pending RE) */
 #define WC2_CTL301C		0x301c
 #define WC2_CLKCTL		0x3020
 #define WC2_CTL302C		0x302c
@@ -150,6 +157,7 @@ struct wc2_hw {
 	enum wc2_class cls;
 	bool is_5110;			/* XP type 6 / W2K type 5: serial clock chip */
 	bool pci_lite;			/* XP type 5 / W2K type 3 */
+	bool fb96;			/* 96 planes per pixel (DISPLAY-NOTES 7), else 128 */
 	struct wc2_cfg cfg;
 	struct wc2_sersearch ser;
 };
@@ -169,6 +177,7 @@ struct wc2_layout {
 	u32 pitch;			/* pixels, power of two */
 	u32 back, depth, aux;		/* bus addresses */
 	u32 size;			/* bytes of all four buffers */
+	u32 accum;			/* tile heap location word of the accumulation buffer, 0: none */
 };
 
 #define WC2_LUT_INDEX		0x80bc
@@ -188,6 +197,13 @@ int wc2_cfg_decode(struct wc2_hw *hw);
 u32 wc2_units_per_head(struct wc2_hw *hw);
 int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m);
 void wc2_display_layout(struct wc2_hw *hw, struct wc2_layout *l);
+u32 wc2_heap_accum(const struct wc2_hw *hw, u32 w, u32 h);
+
+/* screen tile width per unit: 40 pixels with 96 planes, 32 with 128 */
+static inline u32 wc2_tile_px(const struct wc2_hw *hw)
+{
+	return hw->fb96 ? 40 : 32;
+}
 void wc2_display_lut(struct wc2_hw *hw, const u16 *r, const u16 *g, const u16 *b);
 bool wc2_hw_running(struct wc2_hw *hw);
 u32 wc2_pll_word(u32 freq);
