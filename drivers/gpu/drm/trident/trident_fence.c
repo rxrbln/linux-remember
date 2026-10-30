@@ -233,7 +233,12 @@ struct dma_fence *trident_fence_emit(struct trident_device *tdev)
  */
 int trident_cpu_access_wait(struct trident_device *tdev, bool intr)
 {
-	int ret = trident_fence_wait_idle(tdev, intr);
+	int ret;
+
+	/* drains the write combining buffers of a client's texel writes
+	 * before a move reads the memory back */
+	wmb();
+	ret = trident_fence_wait_idle(tdev, intr);
 
 	if (!ret)
 		ret = trident_check_mmio(tdev);

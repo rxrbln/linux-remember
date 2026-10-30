@@ -147,6 +147,10 @@ struct drm_trident_gem_wait {
 #define TRIDENT_CTX_MIPMAP		0x040	/* tex_levels levels, with PERSPECTIVE */
 /* level bases 0x2180..0x219C: the vendor clamps longer chains to 8 levels */
 #define TRIDENT_MAX_TEX_LEVELS		8
+/* every level starts 8 byte aligned: the engine drops the low bits of the
+ * level bases (a 1x1 level 4 bytes after its 1x2 level read that one), the
+ * vendor aligns its texture surfaces to 8 */
+#define TRIDENT_TEX_LEVEL_ALIGN		8
 #define TRIDENT_CTX_CLAMP		0x080	/* clamp texture coordinates, else wrap */
 #define TRIDENT_CTX_DITHER		0x100
 #define TRIDENT_CTX_TEX_KEY		0x200	/* texels equal to tex_key are not drawn, 16 bpp */

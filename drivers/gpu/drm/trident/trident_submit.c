@@ -318,6 +318,7 @@ static int tr_pkt_context(struct trident_submit *s, const u32 *data)
 
 		/* the levels follow each other, each half the previous size */
 		for (i = 0; i < st.tex_levels; i++) {
+			size = ALIGN(size, TRIDENT_TEX_LEVEL_ALIGN);
 			st.tex_base[i] = off + size;
 			size += ((u64)pkt.cpp << (lw > i ? lw - i : 0)) <<
 				(lh > i ? lh - i : 0);
@@ -883,6 +884,10 @@ int trident_submit_ioctl(struct drm_device *dev, void *data,
 		if ((s.bos[i].flags & TRIDENT_SUBMIT_BO_WRITE) &&
 		    s.bos[i].bo == tdev->flip_prev_bo)
 			trident_flip_wait_locked(tdev);
+
+	/* texels the validation copied in, or the client wrote, through write
+	 * combined mappings reach video memory before the engine reads them */
+	wmb();
 
 	s.emit = true;
 	s.fifo_writes = TRIDENT_FIFO_BURST;
