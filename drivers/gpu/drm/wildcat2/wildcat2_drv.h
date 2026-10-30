@@ -69,7 +69,7 @@ static inline struct wc2_bo *to_wc2_bo(struct drm_gem_object *obj)
 	return container_of(obj, struct wc2_bo, base);
 }
 
-#define WC2_NUM_IOCTLS	5
+#define WC2_NUM_IOCTLS	6
 extern const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS];
 
 static inline struct wc2_device *to_wc2(struct drm_device *drm)
@@ -99,5 +99,6 @@ u64 wc2_bo_offset(struct wc2_bo *bo);
 int wc2_vram_init(struct wc2_device *wdev, u64 reserved);
 void wc2_vram_fini(struct wc2_device *wdev);
 int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
+int wc2_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
 
 #endif

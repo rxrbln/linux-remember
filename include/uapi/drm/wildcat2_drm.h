@@ -18,6 +18,7 @@ extern "C" {
 #define DRM_WILDCAT2_WAIT	0x02
 #define DRM_WILDCAT2_READ	0x03
 #define DRM_WILDCAT2_GEM_CREATE	0x04
+#define DRM_WILDCAT2_GEM_INFO	0x05
 
 #define WILDCAT2_PARAM_FAMILY		1	/* configuration block family: 0..2 Wildcat II */
 #define WILDCAT2_PARAM_CLASS		2	/* 1 Wildcat Pro, 2 07a1, 3 07a2 (XVR-500) */
@@ -85,6 +86,15 @@ struct drm_wildcat2_gem_create {
 	__u64 mmap_offset;	/* out: for mmap on the DRM fd */
 };
 
+/* an object opened by name (DRI2): its size, region, addresses */
+struct drm_wildcat2_gem_info {
+	__u32 handle;		/* in */
+	__u32 region;		/* out: WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */
+	__u64 size;		/* out */
+	__u64 bus;		/* out */
+	__u64 mmap_offset;	/* out */
+};
+
 #define DRM_IOCTL_WILDCAT2_GETPARAM \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GETPARAM, struct drm_wildcat2_getparam)
 #define DRM_IOCTL_WILDCAT2_SUBMIT \
@@ -95,6 +105,8 @@ struct drm_wildcat2_gem_create {
 	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT2_READ, struct drm_wildcat2_read)
 #define DRM_IOCTL_WILDCAT2_GEM_CREATE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_CREATE, struct drm_wildcat2_gem_create)
+#define DRM_IOCTL_WILDCAT2_GEM_INFO \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_INFO, struct drm_wildcat2_gem_info)
 
 #if defined(__cplusplus)
 }

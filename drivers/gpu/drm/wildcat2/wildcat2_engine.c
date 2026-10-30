@@ -437,4 +437,5 @@ const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT2_WAIT, wc2_ioctl_wait, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_READ, wc2_ioctl_read, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_GEM_CREATE, wc2_ioctl_gem_create, DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_GEM_INFO, wc2_ioctl_gem_info, DRM_AUTH | DRM_RENDER_ALLOW),
 };

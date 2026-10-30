@@ -192,3 +192,29 @@ int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *fi
 	drm_gem_object_put(&bo->base);
 	return ret;
 }
+
+int wc2_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_wildcat2_gem_info *gi = data;
+	struct drm_gem_object *obj;
+	struct wc2_bo *bo;
+	int ret;
+
+	obj = drm_gem_object_lookup(file, gi->handle);
+	if (!obj)
+		return -ENOENT;
+	if (!wc2_is_bo(obj)) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	bo = to_wc2_bo(obj);
+	ret = drm_gem_create_mmap_offset(obj);
+	if (!ret) {
+		gi->region = bo->region;
+		gi->size = obj->size;
+		gi->bus = wc2_bo_bus(to_wc2(drm), bo);
+		gi->mmap_offset = drm_vma_node_offset_addr(&obj->vma_node);
+	}
+	drm_gem_object_put(obj);
+	return ret;
+}
