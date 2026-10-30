@@ -99,7 +99,7 @@ struct wc2_file {
 	bool passed;			/* a fragment passed since its begin */
 };
 
-#define WC2_NUM_IOCTLS	7
+#define WC2_NUM_IOCTLS	8
 extern const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS];
 
 static inline struct wc2_device *to_wc2(struct drm_device *drm)

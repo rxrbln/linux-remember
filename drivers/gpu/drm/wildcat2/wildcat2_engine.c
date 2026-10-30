@@ -515,9 +515,89 @@ static int wc2_ioctl_read(struct drm_device *drm, void *data, struct drm_file *f
 	return ret;
 }
 
+/* read ops and their bytes per pixel (FEATURES-NOTES 7 "ReadPixels") */
+static int wc2_read_bpp(u32 op)
+{
+	switch (op) {
+	case 0x41f08002: case 0x41f88002: case 0x43001002:
+		return 4;
+	case 0x41708002: case 0x41788002:
+		return 3;
+	case 0x41809002:
+		return 2;
+	case 0x41108002: case 0x41208002: case 0x41408002: case 0x41808002: case 0x41009002:
+	case 0x4400a002:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+#define WC2_READ_MAX	0x12c000	/* bytes per read block, the vendor's largest (W2K 0x6c3a1) */
+
+/*
+ * The ICD's g1[0] bracket and wcgdd's read block (W2K 0x78f89), then the
+ * data drained to the exact byte count of the op.  Large rectangles go in
+ * row bands from the bottom.
+ */
+static int wc2_ioctl_read_pixels(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_device *wdev = to_wc2(drm);
+	struct drm_wildcat2_read_pixels *rp = data;
+	int bpp = wc2_read_bpp(rp->op);
+	u32 row = rp->w * bpp, rows, done, n, i, *buf;
+	u8 __user *dst = u64_to_user_ptr(rp->data);
+	int ret = 0;
+
+	if (!wdev->ucode || !bpp || !rp->w || !rp->h || rp->w > 8192 || rp->h > 8192 ||
+	    rp->x + rp->w > wdev->layout.width || rp->y >= wdev->layout.height || rp->h > rp->y + 1u)
+		return -EINVAL;
+	rows = max(1u, WC2_READ_MAX / row);
+	buf = kvmalloc(DIV_ROUND_UP(min(rows, (u32)rp->h) * row, 4) * 4, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	for (done = 0; done < rp->h && !ret; done += n) {
+		u32 open[] = {
+			0x00400002, 0x5b000002, 0x5a000000,
+			0x00400004, 0x61000001, rp->g1_0, 0x5a000001, 0x5b000001,
+			0x00400002, 0x5b000002, 0x5a000000,
+			0x00400010, 0x54ff01ff, 0x51000000, 0x64080200, rp->g4_9, 0,
+			0x51000000, 0x51000000, 0x51000000, 0x51000000, rp->op, 0, 0,
+			0x51000000, 0x51000000, 0x51000000, 0x51000000,
+		};
+		static const u32 close[] = { 0x00400002, 0x5a000001, 0x5b000001 };
+		u32 words, bytes;
+
+		n = min(rows, rp->h - done);
+		bytes = n * row;
+		words = DIV_ROUND_UP(bytes, 4);
+		open[22] = (u32)(rp->y - done) << 16 | rp->x;
+		open[23] = n << 16 | rp->w;
+		mutex_lock(&wdev->hw_lock);
+		ret = wc2_fifo_write(wdev, open, ARRAY_SIZE(open));
+		if (!ret)
+			ret = wc2_fifo_read(wdev, buf, words);
+		if (!ret)
+			ret = wc2_fifo_write(wdev, close, ARRAY_SIZE(close));
+		wdev->open2d = false;
+		mutex_unlock(&wdev->hw_lock);
+		if (ret)
+			break;
+		/* the byte stream: byte i in bits 8 (i mod 4) of word i / 4; depth as words */
+		if (rp->op != 0x43001002)
+			for (i = 0; i < words; i++)
+				buf[i] = (__force u32)cpu_to_le32(buf[i]);
+		if (copy_to_user(dst + (size_t)done * row, buf, bytes))
+			ret = -EFAULT;
+	}
+	kvfree(buf);
+	return ret;
+}
+
 const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT2_GETPARAM, wc2_ioctl_getparam, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_SUBMIT, wc2_ioctl_submit, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_READ_PIXELS, wc2_ioctl_read_pixels, DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_WAIT, wc2_ioctl_wait, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_READ, wc2_ioctl_read, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_GEM_CREATE, wc2_ioctl_gem_create, DRM_AUTH | DRM_RENDER_ALLOW),

@@ -20,6 +20,7 @@ extern "C" {
 #define DRM_WILDCAT2_GEM_CREATE	0x04
 #define DRM_WILDCAT2_GEM_INFO	0x05
 #define DRM_WILDCAT2_QUERY	0x06
+#define DRM_WILDCAT2_READ_PIXELS	0x07
 
 #define WILDCAT2_PARAM_FAMILY		1	/* configuration block family: 0..2 Wildcat II */
 #define WILDCAT2_PARAM_CLASS		2	/* 1 Wildcat Pro, 2 07a1, 3 07a2 (XVR-500) */
@@ -69,6 +70,21 @@ struct drm_wildcat2_wait {
  * Read back: the stream (e.g. a screen-to-host read 41f81000) is sent, then
  * count words are collected through the read-back port.
  */
+/*
+ * glReadPixels on the engine (docs/wildcat2/FEATURES-NOTES.md section 7): the
+ * kernel sends the read block for op and returns its data, rows bottom
+ * first, w * bpp bytes each without padding; byte formats as the byte
+ * stream, 32 bit depth as native words.
+ */
+struct drm_wildcat2_read_pixels {
+	__u32 op;		/* 41xx8002 colour, 43001002 depth, 4400a002 stencil ub */
+	__u32 g1_0;		/* g1[0] of the read: the GL state without bit 18 */
+	__u32 g4_9;		/* buffer select */
+	__u16 x, y;		/* screen column of the left, screen row of the bottom row */
+	__u16 w, h;
+	__u64 data;		/* user pointer, w * h * bpp bytes */
+};
+
 struct drm_wildcat2_read {
 	__u64 words;		/* user pointer to __u32 command words */
 	__u32 count;		/* command words */
@@ -142,6 +158,8 @@ struct drm_wildcat2_gem_info {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_INFO, struct drm_wildcat2_gem_info)
 #define DRM_IOCTL_WILDCAT2_QUERY \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_QUERY, struct drm_wildcat2_query)
+#define DRM_IOCTL_WILDCAT2_READ_PIXELS \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT2_READ_PIXELS, struct drm_wildcat2_read_pixels)
 
 #if defined(__cplusplus)
 }
