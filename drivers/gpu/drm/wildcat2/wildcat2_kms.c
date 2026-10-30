@@ -33,10 +33,6 @@ static bool wc2_modeset = true;
 module_param_named(modeset, wc2_modeset, bool, 0444);
 MODULE_PARM_DESC(modeset, "Program display timings; off keeps the firmware timing (default on)");
 
-static bool wc2_scanout_addr;
-module_param_named(scanout_addr, wc2_scanout_addr, bool, 0444);
-MODULE_PARM_DESC(scanout_addr, "Scan buffer objects out in place by moving 0x8078, which the vendor driver never does (default off: copy)");
-
 /* the display reads B, G, R, X bytes: XRGB8888, swapped for the host order formats */
 static const u32 wc2_formats[] = {
 	DRM_FORMAT_XRGB8888,
@@ -70,45 +66,26 @@ static void wc2_firmware_size(struct wc2_device *wdev, u32 *w, u32 *h)
 static int wc2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct wc2_device *wdev = to_wc2(plane->dev);
 	struct drm_crtc_state *cs = NULL;
+	u32 region;
+	int ret;
 
 	if (ps->crtc)
 		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
-	int ret;
-
 	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
 						  DRM_PLANE_NO_SCALING, false, false);
 	if (ret || !ps->visible || !wc2_is_bo(ps->fb->obj[0]))
 		return ret;
-	if (ps->fb->format->format != DRM_FORMAT_XRGB8888)
-		return -EINVAL;
-	if (to_wc2_bo(ps->fb->obj[0])->region) {
-		struct wc2_device *wdev = to_wc2(plane->dev);
-		u32 region = to_wc2_bo(ps->fb->obj[0])->region;
-
-		/* a screen of the layout of this mode, shown through the select planes */
-		if ((region != WILDCAT2_GEM_SCREEN_A && region != WILDCAT2_GEM_SCREEN_B) ||
-		    !wdev->ucode || ps->src.x1 || ps->src.y1 || ps->fb->offsets[0] ||
-		    ps->fb->width != cs->mode.hdisplay || ps->fb->height != cs->mode.vdisplay ||
-		    ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4)
-			return -EINVAL;
-		return 0;
-	}
-	/* in place: the display's pitch and a 4 KiB aligned start */
-	if (wc2_scanout_addr &&
-	    (ps->src.x1 || ps->src.y1 || (ps->fb->offsets[0] & 0xfff) ||
-	     ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4))
+	/* a screen of the layout of this mode, shown through the select planes */
+	region = to_wc2_bo(ps->fb->obj[0])->region;
+	if (ps->fb->format->format != DRM_FORMAT_XRGB8888 ||
+	    (region != WILDCAT2_GEM_SCREEN_A && region != WILDCAT2_GEM_SCREEN_B) ||
+	    !wdev->ucode || ps->src.x1 || ps->src.y1 || ps->fb->offsets[0] ||
+	    ps->fb->width != cs->mode.hdisplay || ps->fb->height != cs->mode.vdisplay ||
+	    ps->fb->pitches[0] != wc2_layout_pitch(cs->mode.hdisplay) * 4)
 		return -EINVAL;
 	return 0;
-}
-
-static void wc2_scanout(struct wc2_device *wdev, u64 bus)
-{
-	mutex_lock(&wdev->hw_lock);
-	wc2_unit_select(&wdev->hw, WC2_UNIT(0));
-	wc2_wr(wdev, WC2_DISP_FRONT, bus & 0x1fffffff);
-	wc2_unit_select(&wdev->hw, WC2_UNIT_ALL);
-	mutex_unlock(&wdev->hw_lock);
 }
 
 /*
@@ -138,29 +115,6 @@ static int wc2_select_screen(struct wc2_device *wdev, int screen)
 	return ret;
 }
 
-/* a buffer object in the aperture into the front buffer, line by line through system memory */
-static void wc2_copy_bo(struct wc2_device *wdev, struct drm_framebuffer *fb,
-			const struct drm_rect *clip)
-{
-	struct wc2_bo *bo = to_wc2_bo(fb->obj[0]);
-	unsigned int len = drm_rect_width(clip) * 4, pitch = wdev->layout.pitch * 4;
-	void __iomem *src = wdev->vram + wc2_bo_offset(bo) + fb->offsets[0] +
-			    clip->y1 * fb->pitches[0] + clip->x1 * 4;
-	void __iomem *dst = wdev->vram + clip->y1 * pitch + clip->x1 * 4;
-	void *line = kmalloc(len, GFP_KERNEL);
-	int y;
-
-	if (!line)
-		return;
-	for (y = clip->y1; y < clip->y2; y++) {
-		memcpy_fromio(line, src, len);
-		memcpy_toio(dst, line, len);
-		src += fb->pitches[0];
-		dst += pitch;
-	}
-	kfree(line);
-}
-
 static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct wc2_device *wdev = to_wc2(plane->dev);
@@ -174,27 +128,16 @@ static void wc2_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_c
 
 	if (!fb || !wdev->layout.pitch)
 		return;
-	if (wc2_is_bo(fb->obj[0]) && to_wc2_bo(fb->obj[0])->region) {
+	if (wc2_is_bo(fb->obj[0])) {
 		wc2_select_screen(wdev, to_wc2_bo(fb->obj[0])->region == WILDCAT2_GEM_SCREEN_B);
 		return;
 	}
-	/* everything else is copied into screen A */
+	/* system memory frame buffers are copied into screen A */
 	if (wdev->ucode)
 		wc2_select_screen(wdev, 0);
-	if (wc2_is_bo(fb->obj[0]) && wc2_scanout_addr) {
-		wc2_scanout(wdev, wc2_bo_bus(wdev, to_wc2_bo(fb->obj[0])) + fb->offsets[0]);
-		return;
-	}
-	if (old->fb && wc2_is_bo(old->fb->obj[0]) && wc2_scanout_addr)
-		wc2_scanout(wdev, wdev->layout.base);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
 		struct iosys_map dst = IOSYS_MAP_INIT_VADDR_IOMEM(wdev->vram);
-
-		if (wc2_is_bo(fb->obj[0])) {
-			wc2_copy_bo(wdev, fb, &damage);
-			continue;
-		}
 
 		iosys_map_incr(&dst, damage.y1 * pitch + damage.x1 * 4);
 		if (fb->format->format == DRM_FORMAT_XRGB8888)
@@ -380,10 +323,7 @@ static const struct drm_mode_config_funcs wc2_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
-/*
- * The layout of the largest standard mode that fits in half the aperture and
- * the board memory is reserved; buffer objects get the rest.
- */
+/* modes up to the layout of the largest standard mode in half the aperture and board memory */
 static int wc2_layout_reserve(struct wc2_device *wdev)
 {
 	static const u16 sizes[][2] = {
@@ -398,7 +338,7 @@ static int wc2_layout_reserve(struct wc2_device *wdev)
 			wdev->drm.mode_config.max_width = sizes[i][0];
 			wdev->drm.mode_config.max_height = sizes[i][1];
 			wdev->layout_reserved = PAGE_ALIGN(wc2_layout_bytes(sizes[i][0], sizes[i][1]));
-			return wc2_vram_init(wdev, wdev->layout_reserved);
+			return 0;
 		}
 	}
 	return -ENOSPC;

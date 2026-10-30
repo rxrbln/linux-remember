@@ -52,15 +52,18 @@ struct wc2_device {
 	bool open2d;			/* the 2D bracket of the kernel's context is open */
 	int displayed;			/* screen the select planes show: 0 A, 1 B, -1 unknown */
 
-	struct drm_mm vram_mm;		/* aperture above the layout reservation */
-	struct mutex vram_lock;
+	struct drm_mm tex_mm[2];	/* texture memory banks, bytes */
+	u64 tex_used[2];
+	bool tex_mm_ready;
+	struct mutex tex_lock;
 	u64 layout_reserved;		/* bytes kept for the KMS frame buffer layout */
 };
 
 struct wc2_bo {
 	struct drm_gem_object base;
-	struct drm_mm_node node;	/* offset in the aperture */
-	u32 region;			/* WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */
+	struct drm_mm_node node;	/* texture memory pages */
+	u32 region;			/* WILDCAT2_GEM_SCREEN_A/B, _DEPTH, _TEXTURE or 0 */
+	u32 bank;			/* texture memory bank */
 	u64 offset;			/* aperture offset of a layout region */
 };
 
@@ -93,11 +96,9 @@ int wc2_engine_surface(struct wc2_device *wdev, u32 w, u32 h);
 int wc2_fifo_write(struct wc2_device *wdev, const u32 *w, u32 n);
 int wc2_wait_idle(struct wc2_device *wdev, u32 timeout_us);
 bool wc2_is_bo(struct drm_gem_object *obj);
-struct wc2_bo *wc2_bo_create(struct wc2_device *wdev, size_t size);
 u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo);
-u64 wc2_bo_offset(struct wc2_bo *bo);
-int wc2_vram_init(struct wc2_device *wdev, u64 reserved);
-void wc2_vram_fini(struct wc2_device *wdev);
+void wc2_tex_init(struct wc2_device *wdev);
+void wc2_tex_fini(struct wc2_device *wdev);
 int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
 int wc2_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
 

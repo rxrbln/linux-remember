@@ -50,6 +50,12 @@ struct drm_wildcat2_submit {
 };
 
 #define WILDCAT2_WAIT_IDLE	1	/* FIFO drained and the engine idle */
+/*
+ * Then the CPU accesses the aperture: the board answers a read of the
+ * address it read last from a buffer that engine writes do not update; one
+ * read of another address refreshes it (XVR-500).
+ */
+#define WILDCAT2_WAIT_CPU	2
 
 struct drm_wildcat2_wait {
 	__u32 flags;
@@ -77,13 +83,22 @@ struct drm_wildcat2_read {
 #define WILDCAT2_GEM_SCREEN_A	1
 #define WILDCAT2_GEM_SCREEN_B	2
 #define WILDCAT2_GEM_DEPTH	3
+/*
+ * Texture memory (not CPU visible): 2 KiB pages in one of two banks, bus =
+ * the word address with the bank in bit 31 as the texture registers take
+ * it (TEXTURE-NOTES).  The bank goes in bits 8..9: 0, 1, or 2 for either.
+ */
+#define WILDCAT2_GEM_TEXTURE	4
+#define WILDCAT2_GEM_BANK(b)	((b) << 8)
 
 struct drm_wildcat2_gem_create {
 	__u64 size;		/* in: bytes, out: rounded */
-	__u32 flags;		/* 0 or WILDCAT2_GEM_SCREEN_A/B, WILDCAT2_GEM_DEPTH */
+	__u32 flags;		/* 0, WILDCAT2_GEM_SCREEN_A/B, _DEPTH or _TEXTURE | _BANK(b) */
 	__u32 handle;		/* out */
-	__u64 bus;		/* out: address for the engine and the display */
+	__u64 bus;		/* out: address for the engine and the display, 0 for flags 0:
+				 * system memory for the CPU only */
 	__u64 mmap_offset;	/* out: for mmap on the DRM fd */
+	__u64 map_delta;	/* out: the buffer starts this far into the mapping */
 };
 
 /* an object opened by name (DRI2): its size, region, addresses */
@@ -93,6 +108,7 @@ struct drm_wildcat2_gem_info {
 	__u64 size;		/* out */
 	__u64 bus;		/* out */
 	__u64 mmap_offset;	/* out */
+	__u64 map_delta;	/* out: the buffer starts this far into the mapping */
 };
 
 #define DRM_IOCTL_WILDCAT2_GETPARAM \

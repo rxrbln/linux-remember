@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * 3Dlabs Wildcat II buffer objects in the frame buffer aperture
+ * 3Dlabs Wildcat II buffer objects
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * The display and the 3D engine address the board memory by bus address
- * (frame buffer layout registers 0x8078..0x8090), so buffers the engine
- * renders into or the display scans out live in the BAR0 aperture.  The
- * start of the aperture is kept for the frame buffer layout of the KMS
- * mode; buffer objects are allocated above it.  Objects of a layout region
- * alias the screens and the depth/stencil buffer of the mode at creation.
+ * The BAR0 aperture reaches the board memory only through the frame buffer
+ * layout of the mode (registers 0x8078..0x8090); outside its regions CPU
+ * writes are dropped and reads return a constant (XVR-500).  Objects of a
+ * layout region alias the screens and the depth/stencil buffer of the mode
+ * at creation, texture objects take texture memory pages, and plain objects
+ * are system memory for the CPU only.
  */
 #include <linux/io.h>
 #include <linux/mm.h>
@@ -18,6 +18,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_mm.h>
 #include <drm/drm_print.h>
 #include <drm/wildcat2_drm.h>
@@ -29,10 +30,11 @@ static void wc2_bo_free(struct drm_gem_object *obj)
 	struct wc2_device *wdev = to_wc2(obj->dev);
 	struct wc2_bo *bo = to_wc2_bo(obj);
 
-	if (!bo->region) {
-		mutex_lock(&wdev->vram_lock);
+	if (bo->region == WILDCAT2_GEM_TEXTURE) {
+		mutex_lock(&wdev->tex_lock);
+		wdev->tex_used[bo->bank] -= bo->node.size;
 		drm_mm_remove_node(&bo->node);
-		mutex_unlock(&wdev->vram_lock);
+		mutex_unlock(&wdev->tex_lock);
 	}
 	drm_gem_object_release(obj);
 	kfree(bo);
@@ -42,9 +44,11 @@ static int wc2_bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct wc2_device *wdev = to_wc2(obj->dev);
 	struct wc2_bo *bo = to_wc2_bo(obj);
-	resource_size_t phys = pci_resource_start(wdev->pdev, wdev->bar_fb) + wc2_bo_offset(bo);
+	/* layout regions start on 4 KiB: the mapping begins at the page below */
+	resource_size_t phys = (pci_resource_start(wdev->pdev, wdev->bar_fb) + bo->offset) &
+			       PAGE_MASK;
 
-	if (vma->vm_end - vma->vm_start > obj->size)
+	if (vma->vm_end - vma->vm_start > obj->size || bo->region == WILDCAT2_GEM_TEXTURE)
 		return -EINVAL;
 	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
@@ -56,7 +60,9 @@ static int wc2_bo_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
 	struct wc2_device *wdev = to_wc2(obj->dev);
 
-	iosys_map_set_vaddr_iomem(map, wdev->vram + wc2_bo_offset(to_wc2_bo(obj)));
+	if (to_wc2_bo(obj)->region == WILDCAT2_GEM_TEXTURE)
+		return -EINVAL;
+	iosys_map_set_vaddr_iomem(map, wdev->vram + to_wc2_bo(obj)->offset);
 	return 0;
 }
 
@@ -77,43 +83,69 @@ bool wc2_is_bo(struct drm_gem_object *obj)
 	return obj->funcs == &wc2_bo_funcs;
 }
 
-struct wc2_bo *wc2_bo_create(struct wc2_device *wdev, size_t size)
+u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo)
+{
+	if (bo->region == WILDCAT2_GEM_TEXTURE)
+		return (u64)bo->bank << 31 | bo->node.start / 4;
+	return wdev->vram_bus + bo->offset;
+}
+
+/*
+ * Texture memory of unit 0 (the XVR-500 has one): pages from the top of a
+ * bank as the vendor allocator does; bank 2 takes the one with more room.
+ */
+static struct wc2_bo *wc2_bo_create_texture(struct wc2_device *wdev, u64 size, u32 bank)
 {
 	struct wc2_bo *bo;
-	int ret;
+	int ret = -ENOSPC, i;
 
-	size = PAGE_ALIGN(size);
-	if (!size)
+	if (!wdev->tex_mm_ready || !size || bank > 2)
 		return ERR_PTR(-EINVAL);
+	size = ALIGN(size, 2048);
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
-	mutex_lock(&wdev->vram_lock);
-	ret = drm_mm_insert_node_in_range(&wdev->vram_mm, &bo->node, size, PAGE_SIZE, 0,
-					  0, U64_MAX, DRM_MM_INSERT_BEST);
-	mutex_unlock(&wdev->vram_lock);
+	mutex_lock(&wdev->tex_lock);
+	for (i = 0; i < (bank < 2 ? 1 : 2) && ret; i++) {
+		/* either bank: the one with more free pages first */
+		u32 b = bank < 2 ? bank : (wdev->tex_used[1] < wdev->tex_used[0]) ^ i;
+
+		ret = drm_mm_insert_node_in_range(&wdev->tex_mm[b], &bo->node, size, 2048, 0, 0,
+						  U64_MAX, DRM_MM_INSERT_HIGH);
+		if (!ret) {
+			bo->bank = b;
+			wdev->tex_used[b] += size;
+		}
+	}
+	mutex_unlock(&wdev->tex_lock);
 	if (ret) {
 		kfree(bo);
 		return ERR_PTR(ret);
 	}
+	bo->region = WILDCAT2_GEM_TEXTURE;
 	bo->base.funcs = &wc2_bo_funcs;
-	drm_gem_private_object_init(&wdev->drm, &bo->base, size);
-	ret = drm_gem_create_mmap_offset(&bo->base);
-	if (ret) {
-		drm_gem_object_put(&bo->base);
-		return ERR_PTR(ret);
-	}
+	drm_gem_private_object_init(&wdev->drm, &bo->base, PAGE_ALIGN(size));
 	return bo;
 }
 
-u64 wc2_bo_offset(struct wc2_bo *bo)
+void wc2_tex_init(struct wc2_device *wdev)
 {
-	return bo->region ? bo->offset : bo->node.start;
+	u64 bank = wdev->hw.cfg.memsize / 2;
+
+	if (!bank)
+		return;
+	drm_mm_init(&wdev->tex_mm[0], 0, bank);
+	drm_mm_init(&wdev->tex_mm[1], 0, bank);
+	wdev->tex_mm_ready = true;
 }
 
-u64 wc2_bo_bus(struct wc2_device *wdev, struct wc2_bo *bo)
+void wc2_tex_fini(struct wc2_device *wdev)
 {
-	return wdev->vram_bus + wc2_bo_offset(bo);
+	if (!wdev->tex_mm_ready)
+		return;
+	drm_mm_takedown(&wdev->tex_mm[0]);
+	drm_mm_takedown(&wdev->tex_mm[1]);
+	wdev->tex_mm_ready = false;
 }
 
 static struct wc2_bo *wc2_bo_create_region(struct wc2_device *wdev, u32 region)
@@ -147,7 +179,8 @@ static struct wc2_bo *wc2_bo_create_region(struct wc2_device *wdev, u32 region)
 	bo->region = region;
 	bo->offset = offset;
 	bo->base.funcs = &wc2_bo_funcs;
-	drm_gem_private_object_init(&wdev->drm, &bo->base, PAGE_ALIGN(size));
+	drm_gem_private_object_init(&wdev->drm, &bo->base,
+				    PAGE_ALIGN(offset_in_page(offset) + size));
 	ret = drm_gem_create_mmap_offset(&bo->base);
 	if (ret) {
 		drm_gem_object_put(&bo->base);
@@ -156,18 +189,26 @@ static struct wc2_bo *wc2_bo_create_region(struct wc2_device *wdev, u32 region)
 	return bo;
 }
 
-/* the aperture above the layout reservation of the largest mode */
-int wc2_vram_init(struct wc2_device *wdev, u64 reserved)
+static int wc2_gem_create_shmem(struct drm_device *drm, struct drm_file *file,
+				struct drm_wildcat2_gem_create *gc)
 {
-	if (reserved >= wdev->vram_size)
-		return -ENOSPC;
-	drm_mm_init(&wdev->vram_mm, reserved, wdev->vram_size - reserved);
-	return 0;
-}
+	struct drm_gem_shmem_object *shmem;
+	int ret;
 
-void wc2_vram_fini(struct wc2_device *wdev)
-{
-	drm_mm_takedown(&wdev->vram_mm);
+	if (!gc->size)
+		return -EINVAL;
+	shmem = drm_gem_shmem_create(drm, gc->size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	ret = drm_gem_create_mmap_offset(&shmem->base);
+	if (!ret)
+		ret = drm_gem_handle_create(file, &shmem->base, &gc->handle);
+	gc->size = shmem->base.size;
+	gc->bus = 0;
+	gc->mmap_offset = drm_vma_node_offset_addr(&shmem->base.vma_node);
+	gc->map_delta = 0;
+	drm_gem_object_put(&shmem->base);
+	return ret;
 }
 
 int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
@@ -177,18 +218,19 @@ int wc2_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *fi
 	struct wc2_bo *bo;
 	int ret;
 
-	if (gc->flags)
-		bo = wc2_bo_create_region(wdev, gc->flags);
-	else if (gc->size > wdev->vram_size)
-		return -EINVAL;
+	if (!gc->flags)
+		return wc2_gem_create_shmem(drm, file, gc);
+	if ((gc->flags & 0xff) == WILDCAT2_GEM_TEXTURE)
+		bo = wc2_bo_create_texture(wdev, gc->size, gc->flags >> 8 & 3);
 	else
-		bo = wc2_bo_create(wdev, gc->size);
+		bo = wc2_bo_create_region(wdev, gc->flags);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 	ret = drm_gem_handle_create(file, &bo->base, &gc->handle);
 	gc->size = bo->base.size;
 	gc->bus = wc2_bo_bus(wdev, bo);
 	gc->mmap_offset = drm_vma_node_offset_addr(&bo->base.vma_node);
+	gc->map_delta = bo->region != WILDCAT2_GEM_TEXTURE ? offset_in_page(bo->offset) : 0;
 	drm_gem_object_put(&bo->base);
 	return ret;
 }
@@ -203,17 +245,16 @@ int wc2_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file
 	obj = drm_gem_object_lookup(file, gi->handle);
 	if (!obj)
 		return -ENOENT;
-	if (!wc2_is_bo(obj)) {
-		drm_gem_object_put(obj);
-		return -EINVAL;
-	}
-	bo = to_wc2_bo(obj);
 	ret = drm_gem_create_mmap_offset(obj);
 	if (!ret) {
-		gi->region = bo->region;
+		/* system memory objects (plain and dumb) have no bus address */
+		bo = wc2_is_bo(obj) ? to_wc2_bo(obj) : NULL;
+		gi->region = bo ? bo->region : 0;
 		gi->size = obj->size;
-		gi->bus = wc2_bo_bus(to_wc2(drm), bo);
+		gi->bus = bo ? wc2_bo_bus(to_wc2(drm), bo) : 0;
 		gi->mmap_offset = drm_vma_node_offset_addr(&obj->vma_node);
+		gi->map_delta = bo && bo->region != WILDCAT2_GEM_TEXTURE ?
+				offset_in_page(bo->offset) : 0;
 	}
 	drm_gem_object_put(obj);
 	return ret;

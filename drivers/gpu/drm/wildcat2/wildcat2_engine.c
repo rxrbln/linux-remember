@@ -27,7 +27,7 @@
 #define WC2_FIFO_WINDOW		0x400
 #define WC2_TIMEOUT_US		1000000
 #define WC2_UCODE		"wildcat2/wcgga2.img"
-#define WC2_SUBMIT_MAX		(1 << 20)	/* words per ioctl */
+#define WC2_SUBMIT_MAX		(1 << 21)	/* words per ioctl: a 1024x1024 texture upload */
 
 MODULE_FIRMWARE(WC2_UCODE);
 
@@ -322,6 +322,13 @@ int wc2_engine_init(struct wc2_device *wdev)
 	}
 	if (!ret)
 		ret = wc2_wait_idle(wdev, WC2_TIMEOUT_US);
+	/*
+	 * Before CPU access to the aperture wcgdd sets 0x3010 bit 0, once, after a
+	 * read in the 2D context (XP 0x4b0cc, W2K 0x7f1ae, SYNC-NOTES); without it
+	 * the XVR-500 returned stale pixels to repeated CPU reads of one address.
+	 */
+	if (!ret)
+		wc2_wr(wdev, 0x3010, 0x41);
 	wdev->ucode = !ret;
 out:
 	mutex_unlock(&wdev->hw_lock);
@@ -394,10 +401,13 @@ static int wc2_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *f
 	struct drm_wildcat2_wait *wt = data;
 	int ret;
 
-	if (wt->flags != WILDCAT2_WAIT_IDLE)
+	if (!(wt->flags & WILDCAT2_WAIT_IDLE) || wt->flags & ~(WILDCAT2_WAIT_IDLE | WILDCAT2_WAIT_CPU))
 		return -EINVAL;
 	mutex_lock(&wdev->hw_lock);
 	ret = wc2_wait_idle(wdev, (wt->timeout_ms ? wt->timeout_ms : 1000) * 1000);
+	/* the last page of the aperture holds no buffer the CPU maps */
+	if (!ret && wt->flags & WILDCAT2_WAIT_CPU)
+		readl(wdev->vram + wdev->vram_size - PAGE_SIZE);
 	mutex_unlock(&wdev->hw_lock);
 	return ret;
 }

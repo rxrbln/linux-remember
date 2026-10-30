@@ -196,7 +196,7 @@ static int wc2_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	wdev->pdev = pdev;
 	ret = drmm_mutex_init(&wdev->drm, &wdev->hw_lock);
 	if (!ret)
-		ret = drmm_mutex_init(&wdev->drm, &wdev->vram_lock);
+		ret = drmm_mutex_init(&wdev->drm, &wdev->tex_lock);
 	if (ret)
 		return ret;
 	ret = pcim_enable_device(pdev);
@@ -213,6 +213,7 @@ static int wc2_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return ret;
 	/* without microcode the display still works */
 	wc2_engine_init(wdev);
+	wc2_tex_init(wdev);
 	ret = drm_dev_register(&wdev->drm, 0);
 	if (ret)
 		return ret;
@@ -226,7 +227,7 @@ static void wc2_pci_remove(struct pci_dev *pdev)
 
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
-	wc2_vram_fini(to_wc2(drm));
+	wc2_tex_fini(to_wc2(drm));
 }
 
 static void wc2_pci_shutdown(struct pci_dev *pdev)
