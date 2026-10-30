@@ -208,6 +208,11 @@ int wc2_engine_init(struct wc2_device *wdev)
 	ret = wc2_ucode_load(wdev);
 	if (ret)
 		goto out;
+	/* the Bobcat's W2K driver (0x94966) clears 0x31a0 and stalls 10 ms first */
+	if (hw->cls == WC2_CLASS_BOBCAT) {
+		wc2_wr(wdev, 0x31a0, 0);
+		usleep_range(10000, 11000);
+	}
 	wc2_unit_select(hw, WC2_UNIT(0));
 	wc2_wr(wdev, 0x8134, 0x80000000);
 	wc2_unit_select(hw, 0x010f01fe);
