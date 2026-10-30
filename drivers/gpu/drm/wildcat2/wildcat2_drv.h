@@ -72,7 +72,13 @@ static inline struct wc2_bo *to_wc2_bo(struct drm_gem_object *obj)
 	return container_of(obj, struct wc2_bo, base);
 }
 
-#define WC2_NUM_IOCTLS	6
+/* per open file */
+struct wc2_file {
+	bool query;			/* occlusion query active */
+	bool passed;			/* a fragment passed since its begin */
+};
+
+#define WC2_NUM_IOCTLS	7
 extern const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS];
 
 static inline struct wc2_device *to_wc2(struct drm_device *drm)

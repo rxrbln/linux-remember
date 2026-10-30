@@ -19,6 +19,7 @@ extern "C" {
 #define DRM_WILDCAT2_READ	0x03
 #define DRM_WILDCAT2_GEM_CREATE	0x04
 #define DRM_WILDCAT2_GEM_INFO	0x05
+#define DRM_WILDCAT2_QUERY	0x06
 
 #define WILDCAT2_PARAM_FAMILY		1	/* configuration block family: 0..2 Wildcat II */
 #define WILDCAT2_PARAM_CLASS		2	/* 1 Wildcat Pro, 2 07a1, 3 07a2 (XVR-500) */
@@ -102,6 +103,20 @@ struct drm_wildcat2_gem_create {
 };
 
 /* an object opened by name (DRI2): its size, region, addresses */
+/*
+ * Occlusion test (FEATURES-NOTES 10): the units keep sticky "fragment passed"
+ * flags, cleared by the state image and the begin block of the stream.  After
+ * BEGIN the kernel reads them after every SUBMIT of this file; END returns
+ * whether any fragment passed since BEGIN.
+ */
+#define WILDCAT2_QUERY_BEGIN	1
+#define WILDCAT2_QUERY_END	2
+
+struct drm_wildcat2_query {
+	__u32 op;		/* in: WILDCAT2_QUERY_BEGIN or _END */
+	__u32 result;		/* out (END): 1 when a fragment passed, else 0 */
+};
+
 struct drm_wildcat2_gem_info {
 	__u32 handle;		/* in */
 	__u32 region;		/* out: WILDCAT2_GEM_SCREEN_A/B, _DEPTH or 0 */
@@ -123,6 +138,8 @@ struct drm_wildcat2_gem_info {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_CREATE, struct drm_wildcat2_gem_create)
 #define DRM_IOCTL_WILDCAT2_GEM_INFO \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_GEM_INFO, struct drm_wildcat2_gem_info)
+#define DRM_IOCTL_WILDCAT2_QUERY \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT2_QUERY, struct drm_wildcat2_query)
 
 #if defined(__cplusplus)
 }

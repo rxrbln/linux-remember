@@ -375,9 +375,41 @@ static u32 *wc2_copy_words(u64 uptr, u32 n)
 	return w;
 }
 
+/*
+ * wcgdd occlusion readout after a buffer (W2K 0x94292, FEATURES-NOTES 10):
+ * the GL barrier with its read-back word, then per unit 0x82dc bits 20..23
+ * under the select of that unit alone; 0x82dc is read only after the barrier.
+ */
+static int wc2_occlusion_read(struct wc2_device *wdev, bool *passed)
+{
+	static const u32 sync[] = {
+		0x0040000d, 0x5b000002, 0x5a000000, 0x54ff01ff, 0x51000000, 0x61000001, 0,
+		0x41001000, 0, 0x00010001, 0x51000000, 0x51000000, 0x51000000, 0x51000000,
+	};
+	static const u32 close[] = { 0x00400002, 0x5a000001, 0x5b000001 };
+	u32 v, u;
+	int ret;
+
+	ret = wc2_fifo_write(wdev, sync, ARRAY_SIZE(sync));
+	if (!ret)
+		ret = wc2_fifo_read(wdev, &v, 1);
+	if (!ret)
+		ret = wc2_fifo_write(wdev, close, ARRAY_SIZE(close));
+	if (ret)
+		return ret;
+	for (u = 0; u < wdev->hw.cfg.units; u++) {
+		wc2_unit_select(&wdev->hw, 0x01000000 | 1 << (8 + u));
+		if (wc2_rd(wdev, 0x82dc) & 0x00f00000)
+			*passed = true;
+	}
+	wc2_unit_select(&wdev->hw, WC2_UNIT_ALL);
+	return 0;
+}
+
 static int wc2_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct wc2_device *wdev = to_wc2(drm);
+	struct wc2_file *wf = file->driver_priv;
 	struct drm_wildcat2_submit *s = data;
 	u32 *w;
 	int ret;
@@ -390,9 +422,31 @@ static int wc2_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 	mutex_lock(&wdev->hw_lock);
 	ret = wc2_fifo_write(wdev, w, s->count);
 	wdev->open2d = false;
+	/* the next buffer's state image clears the flags again */
+	if (!ret && wf->query)
+		ret = wc2_occlusion_read(wdev, &wf->passed);
 	mutex_unlock(&wdev->hw_lock);
 	kvfree(w);
 	return ret;
+}
+
+static int wc2_ioctl_query(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct wc2_file *wf = file->driver_priv;
+	struct drm_wildcat2_query *q = data;
+
+	switch (q->op) {
+	case WILDCAT2_QUERY_BEGIN:
+		wf->query = true;
+		wf->passed = false;
+		return 0;
+	case WILDCAT2_QUERY_END:
+		q->result = wf->query && wf->passed;
+		wf->query = false;
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int wc2_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
@@ -448,4 +502,5 @@ const struct drm_ioctl_desc wc2_ioctls[WC2_NUM_IOCTLS] = {
 	DRM_IOCTL_DEF_DRV(WILDCAT2_READ, wc2_ioctl_read, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_GEM_CREATE, wc2_ioctl_gem_create, DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(WILDCAT2_GEM_INFO, wc2_ioctl_gem_info, DRM_AUTH | DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(WILDCAT2_QUERY, wc2_ioctl_query, DRM_AUTH),
 };

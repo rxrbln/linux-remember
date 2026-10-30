@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/slab.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
@@ -169,9 +170,22 @@ static int wc2_hw_setup(struct wc2_device *wdev)
 
 DEFINE_DRM_GEM_FOPS(wc2_fops);
 
+static int wc2_open(struct drm_device *drm, struct drm_file *file)
+{
+	file->driver_priv = kzalloc(sizeof(struct wc2_file), GFP_KERNEL);
+	return file->driver_priv ? 0 : -ENOMEM;
+}
+
+static void wc2_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	kfree(file->driver_priv);
+}
+
 static const struct drm_driver wc2_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &wc2_fops,
+	.open = wc2_open,
+	.postclose = wc2_postclose,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
 	.major = 1,
