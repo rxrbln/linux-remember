@@ -52,6 +52,7 @@ extern "C" {
 #define TRIDENT_PARAM_CHIP_ID		1	/* PCI device id */
 #define TRIDENT_PARAM_VRAM_SIZE		2	/* bytes of video memory for buffer objects */
 #define TRIDENT_PARAM_VRAM_AVAIL	3	/* VRAM_SIZE minus the pinned display area */
+#define TRIDENT_PARAM_DISPLAY_CPP	4	/* bytes per pixel of the display, 0 unknown */
 
 struct drm_trident_getparam {
 	__u32 param;
@@ -369,7 +370,7 @@ struct drm_trident_submit {
 struct drm_trident_fb_reserve {
 	__u64 size;
 	__u32 handle;		/* out */
-	__u32 pad;
+	__u32 cpp;		/* bytes per pixel of the display, 0 unknown */
 };
 
 /* DRM master only: exclusive MMIO engine access for the display driver,

@@ -327,6 +327,7 @@ static void trident_reserve_release(struct trident_device *tdev)
 	trident_bo_put(tdev->reserve_bo);
 	tdev->reserve_bo = NULL;
 	tdev->reserve_owner = NULL;
+	WRITE_ONCE(tdev->display_cpp, 0);
 }
 
 int trident_fb_reserve_ioctl(struct drm_device *dev, void *data,
@@ -338,7 +339,8 @@ int trident_fb_reserve_ioctl(struct drm_device *dev, void *data,
 	u32 handle;
 	int ret;
 
-	if (args->pad || args->size > tdev->managed_size)
+	if (args->size > tdev->managed_size ||
+	    (args->cpp && args->cpp != 2 && args->cpp != 4))
 		return -EINVAL;
 
 	mutex_lock(&tdev->submit_lock);
@@ -371,6 +373,7 @@ int trident_fb_reserve_ioctl(struct drm_device *dev, void *data,
 
 	tdev->reserve_bo = bo;
 	tdev->reserve_owner = file_priv;
+	WRITE_ONCE(tdev->display_cpp, args->cpp);
 	args->handle = handle;
 out:
 	mutex_unlock(&tdev->submit_lock);

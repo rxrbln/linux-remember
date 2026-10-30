@@ -48,6 +48,10 @@ static int trident_getparam_ioctl(struct drm_device *dev, void *data,
 			(tdev->reserve_bo ? tdev->reserve_bo->tbo.base.size : 0);
 		mutex_unlock(&tdev->submit_lock);
 		break;
+	case TRIDENT_PARAM_DISPLAY_CPP:
+		/* the client APIs offer only formats the display can show */
+		args->value = READ_ONCE(tdev->display_cpp);
+		break;
 	default:
 		return -EINVAL;
 	}

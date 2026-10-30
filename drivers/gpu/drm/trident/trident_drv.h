@@ -91,6 +91,7 @@ struct trident_device {
 	/* Scanout or console area pinned at the start of video memory */
 	struct trident_bo *reserve_bo;
 	struct drm_file *reserve_owner;
+	u32 display_cpp;		/* of the reserving display driver */
 };
 
 struct trident_bo {
