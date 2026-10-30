@@ -291,6 +291,21 @@ u32 wc2_pll_word(u32 freq)
 }
 
 /*
+ * Configuration byte 0x19 bit 7: the pixel clock comes from the serial clock
+ * chip at 0x3194 instead of the PLL at 0x80f0 (W2K wcgdd 0x97fe1, the XVR-500)
+ */
+static bool wc2_pclk_external(struct wc2_hw *hw)
+{
+	return hw->cfg.features & 0x20;
+}
+
+/* VCO limit of the display driver's search: 396 MHz when modes above 260 MHz exist */
+static s32 wc2_pclk_vco_max(struct wc2_hw *hw)
+{
+	return hw->cfg.blk[0x2f] + 100 > 260 ? 396 << 16 : 260 << 16;
+}
+
+/*
  * wcgdd 0x6158c: pixel clock search of the display driver.  Same tables and
  * encoder as above, but M starts at 34 and the VCO may reach 43.75 MHz x 16
  * on Wildcat II.
@@ -435,14 +450,17 @@ static bool synth_program(struct wc2_hw *hw, s32 freq, int sel, s32 *p)
 	return true;
 }
 
-/* 0x17cca: one register of the serial clock chip through 0x3194 */
-static void serclk_write(struct wc2_hw *hw, u32 idx, u32 val)
+/*
+ * 0x17cca: one register of the serial clock chip through 0x3194; hold keeps
+ * the strobe of the other head high (wcgdd 0x997b8: 0x20 for head 0)
+ */
+static void serclk_write(struct wc2_hw *hw, u32 idx, u32 val, u32 hold)
 {
 	WR(WC2_SER_CLK, (idx * 2) | 0x21);
 	UDELAY(1);
-	WR(WC2_SER_CLK, idx * 2);
+	WR(WC2_SER_CLK, (idx * 2) | hold);
 	UDELAY(1);
-	WR(WC2_SER_CLK, val * 2);
+	WR(WC2_SER_CLK, (val * 2) | hold);
 	UDELAY(1);
 	WR(WC2_SER_CLK, (val * 2) | 0x21);
 	UDELAY(1);
@@ -452,13 +470,16 @@ struct wc2_serclk {
 	s32 b, a, prod, m, post, c, vco, f;
 };
 
-/* 0x17a40 with a fresh search (both callers pass init = 1) */
-static bool serclk_search(struct wc2_hw *hw, s32 freq, struct wc2_serclk *o)
+/*
+ * 0x17a40 with a fresh search (both callers pass init = 1); the display
+ * driver's copy (W2K 0x959dc) allows a VCO up to vco_max
+ */
+static bool serclk_search(struct wc2_hw *hw, s32 freq, struct wc2_serclk *o, s32 vco_max)
 {
 	s32 ref = hw->cfg.features & 0x40 ? 0x118000 : 0xe5174;
 	s32 k, post, c, b, a, m, prod, vco, f, tol, lo, hi;
 
-	if (freq > 0x1040000)
+	if (freq > vco_max)
 		return false;
 	for (k = 4; k < 0x13; k++) {
 		tol = fixmul(freq, fixdiv(k << 16, 1000 << 16));
@@ -480,7 +501,7 @@ static bool serclk_search(struct wc2_hw *hw, s32 freq, struct wc2_serclk *o)
 							continue;
 						for (m = 1; m <= 0x80; m++) {
 							vco = fixmul(ref, fixdiv(prod << 16, m << 16));
-							if (vco > 0x1040000)
+							if (vco > vco_max)
 								continue;
 							if (vco < 0x280000)
 								break;
@@ -508,30 +529,40 @@ static bool serclk_search(struct wc2_hw *hw, s32 freq, struct wc2_serclk *o)
 }
 
 /* 0x1896c */
-static void serclk_program(struct wc2_hw *hw, const struct wc2_serclk *o)
+static void serclk_program(struct wc2_hw *hw, const struct wc2_serclk *o, u32 hold)
 {
 	u32 r8, i;
 
-	serclk_write(hw, 0, (o->m - 1) & 0xf);
-	serclk_write(hw, 1, ((o->m - 1) >> 4) & 7);
-	serclk_write(hw, 2, o->b);
-	serclk_write(hw, 3, o->a & 0xf);
-	serclk_write(hw, 4, ((o->a >> 4) & 3) | (o->c << 3));
-	serclk_write(hw, 5, 0);
-	serclk_write(hw, 6, 0);
-	serclk_write(hw, 7, 0);
+	serclk_write(hw, 0, (o->m - 1) & 0xf, hold);
+	serclk_write(hw, 1, ((o->m - 1) >> 4) & 7, hold);
+	serclk_write(hw, 2, o->b, hold);
+	serclk_write(hw, 3, o->a & 0xf, hold);
+	serclk_write(hw, 4, ((o->a >> 4) & 3) | (o->c << 3), hold);
+	serclk_write(hw, 5, 0, hold);
+	serclk_write(hw, 6, 0, hold);
+	serclk_write(hw, 7, 0, hold);
 	if (o->vco <= 0x780000)
 		r8 = 4;
 	else
 		r8 = o->vco > 0xc80000 ? 6 : 5;
-	serclk_write(hw, 8, r8);
-	serclk_write(hw, 9, 0xa);
-	serclk_write(hw, 10, 0);
-	serclk_write(hw, 11, o->post == 4 ? 2 : o->post == 2);
+	serclk_write(hw, 8, r8, hold);
+	serclk_write(hw, 9, 0xa, hold);
+	serclk_write(hw, 10, 0, hold);
+	serclk_write(hw, 11, o->post == 4 ? 2 : o->post == 2, hold);
 	for (i = 12; i < 16; i++)
-		serclk_write(hw, i, 0);
+		serclk_write(hw, i, 0, hold);
 	for (i = 0; i < 16; i++)
-		serclk_write(hw, 0xe, 0);
+		serclk_write(hw, 0xe, 0, hold);
+}
+
+/* a pixel clock the board can generate */
+bool wc2_pclk_ok(struct wc2_hw *hw, u32 freq)
+{
+	struct wc2_serclk o;
+
+	if (wc2_pclk_external(hw))
+		return serclk_search(hw, freq, &o, wc2_pclk_vco_max(hw));
+	return wc2_pclk_word(freq) != 0;
 }
 
 /* 0x18a7a: clocks, reset sequencing and unit setup */
@@ -576,9 +607,9 @@ static bool clocks_init(struct wc2_hw *hw)
 			return false;
 		wc2_mdelay(hw, 1);
 		if (!c->ser_synth_off && hw->is_5110) {
-			if (!serclk_search(hw, c->f_ser, &o))
+			if (!serclk_search(hw, c->f_ser, &o, 0x1040000))
 				return false;
-			serclk_program(hw, &o);
+			serclk_program(hw, &o, 0);
 			wc2_mdelay(hw, 1);
 		}
 	}
@@ -666,9 +697,9 @@ static bool clocks_init(struct wc2_hw *hw)
 			return false;
 		wc2_mdelay(hw, 1);
 		if (!c->ser_synth_off && hw->is_5110) {
-			if (!serclk_search(hw, c->f_fb, &o))
+			if (!serclk_search(hw, c->f_fb, &o, 0x1040000))
 				return false;
-			serclk_program(hw, &o);
+			serclk_program(hw, &o, 0);
 			wc2_mdelay(hw, 1);
 		}
 	}
@@ -973,12 +1004,19 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 	u32 htot = m->htotal / 2, vvis = m->vdisplay * 2, vss = m->vsync_start * 2;
 	u32 vse = m->vsync_end * 2, vtot = m->vtotal * 2;
 	u32 pclk, pll, sync, ctl, t, r, rc, ra, c16, n32, rem, hround, or80c4, old, i;
+	struct wc2_serclk ext;
 	s32 ratio;
 
 	pclk = wc2_khz_to_mhz16(m->clock);
-	pll = wc2_pclk_word(pclk);
-	if (!pll)
-		return -1;
+	if (wc2_pclk_external(hw)) {
+		if (!serclk_search(hw, pclk, &ext, wc2_pclk_vco_max(hw)))
+			return -1;
+		pll = 0;
+	} else {
+		pll = wc2_pclk_word(pclk);
+		if (!pll)
+			return -1;
+	}
 
 	/* request thresholds: pclk / (4 units) / frame buffer clock (0x633f1) */
 	ratio = fixdiv(fixdiv(pclk, units << 18), hw->cfg.f_fb);
@@ -993,7 +1031,8 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 		sync |= 0x2000000;
 	t = unit80f4[units];
 	ctl = ((t << 4 | t) << 4 | t) << 12;
-	if (units == 1)
+	/* bit 1 only for one unit on the internal PLL (W2K 0x97fe1) */
+	if (units == 1 && pll)
 		ctl |= 2;
 
 	n32 = ((m->hdisplay + units - 1) / units + 0x1f) >> 5;
@@ -1011,7 +1050,10 @@ int wc2_display_mode(struct wc2_hw *hw, const struct wc2_mode *m)
 	WR(WC2_DISP_SYNC, sync);
 	wc2_mdelay(hw, 1);
 	WR(WC2_CTL80F4, ctl);
-	WR(0x80f0, pll);
+	if (pll)
+		WR(0x80f0, pll);
+	else
+		serclk_program(hw, &ext, 0x20);
 	wc2_mdelay(hw, 1);
 	ctl |= 0x1000000;
 	WR(WC2_CTL80F4, ctl);

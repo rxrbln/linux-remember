@@ -307,7 +307,7 @@ static enum drm_mode_status wc2_mode_valid(struct drm_device *drm, const struct 
 		return MODE_CLOCK_RANGE;
 	if (b[0x12] && dm->htotal / 2 <= (u32)(((u64)pclk * 0x4c) >> 16) / b[0x12] + units * 160)
 		return MODE_HSYNC_NARROW;
-	if (!wc2_pclk_word(pclk))
+	if (!wc2_pclk_ok(&wdev->hw, pclk))
 		return MODE_CLOCK_RANGE;
 	if (wc2_layout_pitch(dm->hdisplay) > 4096)
 		return MODE_BAD_WIDTH;

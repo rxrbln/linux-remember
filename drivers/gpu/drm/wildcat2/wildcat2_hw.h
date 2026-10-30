@@ -192,6 +192,7 @@ void wc2_display_lut(struct wc2_hw *hw, const u16 *r, const u16 *g, const u16 *b
 bool wc2_hw_running(struct wc2_hw *hw);
 u32 wc2_pll_word(u32 freq);
 u32 wc2_pclk_word(u32 freq);
+bool wc2_pclk_ok(struct wc2_hw *hw, u32 freq);
 int wc2_hw_init(struct wc2_hw *hw);
 bool wc2_fifo_wait_empty(struct wc2_hw *hw);
 void wc2_unit_select(struct wc2_hw *hw, u32 sel);
