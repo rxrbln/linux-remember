@@ -6,7 +6,6 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
-#include <linux/bitrev.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/slab.h>
@@ -278,11 +277,11 @@ static void wc2_cursor_atomic_update(struct drm_plane *plane, struct drm_atomic_
 	/* the image goes out under the broadcast select, only the position per head (wcgdd 0x4a2f8) */
 	mutex_lock(&wdev->hw_lock);
 	wc2_wr(wdev, 0x80ac, WC2_CURSOR_MODE);
-	/* pixel x in bit x: wcgdd bit-reverses the bytes of the GDI rows (table 0x6abc8) */
+	/* the XVR-500 shows byte k of the row word at pixels 8k..8k+7, MSB first (seen on the card) */
 	for (y = 0; y < WC2_CURSOR_SIZE; y++)
-		wc2_wr(wdev, 0x80b4, bitrev32(and[y]));
+		wc2_wr(wdev, 0x80b4, swab32(and[y]));
 	for (y = 0; y < WC2_CURSOR_SIZE; y++)
-		wc2_wr(wdev, 0x80b4, bitrev32(xor[y]));
+		wc2_wr(wdev, 0x80b4, swab32(xor[y]));
 	mutex_unlock(&wdev->hw_lock);
 	wc2_cursor_move(wdev, ps->crtc_x, ps->crtc_y);
 }
