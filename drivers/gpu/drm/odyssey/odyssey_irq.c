@@ -101,6 +101,7 @@ static irqreturn_t odsy_irq_ssync(int irq, void *arg)
 	struct odsy_device *odsy = arg;
 
 	wake_up_all(&odsy->fence_wq);
+	odsy_dma_kick(odsy);
 	return IRQ_HANDLED;
 }
 

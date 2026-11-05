@@ -7,8 +7,12 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
+#include <linux/overflow.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+
+#include <drm/drm_managed.h>
 
 #include <drm/drm_auth.h>
 #include <drm/drm_file.h>
@@ -18,7 +22,55 @@
 
 #include "odyssey_drv.h"
 
+/*
+ * Swaps not toggled yet of a closing file (file NULL: all, at removal) are
+ * dropped with their event and references; toggled ones run to completion
+ * (the core frees an event whose file is gone when it is sent).
+ */
+void odsy_swaps_cancel(struct odsy_device *odsy, struct drm_file *file)
+{
+	struct odsy_swap *sw, *tmp;
+	unsigned long flags;
+	LIST_HEAD(drop);
+
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	list_for_each_entry_safe(sw, tmp, &odsy->swaps, node) {
+		if (file && sw->file != file)
+			continue;
+		if (file && sw->toggled) {
+			sw->file = NULL;
+			continue;
+		}
+		WRITE_ONCE(sw->bo->win->swap, NULL);
+		list_move_tail(&sw->node, &drop);
+	}
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	list_for_each_entry_safe(sw, tmp, &drop, node) {
+		if (sw->ev)
+			drm_event_cancel_free(&odsy->drm, &sw->ev->base);
+		drm_gem_object_put(&sw->bo->base);
+		drm_crtc_vblank_put(&odsy->crtc);
+		kfree(sw);
+	}
+	wake_up_all(&odsy->swap_wq);
+}
+
 static void odsy_swap_work(struct work_struct *work);
+
+/*
+ * DRM device release: windows and contexts of files closed after an unbind
+ * queue work (without board access, odsy->gone) until here.
+ */
+static void odsy_window_release(struct drm_device *drm, void *arg)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+
+	cancel_work_sync(&odsy->window_work);
+	cancel_work_sync(&odsy->swap_work);
+	cancel_work_sync(&odsy->retire_work);
+	ida_destroy(&odsy->ctx_ida);
+	ida_destroy(&odsy->hwctx_ida);
+}
 static void odsy_window_work(struct work_struct *work);
 static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
 			  int did);
@@ -36,18 +88,19 @@ int odsy_window_init(struct odsy_device *odsy)
 	INIT_LIST_HEAD(&odsy->windows_dead);
 	INIT_WORK(&odsy->window_work, odsy_window_work);
 	ida_init(&odsy->hwctx_ida);
+	ida_init(&odsy->ctx_ida);
 	INIT_LIST_HEAD(&odsy->swaps);
 	INIT_LIST_HEAD(&odsy->swaps_done);
 	INIT_WORK(&odsy->swap_work, odsy_swap_work);
 	init_waitqueue_head(&odsy->swap_wq);
-	return 0;
+	return drmm_add_action(&odsy->drm, odsy_window_release, NULL);
 }
 
+/* at removal: the work queued so far runs with the board still there */
 void odsy_window_fini(struct odsy_device *odsy)
 {
-	flush_work(&odsy->swap_work);
 	flush_work(&odsy->window_work);
-	ida_destroy(&odsy->hwctx_ida);
+	flush_work(&odsy->swap_work);
 }
 
 /* highest free DID first, away from the low DIDs X loads display modes into; 1 is the pbuffer's */
@@ -145,9 +198,9 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 	return ret;
 }
 
-/* from the GEM free: no swap is pending (it holds a reference) */
 /*
- * May run under submit_lock (DMA retire): the DID planes of its area are
+ * From the GEM free (never under submit_lock: odsy_board_free takes it): no
+ * swap is pending (it holds a reference); the DID planes of its area are
  * given back and the DID released from a work item.
  */
 void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo)
@@ -155,8 +208,6 @@ void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo)
 	struct odsy_window *win = bo->win;
 	unsigned long flags;
 
-	if (READ_ONCE(odsy->sel_draw) == bo || READ_ONCE(odsy->sel_read) == bo)
-		WRITE_ONCE(odsy->sel_valid, false);
 	bo->win = NULL;
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	list_add_tail(&win->dead, &odsy->windows_dead);
@@ -205,9 +256,10 @@ int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file
 	struct odsy_window *win;
 	int ret = 0;
 
-	if (a->pad || !a->width || !a->height || a->width > 4096 || a->height > 4096 ||
-	    a->nclips > 65536)
+	if (a->pad || !a->width || !a->height || a->width > 4096 || a->height > 4096)
 		return -EINVAL;
+	if (a->nclips > ODSY_MAX_RECTS)
+		return -E2BIG;
 	obj = drm_gem_object_lookup(file, a->handle);
 	if (!obj)
 		return -ENOENT;
@@ -468,15 +520,19 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 	w[n++] = r;
 	if (win)
 		n += odsy_clip_push(odsy, draw, read, d, r, w + n);
-	else if (odsy->sel_valid && odsy->sel_draw && odsy->sel_draw->win)
+	else if (odsy->sel_valid && odsy->sel_win)
 		n += odsy_clip_reset(odsy, draw, w + n);
-	ret = odsy_kport_write(odsy, w, n);
+	ret = odsy_fence_room(odsy, ODSY_PORT_KERNEL);
+	if (!ret)
+		ret = odsy_kport_write(odsy, w, n);
+	if (!ret)
+		ret = odsy_fence_emit(odsy, ODSY_PORT_KERNEL, NULL);
 	if (ret) {
 		odsy->sel_valid = false;
 		return ret;
 	}
-	odsy_fence_emit(odsy, ODSY_PORT_KERNEL);
 	odsy->sel_valid = true;
+	odsy->sel_win = win;
 	odsy->sel_s = s;
 	odsy->sel_d = d;
 	odsy->sel_r = r;
@@ -511,9 +567,11 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 	int ret;
 
 	lockdep_assert_held(&odsy->submit_lock);
-	if (!nr || !odsy->ovl_base || READ_ONCE(odsy->dead))
+	if (!nr || !odsy->ovl_base || READ_ONCE(odsy->dead) || READ_ONCE(odsy->gone))
 		return 0;
-	w = kvmalloc_array(40 + 15 * nr + 3, sizeof(u32), GFP_KERNEL);
+	if (nr > ODSY_MAX_RECTS)
+		return -E2BIG;
+	w = kvmalloc_array(40 + 15 * (size_t)nr + 3, sizeof(u32), GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
 	for (i = 0; i < nr; i++) {
@@ -582,6 +640,8 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 		w[n++] = CMD_END;
 	}
 	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	if (!ret)
+		ret = odsy_fence_room(odsy, ODSY_PORT_USER);
 	if (!ret) {
 		seq = odsy->emitted[ODSY_PORT_USER] + 1;
 		w[n++] = CMD_TOKEN;
@@ -632,12 +692,19 @@ static int odsy_region_sub(const struct drm_odyssey_rect *a, u32 na,
 	struct drm_odyssey_rect *cur, *next;
 	u32 n = na, i, j, m;
 
+	if (na > ODSY_MAX_RECTS)
+		return -E2BIG;
 	cur = kvmalloc_array(max(na, 1u), sizeof(*cur), GFP_KERNEL);
 	if (!cur)
 		return -ENOMEM;
 	memcpy(cur, a, na * sizeof(*cur));
 	for (j = 0; j < nb && n; j++) {
-		next = kvmalloc_array(4 * n, sizeof(*next), GFP_KERNEL);
+		/* each subtraction at most quadruples the pieces: keep them bounded */
+		if (n > ODSY_MAX_RECTS) {
+			kvfree(cur);
+			return -E2BIG;
+		}
+		next = kvmalloc_array(4 * (size_t)n, sizeof(*next), GFP_KERNEL);
 		if (!next) {
 			kvfree(cur);
 			return -ENOMEM;
@@ -647,6 +714,7 @@ static int odsy_region_sub(const struct drm_odyssey_rect *a, u32 na,
 		kvfree(cur);
 		cur = next;
 		n = m;
+		cond_resched();
 	}
 	*out = cur;
 	*nout = n;
@@ -660,11 +728,14 @@ static int odsy_region_and(const struct drm_odyssey_rect *a, u32 na,
 {
 	struct drm_odyssey_rect *o;
 	u32 i, j, n = 0;
+	size_t prod;
 
-	o = kvmalloc_array(max(na * nb, 1u), sizeof(*o), GFP_KERNEL);
+	if (check_mul_overflow((size_t)na, (size_t)nb, &prod) || prod > 16 * ODSY_MAX_RECTS)
+		return -E2BIG;
+	o = kvmalloc_array(max_t(size_t, prod, 1), sizeof(*o), GFP_KERNEL);
 	if (!o)
 		return -ENOMEM;
-	for (i = 0; i < na; i++)
+	for (i = 0; i < na; i++, cond_resched())
 		for (j = 0; j < nb; j++) {
 			struct drm_odyssey_rect r = {
 				max(a[i].x1, b[j].x1), max(a[i].y1, b[j].y1),
@@ -758,11 +829,15 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	struct drm_odyssey_swap *a = data;
 	struct drm_gem_object *obj;
 	struct odsy_window *win;
+	struct odsy_swap_event *ev;
 	struct odsy_swap *sw;
 	unsigned long flags;
 	int ret;
 
 	if (a->flags)
+		return -EINVAL;
+	/* a swap far in the future would pin its window and the vblank */
+	if (a->target_msc > drm_crtc_vblank_count(&odsy->crtc) + (1ull << 20))
 		return -EINVAL;
 	obj = drm_gem_object_lookup(file, a->handle);
 	if (!obj)
@@ -773,20 +848,26 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 		goto err_obj;
 	}
 	sw = kzalloc(sizeof(*sw), GFP_KERNEL);
-	if (!sw) {
+	ev = kzalloc(sizeof(*ev), GFP_KERNEL);
+	if (!sw || !ev) {
+		kfree(sw);
+		kfree(ev);
 		ret = -ENOMEM;
 		goto err_obj;
 	}
 	sw->bo = to_odsy_bo(obj);
+	sw->file = file;
 	sw->target_msc = a->target_msc;
-	sw->event.base.type = DRM_ODYSSEY_EVENT_SWAP;
-	sw->event.base.length = sizeof(sw->event);
-	sw->event.user_data = a->user_data;
-	ret = drm_event_reserve_init(drm, file, &sw->base, &sw->event.base);
+	ev->event.base.type = DRM_ODYSSEY_EVENT_SWAP;
+	ev->event.base.length = sizeof(ev->event);
+	ev->event.user_data = a->user_data;
+	ret = drm_event_reserve_init(drm, file, &ev->base, &ev->event.base);
 	if (ret) {
+		kfree(ev);
 		kfree(sw);
 		goto err_obj;
 	}
+	sw->ev = ev;
 	ret = drm_crtc_vblank_get(&odsy->crtc);
 	if (ret)
 		goto err_event;
@@ -798,8 +879,14 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	if (!ret)
 		win->swap = sw;
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
-	if (!ret)
-		sw->seq = odsy_fence_emit(odsy, ODSY_PORT_USER);
+	if (!ret) {
+		ret = odsy_fence_emit(odsy, ODSY_PORT_USER, &sw->seq);
+		if (ret) {
+			spin_lock_irqsave(&odsy->flip_lock, flags);
+			win->swap = NULL;
+			spin_unlock_irqrestore(&odsy->flip_lock, flags);
+		}
+	}
 	mutex_unlock(&odsy->submit_lock);
 	if (ret)
 		goto err_vblank;
@@ -811,7 +898,8 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 err_vblank:
 	drm_crtc_vblank_put(&odsy->crtc);
 err_event:
-	drm_event_cancel_free(drm, &sw->base);
+	drm_event_cancel_free(drm, &ev->base);
+	kfree(sw);
 err_obj:
 	drm_gem_object_put(obj);
 	return ret;
@@ -860,11 +948,13 @@ void odsy_window_vblank(struct odsy_device *odsy)
 		if (!done)
 			drm_warn_once(drm, "display state of DID %d does not follow +0x10b4\n", win->did);
 		WRITE_ONCE(win->parity, !!state);
-		sw->event.msc = msc;
-		sw->event.ust = ktime_to_us(now);
+		sw->ev->event.msc = msc;
+		sw->ev->event.ust = ktime_to_us(now);
+		/* the event belongs to the DRM core from here on */
 		spin_lock(&drm->event_lock);
-		drm_send_event_timestamp_locked(drm, &sw->base, now);
+		drm_send_event_timestamp_locked(drm, &sw->ev->base, now);
 		spin_unlock(&drm->event_lock);
+		sw->ev = NULL;
 		WRITE_ONCE(win->swap, NULL);
 		list_move_tail(&sw->node, &odsy->swaps_done);
 		done_any = true;

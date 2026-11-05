@@ -15,7 +15,7 @@
 
 #include "odyssey_drv.h"
 
-static atomic_t odsy_ctx_ids = ATOMIC_INIT(0);
+#define ODSY_FILE_CTX_MAX	16	/* contexts per open file */
 
 /* the kernel owns the buffer select (MEM §2a): 0x10424 S, 0x608 D, 0x609 R */
 static bool odsy_kernel_reg(u32 reg)
@@ -30,7 +30,10 @@ static bool odsy_kernel_reg(u32 reg)
  * address host memory are kernel only: 0x201/0x203 DMA descriptor address,
  * 0x25a host write region token (MEM §3); so is the buffer select 0x10424,
  * 0x608, 0x609 (MEM §2a).  Begin/End must balance: the
- * device save area, not the restore stream, holds an open primitive.
+ * device save area, not the restore stream, holds an open primitive.  They
+ * are found by the documented fields (3D §2: bit 14 primitive class, bit 15
+ * clear, register 0 Begin / 1 End, whatever bit 16 and the count say); an
+ * interrupted PIO pixel transfer (0x4570 rows) is not detectable this way.
  * Writes of the window clip registers 0x10840/0x10841/0x1204b (the null clip
  * of a texture upload, X's own clip) are reported in *clip: the kernel
  * pushes the window clip again before the next window batch.
@@ -47,11 +50,11 @@ int odsy_validate(const u32 *w, u32 n, bool *clip)
 				return -EACCES;
 			if (reg == 0x040 || reg == 0x041 || reg == 0x04b)
 				*clip = true;
-			if (h == CMD_BEGIN) {
+			if ((h & 0x4000) && reg == 0) {
 				if (depth)
 					return -EINVAL;
 				depth = 1;
-			} else if (h == CMD_END) {
+			} else if ((h & 0x4000) && reg == 1) {
 				if (!depth)
 					return -EINVAL;
 				depth = 0;
@@ -90,24 +93,43 @@ int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *f
 
 	if (!ctx)
 		return -ENOMEM;
+	mutex_lock(&of->lock);
+	ret = of->nctx < ODSY_FILE_CTX_MAX ? 0 : -EBUSY;
+	if (!ret)
+		of->nctx++;
+	mutex_unlock(&of->lock);
+	if (ret)
+		goto err_free;
 	/* lowest free 0..0x7e as gf_OdsyCreateDDRN; 0x7f is the SaveHwShadow id (MEM §2b.3) */
 	ret = ida_alloc_range(&odsy->hwctx_ida, 0, ODSY_HWCTX_MAX, GFP_KERNEL);
-	if (ret < 0) {
-		kfree(ctx);
-		return ret == -ENOSPC ? -EBUSY : ret;
-	}
+	if (ret < 0)
+		goto err_count;
 	ctx->hwid = ret;
-	ctx->id = atomic_inc_return(&odsy_ctx_ids);
+	/* board context identity: never 0 (none) and never a live one */
+	ret = ida_alloc_min(&odsy->ctx_ida, 1, GFP_KERNEL);
+	if (ret < 0)
+		goto err_hwid;
+	ctx->id = ret;
 	mutex_lock(&of->lock);
 	ret = idr_alloc(&of->ctx_idr, ctx, 1, 0, GFP_KERNEL);
 	mutex_unlock(&of->lock);
-	if (ret < 0) {
-		ida_free(&odsy->hwctx_ida, ctx->hwid);
-		kfree(ctx);
-		return ret;
-	}
+	if (ret < 0)
+		goto err_id;
 	a->ctx = ret;
 	return 0;
+err_id:
+	ida_free(&odsy->ctx_ida, ctx->id);
+err_hwid:
+	ida_free(&odsy->hwctx_ida, ctx->hwid);
+err_count:
+	mutex_lock(&of->lock);
+	of->nctx--;
+	mutex_unlock(&of->lock);
+	if (ret == -ENOSPC)
+		ret = -EBUSY;
+err_free:
+	kfree(ctx);
+	return ret;
 }
 
 static void odsy_ctx_free(struct odsy_device *odsy, struct odsy_ctx *ctx)
@@ -117,6 +139,7 @@ static void odsy_ctx_free(struct odsy_device *odsy, struct odsy_ctx *ctx)
 		odsy->cur_ctx = 0;
 	mutex_unlock(&odsy->submit_lock);
 	ida_free(&odsy->hwctx_ida, ctx->hwid);
+	ida_free(&odsy->ctx_ida, ctx->id);
 	kvfree(ctx->restore);
 	kfree(ctx);
 }
@@ -129,6 +152,8 @@ int odsy_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *
 
 	mutex_lock(&of->lock);
 	ctx = idr_remove(&of->ctx_idr, a->ctx);
+	if (ctx)
+		of->nctx--;
 	mutex_unlock(&of->lock);
 	if (!ctx)
 		return -ENOENT;
@@ -177,9 +202,10 @@ static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seq
 	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
 	if (ret)
 		return ret;
+	ret = odsy_fence_room(odsy, ODSY_PORT_USER);
+	if (ret)
+		return ret;
 	seq = odsy->emitted[ODSY_PORT_USER] + 1;
-	if (seq - READ_ONCE(odsy->retired[ODSY_PORT_USER]) >= 0x4000)
-		odsy_fence_wait(odsy, ODSY_PORT_USER, seq - 0x3000, -1);
 	buf[n++] = CMD_TOKEN;
 	buf[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
 	buf[n++] = seq & 0xffff;

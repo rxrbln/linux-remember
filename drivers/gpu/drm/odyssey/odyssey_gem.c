@@ -11,6 +11,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <drm/drm_vma_manager.h>
 #include <drm/odyssey_drm.h>
@@ -32,12 +33,20 @@ static void odsy_board_free(struct drm_gem_object *obj)
 	struct odsy_bo *bo = to_odsy_bo(obj);
 	int p;
 
+	/* never under submit_lock: DMA ops drop their references from retire_work */
+	mutex_lock(&odsy->submit_lock);
+	if (odsy->sel_draw == bo || odsy->sel_read == bo) {
+		odsy->sel_valid = false;
+		odsy->sel_draw = NULL;
+		odsy->sel_read = NULL;
+	}
+	mutex_unlock(&odsy->submit_lock);
 	if (bo->win)
 		odsy_window_free(odsy, bo);
-	/* the board may still read or write it */
-	for (p = 0; p < ODSY_NPORTS; p++)
+	/* the board may still read or write it (no board after removal) */
+	for (p = 0; p < ODSY_NPORTS && !READ_ONCE(odsy->gone); p++)
 		if (bo->last_use[p])
-			odsy_fence_wait(odsy, p, bo->last_use[p], 2LL * NSEC_PER_SEC);
+			odsy_fence_wait_kernel(odsy, p, bo->last_use[p], 2LL * NSEC_PER_SEC);
 	if (drm_mm_node_allocated(&bo->node)) {
 		mutex_lock(&odsy->mm_lock);
 		drm_mm_remove_node(&bo->node);
@@ -86,7 +95,6 @@ int odsy_mm_init(struct odsy_device *odsy)
 	struct odsy_bo *bo;
 	int i;
 
-	drm_mm_init(&odsy->mm, 0, 0);
 	odsy->scan_base = odsy_dbe_read(odsy, DBE_MAIN_BASE);
 	odsy->scan_pitch16 = odsy_dbe_read(odsy, DBE_PITCH);
 	odsy->scan_depth = odsy_dbe_read(odsy, DBE_DEPTH);
@@ -112,8 +120,10 @@ int odsy_mm_init(struct odsy_device *odsy)
 	/* the screen buffers: front and back of the main buffer (MEM §2.2) */
 	for (i = 0; i < 2; i++) {
 		bo = odsy_bo_alloc(odsy, (u64)odsy->scan_pitch16 * TILE_PX * 4 * odsy->prom_h);
-		if (!bo)
+		if (!bo) {
+			odsy_mm_fini(odsy);
 			return -ENOMEM;
+		}
 		bo->screen = i + 1;
 		bo->type = ODYSSEY_GEM_TYPE_COLOR;
 		bo->width = odsy->prom_w;
@@ -155,7 +165,6 @@ int odsy_mm_init(struct odsy_device *odsy)
 		return 0;
 	}
 	odsy->fb_end_units = end;
-	drm_mm_takedown(&odsy->mm);
 	drm_mm_init(&odsy->mm, end, units - end);
 	odsy->mm_ready = true;
 	drm_info(&odsy->drm, "%llu MiB board memory, display set %ux%u depth code %u, pool from unit %llx\n",
@@ -163,14 +172,30 @@ int odsy_mm_init(struct odsy_device *odsy)
 	return 0;
 }
 
+/* the pool lives as long as the DRM device: client objects can outlast an unbind */
+static void odsy_mm_release(struct drm_device *drm, void *arg)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+
+	if (odsy->mm_ready)
+		drm_mm_takedown(&odsy->mm);
+	odsy->mm_ready = false;
+}
+
+int odsy_mm_register(struct odsy_device *odsy)
+{
+	return drmm_add_action(&odsy->drm, odsy_mm_release, NULL);
+}
+
 void odsy_mm_fini(struct odsy_device *odsy)
 {
 	int i;
 
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < 2; i++) {
 		if (odsy->screen[i])
 			drm_gem_object_put(&odsy->screen[i]->base);
-	drm_mm_takedown(&odsy->mm);
+		odsy->screen[i] = NULL;
+	}
 }
 
 int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)

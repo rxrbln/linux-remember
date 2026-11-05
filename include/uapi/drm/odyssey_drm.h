@@ -12,6 +12,14 @@
  * and texture transfers go through DRM_ODYSSEY_XFER, for which the kernel
  * builds the DMA descriptors.  Each submission may carry a state stream that
  * the kernel replays when the board switches to that context.
+ *
+ * Trust model: the board has no packet filter, and client streams may load
+ * microcode stubs (0x27.../0x40... words, as the traced GL and X streams do)
+ * and address any board memory through 0x11017 bases.  So there is no
+ * isolation between clients: every authenticated client (DRM_AUTH, DRI2
+ * authenticates through X; no render nodes) is trusted with the whole board,
+ * like the DRI1-era drivers.  The kernel only keeps host memory and the
+ * board's view of it (DMA, tokens, buffer select) to itself.
  */
 #ifndef _UAPI_ODYSSEY_DRM_H_
 #define _UAPI_ODYSSEY_DRM_H_

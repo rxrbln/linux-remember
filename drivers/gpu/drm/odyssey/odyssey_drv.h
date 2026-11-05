@@ -146,6 +146,7 @@
 #define ODSY_NDID		32	/* DIDs that are swap slots */
 #define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
 #define ODSY_PBUF_DID		1	/* SetReservedID (pbuffer, T); 32..39 overlay */
+#define ODSY_MAX_RECTS		4096	/* clip rectangles per window / paint */
 
 #define ODSY_DESC_SIZE		0x80
 #define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
@@ -188,6 +189,8 @@ struct odsy_dma_op {
 	void *desc;
 	dma_addr_t desc_bus;
 	size_t desc_size;
+	u32 *w;				/* kernel port words */
+	u32 nw;
 	struct drm_gem_object *host;	/* reference held */
 	struct drm_gem_object *board;
 };
@@ -229,10 +232,16 @@ struct odsy_window {
 	struct odsy_swap *swap;		/* pending, under flip_lock */
 };
 
-struct odsy_swap {
-	struct list_head node;
+/* allocated on its own: drm_read() and drm_event_cancel_free() kfree it */
+struct odsy_swap_event {
 	struct drm_pending_event base;
 	struct drm_odyssey_event_swap event;
+};
+
+struct odsy_swap {
+	struct list_head node;
+	struct odsy_swap_event *ev;	/* NULL once sent */
+	struct drm_file *file;		/* submitter, NULL after its close */
 	struct odsy_bo *bo;		/* reference held */
 	u64 seq;			/* user port token before the toggle */
 	u64 target_msc;
@@ -243,6 +252,7 @@ struct odsy_swap {
 
 struct odsy_file {
 	struct idr ctx_idr;
+	u32 nctx;
 	struct mutex lock;
 };
 
@@ -263,6 +273,7 @@ struct odsy_device {
 	u64 trace_client;
 	bool irq;			/* widget interrupts routed through HEART */
 	bool dead;			/* fatal flag or Xtalk error: board stopped */
+	bool gone;			/* removed: no board or DMA memory access */
 	int virq[ODSY_NIRQ];
 	u32 int34, int1044;		/* shadows for odsyDisableInterrupts */
 	atomic_t retraces;
@@ -278,6 +289,8 @@ struct odsy_device {
 	u64 emitted[ODSY_NPORTS];
 	u64 retired[ODSY_NPORTS];
 	struct list_head dma_ops;	/* under submit_lock */
+	struct list_head dma_done;	/* retired, freed by retire_work */
+	struct work_struct retire_work;
 	bool dma_stuck;			/* a KMS upload's token never came */
 	u32 cur_ctx;			/* board context of the last submission, 0 none */
 
@@ -314,13 +327,15 @@ struct odsy_device {
 	/* GL windows: DIDs, buffer select of the last batch, swaps */
 	unsigned long did_map;		/* under flip_lock */
 	struct ida hwctx_ida;
+	struct ida ctx_ida;		/* odsy_ctx.id, 1.. */
 	struct list_head swaps;		/* under flip_lock */
 	struct list_head swaps_done;
 	struct work_struct swap_work;
 	wait_queue_head_t swap_wq;
 	bool sel_valid;
 	u32 sel_s, sel_d, sel_r;
-	struct odsy_bo *sel_draw, *sel_read;	/* identity only, not referenced */
+	struct odsy_bo *sel_draw, *sel_read;	/* identity only, cleared when freed */
+	bool sel_win;			/* the selected draw drawable was a window */
 	u32 sel_serial;
 	struct list_head windows;
 	struct list_head windows_dead;	/* under flip_lock */
@@ -378,7 +393,9 @@ int odsy_dbe_write(struct odsy_device *odsy, u32 reg, u32 val);
 int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
 int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
 u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);
-u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port);
+int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *seq);
+int odsy_fence_room(struct odsy_device *odsy, enum odsy_port port);
+int odsy_fence_wait_kernel(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns);
 u32 odsy_slot_word(struct odsy_device *odsy, enum odsy_port port);
 bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq);
 int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns);
@@ -409,6 +426,7 @@ static inline bool odsy_is_board(struct drm_gem_object *obj)
 }
 int odsy_mm_init(struct odsy_device *odsy);
 void odsy_mm_fini(struct odsy_device *odsy);
+int odsy_mm_register(struct odsy_device *odsy);
 int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
 int odsy_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
 int odsy_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file);
@@ -420,11 +438,11 @@ struct odsy_xfer_desc {
 	u32 fmt, dir;			/* descriptor +0x10, +0x1c */
 	u32 host_pitch;
 };
-int odsy_dma_run(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
-		 struct sg_table *sgt, u64 host_offset, u64 *seq);
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
 void odsy_dma_retire(struct odsy_device *odsy);
+void odsy_dma_kick(struct odsy_device *odsy);
+void odsy_dma_init(struct odsy_device *odsy);
 void odsy_dma_fini(struct odsy_device *odsy);
 int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
 
@@ -439,6 +457,7 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 void odsy_select_invalidate(struct odsy_device *odsy);
 int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo);
 void odsy_window_vblank(struct odsy_device *odsy);
+void odsy_swaps_cancel(struct odsy_device *odsy, struct drm_file *file);
 int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file *file);
 int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
 

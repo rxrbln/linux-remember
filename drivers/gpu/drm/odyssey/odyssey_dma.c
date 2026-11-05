@@ -22,7 +22,13 @@ struct odsy_host {
 	struct sg_table *sgt;		/* or one contiguous bus range */
 	dma_addr_t bus;
 	u64 size;
+	/* walk cursor: the sg entry holding the current row, monotonic */
+	struct scatterlist *cur;
+	u64 cur_pos;
+	unsigned int cur_left;
 };
+
+#define ODSY_MAX_DESC	4096	/* descriptors per transfer */
 
 /* pack(x) of odsy_DmaRegion_DoTransfer: 17 low bits, 7 high bits << 6 (S + T) */
 static u32 odsy_pack(u64 x)
@@ -30,62 +36,64 @@ static u32 odsy_pack(u64 x)
 	return (x & 0x1ffff) | ((x & 0xfe0000) << 6);
 }
 
+static void host_seek(struct odsy_host *h, u64 start)
+{
+	if (!h->cur || start < h->cur_pos) {
+		h->cur = h->sgt->sgl;
+		h->cur_pos = 0;
+		h->cur_left = h->sgt->nents;
+	}
+	while (h->cur_left && h->cur_pos + sg_dma_len(h->cur) <= start) {
+		h->cur_pos += sg_dma_len(h->cur);
+		h->cur = sg_next(h->cur);
+		h->cur_left--;
+	}
+}
+
+static int host_span(dma_addr_t a, dma_addr_t e, __be32 *out, int n, int max)
+{
+	while (a < e) {
+		u64 len = min_t(u64, e - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
+
+		if (n == max)
+			return -E2BIG;
+		if (out) {
+			out[2 * n] = cpu_to_be32(a >> 16);
+			out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
+		}
+		n++;
+		a += len;
+	}
+	return n;
+}
+
 /*
  * Page entries for host bytes [start, end): phys >> 16, (phys & 0xffff) << 16
  * | length (generatePageTable, S + T), split at 16 KiB boundaries; returns
- * the count, or -E2BIG above max.
+ * the count, or -E2BIG above max.  The sg walk starts at the cursor.
  */
-static int host_entries(const struct odsy_host *h, u64 start, u64 end, __be32 *out, int max)
+static int host_entries(struct odsy_host *h, u64 start, u64 end, __be32 *out, int max)
 {
 	struct scatterlist *sg;
-	u64 pos = 0;
-	int n = 0, i;
+	unsigned int left;
+	u64 pos;
+	int n = 0;
 
 	if (end > h->size || start >= end)
 		return -EINVAL;
-	if (!h->sgt) {
-		dma_addr_t a = h->bus + start, e = h->bus + end;
+	if (!h->sgt)
+		return host_span(h->bus + start, h->bus + end, out, 0, max);
+	host_seek(h, start);
+	for (sg = h->cur, pos = h->cur_pos, left = h->cur_left; left && pos < end;
+	     pos += sg_dma_len(sg), sg = sg_next(sg), left--) {
+		u64 s0 = pos, s1 = pos + sg_dma_len(sg);
 
-		while (a < e) {
-			u64 len = min_t(u64, e - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
-
-			if (n == max)
-				return -E2BIG;
-			if (out) {
-				out[2 * n] = cpu_to_be32(a >> 16);
-				out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
-			}
-			n++;
-			a += len;
-		}
-		return n;
+		n = host_span(sg_dma_address(sg) + (max(start, s0) - s0),
+			      sg_dma_address(sg) + (min(end, s1) - s0), out, n, max);
+		if (n < 0)
+			return n;
 	}
-	for_each_sgtable_dma_sg(h->sgt, sg, i) {
-		u64 slen = sg_dma_len(sg), s0 = pos, s1 = pos + slen;
-		dma_addr_t a;
-		u64 a_end;
-
-		pos = s1;
-		if (s1 <= start)
-			continue;
-		if (s0 >= end)
-			break;
-		a = sg_dma_address(sg) + (max(start, s0) - s0);
-		a_end = sg_dma_address(sg) + (min(end, s1) - s0);
-		while (a < a_end) {
-			u64 len = min_t(u64, a_end - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
-
-			if (n == max)
-				return -E2BIG;
-			if (out) {
-				out[2 * n] = cpu_to_be32(a >> 16);
-				out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
-			}
-			n++;
-			a += len;
-		}
-	}
-	return n;
+	return pos < end ? -EINVAL : n;
 }
 
 /* bytes per host pixel of a direction word: bits 23..16 class (3D §6a, I) */
@@ -106,13 +114,14 @@ static u32 dir_cpp(u32 dir)
  * the descriptor words: board address, start row << 16 | x, board pitch / 16,
  * rows << 16 | width, format, 0, host pitch, direction, page list.
  */
-static int odsy_dma_build(const struct odsy_xfer_desc *d, const struct odsy_host *h,
+static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
 			  u64 off, __be32 *desc, u32 *ndesc)
 {
 	u32 rowbytes = d->width * dir_cpp(d->dir), r0 = 0, n = 0;
 
 	if (!rowbytes || d->host_pitch < rowbytes)
 		return -EINVAL;
+	h->cur = NULL;
 	while (r0 < d->height) {
 		u64 s = off + (u64)r0 * d->host_pitch;
 		u32 rows = 1;
@@ -126,6 +135,8 @@ static int odsy_dma_build(const struct odsy_xfer_desc *d, const struct odsy_host
 		       host_entries(h, s, s + (u64)rows * d->host_pitch + rowbytes, NULL,
 				    ODSY_DESC_PAGES) > 0)
 			rows++;
+		if (n == ODSY_MAX_DESC)
+			return -E2BIG;
 		if (desc) {
 			p = desc + n * (ODSY_DESC_SIZE / 4);
 			memset(p, 0, ODSY_DESC_SIZE);
@@ -141,99 +152,159 @@ static int odsy_dma_build(const struct odsy_xfer_desc *d, const struct odsy_host
 		}
 		n++;
 		r0 += rows;
+		cond_resched();
 	}
 	*ndesc = n;
 	return 0;
 }
 
+static void odsy_dma_op_free(struct odsy_device *odsy, struct odsy_dma_op *op)
+{
+	if (op->desc)
+		dma_free_coherent(odsy->drm.dev, op->desc_size, op->desc, op->desc_bus);
+	kvfree(op->w);
+	if (op->host)
+		drm_gem_object_put(op->host);
+	if (op->board)
+		drm_gem_object_put(op->board);
+	kfree(op);
+}
+
+/* passed ops go to dma_done; the work frees them outside submit_lock */
 void odsy_dma_retire(struct odsy_device *odsy)
 {
 	struct odsy_dma_op *op, *tmp;
+	bool any = false;
 
 	lockdep_assert_held(&odsy->submit_lock);
 	list_for_each_entry_safe(op, tmp, &odsy->dma_ops, node) {
 		if (!odsy_fence_passed(odsy, ODSY_PORT_KERNEL, op->seq))
 			break;
-		list_del(&op->node);
-		dma_free_coherent(odsy->drm.dev, op->desc_size, op->desc, op->desc_bus);
-		if (op->host)
-			drm_gem_object_put(op->host);
-		if (op->board)
-			drm_gem_object_put(op->board);
-		kfree(op);
+		list_move_tail(&op->node, &odsy->dma_done);
+		any = true;
+	}
+	if (any)
+		schedule_work(&odsy->retire_work);
+}
+
+static void odsy_retire_work(struct work_struct *work)
+{
+	struct odsy_device *odsy = container_of(work, struct odsy_device, retire_work);
+	struct odsy_dma_op *op, *tmp;
+	LIST_HEAD(done);
+
+	mutex_lock(&odsy->submit_lock);
+	odsy_dma_retire(odsy);
+	list_splice_init(&odsy->dma_done, &done);
+	mutex_unlock(&odsy->submit_lock);
+	list_for_each_entry_safe(op, tmp, &done, node) {
+		odsy_dma_op_free(odsy, op);
+		cond_resched();
 	}
 }
 
+/* from the Ssync interrupt and file close */
+void odsy_dma_kick(struct odsy_device *odsy)
+{
+	schedule_work(&odsy->retire_work);
+}
+
+void odsy_dma_init(struct odsy_device *odsy)
+{
+	INIT_LIST_HEAD(&odsy->dma_ops);
+	INIT_LIST_HEAD(&odsy->dma_done);
+	INIT_WORK(&odsy->retire_work, odsy_retire_work);
+}
+
+/* at removal: what has not passed in a second is freed anyway (board stopped) */
 void odsy_dma_fini(struct odsy_device *odsy)
 {
-	struct odsy_dma_op *op;
+	struct odsy_dma_op *op, *tmp;
+	LIST_HEAD(all);
 
+	cancel_work_sync(&odsy->retire_work);
 	mutex_lock(&odsy->submit_lock);
 	list_for_each_entry(op, &odsy->dma_ops, node)
-		odsy_fence_wait(odsy, ODSY_PORT_KERNEL, op->seq, NSEC_PER_SEC);
-	list_for_each_entry(op, &odsy->dma_ops, node)
-		WRITE_ONCE(odsy->retired[ODSY_PORT_KERNEL], max(odsy->retired[ODSY_PORT_KERNEL], op->seq));
-	odsy_dma_retire(odsy);
+		if (op->seq != U64_MAX &&
+		    odsy_fence_wait_kernel(odsy, ODSY_PORT_KERNEL, op->seq, NSEC_PER_SEC))
+			break;
+	list_splice_init(&odsy->dma_done, &all);
+	list_splice_tail_init(&odsy->dma_ops, &all);
 	mutex_unlock(&odsy->submit_lock);
+	list_for_each_entry_safe(op, tmp, &all, node)
+		odsy_dma_op_free(odsy, op);
 }
 
 /*
- * odsyDMAOp on the kernel port: 0x10658 0x120000, flags clear 0x800 at
- * +0x101c, per descriptor 0x0e01 pack(P >> 24) pack(P) 0, then the token.
- * User port work submitted before goes first (port order unknown).
+ * Descriptors and the kernel port words of one transfer, built before
+ * submit_lock is taken: odsyDMAOp's 0x10658 0x120000, per descriptor 0x0e01
+ * pack(P >> 24) pack(P) 0.
  */
-static int odsy_dma_submit(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
-			   const struct odsy_host *h, u64 off, struct odsy_dma_op *op)
+static int odsy_dma_prepare(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			    struct odsy_host *h, u64 off, struct odsy_dma_op *op)
 {
-	u32 ndesc, i, n = 0, *w;
+	u32 ndesc, i, n = 0;
 	int ret;
 
-	lockdep_assert_held(&odsy->submit_lock);
 	ret = odsy_dma_build(d, h, off, NULL, &ndesc);
 	if (ret)
 		return ret;
 	op->desc_size = ndesc * ODSY_DESC_SIZE;
 	op->desc = dma_alloc_coherent(odsy->drm.dev, op->desc_size, &op->desc_bus, GFP_KERNEL);
-	w = kmalloc_array(2 + 4 * ndesc, sizeof(u32), GFP_KERNEL);
-	if (!op->desc || !w) {
-		ret = -ENOMEM;
-		goto err;
-	}
+	op->w = kvmalloc_array(2 + 4 * ndesc, sizeof(u32), GFP_KERNEL);
+	if (!op->desc || !op->w)
+		return -ENOMEM;
 	odsy_dma_build(d, h, off, op->desc, &ndesc);
 	wmb();
-	for (i = 0; i < ndesc; i++)
-		odsy_trace_mem(odsy, op->desc_bus + i * ODSY_DESC_SIZE,
-			       op->desc + i * ODSY_DESC_SIZE, ODSY_DESC_SIZE);
-	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
-	if (ret)
-		goto err;
-	w[n++] = CMD_UNIT_SEL;
-	w[n++] = 0x00120000;
+	op->w[n++] = CMD_UNIT_SEL;
+	op->w[n++] = 0x00120000;
 	for (i = 0; i < ndesc; i++) {
 		u64 p = op->desc_bus + i * ODSY_DESC_SIZE;
 
-		w[n++] = CMD_DMA_ADDR;
-		w[n++] = odsy_pack(p >> 24);
-		w[n++] = odsy_pack(p);
-		w[n++] = 0;
+		op->w[n++] = CMD_DMA_ADDR;
+		op->w[n++] = odsy_pack(p >> 24);
+		op->w[n++] = odsy_pack(p);
+		op->w[n++] = 0;
 	}
-	ret = odsy_kport_write(odsy, w, 2);
+	op->nw = n;
+	return 0;
+}
+
+/*
+ * The prepared words on the kernel port after the user port work before
+ * (port order unknown), the +0x101c flags clear 0x800 after the unit
+ * select, then the token.  A failure after the first word leaves the board
+ * possibly fetching the descriptors: the board is stopped and the op kept.
+ */
+static int odsy_dma_queue(struct odsy_device *odsy, struct odsy_dma_op *op)
+{
+	u32 i;
+	int ret;
+
+	lockdep_assert_held(&odsy->submit_lock);
+	if (READ_ONCE(odsy->dead))
+		return -EIO;
+	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
+	if (!ret)
+		ret = odsy_fence_room(odsy, ODSY_PORT_KERNEL);
+	if (ret)
+		return ret;
+	for (i = 0; i < op->desc_size / ODSY_DESC_SIZE; i++)
+		odsy_trace_mem(odsy, op->desc_bus + i * ODSY_DESC_SIZE,
+			       op->desc + i * ODSY_DESC_SIZE, ODSY_DESC_SIZE);
+	ret = odsy_kport_write(odsy, op->w, 2);
 	if (!ret) {
 		odsy_wr(odsy, ODSY_FLAGS_CLR, 0x800);
-		ret = odsy_kport_write(odsy, w + 2, n - 2);
+		ret = odsy_kport_write(odsy, op->w + 2, op->nw - 2);
 	}
-	kfree(w);
-	if (ret)
-		goto err_nofree;
-	op->seq = odsy_fence_emit(odsy, ODSY_PORT_KERNEL);
+	if (!ret)
+		ret = odsy_fence_emit(odsy, ODSY_PORT_KERNEL, &op->seq);
+	if (ret) {
+		drm_err(&odsy->drm, "DMA submission cut off (%d): board stopped\n", ret);
+		WRITE_ONCE(odsy->dead, true);
+		op->seq = U64_MAX;
+	}
 	list_add_tail(&op->node, &odsy->dma_ops);
-	return 0;
-err:
-	kfree(w);
-err_nofree:
-	if (op->desc)
-		dma_free_coherent(odsy->drm.dev, op->desc_size, op->desc, op->desc_bus);
-	op->desc = NULL;
 	return ret;
 }
 
@@ -242,25 +313,31 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 			  dma_addr_t bus, u64 *seq)
 {
 	struct odsy_host h = { .bus = bus, .size = odsy->stage_size };
-	struct odsy_dma_op *op = kzalloc(sizeof(*op), GFP_KERNEL);
+	struct odsy_dma_op *op;
 	int ret;
 
+	*seq = 0;
+	if (odsy->dma_stuck || READ_ONCE(odsy->dead))
+		return -EIO;
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
 	if (!op)
 		return -ENOMEM;
-	if (odsy->dma_stuck || READ_ONCE(odsy->dead)) {
-		kfree(op);
-		return -EIO;
+	ret = odsy_dma_prepare(odsy, d, &h, bus - odsy->stage_bus, op);
+	if (ret) {
+		odsy_dma_op_free(odsy, op);
+		return ret;
 	}
 	mutex_lock(&odsy->submit_lock);
-	ret = odsy_dma_submit(odsy, d, &h, bus - odsy->stage_bus, op);
-	if (ret)
-		kfree(op);
-	else
-		*seq = op->seq;
-	mutex_unlock(&odsy->submit_lock);
+	ret = odsy_dma_queue(odsy, op);
 	if (!ret)
-		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, *seq, NSEC_PER_SEC);
-	/* no completion token: stop the uploads instead of stalling every commit */
+		*seq = op->seq;
+	else if (op->seq != U64_MAX)
+		odsy_dma_op_free(odsy, op);
+	mutex_unlock(&odsy->submit_lock);
+	if (ret)
+		return ret;
+	/* the staging buffer is reused next: no interruption */
+	ret = odsy_fence_wait_kernel(odsy, ODSY_PORT_KERNEL, *seq, NSEC_PER_SEC);
 	if (ret == -ETIMEDOUT) {
 		odsy->dma_stuck = true;
 		drm_err(&odsy->drm, "DMA completion token %llu not written (slot %04x), uploads stopped\n",
@@ -451,6 +528,12 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		ret = -ENOMEM;
 		goto out_host;
 	}
+	ret = odsy_dma_prepare(odsy, &d, &h, x->host_offset, op);
+	if (ret) {
+		odsy_dma_op_free(odsy, op);
+		goto out_host;
+	}
+	/* the references go with the op from here */
 	op->host = hobj;
 	op->board = bobj;
 	dma_sync_sgtable_for_device(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
@@ -460,17 +543,23 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (gl_path)
 		ret = odsy_select(odsy, bo->screen ? NULL : bo, bo->screen ? NULL : bo,
 				  front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT, false);
-	if (!ret)
-		ret = odsy_dma_submit(odsy, &d, &h, x->host_offset, op);
+	if (ret) {
+		mutex_unlock(&odsy->submit_lock);
+		odsy_dma_op_free(odsy, op);
+		return ret;
+	}
+	ret = odsy_dma_queue(odsy, op);
 	if (!ret) {
 		x->fence = op->seq << 1 | ODSY_PORT_KERNEL;
 		bo->last_use[ODSY_PORT_KERNEL] = op->seq;
+	} else if (op->seq != U64_MAX) {
+		mutex_unlock(&odsy->submit_lock);
+		odsy_dma_op_free(odsy, op);
+		return ret;
 	}
 	mutex_unlock(&odsy->submit_lock);
-	if (ret) {
-		kfree(op);
-		goto out_host;
-	}
+	if (ret)
+		return ret;
 	if (x->flags & ODYSSEY_XFER_FLAG_WAIT) {
 		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, x->fence >> 1, -1);
 		if (!ret && dirn == ODYSSEY_XFER_TO_HOST)

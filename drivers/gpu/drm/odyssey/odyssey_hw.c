@@ -194,37 +194,62 @@ static void odsy_fence_update(struct odsy_device *odsy, enum odsy_port port)
 
 bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq)
 {
+	if (READ_ONCE(odsy->gone))
+		return true;
 	rmb();
 	odsy_fence_update(odsy, port);
 	return READ_ONCE(odsy->retired[port]) >= seq;
 }
 
-int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)
+/*
+ * timeout_ns < 0 waits without a limit (a warning every 5 s), interruptible
+ * unless intr is false; the KMS upload waits uninterruptibly with a limit.
+ */
+static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq,
+			     s64 timeout_ns, bool intr)
 {
-	ktime_t end = ktime_add_ns(ktime_get(), timeout_ns < 0 ? 5LL * NSEC_PER_SEC : timeout_ns);
+	s64 limit = min_t(s64, timeout_ns, 3600LL * NSEC_PER_SEC);
+	ktime_t start = ktime_get(), warn = ktime_add_ns(start, 5LL * NSEC_PER_SEC);
+	ktime_t end = ktime_add_ns(start, limit < 0 ? 0 : limit);
 
 	if (seq > READ_ONCE(odsy->emitted[port]))
 		return -EINVAL;
 	while (!odsy_fence_passed(odsy, port, seq)) {
-		if (ktime_after(ktime_get(), end)) {
-			if (timeout_ns >= 0)
-				return -ETIMEDOUT;
-			drm_err_ratelimited(&odsy->drm, "%s port fence %llu not reached (slot %04x)\n",
-					    port == ODSY_PORT_KERNEL ? "kernel" : "user", seq,
-					    ((u16 *)odsy->hwr)[odsy_slot[port]]);
+		if (READ_ONCE(odsy->gone) || READ_ONCE(odsy->dead))
 			return -EIO;
+		if (timeout_ns >= 0 && ktime_after(ktime_get(), end))
+			return -ETIMEDOUT;
+		if (timeout_ns < 0 && ktime_after(ktime_get(), warn)) {
+			drm_warn(&odsy->drm, "%s port fence %llu not reached for %lld s (slot %04x)\n",
+				 port == ODSY_PORT_KERNEL ? "kernel" : "user", seq,
+				 ktime_ms_delta(ktime_get(), start) / 1000,
+				 ((u16 *)odsy->hwr)[odsy_slot[port]]);
+			warn = ktime_add_ns(warn, 5LL * NSEC_PER_SEC);
 		}
-		if (signal_pending(current))
+		if (intr && signal_pending(current))
 			return -ERESTARTSYS;
 		/* Ssync wakes the waiters; the poll stays as the fallback */
-		if (odsy->irq)
+		if (odsy->irq && intr)
 			wait_event_interruptible_timeout(odsy->fence_wq,
 							 odsy_fence_passed(odsy, port, seq),
 							 msecs_to_jiffies(10));
+		else if (odsy->irq)
+			wait_event_timeout(odsy->fence_wq, odsy_fence_passed(odsy, port, seq),
+					   msecs_to_jiffies(10));
 		else
 			usleep_range(20, 100);
 	}
 	return 0;
+}
+
+int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)
+{
+	return __odsy_fence_wait(odsy, port, seq, timeout_ns, true);
+}
+
+int odsy_fence_wait_kernel(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)
+{
+	return __odsy_fence_wait(odsy, port, seq, timeout_ns, false);
 }
 
 /* token slot word: bit 15 requests the Ssync interrupt (3D §5, I device side) */
@@ -233,21 +258,33 @@ u32 odsy_slot_word(struct odsy_device *odsy, enum odsy_port port)
 	return odsy_slot[port] | (odsy->irq ? 0x8000 : 0);
 }
 
-/* caller holds submit_lock; the token goes out on its own port */
-u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port)
+/* the 16-bit value tells completions apart while fewer than 0x8000 are in flight */
+int odsy_fence_room(struct odsy_device *odsy, enum odsy_port port)
+{
+	u64 seq = odsy->emitted[port] + 1;
+
+	if (seq - READ_ONCE(odsy->retired[port]) < 0x4000)
+		return 0;
+	return odsy_fence_wait(odsy, port, seq - 0x3000, -1);
+}
+
+/* caller holds submit_lock; the token goes out on its own port, nothing without room */
+int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 {
 	u64 seq = odsy->emitted[port] + 1;
 	u32 w[3] = { CMD_TOKEN, odsy_slot_word(odsy, port), seq & 0xffff };
+	int ret = odsy_fence_room(odsy, port);
 
-	/* the 16-bit value tells completions apart while fewer than 0x8000 are in flight */
-	if (seq - READ_ONCE(odsy->retired[port]) >= 0x4000)
-		odsy_fence_wait(odsy, port, seq - 0x3000, -1);
+	if (ret)
+		return ret;
 	WRITE_ONCE(odsy->emitted[port], seq);
 	if (port == ODSY_PORT_KERNEL)
-		odsy_kport_write(odsy, w, 3);
+		ret = odsy_kport_write(odsy, w, 3);
 	else
-		odsy_uport_write(odsy, w, 3);
-	return seq;
+		ret = odsy_uport_write(odsy, w, 3);
+	if (out)
+		*out = seq;
+	return ret;
 }
 
 /* HEART flow control for the user port, as gfx_flow_init/alloc/attach_me (3D §4, T) */

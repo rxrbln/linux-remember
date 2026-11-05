@@ -80,16 +80,23 @@ static int odsy_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fi
 	return 0;
 }
 
+/*
+ * Trust model: the board has no packet filter and clients may load
+ * microcode stubs and address any board memory, so every authenticated
+ * client is trusted with the whole board (as DRI1-era drivers): no render
+ * nodes, all ioctls DRM_AUTH (DRI2 authenticates through X), windows and
+ * their geometry master only.
+ */
 static const struct drm_ioctl_desc odsy_ioctls[] = {
-	DRM_IOCTL_DEF_DRV(ODYSSEY_GETPARAM, odsy_ioctl_getparam, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_CREATE, odsy_ioctl_gem_create, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_INFO, odsy_ioctl_gem_info, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_MMAP_OFFSET, odsy_ioctl_gem_mmap_offset, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_CREATE, odsy_ioctl_ctx_create, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_DESTROY, odsy_ioctl_ctx_destroy, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_SUBMIT, odsy_ioctl_submit, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_WAIT, odsy_ioctl_wait, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(ODYSSEY_XFER, odsy_ioctl_xfer, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GETPARAM, odsy_ioctl_getparam, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_CREATE, odsy_ioctl_gem_create, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_INFO, odsy_ioctl_gem_info, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_MMAP_OFFSET, odsy_ioctl_gem_mmap_offset, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_CREATE, odsy_ioctl_ctx_create, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_DESTROY, odsy_ioctl_ctx_destroy, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_SUBMIT, odsy_ioctl_submit, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_WAIT, odsy_ioctl_wait, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_XFER, odsy_ioctl_xfer, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(ODYSSEY_SCREEN, odsy_ioctl_screen, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(ODYSSEY_WINDOW_UPDATE, odsy_ioctl_window_update, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(ODYSSEY_SWAP, odsy_ioctl_swap, DRM_AUTH),
@@ -110,8 +117,11 @@ static int odsy_open(struct drm_device *drm, struct drm_file *file)
 static void odsy_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct odsy_file *of = file->driver_priv;
+	struct odsy_device *odsy = to_odsy(drm);
 
-	odsy_file_ctx_fini(to_odsy(drm), of);
+	odsy_swaps_cancel(odsy, file);
+	odsy_dma_kick(odsy);
+	odsy_file_ctx_fini(odsy, of);
 	mutex_destroy(&of->lock);
 	kfree(of);
 }
@@ -119,7 +129,7 @@ static void odsy_postclose(struct drm_device *drm, struct drm_file *file)
 DEFINE_DRM_GEM_FOPS(odsy_fops);
 
 static const struct drm_driver odsy_driver = {
-	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_RENDER,
+	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &odsy_fops,
 	.open = odsy_open,
 	.postclose = odsy_postclose,
@@ -151,6 +161,27 @@ static int odsy_identify(struct odsy_device *odsy)
 	return 0;
 }
 
+/*
+ * Interrupts off, DMA finished, swaps dropped, the screen objects and the
+ * pending window work done while the board is still mapped; then no more
+ * board or DMA memory access (odsy->gone) for objects that outlive this.
+ */
+static void odsy_teardown(struct odsy_device *odsy)
+{
+	if (odsy->irq)
+		odsy_irq_fini(odsy);
+	odsy->irq = false;
+	odsy_dma_fini(odsy);
+	odsy_swaps_cancel(odsy, NULL);
+	flush_work(&odsy->swap_work);
+	odsy_mm_fini(odsy);
+	odsy_window_fini(odsy);
+	odsy_i2c_fini(odsy);
+	odsy_hw_fini(odsy);
+	WRITE_ONCE(odsy->gone, true);
+	odsy_trace_fini(odsy);
+}
+
 static int odsy_probe(struct platform_device *pdev)
 {
 	struct odsy_device *odsy;
@@ -164,7 +195,7 @@ static int odsy_probe(struct platform_device *pdev)
 	odsy->pdev = pdev;
 	odsy->widget = pdev->id;
 	odsy->fc = odsy_fc;
-	INIT_LIST_HEAD(&odsy->dma_ops);
+	odsy_dma_init(odsy);
 	spin_lock_init(&odsy->flip_lock);
 	init_waitqueue_head(&odsy->fence_wq);
 	ret = drmm_mutex_init(drm, &odsy->hw_lock);
@@ -217,9 +248,12 @@ static int odsy_probe(struct platform_device *pdev)
 	ret = odsy_i2c_init(odsy);
 	if (ret)
 		goto err_irq;
-	ret = odsy_mm_init(odsy);
+	ret = odsy_mm_register(odsy);
 	if (!ret)
 		ret = odsy_window_init(odsy);
+	if (ret)
+		goto err_i2c;
+	ret = odsy_mm_init(odsy);
 	if (ret)
 		goto err_i2c;
 	/* as X init's odsyClearPlanes: every pixel to the root DID */
@@ -242,13 +276,16 @@ err_poll:
 	if (odsy->rev > 0)
 		drm_kms_helper_poll_fini(drm);
 err_mm:
-	odsy_mm_fini(odsy);
+	odsy_teardown(odsy);
+	return ret;
 err_i2c:
 	odsy_i2c_fini(odsy);
 err_irq:
 	if (odsy->irq)
 		odsy_irq_fini(odsy);
+	odsy_dma_fini(odsy);
 	odsy_hw_fini(odsy);
+	WRITE_ONCE(odsy->gone, true);
 	odsy_trace_fini(odsy);
 	return ret;
 }
@@ -262,14 +299,7 @@ static void odsy_remove(struct platform_device *pdev)
 	if (odsy->rev > 0)
 		drm_kms_helper_poll_fini(drm);
 	drm_atomic_helper_shutdown(drm);
-	odsy_window_fini(odsy);
-	odsy_dma_fini(odsy);
-	if (odsy->irq)
-		odsy_irq_fini(odsy);
-	odsy_mm_fini(odsy);
-	odsy_i2c_fini(odsy);
-	odsy_hw_fini(odsy);
-	odsy_trace_fini(odsy);
+	odsy_teardown(odsy);
 }
 
 static void odsy_shutdown(struct platform_device *pdev)
@@ -292,9 +322,13 @@ static struct platform_driver odsy_platform_driver = {
 };
 
 /*
- * odysseyfb has no remove callback: releasing the device leaves its frame
- * buffer (and fbcon drawing through the kernel port) registered.  Its
- * drvdata is the fb_info, unregistered here before the release.
+ * odysseyfb (T2 drivers/video/fbdev/odyssey.c) has no remove callback:
+ * releasing the device would leave its frame buffer, and fbcon drawing
+ * through the kernel port, registered.  Its drvdata is the fb_info
+ * (platform_set_drvdata(dev, info) in odyssey_probe), unregistered here
+ * before the release.  An open /dev/fbN (open or mapped: each holds a
+ * reference beyond the registration's) keeps the widget with odysseyfb:
+ * odyssey-drm then does not bind; close it and load the module again.
  */
 static int odsy_takeover_one(struct device *dev, void *unused)
 {
@@ -307,6 +341,10 @@ static int odsy_takeover_one(struct device *dev, void *unused)
 		struct fb_info *info = dev_get_drvdata(dev);
 
 		if (info && info->device == dev) {
+			if (refcount_read(&info->count) > 1) {
+				dev_warn(dev, "fb%d is open, staying with odysseyfb\n", info->node);
+				return 0;
+			}
 			dev_info(dev, "taking over from odysseyfb (fb%d)\n", info->node);
 			unregister_framebuffer(info);
 		}
