@@ -32,6 +32,11 @@
 #define IMP4_HQ_INTR_ACK		0x011028
 #define IMP4_HQ_INTR_MASK		0x011040
 #define IMP4_HQ_INTR_DISABLE		0x011048
+#define IMP4_HQ_IRQ_DEST		0x011060	/* MgrasSetHQ4IntrVectors [S] */
+#define IMP4_HQ_IRQ_ADDR		0x011068
+#define IMP4_HQ_IRQ_VECTORS		0x011070
+#define IMP4_WID_INTDEST_UPPER		0x000030	/* 32-bit stores as IRIX does [S] */
+#define IMP4_WID_INTDEST_LOWER		0x000038
 
 #define IMP4_HQ_UCODE			0x050000	/* hq3.bin, 5120 words [T] */
 #define IMP4_GE_UCODE_DATA		0x058040	/* ge11.bin words [T] */
@@ -60,8 +65,9 @@
 #define IMP_XMAP_INDEX			0x088
 #define IMP_XMAP_CONFIG			0x100
 #define IMP_XMAP_CONFIGB		0x108
-#define IMP_XMAP_BUF_SELECT		0x180
-#define IMP_XMAP_MAIN_MODE		0x200
+#define IMP_XMAP_BUF_SELECT		0x180	/* 32-bit DID mask, index 0: DID 0..31, 4: 32..39 [S] */
+#define IMP_XMAP_MAIN_MODE		0x200	/* DID 0..31 mode, index = did << 2 [T] */
+#define IMP_XMAP_OVL_MODE		0x280	/* DID 32..39 [T] */
 #define IMP_XMAP_DIB			0x300
 
 /* VC3 (relative to the VC3 block) */

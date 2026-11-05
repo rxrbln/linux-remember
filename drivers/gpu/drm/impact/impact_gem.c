@@ -20,7 +20,7 @@
 
 static unsigned int tex_mem_kb;
 module_param(tex_mem_kb, uint, 0444);
-MODULE_PARM_DESC(tex_mem_kb, "Texture memory (TRAM) size in KiB, the board size is not traced [I] (default 0: no textures)");
+MODULE_PARM_DESC(tex_mem_kb, "Texture memory (TRAM) size in KiB, overrides the board info size [S] (default 0: board info)");
 
 struct impact_tex {
 	struct drm_mm_node node;
@@ -64,7 +64,7 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 	int ret;
 
 	if (!args->width || !args->height || args->bank >= 2 ||
-	    args->did >= IMPACT_NUM_DIDS ||
+	    args->did > p->num_dids ||
 	    args->x + args->width > p->width || args->y + args->height > p->height)
 		return -EINVAL;
 
@@ -153,7 +153,7 @@ void impact_tex_init(struct impact_device *p)
 {
 	mutex_init(&p->tex_lock);
 	INIT_LIST_HEAD(&p->tex_deferred);
-	p->tex_mem = (u32)min(tex_mem_kb, 1u << 21) * 1024;
+	p->tex_mem = tex_mem_kb ? (u32)min(tex_mem_kb, 1u << 21) * 1024 : p->tram_mb << 20;
 	drm_mm_init(&p->tex_mm, 0, p->tex_mem);
 }
 

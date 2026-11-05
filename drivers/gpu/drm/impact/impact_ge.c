@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * SGI IMPACT 3D: HQ3/GE11 microcode download, GE context slots and the
- * context switch (3D §3, §5.8, X §11).  Opt-in (ge=1): GFX_START's
- * MgrasInitRasterBackend is not replayed, so 3D needs hardware bring-up.
+ * context switch (3D §3, §5.8, X §11), GFX_START after a PROM boot and
+ * the ERAM resources of GE contexts (RE-PHASE2 §2, §5).  Opt-in (ge=1).
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -53,7 +53,117 @@ static int impact_ge_config(struct impact_device *p, const struct firmware *u)
 		g->cfg[4 + i] = get_unaligned_be32(u->data + off[i]);
 	/* slot 0 is the idle context (GFX_START) */
 	g->slot_mask = GENMASK(g->ctx_count - 1, 1);
+	/* free ERAM above the slots: (0x10000 - (base + size * count)) & ~0xff (3D §3.5) */
+	g->eram_free = (0x10000 - (g->ctx_base + g->ctx_size * g->ctx_count)) & ~0xffu;
+	if (g->ctx_base + g->ctx_size * g->ctx_count > 0x10000)
+		g->eram_free = 0;
 	return 0;
+}
+
+/*
+ * MgrasInitRSS (GFX_START, kbringup-1ge GFX_START seq 3631326..) [T at
+ * 1280x1024]: RSS register defaults the PROM's 2D setup does not cover,
+ * incl. a block fill 0x46/0x47/exec 0x45.  Header words as traced; SZ_*
+ * entries carry the screen size [S: width/height - 1] and the TRAM bit.
+ */
+enum { SZ_NONE, SZ_W1, SZ_H1, SZ_WH1, SZ_TRAM };
+
+static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag);
+
+static const struct {
+	u32 hdr, val;
+	u8 sz;
+} impact_init_rss[] = {
+	{ 0x00191204, 0x00000004 }, { 0x00196004, 0x00000000 }, { 0x00196204, 0x00000000 },
+	{ 0x00196304, 0xffffffff }, { 0x00196404, 0xffffffff }, { 0x00196504, 0x58840000 },
+	{ 0x00196604, 0x00000007 }, { 0x00196704, 0x0000ffff }, { 0x00196804, 0x0ffffff1 },
+	{ 0x00196904, 0x00000007 }, { 0x00196a04, 0x00000000 }, { 0x00196f04, 0x00000000 },
+	{ 0x00197004, 0x00081a19 }, { 0x00197104, 0x0008807f }, { 0x00197204, 0x0008807f },
+	{ 0x00197304, 0x000000ff }, { 0x00197404, 0x00000000 }, { 0x00197604, 0x01a08190 },
+	{ 0x00197704, 0x000807f8 }, { 0x00197804, 0x000807f8 }, { 0x00197904, 0xfff00ff0 },
+	{ 0x00197b04, 0x00000000 }, { 0x00186804, 0x00000000 }, { 0x00186904, 0x00000000 },
+	{ 0x00191104, 0x00040400, SZ_TRAM }, { 0x00191304, 0xffffffff }, { 0x00191404, 0xffffffff },
+	{ 0x00191504, 0x00000000 }, { 0x00194204, 0x00000000 }, { 0x00194304, 0x00000000 },
+	{ 0x00194404, 0x00000000 }, { 0x00194504, 0x00000000 }, { 0x00194704, 0, SZ_W1 },
+	{ 0x00194804, 0, SZ_H1 }, { 0x00194904, 0, SZ_W1 }, { 0x00194a04, 0, SZ_H1 },
+	{ 0x00194b04, 0, SZ_W1 }, { 0x00194c04, 0, SZ_H1 }, { 0x00194d04, 0, SZ_W1 },
+	{ 0x00194e04, 0, SZ_H1 }, { 0x00194f04, 0x00000000 }, { 0x00195604, 0xffffffff },
+	{ 0x00195704, 0xffffffff }, { 0x00195904, 0x00040000 }, { 0x00195a04, 0xffffffff },
+	{ 0x00195b04, 0x000f0000 }, { 0x001a6804, 0x00000000 }, { 0x00197604, 0x00100000 },
+	{ 0x00197704, 0x00100000 }, { 0x00197804, 0x00100000 }, { 0x00197904, 0xfff00ff0 },
+	{ 0x00197004, 0x00000100 }, { 0x00197104, 0x000000ff }, { 0x00197204, 0x000000ff },
+	{ 0x00197304, 0x000000ff }, { 0x00191004, 0x00100000 }, { 0x00196104, 0x00004203 },
+	{ 0x00184604, 0x00000000 }, { 0x00184704, 0, SZ_WH1 }, { 0x001c4504, 0x00000018 },
+	{ 0x00191004, 0x00005000 }, { 0x00196104, 0x0c004203 }, { 0x00196004, 0x00000000 },
+	{ 0x00196204, 0x00000000 }, { 0x00196304, 0xffffffff }, { 0x00196404, 0xffffffff },
+	{ 0x00196504, 0x58840000 }, { 0x00196604, 0x00000007 }, { 0x00196704, 0x0000ffff },
+	{ 0x00196804, 0x0ffffff1 }, { 0x00196904, 0x00000007 }, { 0x00196a04, 0x00000000 },
+	{ 0x00196f04, 0x00000000 }, { 0x00197004, 0x00081a19 }, { 0x00197104, 0x0008807f },
+	{ 0x00197204, 0x0008807f }, { 0x00197304, 0x000000ff }, { 0x00197404, 0x00000000 },
+	{ 0x00197604, 0x01a08190 }, { 0x00197704, 0x000807f8 }, { 0x00197804, 0x000807f8 },
+	{ 0x00197904, 0xfff00ff0 }, { 0x00197b04, 0x00000000 }, { 0x00186804, 0x00000000 },
+	{ 0x00186904, 0x00000000 }, { 0x00191204, 0x00000004 }, { 0x00191104, 0x00040400, SZ_TRAM },
+	{ 0x00191304, 0xffffffff }, { 0x00191404, 0xffffffff }, { 0x00191504, 0x00000000 },
+	{ 0x00194204, 0x00000000 }, { 0x00194304, 0x00000000 }, { 0x00194404, 0x00000000 },
+	{ 0x00194504, 0x00000000 }, { 0x00194704, 0, SZ_W1 }, { 0x00194804, 0, SZ_H1 },
+	{ 0x00194904, 0, SZ_W1 }, { 0x00194a04, 0, SZ_H1 }, { 0x00194b04, 0, SZ_W1 },
+	{ 0x00194c04, 0, SZ_H1 }, { 0x00194d04, 0, SZ_W1 }, { 0x00194e04, 0, SZ_H1 },
+	{ 0x00194f04, 0x00000000 }, { 0x00195604, 0xffffffff }, { 0x00195704, 0xffffffff },
+	{ 0x00195904, 0x00040000 }, { 0x00195a04, 0xffffffff }, { 0x00195b04, 0x000f0000 },
+	{ 0x001a6804, 0x00000000 },
+};
+
+/*
+ * GFX_START after a PROM boot (MgrasStart, kbringup-1ge GFX_START [T]):
+ * 0xff04 {numge} and 0x8c04 {1}, HQ control, the switch to the idle
+ * context 0 (flag 0, zero words), 0xf400, 0xff04 {numge}, 0xf200, then of
+ * MgrasInitRasterBackend only MgrasInitRSS: DAC, timing, VC3, XMAP and the
+ * RDRAM current calibration (MgrasInitCCR) are the PROM's [I], then
+ * 0x000a0704 {0}.  Called with hw_lock held.
+ */
+static int impact_ge_start(struct impact_device *p)
+{
+	u32 w1 = p->width - 1, h1 = p->height - 1, i;
+	int ret;
+
+	ret = impact_wait_fifo(p, 4);
+	if (ret)
+		return ret;
+	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
+	impact_fifo_cmd(p, imp_cmd(0x00008c04, 1));
+	imp_wr32(p, IMP4_HQ_CTL0, 0x41085);
+	ret = impact_ge_switch_flag(p, 0, 0);
+	if (ret)
+		return ret;
+	ret = impact_wait_fifo(p, 4);
+	if (ret)
+		return ret;
+	impact_fifo_w32(p, 0, 0xf400);
+	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
+	impact_fifo_w32(p, 0, 0xf200);
+
+	for (i = 0; i < ARRAY_SIZE(impact_init_rss); i++) {
+		u32 v = impact_init_rss[i].val;
+
+		if (!(i % 16)) {
+			ret = impact_wait_fifo(p, 32);
+			if (ret)
+				return ret;
+		}
+		if (impact_init_rss[i].sz == SZ_W1)
+			v = w1;
+		else if (impact_init_rss[i].sz == SZ_H1)
+			v = h1;
+		else if (impact_init_rss[i].sz == SZ_WH1)
+			v = w1 << 16 | h1;
+		else if (impact_init_rss[i].sz == SZ_TRAM && p->tram_mb == 4)
+			v |= 0x40;	/* info+0x2e == 4 (MgrasInitRSS 0x6440) [S] */
+		impact_fifo_cmd(p, imp_cmd(impact_init_rss[i].hdr, v));
+	}
+	ret = impact_wait_fifo(p, 2);
+	if (!ret)
+		impact_fifo_cmd(p, imp_cmd(0x000a0704, 0));
+	return ret;
 }
 
 /* MgrasInitialize HQ control and interrupt masks before the downloads (3D §3.1) */
@@ -145,9 +255,14 @@ int impact_ge_init(struct impact_device *p)
 		ret = impact_ge_load_ge11(p, ge11);
 	}
 	if (!ret) {
-		/* MgrasStart: (0x3fc1 << 34) | numge to the command FIFO [S] */
-		impact_fifo_cmd(p, (u64)0x3fc1 << 34 | p->num_ge);
 		p->ge.ge_loaded = true;
+		ret = impact_ge_start(p);
+		if (ret)
+			p->ge.ge_loaded = false;
+	}
+	if (p->ge.ge_loaded && p->ge.eram_free) {
+		drm_mm_init(&p->ge.eram_mm, 0x10000 - p->ge.eram_free, p->ge.eram_free);
+		p->ge.eram_init = true;
 	}
 	mutex_unlock(&p->hw_lock);
 	drm_info(&p->drm, "HQ3/GE11 microcode %s, %u GE contexts at 0x%x size 0x%x\n",
@@ -163,6 +278,9 @@ out:
 void impact_ge_fini(struct impact_device *p)
 {
 	p->ge.ge_loaded = false;
+	if (p->ge.eram_init)
+		drm_mm_takedown(&p->ge.eram_mm);
+	p->ge.eram_init = false;
 }
 
 /*
@@ -172,13 +290,13 @@ void impact_ge_fini(struct impact_device *p)
  * zeros); later switch-ins send flag 0 and zeros [I].  The semaphore waits on
  * interrupt bits 19/28 are polled [I].  Called with hw_lock held.
  */
-int impact_ge_switch(struct impact_device *p, u32 slot)
+static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 {
 	struct impact_ge *g = &p->ge;
 	u32 w[63] = { 0 }, ctl0, i;
 	ktime_t end;
 
-	if (!slot || !g->ge_loaded)
+	if (!g->ge_loaded)
 		return 0;
 	ctl0 = imp_rd32(p, IMP4_HQ_CTL0);
 	imp_wr32(p, IMP4_HQ_INTR_ACK, 0x80);
@@ -187,14 +305,14 @@ int impact_ge_switch(struct impact_device *p, u32 slot)
 	imp_wr32(p, IMP4_CTXSW_PORT, 0x4fc);
 
 	w[0] = g->ctx_base + slot * g->ctx_size;
-	w[1] = test_bit(slot, &g->started) ? 0 : 0xc0000000;
+	w[1] = flag;
 	if (impact_wait_fifo(p, 64))
 		return -EIO;
 	for (i = 0; i + 1 < ARRAY_SIZE(w); i += 2)
 		impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
 	impact_fifo_w32(p, 0, w[ARRAY_SIZE(w) - 1]);
 	/* MgrasAddTexSpace: texture base slot 0 for a new context (3D §5.3 step 1) */
-	if (!test_bit(slot, &g->started))
+	if (slot && !test_bit(slot, &g->started))
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
 
 	end = ktime_add_ms(ktime_get(), 10);
@@ -214,6 +332,13 @@ int impact_ge_switch(struct impact_device *p, u32 slot)
 	return 0;
 }
 
+int impact_ge_switch(struct impact_device *p, u32 slot)
+{
+	if (!slot)
+		return 0;
+	return impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
+}
+
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct impact_device *p = to_impact(drm);
@@ -230,6 +355,7 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
+	ctx->win_gen = -1;
 
 	mutex_lock(&p->hw_lock);
 	ctx->slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
@@ -255,7 +381,12 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 
 static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 {
+	int i;
+
 	mutex_lock(&p->hw_lock);
+	for (i = 0; i < IMPACT_ERAM_RES; i++)
+		if (drm_mm_node_allocated(&ctx->eram[i].node))
+			drm_mm_remove_node(&ctx->eram[i].node);
 	clear_bit(ctx->slot, &p->ge.started);
 	if (p->ge.current_slot == ctx->slot)
 		p->ge.current_slot = 0;
@@ -291,4 +422,100 @@ void impact_ge_file_close(struct impact_device *p, struct impact_file *f)
 		impact_ctx_free(p, ctx);
 	}
 	xa_destroy(&f->ctxs);
+}
+
+static int impact_eram_res(u32 index)
+{
+	switch (index) {
+	case IMPACT_ERAM_PIXEL:
+		return 0;
+	case IMPACT_ERAM_SELECT:
+		return 1;
+	}
+	return -EINVAL;
+}
+
+/*
+ * MgrasValidateEramRes [S 0x1458..0x14c0, T scene-ext-1ge]: per GE
+ * 0xfd04 {2}, raw block {address, 0}, 0xfb08 {variable, 1}, 0xfa00; the
+ * variable is slot base + emh (config_args word 10) + index.  The block
+ * is power-of-two sized and aligned [I placement].  No host backing store.
+ */
+int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_eram_alloc *args = data;
+	struct impact_ge *g = &p->ge;
+	struct impact_ctx *ctx;
+	struct drm_mm_node *node;
+	u32 size, var, i;
+	int res, ret;
+
+	res = impact_eram_res(args->index);
+	if (res < 0 || !args->size)
+		return -EINVAL;
+	if (!g->eram_init)
+		return -ENODEV;
+	if (args->size > g->eram_free)
+		return -EINVAL;
+	ctx = xa_load(&f->ctxs, args->ctx);
+	if (!ctx)
+		return -ENOENT;
+	size = roundup_pow_of_two(args->size);
+
+	mutex_lock(&p->hw_lock);
+	node = &ctx->eram[res].node;
+	if (drm_mm_node_allocated(node))
+		drm_mm_remove_node(node);
+	ret = drm_mm_insert_node_generic(&g->eram_mm, node, size, size, 0, DRM_MM_INSERT_LOW);
+	if (ret) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	if (ctx->slot != g->current_slot) {
+		ret = impact_ge_switch(p, ctx->slot);
+		if (ret)
+			goto err;
+		ctx->win_gen = -1;
+	}
+	var = g->ctx_base + ctx->slot * g->ctx_size + g->cfg[10] + args->index;
+	for (i = 0; i < p->num_ge; i++) {
+		ret = impact_wait_fifo(p, 8);
+		if (ret)
+			goto err;
+		impact_fifo_cmd(p, imp_cmd(0x00fd0400, 2));
+		impact_fifo_w32(p, 0, 0x80000008);
+		impact_fifo_w32(p, 0, node->start);
+		impact_fifo_w32(p, 0, 0);
+		impact_fifo_cmd(p, imp_cmd(0x00fb0800, var));
+		impact_fifo_cmd(p, imp_cmd(1, 0xfa00));
+	}
+	args->addr = node->start;
+	goto out;
+err:
+	drm_mm_remove_node(node);
+out:
+	mutex_unlock(&p->hw_lock);
+	return ret;
+}
+
+int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_eram_free *args = data;
+	struct impact_ctx *ctx;
+	int res = impact_eram_res(args->index);
+
+	if (res < 0)
+		return -EINVAL;
+	ctx = xa_load(&f->ctxs, args->ctx);
+	if (!ctx)
+		return -ENOENT;
+	mutex_lock(&p->hw_lock);
+	if (drm_mm_node_allocated(&ctx->eram[res].node))
+		drm_mm_remove_node(&ctx->eram[res].node);
+	mutex_unlock(&p->hw_lock);
+	return 0;
 }

@@ -48,23 +48,18 @@ static bool impact_fb_is_board(struct drm_framebuffer *fb)
 	return fb && fb->obj[0] && impact_bo_is_board(fb->obj[0]);
 }
 
-/*
- * Displayed buffer of a DID: MgrasRetraceHandler XMAP index 0 / buffer select
- * then index 4 (3D §5.8) [T sequence, I: DID 0 is the whole screen].
- */
+/* Displayed buffer of a DID: bit of the XMAP buffer mask (RE-PHASE2 §1) [I: DID 0 is the screen] */
 void impact_show_bank(struct impact_device *p, u32 did, u32 bank)
 {
-	const struct impact_chip *c = p->chip;
+	unsigned long flags;
 
-	if (did)
-		return;
-	impact_dcb_wait(p, 8);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
-	imp_wr8(p, c->xmap + IMP_XMAP_BUF_SELECT, bank);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
-	imp_wr8(p, c->xmap + IMP_XMAP_BUF_SELECT, 0);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
-	p->shown_bank = bank;
+	spin_lock_irqsave(&p->swap_lock, flags);
+	if (p->did[did].bank != bank) {
+		p->did[did].bank = bank;
+		atomic64_inc(&p->did[did].gen);
+		__impact_did_show(p);
+	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
 static int impact_plane_begin_fb_access(struct drm_plane *plane, struct drm_plane_state *state)
@@ -135,8 +130,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	sx = ps->src.x1 >> 16;
 	sy = ps->src.y1 >> 16;
 	mutex_lock(&p->hw_lock);
-	if (p->shown_bank)
-		impact_show_bank(p, 0, 0);
+	impact_show_bank(p, 0, 0);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
 		const u8 *src = shadow->data[0].vaddr;
@@ -188,10 +182,7 @@ static int impact_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic
 /* CMAP entries 0x1cfd fg / 0x1cfe bg (X §8) [I address form, M ready bit] */
 static void impact_cursor_color(struct impact_device *p, u16 entry, u32 rgb)
 {
-	const struct impact_chip *c = p->chip;
-
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
-	imp_wr32(p, c->xmap + IMP_XMAP_DIB, p->height - 1);
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, p->height - 1);
 	impact_dcb_wait(p, 8);
 	imp_wr16(p, 0x070c30, swab16(entry));
 	imp_wr32(p, 0x070d18, rgb << 8);
@@ -336,18 +327,39 @@ static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_
 	}
 }
 
-/* The vblank timer stands in for the VC3 retrace interrupt */
-static bool impact_crtc_vblank_timeout(struct drm_crtc *crtc)
+/* Retrace work: pending flip of the screen, vblank, DID swaps (MgrasRetraceHandler) */
+static bool impact_retrace_work(struct impact_device *p)
 {
-	struct impact_device *p = to_impact(crtc->dev);
 	int bank = atomic_xchg(&p->flip_bank, -1);
 	bool ret;
 
 	if (bank >= 0)
 		impact_show_bank(p, 0, bank);
-	ret = drm_crtc_handle_vblank(crtc);
-	impact_swap_retrace(p, drm_crtc_vblank_count(crtc), ktime_get());
+	ret = drm_crtc_handle_vblank(&p->crtc);
+	impact_swap_retrace(p, drm_crtc_vblank_count(&p->crtc), ktime_get());
 	return ret;
+}
+
+void impact_retrace(struct impact_device *p)
+{
+	impact_retrace_work(p);
+}
+
+/* Without the retrace interrupt the vblank timer stands in for it */
+static bool impact_crtc_vblank_timeout(struct drm_crtc *crtc)
+{
+	return impact_retrace_work(to_impact(crtc->dev));
+}
+
+static int impact_crtc_enable_vblank_irq(struct drm_crtc *crtc)
+{
+	impact_irq_retrace_enable(to_impact(crtc->dev), true);
+	return 0;
+}
+
+static void impact_crtc_disable_vblank_irq(struct drm_crtc *crtc)
+{
+	impact_irq_retrace_enable(to_impact(crtc->dev), false);
 }
 
 static const struct drm_crtc_helper_funcs impact_crtc_helper_funcs = {
@@ -366,6 +378,17 @@ static const struct drm_crtc_funcs impact_crtc_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_crtc_funcs impact_crtc_irq_funcs = {
+	IMPACT_CRTC_STATE_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = impact_crtc_enable_vblank_irq,
+	.disable_vblank = impact_crtc_disable_vblank_irq,
 };
 
 static const struct drm_encoder_funcs impact_encoder_funcs = {
@@ -480,7 +503,7 @@ int impact_kms_init(struct impact_device *p)
 	}
 
 	ret = drm_crtc_init_with_planes(drm, &p->crtc, &p->primary, cursor_plane,
-					&impact_crtc_funcs, NULL);
+					p->irq_ok ? &impact_crtc_irq_funcs : &impact_crtc_funcs, NULL);
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&p->crtc, &impact_crtc_helper_funcs);

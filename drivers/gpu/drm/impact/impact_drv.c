@@ -30,6 +30,10 @@
 
 #include "impact_drv.h"
 
+static bool boardinfo = true;
+module_param(boardinfo, bool, 0444);
+MODULE_PARM_DESC(boardinfo, "RSS count and TRAM size from the board configuration bits (MgrasGatherInfo) [S] (default on)");
+
 static bool vendor_port;
 module_param(vendor_port, bool, 0444);
 MODULE_PARM_DESC(vendor_port, "HQ4 user command port at the IRIX offset +0x120400 instead of the fbdev +0x020400 (default off)");
@@ -106,7 +110,7 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		args->value = p->height;
 		break;
 	case IMPACT_PARAM_FB_BANKS:
-		args->value = 2;
+		args->value = impact_mode_banks(p);
 		break;
 	case IMPACT_PARAM_TEX_MEM:
 		args->value = p->tex_mem;
@@ -119,13 +123,16 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		break;
 	case IMPACT_PARAM_NUM_DIDS:
 		/* client display IDs 1..n; DID 0 (the screen) belongs to the master */
-		args->value = IMPACT_NUM_DIDS - 1;
+		args->value = p->num_dids;
 		break;
 	case IMPACT_PARAM_MAX_SELECTORS:
 		args->value = 3;
 		break;
 	case IMPACT_PARAM_DRB_POINTERS:
 		args->value = p->drb_draw;
+		break;
+	case IMPACT_PARAM_ERAM_FREE:
+		args->value = p->ge.ge_loaded ? p->ge.eram_free : 0;
 		break;
 	default:
 		return -EINVAL;
@@ -167,6 +174,8 @@ static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_DID_SET, impact_ioctl_did_set, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(IMPACT_TEX_ALLOC, impact_ioctl_tex_alloc, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_TEX_FREE, impact_ioctl_tex_free, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_ALLOC, impact_ioctl_eram_alloc, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free, DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(impact_fops);
@@ -186,6 +195,43 @@ static const struct drm_driver impact_driver = {
 	DRM_GEM_SHMEM_DRIVER_OPS,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 };
+
+/*
+ * MgrasGatherInfo [S 0xcd4..0x1094]: B+0x72488 bits 31:24 = cfg (GEs 1:0,
+ * board type 6:5), B+0x72408 bits 31:24 = TRAM codes; type 1: no TRAM,
+ * one RSS; type 0: two RSS, TRAM 1 << code per RSS; else TRAM 4 unless
+ * code 3.  info+0x2d is taken as MB [I].  Read before any 0x72408 write.
+ */
+static void impact_board_info(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk, type, t0, t1;
+
+	/* board config byte as the fbdev driver reads it; RSS count = GE count there */
+	p->num_ge = cfg & 3;
+	p->num_rss = max(p->num_ge, 1u);
+	if (!c->hq4)
+		return;
+	clk = imp_rd8(p, c->vc3 + 0x408);
+	type = (cfg >> 5) & 3;
+	if (type == 1) {
+		t0 = t1 = 0;
+	} else if (type == 0) {
+		t0 = 1 << (clk & 3);
+		t1 = 1 << ((clk >> 2) & 3);
+	} else {
+		t0 = (clk & 3) == 3 ? 0 : 4;
+		t1 = ((clk >> 2) & 3) == 3 ? 0 : 4;
+	}
+	drm_info(&p->drm, "board config 0x%02x, clock config 0x%02x: type %u, TRAM %u/%u MB%s\n",
+		 cfg, clk, type, t0, t1, boardinfo ? "" : " (ignored)");
+	if (!boardinfo)
+		return;
+	if (type == 0)
+		p->num_rss = 2;
+	/* two RSS with different TRAM: IRIX reports an error and disables it [I] */
+	p->tram_mb = t0 == t1 || type != 0 ? t0 : 0;
+}
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
 			phys_addr_t phys, bool noncoherent, u64 dma_mask)
@@ -213,11 +259,9 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	spin_lock_init(&p->swap_lock);
 	init_waitqueue_head(&p->swap_wq);
 	impact_fence_init(p);
+	impact_board_info(p);
 	impact_tex_init(p);
-
-	/* board config byte as the fbdev driver reads it; RSS count = GE count there */
-	p->num_ge = imp_rd8(p, chip->vc3 + 0x488) & 3;
-	p->num_rss = max(p->num_ge, 1u);
+	impact_did_init(p);
 	p->width = 1280;
 	p->height = 1024;
 	p->drb_draw = 0xc8240;
@@ -233,6 +277,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	ret = impact_ddc_init(p);
 	if (ret)
 		goto err_dma;
+	impact_irq_init(p);
 	ret = impact_kms_init(p);
 	if (ret)
 		goto err_ddc;
@@ -246,6 +291,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	return 0;
 
 err_ddc:
+	impact_irq_fini(p);
 	impact_ddc_fini(p);
 err_dma:
 	impact_dma_fini(p);
@@ -261,6 +307,7 @@ static void impact_remove(struct device *dev)
 
 	drm_dev_unplug(&p->drm);
 	drm_atomic_helper_shutdown(&p->drm);
+	impact_irq_fini(p);
 	impact_did_fini(p);
 	impact_fence_fini(p);
 	impact_tex_fini(p);

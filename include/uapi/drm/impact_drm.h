@@ -32,6 +32,8 @@ extern "C" {
 #define DRM_IMPACT_DID_SET		0x09
 #define DRM_IMPACT_TEX_ALLOC		0x0a
 #define DRM_IMPACT_TEX_FREE		0x0b
+#define DRM_IMPACT_ERAM_ALLOC		0x0c
+#define DRM_IMPACT_ERAM_FREE		0x0d
 
 /* GETPARAM */
 #define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
@@ -46,6 +48,7 @@ extern "C" {
 #define IMPACT_PARAM_NUM_DIDS		0x0a	/* client display IDs 1..n; 0 is the screen (master) */
 #define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* highest data DMA selector (1..n) */
 #define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
+#define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
 
 #define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
 #define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
@@ -192,6 +195,27 @@ struct drm_impact_tex_free {
 	__u32 pad;
 };
 
+/*
+ * ERAM_ALLOC/ERAM_FREE: a block of the GE's free ERAM for a resource of a
+ * GE context (imaging pixel pipe, selection); the kernel writes the block
+ * address into the context's resource variable before later submissions.
+ * One block per context and index; freed with the context.
+ */
+#define IMPACT_ERAM_PIXEL		0	/* pixel pipe: colour table, convolution, histogram, ... */
+#define IMPACT_ERAM_SELECT		4	/* selection hit records */
+
+struct drm_impact_eram_alloc {
+	__u32 ctx;		/* GE context from CTX_CREATE */
+	__u32 index;		/* IMPACT_ERAM_* */
+	__u32 size;		/* ERAM words, rounded up to a power of two */
+	__u32 addr;		/* out: ERAM address of the block */
+};
+
+struct drm_impact_eram_free {
+	__u32 ctx;
+	__u32 index;
+};
+
 #define DRM_IMPACT_EVENT_SWAP		0x80000000
 
 struct drm_impact_event_swap {
@@ -215,6 +239,8 @@ struct drm_impact_event_swap {
 #define DRM_IOCTL_IMPACT_DID_SET	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_DID_SET, struct drm_impact_did_set)
 #define DRM_IOCTL_IMPACT_TEX_ALLOC	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_TEX_ALLOC, struct drm_impact_tex_alloc)
 #define DRM_IOCTL_IMPACT_TEX_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_TEX_FREE, struct drm_impact_tex_free)
+#define DRM_IOCTL_IMPACT_ERAM_ALLOC	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_ALLOC, struct drm_impact_eram_alloc)
+#define DRM_IOCTL_IMPACT_ERAM_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_FREE, struct drm_impact_eram_free)
 
 #if defined(__cplusplus)
 }

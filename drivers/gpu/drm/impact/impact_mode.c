@@ -58,7 +58,7 @@ void impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
 }
 
 /* MgrasLoadVC3SRAM: address, then 16-bit words with a DCB poll every 8 */
-static void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n)
+void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n)
 {
 	u32 i;
 
@@ -84,7 +84,7 @@ static u32 impact_vc3_verify(struct impact_device *p, u16 addr, const u16 *w, u3
 	return bad;
 }
 
-static void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term)
+void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term)
 {
 	u32 i;
 
@@ -95,10 +95,20 @@ static void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16
 	}
 }
 
+/* XMAP index/data pairs exclude the retrace's buffer mask writes */
+void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	imp_wr8(p, p->chip->xmap + IMP_XMAP_INDEX, idx);
+	imp_wr32(p, p->chip->xmap + reg, v);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+}
+
 static void impact_xmap_dib(struct impact_device *p, u8 idx, u32 v)
 {
-	imp_wr8(p, p->chip->xmap + IMP_XMAP_INDEX, idx);
-	imp_wr32(p, p->chip->xmap + IMP_XMAP_DIB, v);
+	impact_xmap_write(p, idx, IMP_XMAP_DIB, v);
 }
 
 static void impact_dac_write(struct impact_device *p, u8 idx, u8 v)
@@ -125,28 +135,6 @@ static void impact_pcd_write(struct impact_device *p, u32 mhz)
 			imp_wr8(p, IMP4_PCD, v);
 		}
 	}
-}
-
-/*
- * DID tables: MgrasInitVC3 writes 1024 line pointers + 0xffff at 0x500 and
- * 0x93e and one DID run (0000 ffe0) at 0xd7c / 0x46be [T, 1024 lines].
- * Other heights use the X server layout (second table at 0x501 + height) [S].
- */
-static void impact_did_tables(struct impact_device *p, u32 h, u16 *t0, u16 *t1)
-{
-	static const u16 run[2] = { 0x0000, 0xffe0 };
-	u16 l0 = 0xd7c, l1 = 0x46be;
-
-	*t0 = 0x500;
-	*t1 = h == 1024 ? 0x93e : 0x501 + h;
-	if (*t1 + h + 1 > l0) {
-		l0 = *t1 + h + 1;
-		l1 = l0 + 2;
-	}
-	impact_vc3_fill(p, *t0, l0, h, 0xffff);
-	impact_vc3_fill(p, *t1, l1, h, 0xffff);
-	impact_vc3_load(p, l0, run, 2);
-	impact_vc3_load(p, l1, run, 2);
 }
 
 static void impact_mode_to_vfc(const struct drm_display_mode *m, struct impact_vfc_mode *v,
@@ -244,7 +232,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	const struct impact_vfc_out *o = &t->o;
 	u32 mhz = (t->pixclk + 500000) / 1000000;
 	bool xpath = t->width == p->width && t->height == p->height;
-	u16 t0 = 0x500, t1 = 0x93e;
+	unsigned long flags;
 	u32 bad;
 	int ret;
 
@@ -278,11 +266,12 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	if (bad)
 		drm_warn(&p->drm, "VC3 SRAM readback: %u mismatches\n", bad);
 
+	/* DID tables in the X server layout (RE-PHASE2 §1) for a new height */
 	if (!xpath)
-		impact_did_tables(p, t->height, &t0, &t1);
+		impact_did_layout(p, t->height);
 	impact_vc3_write(p, IMP_VC3_SCANLEN, (t->width << 5) & 0xffff);
-	impact_vc3_write(p, IMP_VC3_DIDFRAME0, t0);
-	impact_vc3_write(p, IMP_VC3_DIDFRAME1, t1);
+	impact_vc3_write(p, IMP_VC3_DIDFRAME0, p->did_frame[0]);
+	impact_vc3_write(p, IMP_VC3_DIDFRAME1, p->did_frame[1]);
 	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 
 	if (!xpath) {
@@ -297,9 +286,11 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	}
 
 	impact_dcb_wait(p, 8);
+	spin_lock_irqsave(&p->swap_lock, flags);
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
 	imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 0x48);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 	impact_dcb_wait(p, 8);
 	impact_xmap_dib(p, 0x20, o->ref_ctl);
 	impact_xmap_dib(p, 0x08, o->dib_skip);
@@ -316,8 +307,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_xmap_dib(p, 0x14, o->dib_ctl[2]);
 	impact_xmap_dib(p, 0x18, o->dib_ctl[3]);
 	impact_dcb_wait(p, 8);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
-	imp_wr32(p, c->xmap + IMP_XMAP_CONFIG, 0x8073f | (xmap_cfg_rss & 3) << 20);
+	impact_xmap_write(p, 0, IMP_XMAP_CONFIG, 0x8073f | (xmap_cfg_rss & 3) << 20);
 
 	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 	if (!xpath)
@@ -349,7 +339,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	t->pixclk = m->clock * 1000;
 	t->width = m->hdisplay;
 	t->height = m->vdisplay;
-	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
+	p->vc3_ctl = IMP_VC3_DCTL_NORMAL | (p->vc3_ctl & IMP_VC3_DCTL_RETRACE_IRQ);
 
 	ret = impact_set_timing(p, t);
 	if (ret) {
@@ -363,6 +353,27 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
 		 t->o.nline, t->o.nframe);
 	return 0;
+}
+
+/* DRB_total_bank_count of the mode (mgras.def banks [S], 4 at 1280x1024 DB32 Z [T]) */
+u32 impact_mode_banks(struct impact_device *p)
+{
+	struct drm_display_mode prom;
+	struct impact_vfc_out *o;
+	u32 n = 2;
+
+	if (p->mode_tables)
+		return p->mode_tables->o.total_banks;
+	if (!p->chip->hq4)
+		return n;
+	o = kmalloc_obj(*o);
+	if (!o)
+		return n;
+	impact_prom_mode(p, &prom);
+	if (!impact_mode_compile(p, &prom, o, false))
+		n = o->total_banks;
+	kfree(o);
+	return n;
 }
 
 void impact_mode_fini(struct impact_device *p)

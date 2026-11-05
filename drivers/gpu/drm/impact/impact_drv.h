@@ -42,7 +42,7 @@
 #define IMPACT_CRTC_STATE_FUNCS	.atomic_create_state = drm_atomic_helper_crtc_create_state
 #endif
 
-#define IMPACT_NUM_DIDS		1	/* DID 0 = whole screen (kernel DID tables) */
+#define IMPACT_HW_DIDS		32	/* VC3 line table DIDs; 32..39 are overlay [I] */
 #define IMPACT_CURSOR_SIZE	32
 #define IMPACT_MAX_CTX		16
 
@@ -99,7 +99,8 @@ struct impact_did {
 	u16 width, height;
 	u32 nr_rects;
 	struct drm_impact_rect *rects;
-	u32 bank;		/* bank shown */
+	u32 bank;		/* bank shown, under swap_lock */
+	atomic64_t gen;		/* window or bank change */
 	bool swap_pending;
 	u64 swap_msc;		/* retrace count to flip at */
 	u64 swap_seq;		/* rendering submitted before the swap */
@@ -115,7 +116,12 @@ struct impact_ge {
 	unsigned long slot_mask;	/* free slots, slot 0 reserved */
 	u32 current_slot;	/* GE context in the board, 0: none */
 	unsigned long started;	/* slots switched in at least once */
+	u32 eram_free;		/* words above the context slots (3D §3.5) */
+	struct drm_mm eram_mm;
+	bool eram_init;
 };
+
+#define IMPACT_ERAM_RES		2	/* IMPACT_ERAM_PIXEL, IMPACT_ERAM_SELECT */
 
 struct impact_device {
 	struct drm_device drm;
@@ -125,6 +131,7 @@ struct impact_device {
 	phys_addr_t mmio_phys;
 	u32 cfifo;		/* user port offset in use */
 	u32 num_ge, num_rss;
+	u32 tram_mb;		/* MgrasGatherInfo info+0x2d [S] */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
 
@@ -158,7 +165,6 @@ struct impact_device {
 	u8 dac_mask;
 	bool blanked;
 	bool edid_dpms;
-	u32 shown_bank;
 	atomic_t flip_bank;	/* board scanout bank for the next retrace, -1 none */
 	u32 drb_draw;		/* RSS DRBPOINTERS for 2D drawing */
 	struct impact_mode_tables *mode_tables;
@@ -175,12 +181,29 @@ struct impact_device {
 	u32 tex_mem;
 	spinlock_t swap_lock;	/* DID state against the retrace */
 	wait_queue_head_t swap_wq;
-	struct impact_did did[IMPACT_NUM_DIDS];
+	struct impact_did did[IMPACT_HW_DIDS];
+	u32 num_dids;		/* client display IDs 1..num_dids */
+	bool did_tables;	/* kernel layout of the VC3 DID tables */
+	u16 did_frame[2];	/* DID frame tables (VC3 reg 4/5) */
+	u16 did_heap[3];	/* table-0 line list halves */
+	u16 did_lines;
+	u8 did_half;		/* half the display references */
+	u32 did_moded;		/* DIDs with the GL window mode word */
+
+	int irq[4];		/* HEART vectors: general, low water, retrace, error */
+	bool irq_ok;
+};
+
+struct impact_eram {
+	struct drm_mm_node node;
 };
 
 struct impact_ctx {
 	u32 slot;
 	struct drm_gem_object *bound;
+	u32 win_did;		/* window state loaded for this DID and generation */
+	s64 win_gen;
+	struct impact_eram eram[IMPACT_ERAM_RES];
 };
 
 struct impact_file {
@@ -293,6 +316,21 @@ int impact_ioctl_tex_free(struct drm_device *drm, void *data, struct drm_file *f
 /* impact_kms.c */
 int impact_kms_init(struct impact_device *p);
 void impact_show_bank(struct impact_device *p, u32 did, u32 bank);
+void impact_retrace(struct impact_device *p);
+
+/* impact_did.c */
+void impact_did_init(struct impact_device *p);
+u32 impact_did_count(struct impact_device *p);
+void impact_did_layout(struct impact_device *p, u32 h);
+int impact_did_update(struct impact_device *p);
+void __impact_did_show(struct impact_device *p);
+void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15]);
+void impact_did_fini(struct impact_device *p);
+
+/* impact_irq.c */
+int impact_irq_init(struct impact_device *p);
+void impact_irq_fini(struct impact_device *p);
+void impact_irq_retrace_enable(struct impact_device *p, bool on);
 
 /* impact_mode.c */
 int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_mode *m);
@@ -300,6 +338,10 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m);
 void impact_mode_fini(struct impact_device *p);
 void impact_prom_mode(struct impact_device *p, struct drm_display_mode *m);
 void impact_vc3_write(struct impact_device *p, u8 reg, u16 data);
+void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v);
+void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n);
+void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term);
+u32 impact_mode_banks(struct impact_device *p);
 void impact_set_blank(struct impact_device *p, bool blank);
 struct drm_color_lut;
 void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
@@ -315,7 +357,6 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
 void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now);
-void impact_did_fini(struct impact_device *p);
 
 /* impact_ge.c */
 int impact_ge_init(struct impact_device *p);
@@ -324,6 +365,8 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ge_switch(struct impact_device *p, u32 slot);
 void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
+int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *file);
 
 extern bool impact_modeset;
 

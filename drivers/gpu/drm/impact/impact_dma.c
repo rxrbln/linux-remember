@@ -190,8 +190,7 @@ void impact_rss_init(struct impact_device *p)
 	impact_fifo_cmd(p, IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16));
 
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 0x01);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0x00);
-	imp_wr32(p, c->xmap + IMP_XMAP_MAIN_MODE, 0x07a4);
+	impact_xmap_write(p, 0x00, IMP_XMAP_MAIN_MODE, 0x07a4);
 }
 
 /* fbdev impact_initdma */

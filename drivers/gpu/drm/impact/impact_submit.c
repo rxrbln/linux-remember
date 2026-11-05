@@ -127,6 +127,12 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 	case IMP_UNIT_GE:
 		if (!ps->ge)
 			return -EINVAL;
+		/*
+		 * window 0xe4, banks 0x98, GE memory writes 0xfa/0xfb/0xfd: kernel
+		 * only, no vendor client emits them (RE-PHASE2 §1, §5)
+		 */
+		if (!ps->master && (op == 0xe4 || op == 0x98 || op == 0xfa || op == 0xfb || op == 0xfd))
+			return -EINVAL;
 		/* register lists 0x7c08 / 0x7f08 {n, words} (3D §4.6) */
 		if (!ps->master && (op == 0x7c || op == 0x7f))
 			return bytes == 8 ? 1 : -EINVAL;
@@ -423,6 +429,60 @@ static int impact_restore_window(struct impact_device *p)
 	return impact_fifo_write(p, w, ARRAY_SIZE(w));
 }
 
+/*
+ * Window state of a GE context (RE-PHASE2 §1): the MakeCurrent register
+ * list words the kernel owns [T values, visual 0x200013], the
+ * MgrasValidateClip window token 0xe43c and MgrasValidateBanks 0x9808
+ * {draw, read} = bank not shown [S], each followed by the 0x20010 flush.
+ */
+static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
+{
+	u32 did = ctx->bound ? to_impact_bo(ctx->bound)->did : 0;
+	struct impact_did *d = &p->did[did];
+	s64 gen = atomic64_read(&d->gen);
+	u32 w = did ? d->width : p->width, h = did ? d->height : p->height;
+	u32 back, s[44], n = 0, i;
+	unsigned long flags;
+	int ret;
+
+	if (!switched && ctx->win_did == did && ctx->win_gen == gen)
+		return 0;
+	spin_lock_irqsave(&p->swap_lock, flags);
+	back = d->bank ^ 1;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+
+	/* 0x7c08 {4, 13}: (index, value, tag) triples + trailing 0, padded */
+	s[n++] = 0x00007c08;
+	s[n++] = 4;
+	s[n++] = 13;
+	s[n++] = IMP_RAW_BLOCK | 13 * 4;
+	s[n++] = 0x112; s[n++] = 4; s[n++] = 0x318;
+	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = 0x28c;
+	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = 0x28e;
+	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = 0x288;
+	s[n++] = 0;
+	s[n++] = 0;
+	s[n++] = 0x0000e43c;
+	impact_did_window_words(p, did, s + n);
+	n += 15;
+	ret = impact_fifo_stream(p, s, n);
+	if (ret)
+		return ret;
+	imp_wr32(p, p->chip->flags, 0x00100000);
+
+	i = 0;
+	s[i++] = 0x00009808;
+	s[i++] = back;
+	s[i++] = back;
+	ret = impact_fifo_stream(p, s, i);
+	if (ret)
+		return ret;
+	imp_wr32(p, p->chip->flags, 0x00100000);
+	ctx->win_did = did;
+	ctx->win_gen = gen;
+	return 0;
+}
+
 static bool impact_swap_pending(struct impact_device *p, u32 did)
 {
 	unsigned long flags;
@@ -535,10 +595,16 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		bo = to_impact_bo(ps.sel[i].obj);
 		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id);
 	}
-	if (!ret && ctx && ctx->slot != p->ge.current_slot)
-		ret = impact_ge_switch(p, ctx->slot);
-	if (!ret && !ps.master)
+	if (!ret && ctx && ps.ge) {
+		bool switched = ctx->slot != p->ge.current_slot;
+
+		if (switched)
+			ret = impact_ge_switch(p, ctx->slot);
+		if (!ret && !ps.master)
+			ret = impact_ge_window(p, ctx, switched);
+	} else if (!ret && !ps.master) {
 		ret = impact_restore_window(p);
+	}
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
@@ -565,15 +631,21 @@ out:
 	return ret;
 }
 
+/*
+ * DID_SET: window geometry and visible rectangles of a client display ID;
+ * the VC3 DID line tables show the DID's buffer in those rectangles and
+ * the screen (DID 0) everywhere else (RE-PHASE2 §1).
+ */
 int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct impact_device *p = to_impact(drm);
 	struct drm_impact_did_set *args = data;
 	struct drm_impact_rect *rects = NULL;
 	struct impact_did *d;
-	unsigned long flags;
+	u32 i;
+	int ret;
 
-	if (args->did >= IMPACT_NUM_DIDS || args->flags || args->pad ||
+	if (!args->did || args->did > p->num_dids || args->flags || args->pad ||
 	    args->nr_rects > IMPACT_MAX_RECTS)
 		return -EINVAL;
 	if (args->nr_rects) {
@@ -581,19 +653,27 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 					  sizeof(*rects));
 		if (IS_ERR(rects))
 			return PTR_ERR(rects);
+		for (i = 0; i < args->nr_rects; i++) {
+			if (rects[i].x1 >= rects[i].x2 || rects[i].y1 >= rects[i].y2) {
+				kfree(rects);
+				return -EINVAL;
+			}
+		}
 	}
 
 	d = &p->did[args->did];
-	spin_lock_irqsave(&p->swap_lock, flags);
+	mutex_lock(&p->hw_lock);
 	swap(d->rects, rects);
 	d->nr_rects = args->nr_rects;
 	d->x = args->x;
 	d->y = args->y;
 	d->width = args->width;
 	d->height = args->height;
-	spin_unlock_irqrestore(&p->swap_lock, flags);
+	atomic64_inc(&d->gen);
+	ret = impact_did_update(p);
+	mutex_unlock(&p->hw_lock);
 	kfree(rects);
-	return 0;
+	return ret;
 }
 
 int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *file)
@@ -642,7 +722,7 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	u64 cur;
 	int ret;
 
-	if (args->did >= IMPACT_NUM_DIDS || args->flags & ~IMPACT_SWAP_ASYNC)
+	if (args->did > p->num_dids || args->flags & ~IMPACT_SWAP_ASYNC)
 		return -EINVAL;
 	if (!drm_is_current_master(file) && !impact_file_owns_did(file->driver_priv, args->did))
 		return -EACCES;
@@ -692,14 +772,14 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 	u32 i;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
-	for (i = 0; i < IMPACT_NUM_DIDS; i++) {
+	for (i = 0; i <= p->num_dids; i++) {
 		struct impact_did *d = &p->did[i];
 		struct impact_swap_event *e = d->swap_event;
 
 		if (!d->swap_pending || msc < d->swap_msc || !impact_seq_retired(p, d->swap_seq))
 			continue;
 		d->bank ^= 1;
-		impact_show_bank(p, i, d->bank);
+		atomic64_inc(&d->gen);
 		e->event.msc = msc;
 		e->event.ust = ktime_to_ns(now);
 		e->event.bank = d->bank;
@@ -711,20 +791,10 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 		drm_crtc_vblank_put(&p->crtc);
 		woke = true;
 	}
+	/* one mask write for all DIDs flipped at this retrace */
+	if (woke)
+		__impact_did_show(p);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 	if (woke)
 		wake_up_all(&p->swap_wq);
-}
-
-void impact_did_fini(struct impact_device *p)
-{
-	u32 i;
-
-	for (i = 0; i < IMPACT_NUM_DIDS; i++) {
-		if (p->did[i].swap_event)
-			drm_event_cancel_free(&p->drm, &p->did[i].swap_event->base);
-		p->did[i].swap_event = NULL;
-		kfree(p->did[i].rects);
-		p->did[i].rects = NULL;
-	}
 }
