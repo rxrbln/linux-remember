@@ -1,0 +1,194 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * SGI IMPACT (MGRAS: Octane IMPACTSR, Indigo2 IMPACT) DRM interface.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The board has no CPU-visible frame buffer: host buffer objects live in
+ * system memory and reach the board by DMA through the translation tables,
+ * board objects name regions of the on-board frame buffer banks.  Commands
+ * are the board's FIFO words (64-bit: header << 32 | payload), validated by
+ * the kernel per unit (header bits 23:16).
+ */
+#ifndef _IMPACT_DRM_H_
+#define _IMPACT_DRM_H_
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define DRM_IMPACT_GETPARAM		0x00
+#define DRM_IMPACT_GEM_CREATE		0x01
+#define DRM_IMPACT_GEM_MMAP_OFFSET	0x02
+#define DRM_IMPACT_SUBMIT		0x03
+#define DRM_IMPACT_WAIT			0x04
+#define DRM_IMPACT_CTX_CREATE		0x05
+#define DRM_IMPACT_CTX_DESTROY		0x06
+#define DRM_IMPACT_CTX_BIND		0x07
+#define DRM_IMPACT_SWAP			0x08
+#define DRM_IMPACT_DID_SET		0x09
+
+/* GETPARAM */
+#define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
+#define IMPACT_PARAM_NUM_GE		0x02
+#define IMPACT_PARAM_NUM_RSS		0x03
+#define IMPACT_PARAM_FB_WIDTH		0x04	/* pixels of one bank */
+#define IMPACT_PARAM_FB_HEIGHT		0x05
+#define IMPACT_PARAM_FB_BANKS		0x06	/* frame buffer banks (front, back, ...) */
+#define IMPACT_PARAM_TEX_MEM		0x07	/* texture memory bytes, 0 without TRAM */
+#define IMPACT_PARAM_GE_UCODE		0x08	/* 1: HQ3/GE11 microcode loaded, 3D usable */
+#define IMPACT_PARAM_GE_CONTEXTS	0x09	/* free GE context slots */
+#define IMPACT_PARAM_NUM_DIDS		0x0a	/* display IDs available to clients */
+#define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* DMA selectors per submission */
+
+#define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
+#define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
+
+struct drm_impact_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;
+};
+
+/* GEM_CREATE */
+#define IMPACT_BO_HOST			0x0	/* system memory, mmap-able, DMA source/target */
+#define IMPACT_BO_BOARD			0x1	/* region of the on-board frame buffer, no mmap */
+
+struct drm_impact_gem_create {
+	__u32 flags;		/* IMPACT_BO_* */
+	__u32 handle;		/* out */
+	__u64 size;		/* host: bytes (rounded up to pages); board: ignored */
+	/* board objects: a rectangle of one bank; with a display ID the
+	 * rectangle follows that window (DID_SET) */
+	__u16 x, y, width, height;
+	__u32 bank;		/* 0 front, 1 back, 2.. further banks */
+	__u32 did;		/* 0: fixed region (e.g. the scanout) */
+};
+
+struct drm_impact_gem_mmap_offset {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out: fake offset for mmap(2) */
+};
+
+/*
+ * SUBMIT: cmds points to ndw 64-bit FIFO words.  Each listed host object is
+ * mapped into the DMA translation table of its selector (1..MAX_SELECTORS)
+ * for this submission; DMA tokens of the stream may only name those
+ * selectors, within the object.  Board objects are listed so the kernel
+ * can order rendering against swaps and scanout.
+ */
+#define IMPACT_SUBMIT_BO_READ		0x1	/* the board reads the object (host->board) */
+#define IMPACT_SUBMIT_BO_WRITE		0x2	/* the board writes the object (readback) */
+
+struct drm_impact_submit_bo {
+	__u32 handle;
+	__u32 selector;		/* host objects: 1..MAX_SELECTORS; board objects: 0 */
+	__u32 flags;		/* IMPACT_SUBMIT_BO_* */
+	__u32 pad;
+};
+
+struct drm_impact_submit {
+	__u64 cmds;		/* user pointer to __u64 FIFO words */
+	__u64 bos;		/* user pointer to struct drm_impact_submit_bo[nr_bos] */
+	__u32 ndw;		/* number of 64-bit FIFO words */
+	__u32 nr_bos;
+	__u32 ctx;		/* GE context from CTX_CREATE, 0: none (2D only) */
+	__u32 flags;
+	__u64 seq;		/* out: sequence number of this submission */
+};
+
+/* WAIT: for a sequence number, or (handle != 0) until the object is idle */
+#define IMPACT_WAIT_NOWAIT		0x1	/* -EBUSY instead of sleeping */
+
+struct drm_impact_wait {
+	__u64 seq;
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* absolute CLOCK_MONOTONIC, 0: forever */
+};
+
+/* CTX_CREATE: a GE context slot (needs IMPACT_PARAM_GE_UCODE) */
+struct drm_impact_ctx_create {
+	__u32 flags;
+	__u32 ctx;		/* out */
+};
+
+struct drm_impact_ctx_destroy {
+	__u32 ctx;
+	__u32 pad;
+};
+
+/*
+ * DID_SET (DRM master only): the window of a display ID, i.e. its screen
+ * origin and size and the visible rectangles (window relative) the board
+ * clips rendering to; nr_rects 0 makes it invisible.
+ */
+struct drm_impact_rect {
+	__s16 x1, y1, x2, y2;	/* x2/y2 exclusive */
+};
+
+struct drm_impact_did_set {
+	__u32 did;
+	__u32 flags;
+	__s16 x, y;		/* window origin on the screen */
+	__u16 width, height;
+	__u64 rects;		/* user pointer to struct drm_impact_rect[nr_rects] */
+	__u32 nr_rects;
+	__u32 pad;
+};
+
+/*
+ * CTX_BIND: a context renders into a board object of a display ID (the
+ * drawable's buffer the client got through DRI2): origin and clip come
+ * from that display ID; handle 0 unbinds.
+ */
+struct drm_impact_ctx_bind {
+	__u32 ctx;
+	__u32 handle;
+};
+
+/*
+ * SWAP: show the other bank of a display ID at a retrace after all
+ * rendering submitted so far; completion arrives as a DRM event
+ * (struct drm_impact_event_swap) on the file.
+ */
+#define IMPACT_SWAP_ASYNC		0x1	/* at the next retrace without waiting for msc */
+
+struct drm_impact_swap {
+	__u32 did;
+	__u32 flags;
+	__u64 target_msc;	/* 0: next retrace */
+	__u64 user_data;	/* returned in the event */
+	__u64 msc;		/* out: retrace count the swap is scheduled for */
+};
+
+#define DRM_IMPACT_EVENT_SWAP		0x80000000
+
+struct drm_impact_event_swap {
+	struct drm_event base;
+	__u64 user_data;
+	__u64 msc;
+	__u64 ust;		/* CLOCK_MONOTONIC ns of the retrace that showed it */
+	__u32 did;
+	__u32 bank;		/* bank shown now */
+};
+
+#define DRM_IOCTL_IMPACT_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_GETPARAM, struct drm_impact_getparam)
+#define DRM_IOCTL_IMPACT_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_GEM_CREATE, struct drm_impact_gem_create)
+#define DRM_IOCTL_IMPACT_GEM_MMAP_OFFSET DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_GEM_MMAP_OFFSET, struct drm_impact_gem_mmap_offset)
+#define DRM_IOCTL_IMPACT_SUBMIT		DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_SUBMIT, struct drm_impact_submit)
+#define DRM_IOCTL_IMPACT_WAIT		DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_WAIT, struct drm_impact_wait)
+#define DRM_IOCTL_IMPACT_CTX_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_CTX_CREATE, struct drm_impact_ctx_create)
+#define DRM_IOCTL_IMPACT_CTX_DESTROY	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CTX_DESTROY, struct drm_impact_ctx_destroy)
+#define DRM_IOCTL_IMPACT_CTX_BIND	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CTX_BIND, struct drm_impact_ctx_bind)
+#define DRM_IOCTL_IMPACT_SWAP		DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_SWAP, struct drm_impact_swap)
+#define DRM_IOCTL_IMPACT_DID_SET	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_DID_SET, struct drm_impact_did_set)
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* _IMPACT_DRM_H_ */
