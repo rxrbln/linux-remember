@@ -1,5 +1,7 @@
 /*
  * Serverworks AGPGART routines.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/module.h>
@@ -448,6 +450,7 @@ static int agp_serverworks_probe(struct pci_dev *pdev,
 	struct pci_dev *bridge_dev;
 	u32 temp, temp2;
 	u8 cap_ptr = 0;
+	int ret;
 
 	cap_ptr = pci_find_capability(pdev, PCI_CAP_ID_AGP);
 
@@ -486,7 +489,8 @@ static int agp_serverworks_probe(struct pci_dev *pdev,
 		if (temp2 != 0) {
 			dev_info(&pdev->dev, "64 bit aperture address, "
 				 "but top bits are not zero; disabling AGP\n");
-			return -ENODEV;
+			ret = -ENODEV;
+			goto err_put_dev;
 		}
 		serverworks_private.mm_addr_ofs = 0x18;
 	} else
@@ -499,29 +503,44 @@ static int agp_serverworks_probe(struct pci_dev *pdev,
 		if (temp2 != 0) {
 			dev_info(&pdev->dev, "64 bit MMIO address, but top "
 				 "bits are not zero; disabling AGP\n");
-			return -ENODEV;
+			ret = -ENODEV;
+			goto err_put_dev;
 		}
 	}
 
 	bridge = agp_alloc_bridge();
-	if (!bridge)
-		return -ENOMEM;
+	if (!bridge) {
+		ret = -ENOMEM;
+		goto err_put_dev;
+	}
 
 	bridge->driver = &sworks_driver;
 	bridge->dev_private_data = &serverworks_private;
 	bridge->dev = pci_dev_get(pdev);
 
 	pci_set_drvdata(pdev, bridge);
-	return agp_add_bridge(bridge);
+	/* frees the bridge on failure, not the device references */
+	ret = agp_add_bridge(bridge);
+	if (ret) {
+		pci_dev_put(pdev);
+		goto err_put_dev;
+	}
+	return 0;
+
+err_put_dev:
+	pci_dev_put(bridge_dev);
+	serverworks_private.svrwrks_dev = NULL;
+	return ret;
 }
 
 static void agp_serverworks_remove(struct pci_dev *pdev)
 {
 	struct agp_bridge_data *bridge = pci_get_drvdata(pdev);
+	struct pci_dev *dev = bridge->dev;
 
-	pci_dev_put(bridge->dev);
 	agp_remove_bridge(bridge);
 	agp_put_bridge(bridge);
+	pci_dev_put(dev);
 	pci_dev_put(serverworks_private.svrwrks_dev);
 	serverworks_private.svrwrks_dev = NULL;
 }
