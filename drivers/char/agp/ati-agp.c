@@ -1,5 +1,7 @@
 /*
  * ATi AGPGART routines.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/types.h>
@@ -196,6 +198,7 @@ static void ati_cleanup(void)
 		pci_write_config_dword(agp_bridge->dev, ATI_RS300_APSIZE, temp);
 	}
 	iounmap((volatile u8 __iomem *)ati_generic_private.registers);
+	ati_generic_private.registers = NULL;
 }
 
 
@@ -204,12 +207,13 @@ static int ati_configure(void)
 	phys_addr_t reg;
 	u32 temp;
 
-	/* Get the memory mapped registers */
-	reg = pci_resource_start(agp_bridge->dev, ATI_GART_MMBASE_BAR);
-	ati_generic_private.registers = (volatile u8 __iomem *) ioremap(reg, 4096);
-
-	if (!ati_generic_private.registers)
-		return -ENOMEM;
+	/* Get the memory mapped registers, once: resume configures again */
+	if (!ati_generic_private.registers) {
+		reg = pci_resource_start(agp_bridge->dev, ATI_GART_MMBASE_BAR);
+		ati_generic_private.registers = (volatile u8 __iomem *) ioremap(reg, 4096);
+		if (!ati_generic_private.registers)
+			return -ENOMEM;
+	}
 
 	if (is_r200())
 		pci_write_config_dword(agp_bridge->dev, ATI_RS100_IG_AGPMODE, 0x20000);
