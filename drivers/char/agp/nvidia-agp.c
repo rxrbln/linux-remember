@@ -339,11 +339,24 @@ static const struct agp_bridge_driver nvidia_driver = {
 	.agp_type_to_mask_type  = agp_generic_type_to_mask_type,
 };
 
+static void nvidia_put_devs(void)
+{
+	pci_dev_put(nvidia_private.dev_1);
+	pci_dev_put(nvidia_private.dev_2);
+	pci_dev_put(nvidia_private.dev_3);
+	nvidia_private.dev_1 = nvidia_private.dev_2 = nvidia_private.dev_3 = NULL;
+}
+
 static int agp_nvidia_probe(struct pci_dev *pdev,
 			    const struct pci_device_id *ent)
 {
 	struct agp_bridge_data *bridge;
 	u8 cap_ptr;
+	int ret;
+
+	/* one instance: the device references live in nvidia_private */
+	if (nvidia_private.dev_1)
+		return -EBUSY;
 
 	nvidia_private.dev_1 =
 		pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus),
@@ -361,12 +374,15 @@ static int agp_nvidia_probe(struct pci_dev *pdev,
 	if (!nvidia_private.dev_1 || !nvidia_private.dev_2 || !nvidia_private.dev_3) {
 		printk(KERN_INFO PFX "Detected an NVIDIA nForce/nForce2 "
 			"chipset, but could not find the secondary devices.\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto err_put_devs;
 	}
 
 	cap_ptr = pci_find_capability(pdev, PCI_CAP_ID_AGP);
-	if (!cap_ptr)
-		return -ENODEV;
+	if (!cap_ptr) {
+		ret = -ENODEV;
+		goto err_put_devs;
+	}
 
 	switch (pdev->device) {
 	case PCI_DEVICE_ID_NVIDIA_NFORCE:
@@ -380,12 +396,15 @@ static int agp_nvidia_probe(struct pci_dev *pdev,
 	default:
 		printk(KERN_ERR PFX "Unsupported NVIDIA chipset (device id: %04x)\n",
 			    pdev->device);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto err_put_devs;
 	}
 
 	bridge = agp_alloc_bridge();
-	if (!bridge)
-		return -ENOMEM;
+	if (!bridge) {
+		ret = -ENOMEM;
+		goto err_put_devs;
+	}
 
 	bridge->driver = &nvidia_driver;
 	bridge->dev_private_data = &nvidia_private;
@@ -398,7 +417,15 @@ static int agp_nvidia_probe(struct pci_dev *pdev,
 			&bridge->mode);
 
 	pci_set_drvdata(pdev, bridge);
-	return agp_add_bridge(bridge);
+	/* frees the bridge on failure, not the device references */
+	ret = agp_add_bridge(bridge);
+	if (ret)
+		goto err_put_devs;
+	return 0;
+
+err_put_devs:
+	nvidia_put_devs();
+	return ret;
 }
 
 static void agp_nvidia_remove(struct pci_dev *pdev)
@@ -407,6 +434,7 @@ static void agp_nvidia_remove(struct pci_dev *pdev)
 
 	agp_remove_bridge(bridge);
 	agp_put_bridge(bridge);
+	nvidia_put_devs();
 }
 
 static int agp_nvidia_resume(struct device *dev)
@@ -459,9 +487,6 @@ static int __init agp_nvidia_init(void)
 static void __exit agp_nvidia_cleanup(void)
 {
 	pci_unregister_driver(&agp_nvidia_pci_driver);
-	pci_dev_put(nvidia_private.dev_1);
-	pci_dev_put(nvidia_private.dev_2);
-	pci_dev_put(nvidia_private.dev_3);
 }
 
 module_init(agp_nvidia_init);
