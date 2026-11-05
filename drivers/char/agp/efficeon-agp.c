@@ -288,6 +288,8 @@ static int efficeon_insert_memory(struct agp_memory * mem, off_t pg_start, int t
 static int efficeon_remove_memory(struct agp_memory * mem, off_t pg_start, int type)
 {
 	int i, count = mem->page_count, num_entries;
+	unsigned int *last_page = NULL;
+	const unsigned long clflush_mask = ~(boot_cpu_data.x86_clflush_size - 1UL);
 
 	pr_debug(PFX "efficeon_remove_memory(%lx, %d)\n", pg_start, count);
 
@@ -306,7 +308,15 @@ static int efficeon_remove_memory(struct agp_memory * mem, off_t pg_start, int t
 			continue;
 		page += (index & 0x3ff);
 		*page = 0;
+
+		/* the chipset reads the GATT from memory: flush as on insert */
+		if (last_page &&
+		    (((unsigned long)page ^ (unsigned long)last_page) & clflush_mask))
+			clflush(last_page);
+		last_page = page;
 	}
+	if (last_page)
+		clflush(last_page);
 	agp_bridge->driver->tlb_flush(mem);
 	return 0;
 }
