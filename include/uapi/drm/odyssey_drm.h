@@ -194,6 +194,12 @@ struct drm_odyssey_wait {
 #define ODYSSEY_FMT_XBGR8888		0x0a
 
 #define ODYSSEY_XFER_FLAG_WAIT		0x1	/* return after the transfer completed */
+/*
+ * GL pixel formats on WINDOW objects: the logical front buffer (descriptor
+ * w4 bit 31, memory reference 2a.2), else the back.  Screen objects: the
+ * front object is front.
+ */
+#define ODYSSEY_XFER_FLAG_FRONT		0x2
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */
