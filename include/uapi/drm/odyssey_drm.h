@@ -132,6 +132,13 @@ struct drm_odyssey_ctx_destroy {
  * the kernel keeps them resident until the returned fence passed.
  */
 #define ODYSSEY_SUBMIT_FLAG_RESTORE	0x1	/* run the restore stream always */
+/*
+ * Debugging (module parameter trace): cmds points at a NUL-terminated
+ * string of at most 64 bytes, ndw its size in words; nothing goes to the
+ * board, the string becomes a {"mark": ...} record of the write trace.
+ * Rejected unless the trace is on.
+ */
+#define ODYSSEY_SUBMIT_FLAG_MARK	0x2
 
 /*
  * Logical draw buffers (SetDrawBuffer request m); the kernel maps them to
