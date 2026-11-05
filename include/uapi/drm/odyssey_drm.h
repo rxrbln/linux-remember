@@ -161,7 +161,9 @@ struct drm_odyssey_wait {
 #define ODYSSEY_FMT_A8			0x07
 #define ODYSSEY_FMT_DEPTH		0x08	/* 32-bit depth words */
 #define ODYSSEY_FMT_STENCIL8		0x09
-#define ODYSSEY_FMT_XRGB8888		0x0a	/* 32-bit words 0x00RRGGBB, host byte order */
+/* X server TrueColor: 32-bit words 0xXXBBGGRR (SGI visual masks, red in the
+ * low byte), the board's native colour layout; IRIX X image descriptor words */
+#define ODYSSEY_FMT_XBGR8888		0x0a
 
 #define ODYSSEY_XFER_FLAG_WAIT		0x1	/* return after the transfer completed */
 
