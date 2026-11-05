@@ -29,7 +29,6 @@
 #include <linux/gfp.h>
 #include <linux/page-flags.h>
 #include <linux/mm.h>
-#include <asm/cpuid/api.h>
 #include "agp.h"
 #include "intel-agp.h"
 
@@ -197,7 +196,7 @@ static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 	int index;
 	const int pati    = EFFICEON_PATI;
 	const int present = EFFICEON_PRESENT;
-	const int clflush_chunk = ((cpuid_ebx(1) >> 8) & 0xff) << 3;
+	const int clflush_chunk = boot_cpu_data.x86_clflush_size;
 	int num_entries, l1_pages;
 
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
@@ -240,7 +239,7 @@ static int efficeon_insert_memory(struct agp_memory * mem, off_t pg_start, int t
 {
 	int i, count = mem->page_count, num_entries;
 	unsigned int *page, *last_page;
-	const int clflush_chunk = ((cpuid_ebx(1) >> 8) & 0xff) << 3;
+	const int clflush_chunk = boot_cpu_data.x86_clflush_size;
 	const unsigned long clflush_mask = ~(clflush_chunk-1);
 
 	pr_debug(PFX "efficeon_insert_memory(%lx, %d)\n", pg_start, count);
