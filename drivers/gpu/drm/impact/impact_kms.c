@@ -33,11 +33,24 @@ static bool cursor_colors;
 module_param(cursor_colors, bool, 0444);
 MODULE_PARM_DESC(cursor_colors, "Program cursor colours through the CMAP (address form I, ready bit M) (default off)");
 
-/* XRGB8888 converted on upload; RGBX8888 is the board word 0x00BBGGRR in memory order */
+/*
+ * XRGB8888 converted on upload; RGBX8888 is the board word 0x00BBGGRR in
+ * memory order.  The others only as board objects (no upload path): they
+ * select DID 0's XMAP mode; C8 last, offered with cmap=1 only.
+ */
 static const u32 impact_primary_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_RGBX8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_XRGB4444,
+	DRM_FORMAT_XRGB1555,
+	DRM_FORMAT_C8,
 };
+
+static bool impact_format_uploads(u32 format)
+{
+	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_RGBX8888;
+}
 
 static const u32 impact_cursor_formats[] = {
 	DRM_FORMAT_ARGB8888,
@@ -90,7 +103,7 @@ static int impact_primary_atomic_check(struct drm_plane *plane, struct drm_atomi
 	if (ret || !ps->visible)
 		return ret;
 	if (!impact_fb_is_board(ps->fb))
-		return 0;
+		return impact_format_uploads(ps->fb->format->format) ? 0 : -EINVAL;
 
 	/* board scanout: a whole screen bank (0/1) of DID 0 at the mode size */
 	bo = to_impact_bo(ps->fb->obj[0]);
@@ -118,6 +131,9 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	if (impact_fb_is_board(fb)) {
 		u32 bank = to_impact_bo(fb->obj[0])->bank;
 
+		mutex_lock(&p->hw_lock);
+		impact_did_screen_format(p, fb->format->format);
+		mutex_unlock(&p->hw_lock);
 		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
 		/* with an event the bank changes at the next (timer) retrace */
 		if (cs && cs->event)
@@ -130,6 +146,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	sx = ps->src.x1 >> 16;
 	sy = ps->src.y1 >> 16;
 	mutex_lock(&p->hw_lock);
+	impact_did_screen_format(p, fb->format->format);
 	impact_show_bank(p, 0, 0, false);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
@@ -179,13 +196,14 @@ static int impact_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic
 						   DRM_PLANE_NO_SCALING, true, true);
 }
 
-/* CMAP entries 0x1cfd fg / 0x1cfe bg (X §8) [I address form, M ready bit] */
+/* CMAP entries 0x1cfd fg / 0x1cfe bg (X §8) through the mgrasStoreColors sequence */
 static void impact_cursor_color(struct impact_device *p, u16 entry, u32 rgb)
 {
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, p->height - 1);
-	impact_dcb_wait(p, 8);
-	imp_wr16(p, 0x070c30, swab16(entry));
-	imp_wr32(p, 0x070d18, rgb << 8);
+	u32 w = rgb << 8;
+
+	mutex_lock(&p->hw_lock);
+	impact_cmap_write(p, entry, &w, 1);
+	mutex_unlock(&p->hw_lock);
 }
 
 static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pitch)
@@ -288,9 +306,15 @@ static void impact_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_co
 {
 	struct impact_device *p = to_impact(crtc->dev);
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_framebuffer *fb = crtc->primary->state->fb;
 
-	if (cs->color_mgmt_changed && cs->gamma_lut)
-		impact_set_gamma(p, cs->gamma_lut->data, 256);
+	/* a C8 screen's palette is CMAP bank 0x11, TrueColor gamma the DAC ramp */
+	if (cs->color_mgmt_changed && cs->gamma_lut) {
+		if (p->cmap && fb && fb->format->format == DRM_FORMAT_C8)
+			impact_cmap_palette(p, cs->gamma_lut->data, 256);
+		else
+			impact_set_gamma(p, cs->gamma_lut->data, 256);
+	}
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
@@ -449,7 +473,7 @@ static struct drm_framebuffer *impact_fb_create(struct drm_device *drm, struct d
 		struct impact_bo *bo = to_impact_bo(obj);
 
 		if (cmd->width != bo->width || cmd->height != bo->height ||
-		    cmd->offsets[0] || cmd->pitches[0] != bo->width * 4) {
+		    cmd->offsets[0] || cmd->pitches[0] != bo->width * info->cpp[0]) {
 			drm_gem_object_put(obj);
 			return ERR_PTR(-EINVAL);
 		}
@@ -484,7 +508,8 @@ int impact_kms_init(struct impact_device *p)
 	atomic_set(&p->flip_bank, -1);
 
 	ret = drm_universal_plane_init(drm, &p->primary, 0, &impact_plane_funcs,
-				       impact_primary_formats, ARRAY_SIZE(impact_primary_formats),
+				       impact_primary_formats,
+				       ARRAY_SIZE(impact_primary_formats) - !p->cmap,
 				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;

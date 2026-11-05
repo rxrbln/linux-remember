@@ -681,8 +681,10 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	u32 i;
 	int ret;
 
-	if (!args->did || args->did > p->num_dids || args->flags || args->pad ||
+	if (!args->did || args->did > p->num_dids || args->flags & ~IMPACT_DID_SET_MODE ||
 	    args->nr_rects > IMPACT_MAX_RECTS)
+		return -EINVAL;
+	if (args->flags & IMPACT_DID_SET_MODE ? !impact_did_mode_valid(args->mode) : args->mode)
 		return -EINVAL;
 	if (args->nr_rects) {
 		rects = memdup_array_user(u64_to_user_ptr(args->rects), args->nr_rects,
@@ -706,6 +708,11 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	d->width = args->width;
 	d->height = args->height;
 	d->stack = ++p->did_stack;
+	/* a new mode word goes to the XMAP with the next visible table build */
+	if (d->mode != args->mode) {
+		d->mode = args->mode;
+		p->did_moded &= ~BIT(args->did);
+	}
 	atomic64_inc(&d->gen);
 	ret = impact_did_update(p);
 	mutex_unlock(&p->hw_lock);

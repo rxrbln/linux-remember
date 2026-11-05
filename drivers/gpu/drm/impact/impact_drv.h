@@ -45,6 +45,9 @@
 #define IMPACT_HW_DIDS		32	/* VC3 line table DIDs; 32..39 are overlay [I] */
 #define IMPACT_CURSOR_SIZE	32
 #define IMPACT_MAX_CTX		16
+#define IMPACT_CMAP_ROOT	0x11	/* IRIX root (8-bit default map) bank [T] */
+#define IMPACT_CMAP_CURSOR	0x1c	/* cursor colours 0xfd..0xff [T] */
+#define IMPACT_CMAP_RAMP	0x1d	/* TrueColor linear ramp of mgrasBlackCmap [T] */
 
 struct impact_chip {
 	const char *name;
@@ -106,6 +109,7 @@ struct impact_did {
 	u64 swap_seq;		/* rendering submitted before the swap */
 	struct impact_swap_event *swap_event;
 	u64 stack;		/* p->did_stack at the last DID_SET */
+	u32 mode;		/* XMAP mode word from DID_SET, 0: did_mode */
 };
 
 struct impact_mode_tables;
@@ -185,7 +189,10 @@ struct impact_device {
 	struct impact_did did[IMPACT_HW_DIDS];
 	u32 num_dids;		/* client display IDs 1..num_dids */
 	bool did_tables;	/* kernel layout of the VC3 DID tables */
-	u32 did_mode;		/* XMAP mode word of client DIDs */
+	u32 did_mode;		/* default XMAP mode word of client DIDs */
+	u32 did0_mode;		/* XMAP mode word written for DID 0, 0: the PROM's */
+	u32 dib_topscan;	/* XMAP DIB index 4 of the mode */
+	bool cmap;		/* CMAP writes enabled (cmap=1) */
 	u64 did_stack;		/* DID_SET count, stacking order of overlaps */
 	u8 xmap_index;		/* XMAP index byte outside the retrace, under swap_lock */
 	u16 did_frame[2];	/* DID frame tables (VC3 reg 4/5) */
@@ -339,6 +346,8 @@ void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15]);
 void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15]);
 void impact_pane_read_words(struct impact_device *p, const struct impact_bo *bo, u32 *xywin, u32 *drb);
 void impact_did_fini(struct impact_device *p);
+bool impact_did_mode_valid(u32 mode);
+void impact_did_screen_format(struct impact_device *p, u32 format);
 
 /* impact_irq.c */
 int impact_irq_init(struct impact_device *p);
@@ -359,6 +368,10 @@ u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);
 struct drm_color_lut;
 void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
+void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n);
+void impact_cmap_init(struct impact_device *p);
+void impact_cmap_palette(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
+int impact_ioctl_cmap_load(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* impact_ddc.c */
 int impact_ddc_init(struct impact_device *p);

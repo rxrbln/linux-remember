@@ -48,6 +48,9 @@
 #define IMP4_DAC_INDEX			0x071811
 #define IMP4_GAMMA_DATA			0x071890
 #define IMP4_DAC_DATA			0x071910
+#define IMP4_CMAP_ADDR			0x070c30	/* X 0x60c30 + 0x10000 [I] */
+#define IMP4_CMAP_DATA			0x070d18
+#define IMP4_CMAP_STATUS		0x071208	/* bit 3 ready [M] */
 #define IMP4_XMAP			0x071c00
 #define IMP4_VC3			0x072000
 #define IMP4_CLOCKCFG			0x072408	/* fbdev "BDVERS0", MS §3 */

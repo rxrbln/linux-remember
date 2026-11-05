@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 
+#include <drm/drm_fourcc.h>
 #include <drm/drm_print.h>
 
 #include "impact_drv.h"
@@ -55,11 +56,58 @@ void impact_did_init(struct impact_device *p)
 	p->num_dids = p->chip->hq4 ? min(client_dids, IMPACT_HW_DIDS - 1) : 0;
 	p->did_frame[0] = 0x500;
 	p->did_frame[1] = 0x93e;
-	if (p->chip->hq4 && screen_mode)
+	if (p->chip->hq4 && screen_mode) {
 		impact_did_set_mode(p, 0, screen_mode);
+		p->did0_mode = screen_mode;
+	}
 	/* the PROM's screen mode is taken to be the fbdev value [I] */
 	p->did_mode = did_mode ? did_mode : DID_MODE_MAIN | DID_MODE_TC24 |
 		      ((screen_mode ? screen_mode : 0x7a4) & DID_MODE_BANK);
+}
+
+/* DID_SET mode words: the IRIX main-plane pixel modes [T X §9a], bank 9:5, bit 10 */
+bool impact_did_mode_valid(u32 mode)
+{
+	switch (mode & 0x1f) {
+	case 0x01: case 0x03: case 0x05: case 0x07: case 0x15:
+		break;
+	default:
+		return false;
+	}
+	return !(mode & ~0x7ffu) && (mode & DID_MODE_MAIN);
+}
+
+/*
+ * DID 0's mode word from the scanout format (the bank is never CPU mapped,
+ * the format only selects the mode): C8 = IRIX root DID 1 0x621 (bank 0x11)
+ * [T], XRGB4444 = 0x7a5 [T value, channel order I], XRGB1555 = 0x7a7 [T
+ * value], 32-bit formats screen_mode.  Called with hw_lock held.
+ */
+void impact_did_screen_format(struct impact_device *p, u32 format)
+{
+	u32 mode;
+
+	if (!p->chip->hq4)
+		return;
+	switch (format) {
+	case DRM_FORMAT_C8:
+		mode = 0x400 | IMPACT_CMAP_ROOT << 5 | 0x01;
+		break;
+	case DRM_FORMAT_XRGB4444:
+		mode = 0x7a5;
+		break;
+	case DRM_FORMAT_XRGB1555:
+		mode = 0x7a7;
+		break;
+	default:
+		/* back from another format without screen_mode: the fbdev value [I] */
+		mode = screen_mode ? screen_mode : p->did0_mode ? 0x7a4 : 0;
+		break;
+	}
+	if (mode && mode != p->did0_mode) {
+		impact_did_set_mode(p, 0, mode);
+		p->did0_mode = mode;
+	}
 }
 
 u32 impact_did_count(struct impact_device *p)
@@ -309,7 +357,7 @@ int impact_did_update(struct impact_device *p)
 
 	for (d = 1; d <= p->num_dids; d++) {
 		if (p->did[d].nr_rects && !(p->did_moded & BIT(d))) {
-			impact_did_set_mode(p, d, p->did_mode);
+			impact_did_set_mode(p, d, p->did[d].mode ? p->did[d].mode : p->did_mode);
 			p->did_moded |= BIT(d);
 		}
 	}

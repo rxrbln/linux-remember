@@ -34,6 +34,7 @@ extern "C" {
 #define DRM_IMPACT_TEX_FREE		0x0b
 #define DRM_IMPACT_ERAM_ALLOC		0x0c
 #define DRM_IMPACT_ERAM_FREE		0x0d
+#define DRM_IMPACT_CMAP_LOAD		0x0e
 
 /* GETPARAM */
 #define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
@@ -51,6 +52,8 @@ extern "C" {
 #define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
+/* bank display ID n shows now (0 or 1), n <= NUM_DIDS */
+#define IMPACT_PARAM_DID_BANK(n)	(0x200 + (n))
 
 #define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
 #define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
@@ -140,20 +143,27 @@ struct drm_impact_ctx_destroy {
 /*
  * DID_SET (DRM master only): the window of a display ID, i.e. its screen
  * origin and size and the visible rectangles (window relative) the board
- * clips rendering to; nr_rects 0 makes it invisible.
+ * clips rendering to; nr_rects 0 makes it invisible.  With
+ * IMPACT_DID_SET_MODE, mode is the display ID's XMAP mode word: bits 4:0
+ * pixel mode (0x01 CI8, 0x03 CI12, 0x05 TC12, 0x07 TC15, 0x15 TC24), 9:5
+ * colormap bank, bit 10 set, nothing else; without it the kernel's
+ * TrueColor 24 default applies.  The bank a display ID shows survives
+ * DID_SET and the reuse of the display ID by another window.
  */
 struct drm_impact_rect {
 	__s16 x1, y1, x2, y2;	/* x2/y2 exclusive */
 };
 
+#define IMPACT_DID_SET_MODE		0x1
+
 struct drm_impact_did_set {
 	__u32 did;
-	__u32 flags;
+	__u32 flags;		/* IMPACT_DID_SET_* */
 	__s16 x, y;		/* window origin on the screen */
 	__u16 width, height;
 	__u64 rects;		/* user pointer to struct drm_impact_rect[nr_rects] */
 	__u32 nr_rects;
-	__u32 pad;
+	__u32 mode;		/* with IMPACT_DID_SET_MODE, else 0 */
 };
 
 /*
@@ -221,6 +231,21 @@ struct drm_impact_eram_free {
 	__u32 index;		/* from ERAM_ALLOC */
 };
 
+/*
+ * CMAP_LOAD (DRM master, module parameter cmap=1, else -ENODEV): count
+ * colormap entries from start at CMAP address (bank << 8) + index, words
+ * R 31:24 | G 23:16 | B 15:8; a 12-bit map runs on into the following
+ * banks.  Banks 0x1c (cursor colours) and 0x1d (the TrueColor ramp) are
+ * the kernel's: -EBUSY.
+ */
+struct drm_impact_cmap {
+	__u32 bank;
+	__u32 start;
+	__u32 count;
+	__u32 pad;
+	__u64 entries;		/* user pointer to __u32[count] */
+};
+
 #define DRM_IMPACT_EVENT_SWAP		0x80000000
 
 struct drm_impact_event_swap {
@@ -246,6 +271,7 @@ struct drm_impact_event_swap {
 #define DRM_IOCTL_IMPACT_TEX_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_TEX_FREE, struct drm_impact_tex_free)
 #define DRM_IOCTL_IMPACT_ERAM_ALLOC	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_ALLOC, struct drm_impact_eram_alloc)
 #define DRM_IOCTL_IMPACT_ERAM_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_FREE, struct drm_impact_eram_free)
+#define DRM_IOCTL_IMPACT_CMAP_LOAD	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CMAP_LOAD, struct drm_impact_cmap)
 
 #if defined(__cplusplus)
 }

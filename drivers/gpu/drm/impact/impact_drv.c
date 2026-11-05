@@ -101,6 +101,15 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		args->value = banks[args->param - IMPACT_PARAM_DRB_BANK(0)] & 0x3ff;
 		return 0;
 	}
+	if (args->param >= IMPACT_PARAM_DID_BANK(0) &&
+	    args->param <= IMPACT_PARAM_DID_BANK(p->num_dids)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&p->swap_lock, flags);
+		args->value = p->did[args->param - IMPACT_PARAM_DID_BANK(0)].bank;
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		return 0;
+	}
 	switch (args->param) {
 	case IMPACT_PARAM_CHIP:
 		args->value = p->chip->hq4 ? IMPACT_CHIP_HQ4 : IMPACT_CHIP_HQ3;
@@ -184,6 +193,7 @@ static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_TEX_FREE, impact_ioctl_tex_free, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_ALLOC, impact_ioctl_eram_alloc, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CMAP_LOAD, impact_ioctl_cmap_load, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(impact_fops);
@@ -281,10 +291,12 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	impact_did_init(p);
 	p->width = 1280;
 	p->height = 1024;
+	p->dib_topscan = 0x3ff;	/* PROM 1024 lines, mgrasBlackCmap's value [T] */
 	p->drb_draw = 0xc8240;
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 
 	impact_rss_init(p);
+	impact_cmap_init(p);
 	ret = impact_ge_init(p);
 	if (ret)
 		goto err_fence;

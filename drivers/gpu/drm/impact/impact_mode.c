@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_modes.h>
@@ -24,6 +25,10 @@ MODULE_PARM_DESC(modeset, "Program generated timings (MgrasSetTiming) for modes 
 static unsigned int xmap_cfg_rss;
 module_param(xmap_cfg_rss, uint, 0444);
 MODULE_PARM_DESC(xmap_cfg_rss, "boardinfo+0x2c bits for XMAP 0x71d00 bits 21:20 [M] (default 0)");
+
+static bool cmap;
+module_param(cmap, bool, 0444);
+MODULE_PARM_DESC(cmap, "CMAP writes: TrueColor ramp in bank 0x1d at probe, C8 screen palette in bank 0x11, CMAP_LOAD [T X-server sequence, I kernel offsets, M ready bit] (default off)");
 
 static bool sync_polarity;
 module_param(sync_polarity, bool, 0444);
@@ -301,6 +306,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 		impact_xmap_dib(p, 0x00, o->dib_pointer);
 		impact_dcb_wait(p, 8);
 		impact_xmap_dib(p, 0x04, o->dib_topscan);
+		p->dib_topscan = o->dib_topscan;
 	}
 	impact_dcb_wait(p, 8);
 	impact_xmap_dib(p, 0x0c, o->dib_ctl[0] | 0x100);
@@ -438,4 +444,102 @@ void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, 
 		imp_wr16(p, IMP4_GAMMA_DATA, (lut[i].green & 0xff00) | ((lut[i].green >> 6) & 3));
 		imp_wr16(p, IMP4_GAMMA_DATA, (lut[i].blue & 0xff00) | ((lut[i].blue >> 6) & 3));
 	}
+}
+
+/*
+ * CMAP writes as mgrasBlackCmap/mgrasStoreColors do them [T sequence of the
+ * X server, did-a-x; kernel offsets = X + 0x10000 I, ready bit 3 of 0x71208
+ * M]: XMAP DIB index 4 = topscan twice, ready read, the first address twice,
+ * topscan | 0x4000, then per entry the byte-swapped address (bank << 8 |
+ * index) and R << 24 | G << 16 | B << 8, a DCB wait every three entries,
+ * topscan twice at the end.  Called with hw_lock held.
+ */
+void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n)
+{
+	u32 top = p->dib_topscan, i;
+
+	impact_dcb_wait(p, 8);
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
+	impact_dcb_wait(p, 8);
+	for (i = 0; i < 1000 && !(imp_rd8(p, IMP4_CMAP_STATUS) & 8); i++)
+		cpu_relax();
+	if (i == 1000)
+		dev_warn_once(p->dev, "CMAP ready bit never set, writing anyway\n");
+	imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr));
+	imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr));
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, top | 0x4000);
+	for (i = 0; i < n; i++) {
+		if (!(i % 3))
+			impact_dcb_wait(p, 6);
+		imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
+		imp_wr32(p, IMP4_CMAP_DATA, rgb[i] & 0xffffff00);
+	}
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
+}
+
+/* mgrasBlackCmap's TrueColor bank: entry k = k << 24 | k << 16 | k << 8 [T] */
+void impact_cmap_init(struct impact_device *p)
+{
+	u32 *ramp, k;
+
+	p->cmap = cmap && p->chip->hq4;
+	if (!p->cmap)
+		return;
+	ramp = kmalloc_array(256, sizeof(*ramp), GFP_KERNEL);
+	if (!ramp) {
+		p->cmap = false;
+		return;
+	}
+	for (k = 0; k < 256; k++)
+		ramp[k] = k << 24 | k << 16 | k << 8;
+	mutex_lock(&p->hw_lock);
+	impact_cmap_write(p, IMPACT_CMAP_RAMP << 8, ramp, 256);
+	mutex_unlock(&p->hw_lock);
+	kfree(ramp);
+}
+
+/* Palette of a C8 screen: CMAP bank 0x11, the IRIX root's default map [T] */
+void impact_cmap_palette(struct impact_device *p, const struct drm_color_lut *lut, u32 n)
+{
+	u32 *rgb, i;
+
+	rgb = kmalloc_array(n, sizeof(*rgb), GFP_KERNEL);
+	if (!rgb)
+		return;
+	for (i = 0; i < n; i++)
+		rgb[i] = (lut[i].red >> 8) << 24 | (lut[i].green >> 8) << 16 | (lut[i].blue >> 8) << 8;
+	mutex_lock(&p->hw_lock);
+	impact_cmap_write(p, IMPACT_CMAP_ROOT << 8, rgb, n);
+	mutex_unlock(&p->hw_lock);
+	kfree(rgb);
+}
+
+int impact_ioctl_cmap_load(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_cmap *args = data;
+	u32 first, last, *rgb;
+
+	if (!p->cmap)
+		return -ENODEV;
+	if (args->pad || !args->count || args->bank > 31 || args->start > 32 * 256 ||
+	    args->count > 32 * 256)
+		return -EINVAL;
+	/* a 12-bit map: index bits 11:8 add to the bank [I] */
+	first = args->bank + (args->start >> 8);
+	last = args->bank + ((args->start + args->count - 1) >> 8);
+	if (last > 31)
+		return -EINVAL;
+	if (first <= IMPACT_CMAP_RAMP && last >= IMPACT_CMAP_CURSOR)
+		return -EBUSY;
+	rgb = memdup_array_user(u64_to_user_ptr(args->entries), args->count, sizeof(*rgb));
+	if (IS_ERR(rgb))
+		return PTR_ERR(rgb);
+	mutex_lock(&p->hw_lock);
+	impact_cmap_write(p, (args->bank << 8) + args->start, rgb, args->count);
+	mutex_unlock(&p->hw_lock);
+	kfree(rgb);
+	return 0;
 }
