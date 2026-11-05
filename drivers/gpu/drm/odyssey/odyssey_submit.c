@@ -17,11 +17,19 @@
 
 static atomic_t odsy_ctx_ids = ATOMIC_INIT(0);
 
+/* the kernel owns the buffer select (MEM §2a): 0x10424 S, 0x608 D, 0x609 R */
+static bool odsy_kernel_reg(u32 reg)
+{
+	return reg == 0x201 || reg == 0x203 || reg == 0x25a ||
+	       reg == 0x024 || reg == 0x208 || reg == 0x209;
+}
+
 /*
  * Command grammar (3D §2): header register bits 9..0, payload count bits
  * 13..10 (15 = 16 words).  Headers with bit 15 clear that make the board
  * address host memory are kernel only: 0x201/0x203 DMA descriptor address,
- * 0x25a host write region token (MEM §3).  Begin/End must balance: the
+ * 0x25a host write region token (MEM §3); so is the buffer select 0x10424,
+ * 0x608, 0x609 (MEM §2a).  Begin/End must balance: the
  * device save area, not the restore stream, holds an open primitive.
  */
 int odsy_validate(const u32 *w, u32 n)
@@ -32,7 +40,7 @@ int odsy_validate(const u32 *w, u32 n)
 		u32 h = w[i], reg = CMD_REG(h), cnt = CMD_COUNT(h);
 
 		if (!(h & CMD_ATTR)) {
-			if (reg == 0x201 || reg == 0x203 || reg == 0x25a)
+			if (odsy_kernel_reg(reg))
 				return -EACCES;
 			if (h == CMD_BEGIN) {
 				if (depth)
@@ -69,6 +77,7 @@ static u32 *odsy_copy_stream(u64 uptr, u32 ndw)
 
 int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
 {
+	struct odsy_device *odsy = to_odsy(drm);
 	struct odsy_file *of = file->driver_priv;
 	struct drm_odyssey_ctx_create *a = data;
 	struct odsy_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -76,11 +85,18 @@ int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *f
 
 	if (!ctx)
 		return -ENOMEM;
+	ret = ida_alloc_range(&odsy->hwctx_ida, 1, ODSY_HWCTX_MAX, GFP_KERNEL);
+	if (ret < 0) {
+		kfree(ctx);
+		return ret == -ENOSPC ? -EBUSY : ret;
+	}
+	ctx->hwid = ret;
 	ctx->id = atomic_inc_return(&odsy_ctx_ids);
 	mutex_lock(&of->lock);
 	ret = idr_alloc(&of->ctx_idr, ctx, 1, 0, GFP_KERNEL);
 	mutex_unlock(&of->lock);
 	if (ret < 0) {
+		ida_free(&odsy->hwctx_ida, ctx->hwid);
 		kfree(ctx);
 		return ret;
 	}
@@ -94,6 +110,7 @@ static void odsy_ctx_free(struct odsy_device *odsy, struct odsy_ctx *ctx)
 	if (odsy->cur_ctx == ctx->id)
 		odsy->cur_ctx = 0;
 	mutex_unlock(&odsy->submit_lock);
+	ida_free(&odsy->hwctx_ida, ctx->hwid);
 	kvfree(ctx->restore);
 	kfree(ctx);
 }
@@ -123,6 +140,25 @@ void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of)
 	idr_destroy(&of->ctx_idr);
 }
 
+/* draw / read drawable of a submission: 0 the root set, else a board side object */
+static int odsy_lookup_drawable(struct drm_file *file, u32 handle, struct odsy_bo **bo)
+{
+	struct drm_gem_object *obj;
+
+	*bo = NULL;
+	if (!handle)
+		return 0;
+	obj = drm_gem_object_lookup(file, handle);
+	if (!obj)
+		return -ENOENT;
+	if (!odsy_is_board(obj)) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	*bo = to_odsy_bo(obj);
+	return 0;
+}
+
 int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
@@ -130,15 +166,26 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct drm_odyssey_submit *a = data;
 	struct drm_gem_object **objs = NULL;
 	u32 *cmds = NULL, *restore = NULL, *buf = NULL, *handles = NULL;
+	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
-	u32 i, n = 0, nb = 0;
-	bool run_restore;
+	u32 i, n = 0, nb = 0, m;
+	bool run_restore, ctx_switch;
 	u64 seq;
 	int ret;
 
 	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
-	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw))
+	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
+	    a->buffers & ~0xfu)
 		return -EINVAL;
+	ret = odsy_lookup_drawable(file, a->draw_window, &draw);
+	if (!ret)
+		ret = odsy_lookup_drawable(file, a->read_window, &read);
+	if (!ret)
+		ret = odsy_window_wait_swap(odsy, draw);
+	if (!ret && read != draw)
+		ret = odsy_window_wait_swap(odsy, read);
+	if (ret)
+		goto out;
 	cmds = odsy_copy_stream(a->cmds, a->ndw);
 	restore = odsy_copy_stream(a->restore, a->restore_ndw);
 	if (IS_ERR(cmds) || IS_ERR(restore)) {
@@ -187,9 +234,9 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 
 	mutex_lock(&odsy->submit_lock);
-	run_restore = ctx && ctx->restore &&
-		      (odsy->cur_ctx != ctx->id || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
-	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + a->ndw + 3, sizeof(u32),
+	ctx_switch = odsy->cur_ctx != (ctx ? ctx->id : 0);
+	run_restore = ctx && ctx->restore && (ctx_switch || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
+	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + 3 + a->ndw + 3, sizeof(u32),
 			     GFP_KERNEL);
 	if (!buf) {
 		ret = -ENOMEM;
@@ -199,10 +246,27 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		memcpy(buf, ctx->restore, ctx->restore_ndw * sizeof(u32));
 		n = ctx->restore_ndw;
 	}
+	/*
+	 * odsyRestartContext: 0x10850 (id << 12) | mode, 0 after the restored
+	 * state, mode 0xf = no interrupted primitive (batches end outside
+	 * Begin/End); traced ids 0, 1, 2, 0x7f (MEM §4.2, T).
+	 */
+	if (ctx && ctx_switch) {
+		buf[n++] = CMD_RESTART;
+		buf[n++] = ctx->hwid << 12 | 0xf;
+		buf[n++] = 0;
+	}
 	memcpy(buf + n, cmds, a->ndw * sizeof(u32));
 	n += a->ndw;
 
 	odsy_dma_retire(odsy);
+	/* the root set's default is X's select 3 (A both eyes, logical front) */
+	m = a->buffers;
+	if (!draw && !m)
+		m = ODYSSEY_BUF_FRONT_LEFT | ODYSSEY_BUF_FRONT_RIGHT;
+	ret = odsy_select(odsy, draw, read, m, ctx_switch);
+	if (ret)
+		goto out_unlock;
 	/* port order is unknown: kernel port DMA before goes first */
 	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
 	if (ret)
@@ -223,6 +287,10 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	for (i = 0; i < nb; i++)
 		if (odsy_is_board(objs[i]))
 			to_odsy_bo(objs[i])->last_use[ODSY_PORT_USER] = seq;
+	if (draw)
+		draw->last_use[ODSY_PORT_USER] = seq;
+	if (read)
+		read->last_use[ODSY_PORT_USER] = seq;
 	a->fence = seq << 1 | ODSY_PORT_USER;
 out_unlock:
 	mutex_unlock(&odsy->submit_lock);
@@ -236,6 +304,10 @@ out:
 	kvfree(buf);
 	kvfree(restore);
 	kvfree(cmds);
+	if (draw)
+		drm_gem_object_put(&draw->base);
+	if (read)
+		drm_gem_object_put(&read->base);
 	return ret;
 }
 

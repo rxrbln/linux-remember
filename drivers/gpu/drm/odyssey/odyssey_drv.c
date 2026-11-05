@@ -87,6 +87,8 @@ static const struct drm_ioctl_desc odsy_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ODYSSEY_WAIT, odsy_ioctl_wait, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ODYSSEY_XFER, odsy_ioctl_xfer, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ODYSSEY_SCREEN, odsy_ioctl_screen, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_WINDOW_UPDATE, odsy_ioctl_window_update, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_SWAP, odsy_ioctl_swap, DRM_AUTH),
 };
 
 static int odsy_open(struct drm_device *drm, struct drm_file *file)
@@ -191,6 +193,8 @@ static int odsy_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_hw;
 	ret = odsy_mm_init(odsy);
+	if (!ret)
+		ret = odsy_window_init(odsy);
 	if (ret)
 		goto err_i2c;
 	ret = odsy_kms_init(odsy);
@@ -227,6 +231,7 @@ static void odsy_remove(struct platform_device *pdev)
 	if (odsy->rev > 0)
 		drm_kms_helper_poll_fini(drm);
 	drm_atomic_helper_shutdown(drm);
+	odsy_window_fini(odsy);
 	odsy_dma_fini(odsy);
 	odsy_mm_fini(odsy);
 	odsy_i2c_fini(odsy);

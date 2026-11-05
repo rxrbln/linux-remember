@@ -20,6 +20,8 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -30,6 +32,8 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_mm.h>
 #include <drm/drm_plane.h>
+
+#include <drm/odyssey_drm.h>
 
 #include "odyssey_vtg.h"
 
@@ -122,6 +126,16 @@
 #define CMD_TOKEN		0x00010a5a	/* slot, token (T) */
 #define CMD_BEGIN		0x00014400
 #define CMD_END			0x00014001
+#define CMD_RESTART		0x00010850	/* (hw id << 12) | mode, 0 (MEM §4.2, T) */
+#define CMD_SELECT		0x00010424	/* buffer write enables (MEM §2a.1) */
+#define CMD_DRAW_BASE		0x00000608	/* draw base | (A shown) << 31 */
+#define CMD_READ_BASE		0x00000609	/* read base | (A shown) << 31 */
+#define ODSY_HWCTX_MAX		0x7e	/* traced ids 0, 1, 2, 0x7f; ours 1..0x7e (I) */
+
+#define DBE_DPY_MODE(d)		(0x2900 + (d))	/* per-DID display mode (MEM §2a.3) */
+#define ODSY_DPY_MODE_GL	0x1a0	/* double-buffered GL window, A shown (T) */
+#define ODSY_NDID		32	/* DIDs that are swap slots */
+#define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
 
 #define ODSY_DESC_SIZE		0x80
 #define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
@@ -165,6 +179,7 @@ struct odsy_dma_op {
 
 struct odsy_ctx {
 	u32 id;
+	u32 hwid;			/* id of the 0x10850 restart word */
 	u32 *restore;			/* last restore stream */
 	u32 restore_ndw;
 };
@@ -176,8 +191,36 @@ struct odsy_bo {
 	u32 width, height, cpp;
 	u32 board_base;			/* 16-byte units */
 	u32 pitch16;
-	int screen;			/* 0 none, 1 front, 2 back */
+	int screen;			/* 0 none, 1 front (buffer A), 2 back (B) */
 	u64 last_use[ODSY_NPORTS];	/* fences that reference the object */
+	struct odsy_window *win;	/* domain WINDOW */
+};
+
+struct odsy_swap;
+
+/* a GL window of the main layer (MEM §2a): DID = swap slot, parity p */
+struct odsy_window {
+	int did;			/* ODSY_ROOT_DID for single-buffered windows */
+	u32 flags;			/* ODYSSEY_WINDOW_* */
+	s32 x, y;
+	u32 width, height;
+	struct drm_odyssey_rect *clips;
+	u32 nclips;
+	u32 serial;			/* changes with origin, size, clips */
+	u32 parity;			/* 1: B shown (pairs exchanged) */
+	struct odsy_swap *swap;		/* pending, under flip_lock */
+};
+
+struct odsy_swap {
+	struct list_head node;
+	struct drm_pending_event base;
+	struct drm_odyssey_event_swap event;
+	struct odsy_bo *bo;		/* reference held */
+	u64 seq;			/* user port token before the toggle */
+	u64 target_msc;
+	u32 expect;			/* +0x10d4 bit after the toggle */
+	u32 waited;			/* vblanks since the toggle */
+	bool toggled;
 };
 
 struct odsy_file {
@@ -236,6 +279,18 @@ struct odsy_device {
 	u32 flip_expect;		/* display state expected in +0x10d4 */
 	u32 flip_wait;			/* vblanks waited */
 	int displayed;			/* screen buffer shown: 1 front, 2 back */
+
+	/* GL windows: DIDs, buffer select of the last batch, swaps */
+	unsigned long did_map;		/* under flip_lock */
+	struct ida hwctx_ida;
+	struct list_head swaps;		/* under flip_lock */
+	struct list_head swaps_done;
+	struct work_struct swap_work;
+	wait_queue_head_t swap_wq;
+	bool sel_valid;
+	u32 sel_s, sel_d, sel_r;
+	struct odsy_bo *sel_draw, *sel_read;	/* identity only, not referenced */
+	u32 sel_serial;
 
 	/* board memory pool after the frame buffer set */
 	struct drm_mm mm;
@@ -308,6 +363,20 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 void odsy_dma_retire(struct odsy_device *odsy);
 void odsy_dma_fini(struct odsy_device *odsy);
 int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* odyssey_window.c */
+int odsy_window_init(struct odsy_device *odsy);
+void odsy_window_fini(struct odsy_device *odsy);
+int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
+		       struct drm_odyssey_gem_create *a);
+void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo);
+int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
+		u32 m, bool force);
+void odsy_select_invalidate(struct odsy_device *odsy);
+int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo);
+void odsy_window_vblank(struct odsy_device *odsy);
+int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* odyssey_submit.c */
 int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);

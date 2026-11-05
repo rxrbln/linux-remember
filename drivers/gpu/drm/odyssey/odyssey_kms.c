@@ -441,6 +441,8 @@ static bool odsy_handle_vblank_timeout(struct drm_crtc *crtc)
 	unsigned long flags;
 	bool ret = drm_crtc_handle_vblank(crtc);
 
+	odsy_window_vblank(odsy);
+
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	if (odsy->flip_event) {
 		u32 bit = BIT(ODSY_SWAP_SLOT);

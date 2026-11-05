@@ -307,11 +307,12 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	struct odsy_dma_op *op;
 	struct odsy_bo *bo;
 	u32 dirn = x->direction, i;
+	bool gl_path = false, front = false;
 	int ret;
 
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
 	    x->width > 0xffff || x->height > 0xffff || x->x > 0xffff || x->y > 0xffff ||
-	    x->flags & ~ODYSSEY_XFER_FLAG_WAIT)
+	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(odsy_fmts); i++)
 		if (odsy_fmts[i].format == x->format)
@@ -352,23 +353,36 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		d.fmt = TEX_UPLOAD_FMT;
 		d.dir = TEX_UPLOAD_DIR;
 	} else if (f->screen_only) {
-		/* the GL pixel path draws into / reads from the client's current buffer */
+		/*
+		 * The GL pixel path: the GL buffer code of the select emitted below;
+		 * w4 bit 31 = logical front (MEM §2a.2: read 0x92643042 / 0x12643042,
+		 * draw 0x82643000 / 0x02643000, traced for RGBA; I for the others).
+		 */
 		ret = -EINVAL;
-		if (!bo->screen || !f->dir[dirn])
+		if ((!bo->screen && !bo->win) || !f->dir[dirn])
 			goto out_board;
+		front = bo->win ? !!(x->flags & ODYSSEY_XFER_FLAG_FRONT) : bo->screen == 1;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
 		d.fmt = f->fmt[dirn];
+		if (front && f->format != ODYSSEY_FMT_DEPTH && f->format != ODYSSEY_FMT_STENCIL8)
+			d.fmt |= BIT(31);
 		d.dir = f->dir[dirn];
+		gl_path = true;
 	} else {
-		/* the back buffer of the display set has no traced board address */
+		/* the back buffer of the display set and windows have no traced board address */
 		ret = -EINVAL;
-		if (bo->screen == 2)
+		if (bo->screen == 2 || bo->win)
 			goto out_board;
 		d.board_base = bo->board_base;
 		d.fmt = f->fmt[dirn];
 		d.dir = f->dir[dirn];
 	}
 
+	if (bo->win) {
+		ret = odsy_window_wait_swap(odsy, bo);
+		if (ret)
+			goto out_board;
+	}
 	hobj = drm_gem_object_lookup(file, x->host_handle);
 	if (!hobj) {
 		ret = -ENOENT;
@@ -394,7 +408,12 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	dma_sync_sgtable_for_device(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
 	mutex_lock(&odsy->submit_lock);
 	odsy_dma_retire(odsy);
-	ret = odsy_dma_submit(odsy, &d, &h, x->host_offset, op);
+	ret = 0;
+	if (gl_path)
+		ret = odsy_select(odsy, bo->win ? bo : NULL, bo->win ? bo : NULL,
+				  front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT, false);
+	if (!ret)
+		ret = odsy_dma_submit(odsy, &d, &h, x->host_offset, op);
 	if (!ret) {
 		x->fence = op->seq << 1 | ODSY_PORT_KERNEL;
 		bo->last_use[ODSY_PORT_KERNEL] = op->seq;

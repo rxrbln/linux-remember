@@ -32,6 +32,8 @@ static void odsy_board_free(struct drm_gem_object *obj)
 	struct odsy_bo *bo = to_odsy_bo(obj);
 	int p;
 
+	if (bo->win)
+		odsy_window_free(odsy, bo);
 	/* the board may still read or write it */
 	for (p = 0; p < ODSY_NPORTS; p++)
 		if (bo->last_use[p])
@@ -175,6 +177,10 @@ int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *f
 	u32 cols;
 	int ret;
 
+	if (a->domain == ODYSSEY_GEM_DOMAIN_WINDOW)
+		return odsy_window_create(odsy, file, a);
+	if (a->flags || a->pad)
+		return -EINVAL;
 	if (a->domain == ODYSSEY_GEM_DOMAIN_SYSTEM) {
 		if (!a->size || a->size > (1ull << 31))
 			return -EINVAL;
@@ -229,7 +235,7 @@ int odsy_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *fil
 	a->size = obj->size;
 	if (odsy_is_board(obj)) {
 		bo = to_odsy_bo(obj);
-		a->domain = ODYSSEY_GEM_DOMAIN_BOARD;
+		a->domain = bo->win ? ODYSSEY_GEM_DOMAIN_WINDOW : ODYSSEY_GEM_DOMAIN_BOARD;
 		a->board_base = bo->board_base;
 		a->pitch16 = bo->pitch16;
 		a->width = bo->width;
