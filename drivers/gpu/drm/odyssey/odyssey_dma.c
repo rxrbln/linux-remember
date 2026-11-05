@@ -105,6 +105,9 @@ static u32 dir_cpp(u32 dir)
 	case 5: return 1;
 	case 0: return 2;
 	case 2: return 8;
+	case 3: return 16;
+	case 4: return 12;
+	case 6: return 6;
 	}
 	return 0;
 }
@@ -112,12 +115,13 @@ static u32 dir_cpp(u32 dir)
 /*
  * Rows per descriptor as far as the page list holds (at most 11 entries);
  * the descriptor words: board address, start row << 16 | x, board pitch / 16,
- * rows << 16 | width, format, 0, host pitch, direction, page list.
+ * rows << 16 | width, format, host gap after each row, host row bytes,
+ * direction, page list (texture reference §1.4, §3.5).
  */
-static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
-			  u64 off, __be32 *desc, u32 *ndesc)
+static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host *h,
+			       u64 off, u32 x, u32 width, __be32 *desc, u32 *ndesc)
 {
-	u32 rowbytes = d->width * dir_cpp(d->dir), r0 = 0, n = 0;
+	u32 rowbytes = width * dir_cpp(d->dir), r0 = 0, n = *ndesc;
 
 	if (!rowbytes || d->host_pitch < rowbytes)
 		return -EINVAL;
@@ -141,11 +145,12 @@ static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
 			p = desc + n * (ODSY_DESC_SIZE / 4);
 			memset(p, 0, ODSY_DESC_SIZE);
 			p[0] = cpu_to_be32(d->board_base);
-			p[1] = cpu_to_be32((d->y + r0) << 16 | d->x);
+			p[1] = cpu_to_be32((d->y + r0) << 16 | x);
 			p[2] = cpu_to_be32(d->pitch16);
-			p[3] = cpu_to_be32(rows << 16 | d->width);
+			p[3] = cpu_to_be32(rows << 16 | width);
 			p[4] = cpu_to_be32(d->fmt);
-			p[6] = cpu_to_be32(d->host_pitch);
+			p[5] = cpu_to_be32(d->host_pitch - rowbytes);
+			p[6] = cpu_to_be32(rowbytes);
 			p[7] = cpu_to_be32(d->dir);
 			host_entries(h, s, s + (u64)(rows - 1) * d->host_pitch + rowbytes, p + 8,
 				     ODSY_DESC_PAGES);
@@ -156,6 +161,22 @@ static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
 	}
 	*ndesc = n;
 	return 0;
+}
+
+/* the vendor sends some layouts as 64-pixel column strips (+0x14 the rest of the row) */
+static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
+			  u64 off, __be32 *desc, u32 *ndesc)
+{
+	u32 step = d->strip ? d->strip : d->width, x0;
+	int ret = 0;
+
+	if ((u64)d->width * dir_cpp(d->dir) > d->host_pitch)
+		return -EINVAL;
+	*ndesc = 0;
+	for (x0 = 0; x0 < d->width && !ret; x0 += step)
+		ret = odsy_dma_build_rect(d, h, off + (u64)x0 * dir_cpp(d->dir), d->x + x0,
+					  min(step, d->width - x0), desc, ndesc);
+	return ret;
 }
 
 static void odsy_dma_op_free(struct odsy_device *odsy, struct odsy_dma_op *op)
@@ -346,89 +367,118 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 	return ret;
 }
 
-struct odsy_fmt {
+/*
+ * GL pixel path layouts (texture reference §3.4, gl-pix-matrix.txt, T):
+ * w4 low 16 bits, whether w4 carries the colour bit 21, the direction word
+ * (+0x1c) per direction, and the 64-pixel column strips of the DMA draws.
+ * w4 = source class (1 read, 0 draw) << 28 | colour bits 25, 21 | double << 22 |
+ * depth code << 16 | low (§3.3, §3.4); bit 31 = front.
+ */
+struct odsy_layout {
 	u32 format;
-	u32 fmt[2], dir[2];	/* [ODYSSEY_XFER_TO_BOARD], [ODYSSEY_XFER_TO_HOST]; 0: not traced */
-	bool screen_only;	/* GL pixel path words: the client's drawable and pixel state */
+	u16 rd_low, dr_low;	/* 0: not available in that direction */
+	bool rd_colour, dr_colour;
+	u32 rd_dir, dr_dir;
+	bool dr_strip;
+};
+
+static const struct odsy_layout odsy_layouts[] = {
+	{ ODYSSEY_FMT_RGBA8888, 0x3042, 0x3000, true, true, 0x73010000, 0x7201004b, false },
+	{ ODYSSEY_FMT_RGB888, 0x300a, 0x3000, true, true, 0x73070000, 0x72070049, false },
+	{ ODYSSEY_FMT_BGRA8888, 0x3022, 0x3000, true, true, 0x73010000, 0x72010051, false },
+	{ ODYSSEY_FMT_ABGR8888, 0x305a, 0x3000, true, true, 0x73010000, 0x7201004c, false },
+	{ ODYSSEY_FMT_L8, 0, 0x3000, false, true, 0, 0x72050242, false },
+	{ ODYSSEY_FMT_LA88, 0, 0x3000, false, true, 0, 0x72000248, false },
+	{ ODYSSEY_FMT_A8, 0, 0x3000, false, true, 0, 0x72050047, false },
+	{ ODYSSEY_FMT_R8, 0, 0x3000, false, true, 0, 0x72050044, false },
+	{ ODYSSEY_FMT_G8, 0, 0x3000, false, true, 0, 0x72050045, false },
+	{ ODYSSEY_FMT_B8, 0, 0x3000, false, true, 0, 0x72050046, false },
+	{ ODYSSEY_FMT_RGBA4444, 0, 0x1000, false, true, 0, 0x7a0000cb, true },
+	{ ODYSSEY_FMT_RGBA5551, 0, 0x1000, false, true, 0, 0x7a0000eb, true },
+	{ ODYSSEY_FMT_BGRA4444, 0, 0x1000, false, true, 0, 0x7a0000d1, true },
+	{ ODYSSEY_FMT_BGRA5551, 0, 0x1000, false, true, 0, 0x7a0000f1, true },
+	{ ODYSSEY_FMT_ABGR4444, 0, 0x1000, false, true, 0, 0x7a0000cc, true },
+	{ ODYSSEY_FMT_RGB332, 0, 0x1000, false, true, 0, 0x7a0500a9, true },
+	{ ODYSSEY_FMT_RGBA1010102, 0, 0x3000, false, true, 0, 0x7a01010b, true },
+	{ ODYSSEY_FMT_BGRA1010102, 0, 0x3000, false, true, 0, 0x7a010111, true },
+	{ ODYSSEY_FMT_RGBA16, 0, 0x5000, false, true, 0, 0x7a02006b, true },
+	{ ODYSSEY_FMT_RGB16, 0, 0x5000, false, true, 0, 0x7a060069, true },
+	{ ODYSSEY_FMT_RGBA32, 0, 0x5000, false, true, 0, 0x7a03008b, true },
+	{ ODYSSEY_FMT_RGB32, 0, 0x5000, false, true, 0, 0x7a040089, true },
+	/* EyeZ24 words; stencil reads bytes, draws index << 16 words (§3.1, §3.2) */
+	{ ODYSSEY_FMT_DEPTH, 0x3012, 0x3000, false, false, 0x73010000, 0x7a010080, true },
+	{ ODYSSEY_FMT_STENCIL8, 0x1000, 0x1000, false, false, 0x73050000, 0x7a010080, true },
 };
 
 /*
- * 3D §6a (GL DrawPixels / ReadPixels through the pixel path, board word a
- * GL buffer code) and X ref TrueColor PutImage/GetImage (board memory).
+ * Texture DMA (texture reference §1.4, §1.6, T): +0x10 and +0x1c per
+ * storage class and host layout, 64-texel column strips where traced.
  */
-static const struct odsy_fmt odsy_fmts[] = {
-	{ ODYSSEY_FMT_XBGR8888, { 0x8223305a, 0x8223305a }, { 0x3201004c, 0x3301004c }, false },
-	{ ODYSSEY_FMT_RGBA8888, { 0x02643000, 0x12643042 }, { 0x7201004b, 0x73010000 }, true },
-	{ ODYSSEY_FMT_BGRA8888, { 0x02643000, 0x12643022 }, { 0x72010051, 0x73010000 }, true },
-	{ ODYSSEY_FMT_ABGR8888, { 0x02643000, 0x1264305a }, { 0x7201004c, 0x73010000 }, true },
-	{ ODYSSEY_FMT_RGB888, { 0x02643000, 0x1264300a }, { 0x72070049, 0x73070000 }, true },
-	{ ODYSSEY_FMT_L8, { 0x02643000, 0 }, { 0x72050242, 0 }, true },
-	{ ODYSSEY_FMT_LA88, { 0x02643000, 0 }, { 0x72000248, 0 }, true },
-	{ ODYSSEY_FMT_A8, { 0x02643000, 0 }, { 0x72050047, 0 }, true },
-	{ ODYSSEY_FMT_DEPTH, { 0, 0x10443012 }, { 0, 0x73010000 }, true },
-	{ ODYSSEY_FMT_STENCIL8, { 0, 0x10441000 }, { 0, 0x73050000 }, true },
+struct odsy_tex_words {
+	u32 tex, format;
+	u32 fmt, dir;
+	bool strip;
+	u32 bpe;		/* board bytes per texel */
 };
 
-/*
- * GL pixel path words by drawable (memory reference 2a.2, gl-drawbuffer*,
- * x-gl-drawbuffer captures; w4 bits 19..16 follow the buffer depth, I):
- * double-buffered windows and the screen at depth 32 take odsy_fmts with
- * bit 31 = logical front (T for RGBA, I for the others); the rest is only
- * what was traced, RGBA: depth 16 windows read 0x92633042 / 0x12633042,
- * single-buffered windows (depth 32) read 0x92243042 / draw 0x82243000,
- * pbuffers (cpp 8) read 0x92623042 / 0x12623042.
- */
-static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const struct odsy_fmt *f,
-			 u32 dirn, bool front, u32 *fmt, u32 *dir)
-{
-	bool rgba = f->format == ODYSSEY_FMT_RGBA8888, rd = dirn == ODYSSEY_XFER_TO_HOST;
-	u32 frontbit = front ? BIT(31) : 0;
+static const struct odsy_tex_words odsy_tex_table[] = {
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3201004b, false, 4 },
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGB888, 0x80013000, 0x32070049, false, 4 },
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_ABGR8888, 0x80013000, 0x3201004c, false, 4 },
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_BGRA8888, 0x80013000, 0x32010051, false, 4 },
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA16, 0x80015000, 0x3a02006b, true, 4 },
+	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA1010102, 0x80013000, 0x3a01010b, true, 4 },
+	{ ODYSSEY_TEX_RGB10_A2, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
+	{ ODYSSEY_TEX_RGBA12, ODYSSEY_FMT_RGBA8888, 0x80025000, 0x3201016b, false, 8 },
+	{ ODYSSEY_TEX_16BIT, ODYSSEY_FMT_RGBA8888, 0x80003000, 0x3a01004b, true, 2 },
+	{ ODYSSEY_TEX_LA16, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
+};
 
-	if (bo->screen || (bo->win && bo->win->flags & ODYSSEY_WINDOW_DOUBLE)) {
-		if (odsy->scan_depth == 4) {
-			if (!f->dir[dirn])
-				return -EINVAL;
-			*fmt = f->fmt[dirn];
-			if (f->format != ODYSSEY_FMT_DEPTH && f->format != ODYSSEY_FMT_STENCIL8)
-				*fmt |= frontbit;
-			*dir = f->dir[dirn];
-			return 0;
-		}
-		if (odsy->scan_depth == 3 && rgba && rd) {
-			*fmt = 0x12633042 | frontbit;
-			*dir = 0x73010000;
-			return 0;
-		}
-		return -EINVAL;
-	}
-	if (bo->win) {
-		if (odsy->scan_depth != 4 || !rgba)
-			return -EINVAL;
-		*fmt = rd ? 0x92243042 : 0x82243000;
-		*dir = rd ? 0x73010000 : 0x7201004b;
-		return 0;
-	}
-	if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8 && rgba && rd) {
-		*fmt = 0x12623042 | frontbit;
-		*dir = 0x73010000;
-		return 0;
-	}
-	return -EINVAL;
-}
-
+/* X server TrueColor PutImage/GetImage on board memory (X ref) */
+#define XBGR_FMT		0x8223305a
+#define XBGR_TO_BOARD		0x3201004c
+#define XBGR_TO_HOST		0x3301004c
 /* GL buffer codes of the traced DrawPixels / ReadPixels descriptors */
 #define GL_DRAW_BUFFER_CODE	0x30000010
 #define GL_READ_BUFFER_CODE	0x30000019
-/* texture upload, host RGBA bytes -> texture memory (3D §6, T) */
-#define TEX_UPLOAD_FMT		0x80013000
-#define TEX_UPLOAD_DIR		0x3201004b
+
+/* w4 of a GL target: depth code, double/single, front (§3.3; bits T, combinations I) */
+static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const struct odsy_layout *l,
+			 u32 dirn, bool front, u32 *fmt, u32 *dir, bool *strip)
+{
+	bool rd = dirn == ODYSSEY_XFER_TO_HOST, dbl;
+	u32 code, low = rd ? l->rd_low : l->dr_low;
+
+	if (!low)
+		return -EINVAL;
+	if (bo->screen) {
+		code = odsy->scan_depth;
+		dbl = true;
+	} else if (bo->win) {
+		code = odsy->scan_depth;
+		dbl = bo->win->flags & ODYSSEY_WINDOW_DOUBLE;
+	} else if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8) {
+		code = 2;	/* the 8-byte pbuffer (T) */
+		dbl = true;
+	} else {
+		return -EINVAL;
+	}
+	if (code < 2 || code > 4)
+		return -EINVAL;
+	*fmt = (rd ? 0x10000000 : 0) | (dbl ? BIT(22) : 0) |
+	       ((rd ? l->rd_colour : l->dr_colour) ? 0x02200000 : 0) | code << 16 | low |
+	       (front ? BIT(31) : 0);
+	*dir = rd ? l->rd_dir : l->dr_dir;
+	*strip = !rd && l->dr_strip;
+	return 0;
+}
 
 int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
 	struct drm_odyssey_xfer *x = data;
 	struct drm_gem_object *hobj, *bobj = NULL;
-	const struct odsy_fmt *f = NULL;
+	const struct odsy_layout *l = NULL;
 	struct odsy_xfer_desc d = { };
 	struct odsy_host h = { };
 	struct odsy_dma_op *op;
@@ -440,13 +490,16 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (READ_ONCE(odsy->dead))
 		return -EIO;
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
-	    x->width > 0xffff || x->height > 0xffff || x->x > 0xffff || x->y > 0xffff ||
-	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT))
+	    (u64)x->x + x->width > 0x10000 || (u64)x->y + x->height > 0x10000 ||
+	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT |
+			 ODYSSEY_XFER_FLAG_SWAP_BYTES))
 		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(odsy_fmts); i++)
-		if (odsy_fmts[i].format == x->format)
-			f = &odsy_fmts[i];
-	if (!f)
+	for (i = 0; i < ARRAY_SIZE(odsy_layouts); i++)
+		if (odsy_layouts[i].format == x->format)
+			l = &odsy_layouts[i];
+	if (!l && x->format != ODYSSEY_FMT_XBGR8888)
+		return -EINVAL;
+	if (x->flags & ODYSSEY_XFER_FLAG_SWAP_BYTES && dirn != ODYSSEY_XFER_TO_BOARD)
 		return -EINVAL;
 
 	if (x->board_handle == ODYSSEY_XFER_SCREEN_FRONT || x->board_handle == ODYSSEY_XFER_SCREEN_BACK) {
@@ -465,10 +518,6 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		}
 		bo = to_odsy_bo(bobj);
 	}
-	if (x->x + x->width > bo->width || x->y + x->height > bo->height) {
-		ret = -EINVAL;
-		goto out_board;
-	}
 
 	d.x = x->x;
 	d.y = x->y;
@@ -476,31 +525,56 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	d.height = x->height;
 	d.pitch16 = bo->pitch16;
 	d.host_pitch = x->host_pitch;
-	if (f->format == ODYSSEY_FMT_RGBA8888 && !bo->screen && bo->type == ODYSSEY_GEM_TYPE_TEXTURE &&
-	    dirn == ODYSSEY_XFER_TO_BOARD) {
-		d.board_base = bo->board_base;
-		d.fmt = TEX_UPLOAD_FMT;
-		d.dir = TEX_UPLOAD_DIR;
-	} else if (f->screen_only) {
-		/*
-		 * The GL pixel path: the GL buffer code of the select emitted below;
-		 * w4 bit 31 = logical front (MEM §2a.2: read 0x92643042 / 0x12643042,
-		 * draw 0x82643000 / 0x02643000, traced for RGBA; I for the others).
-		 */
-		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
-		ret = odsy_gl_words(odsy, bo, f, dirn, front, &d.fmt, &d.dir);
-		if (ret)
+	ret = -EINVAL;
+	if (bo->type == ODYSSEY_GEM_TYPE_TEXTURE && !bo->screen && !bo->win) {
+		const struct odsy_tex_words *t = NULL;
+		u64 end;
+
+		for (i = 0; i < ARRAY_SIZE(odsy_tex_table); i++)
+			if (odsy_tex_table[i].tex == x->tex_format && odsy_tex_table[i].format == x->format)
+				t = &odsy_tex_table[i];
+		if (!t || dirn != ODYSSEY_XFER_TO_BOARD || !x->level_pitch16 ||
+		    x->x + x->width > x->level_pitch16 * 16)
 			goto out_board;
-		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
-		gl_path = true;
-	} else {
-		/* the back buffer of the display set and windows have no traced board address */
-		ret = -EINVAL;
+		/* the level must lie in the object: tile rows of the touched rectangle */
+		end = x->level_offset + (u64)x->level_pitch16 *
+		      DIV_ROUND_UP(x->y + x->height, 16) * 256 * t->bpe / ODSY_UNIT;
+		if (end > bo->node.size)
+			goto out_board;
+		d.board_base = bo->board_base + x->level_offset;
+		d.pitch16 = x->level_pitch16;
+		d.fmt = t->fmt;
+		d.dir = t->dir;
+		d.strip = t->strip ? 64 : 0;
+	} else if (x->tex_format || x->level_offset || x->level_pitch16 || x->pad) {
+		goto out_board;
+	} else if (x->x + x->width > bo->width || x->y + x->height > bo->height) {
+		goto out_board;
+	} else if (!l) {
+		/* X TrueColor words on board memory; no traced address of the back buffer */
 		if (bo->screen == 2 || bo->win)
 			goto out_board;
 		d.board_base = bo->board_base;
-		d.fmt = f->fmt[dirn];
-		d.dir = f->dir[dirn];
+		d.fmt = XBGR_FMT;
+		d.dir = dirn == ODYSSEY_XFER_TO_BOARD ? XBGR_TO_BOARD : XBGR_TO_HOST;
+	} else {
+		bool strip;
+
+		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
+		ret = odsy_gl_words(odsy, bo, l, dirn, front, &d.fmt, &d.dir, &strip);
+		if (ret)
+			goto out_board;
+		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
+		d.strip = strip ? 64 : 0;
+		gl_path = true;
+	}
+	/* UNPACK_SWAP_BYTES: host layout bit 10, traced for DrawPixels only (§3.5) */
+	if (x->flags & ODYSSEY_XFER_FLAG_SWAP_BYTES) {
+		if (!gl_path) {
+			ret = -EINVAL;
+			goto out_board;
+		}
+		d.dir |= BIT(10);
 	}
 
 	if (bo->win) {

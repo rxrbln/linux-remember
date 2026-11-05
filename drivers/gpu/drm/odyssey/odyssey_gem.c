@@ -222,7 +222,8 @@ int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *f
 		drm_gem_object_put(&shmem->base);
 		return ret;
 	}
-	if (a->domain != ODYSSEY_GEM_DOMAIN_BOARD || a->size ||
+	if (a->domain != ODYSSEY_GEM_DOMAIN_BOARD ||
+	    (a->size && a->type != ODYSSEY_GEM_TYPE_TEXTURE) ||
 	    a->type > ODYSSEY_GEM_TYPE_TEXTURE || !a->width || !a->height ||
 	    a->width > 4096 || a->height > 4096)
 		return -EINVAL;
@@ -233,6 +234,12 @@ int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *f
 		return -ENODEV;
 	cols = tile_cols(a->width);
 	bytes = (u64)cols * DIV_ROUND_UP(a->height, TILE_PX) * TILE_PX * TILE_PX * a->cpp;
+	/* a texture group holds its levels (and 3-D slices) back to back (texture reference §1.1) */
+	if (a->size) {
+		if (a->size < bytes || a->size > odsy->mem_bytes)
+			return -EINVAL;
+		bytes = ALIGN(a->size, ODSY_UNIT);
+	}
 	bo = odsy_bo_alloc(odsy, bytes);
 	if (!bo)
 		return -ENOMEM;

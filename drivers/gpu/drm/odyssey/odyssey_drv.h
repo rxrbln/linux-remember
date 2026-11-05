@@ -437,6 +437,7 @@ struct odsy_xfer_desc {
 	u32 board_base, x, y, pitch16, width, height;
 	u32 fmt, dir;			/* descriptor +0x10, +0x1c */
 	u32 host_pitch;
+	u32 strip;			/* column strip width in pixels, 0 none */
 };
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
