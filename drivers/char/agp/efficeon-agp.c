@@ -246,7 +246,8 @@ static int efficeon_insert_memory(struct agp_memory * mem, off_t pg_start, int t
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
 	if ((pg_start + mem->page_count) > num_entries)
 		return -EINVAL;
-	if (type != 0 || mem->type != 0)
+	/* user memory types (TTM) map to the one GATT entry format */
+	if (agp_generic_type_to_mask_type(mem->bridge, type) != 0 || type != mem->type)
 		return -EINVAL;
 
 	if (!mem->is_flushed) {
@@ -293,7 +294,7 @@ static int efficeon_remove_memory(struct agp_memory * mem, off_t pg_start, int t
 
 	if ((pg_start + mem->page_count) > num_entries)
 		return -EINVAL;
-	if (type != 0 || mem->type != 0)
+	if (agp_generic_type_to_mask_type(mem->bridge, type) != 0 || type != mem->type)
 		return -EINVAL;
 
 	for (i = 0; i < count; i++) {
