@@ -3,6 +3,7 @@
  * HP Quicksilver AGP GART routines
  *
  * Copyright (c) 2006, Kyle McMartin <kyle@parisc-linux.org>
+ * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Based on drivers/char/agpgart/hp-agp.c which is
  * (c) Copyright 2002, 2003 Hewlett-Packard Development Company, L.P.
@@ -185,6 +186,8 @@ parisc_agp_remove_memory(struct agp_memory *mem, off_t pg_start, int type)
 	io_pg_count = info->io_pages_per_kpage * mem->page_count;
 	for (i = io_pg_start; i < io_pg_count + io_pg_start; i++) {
 		info->gatt[i] = cpu_to_le64(agp_bridge->scratch_page);
+		/* the IOMMU reads the pdir from memory: flush as on insert */
+		asm_io_fdc(&info->gatt[i]);
 	}
 
 	agp_bridge->driver->tlb_flush(mem);
