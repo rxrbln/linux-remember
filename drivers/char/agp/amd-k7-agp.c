@@ -1,5 +1,7 @@
 /*
  * AMD K7 AGPGART routines.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/module.h>
@@ -100,7 +102,8 @@ static int amd_create_gatt_pages(int nr_tables)
 		if (retval != 0)
 			break;
 	}
-	amd_irongate_private.num_tables = i;
+	/* all slots: the failing entry is freed too, unused ones are NULL */
+	amd_irongate_private.num_tables = nr_tables;
 	amd_irongate_private.gatt_pages = tables;
 
 	if (retval != 0)
