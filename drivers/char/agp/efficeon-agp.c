@@ -432,7 +432,12 @@ static void agp_efficeon_remove(struct pci_dev *pdev)
 
 static int agp_efficeon_resume(struct device *dev)
 {
+	int index;
+
 	pr_debug(PFX "agp_efficeon_resume()\n");
+	/* the GATT directory is chipset state, lost in suspend: as at init */
+	for (index = 0; index < EFFICEON_L1_SIZE; index++)
+		efficeon_set_l1(index);
 	return efficeon_configure();
 }
 
