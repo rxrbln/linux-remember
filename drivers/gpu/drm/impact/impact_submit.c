@@ -468,7 +468,7 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	struct impact_bo *rbo = ctx->bound_read ? to_impact_bo(ctx->bound_read) : bo;
 	bool pbuf = bo && bo->bank >= 2;
 	struct impact_pane_key k[2];
-	u32 back[2], s[44], n = 0, i, w, h;
+	u32 back[2], s[44], n = 0, i, w, h, tag;
 	int ret;
 
 	back[0] = impact_pane(p, bo, &k[0]);
@@ -484,15 +484,20 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 		h = k[0].did ? p->did[k[0].did].height : p->height;
 	}
 
-	/* 0x7c08 {4, 12}: (index, value, tag) triples, 3n rounded up to even words */
+	/*
+	 * 0x7c08 {4, 12}: (index, value, tag) triples, 3n rounded up to even words.
+	 * Tags are GE addresses: traced 0x318/0x28c/0x28e/0x288 with hq3.u, whose
+	 * blockxy start is 0x28e; they move with the .u (+0x8c for HQ4 [S]).
+	 */
+	tag = p->ge.cfg[4];
 	s[n++] = 0x00007c08;
 	s[n++] = 4;
 	s[n++] = 12;
 	s[n++] = IMP_RAW_BLOCK | 12 * 4;
-	s[n++] = 0x112; s[n++] = 4; s[n++] = 0x318;
-	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = 0x28c;
-	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = 0x28e;
-	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = 0x288;
+	s[n++] = 0x112; s[n++] = 4; s[n++] = tag + 0x8a;
+	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = tag - 2;
+	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = tag;
+	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = tag - 6;
 	s[n++] = 0x0000e43c;
 	if (pbuf)
 		impact_pbuf_window_words(p, bo, s + n);

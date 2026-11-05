@@ -22,10 +22,6 @@ bool impact_modeset;
 module_param_named(modeset, impact_modeset, bool, 0444);
 MODULE_PARM_DESC(modeset, "Program generated timings (MgrasSetTiming) for modes other than the PROM mode [T sequence, S tables] (default off)");
 
-static unsigned int xmap_cfg_rss;
-module_param(xmap_cfg_rss, uint, 0444);
-MODULE_PARM_DESC(xmap_cfg_rss, "boardinfo+0x2c bits for XMAP 0x71d00 bits 21:20 [M] (default 0)");
-
 static bool cmap;
 module_param(cmap, bool, 0444);
 MODULE_PARM_DESC(cmap, "CMAP writes: TrueColor ramp in bank 0x1d at probe, C8 screen palette in bank 0x11, CMAP_LOAD [T X-server sequence, I kernel offsets, M ready bit] (default off)");
@@ -160,18 +156,25 @@ static void impact_mode_to_vfc(const struct drm_display_mode *m, struct impact_v
 	v->vsync_pos = sync_polarity && (m->flags & DRM_MODE_FLAG_PVSYNC);
 }
 
-/* RDRAM layouts in order of preference: two visible buffers with Z, ..., single */
+/*
+ * RDRAM layouts in order of preference: two visible buffers with Z, ..., single.
+ * The PROM mode (prom) is taken in the layout of IRIX's built-in table for the
+ * RSS count: 2 RSS DB32 + Z, 1 RSS Z without DB32 (1280x1024@60 DIB 0x1bb/
+ * 0x37bd/0x124/0x140, drbsize 0x31e, DIR §6.7 [T]; the PROM using it is [I]).
+ */
 static int impact_mode_compile(struct impact_device *p, const struct drm_display_mode *m,
-			       struct impact_vfc_out *o, bool tables)
+			       struct impact_vfc_out *o, bool tables, bool prom)
 {
 	static const bool layout[4][2] = { { 1, 1 }, { 1, 0 }, { 0, 1 }, { 0, 0 } };
 	struct impact_vfc_mode v;
-	int i, ret = -EINVAL;
+	int i = 0, ret = -EINVAL;
 
 	if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_DBLCLK))
 		return -EINVAL;
 	impact_mode_to_vfc(m, &v, p->num_rss);
-	for (i = 0; i < ARRAY_SIZE(layout); i++) {
+	if (prom && p->num_rss == 1)
+		i = 2;
+	for (; i < ARRAY_SIZE(layout); i++) {
 		v.db32 = layout[i][0];
 		v.zbuf = layout[i][1];
 		ret = impact_vfc_compile(&v, o, false);
@@ -226,7 +229,7 @@ int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_m
 	o = kmalloc_obj(*o);
 	if (!o)
 		return -ENOMEM;
-	ret = impact_mode_compile(p, m, o, false);
+	ret = impact_mode_compile(p, m, o, false, false);
 	kfree(o);
 	return ret;
 }
@@ -315,7 +318,8 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_xmap_dib(p, 0x14, o->dib_ctl[2]);
 	impact_xmap_dib(p, 0x18, o->dib_ctl[3]);
 	impact_dcb_wait(p, 8);
-	impact_xmap_write(p, 0, IMP_XMAP_CONFIG, 0x8073f | (xmap_cfg_rss & 3) << 20);
+	/* bits 21:20 = RSS count - 1 (DIR §6.7 [S code, T values 0x8073f/0x18073f]) */
+	impact_xmap_write(p, 0, IMP_XMAP_CONFIG, 0x8073f | ((p->num_rss - 1) & 3) << 20);
 
 	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 	if (!xpath)
@@ -339,7 +343,9 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	t = kzalloc_obj(*t);
 	if (!t)
 		return -ENOMEM;
-	ret = impact_mode_compile(p, m, &t->o, true);
+	/* the X-server path keeps the RDRAM layout: the PROM's while no tables were set */
+	ret = impact_mode_compile(p, m, &t->o, true, !p->mode_tables &&
+				  m->hdisplay == p->width && m->vdisplay == p->height);
 	if (ret) {
 		kfree(t);
 		return ret;
@@ -381,12 +387,31 @@ u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6])
 	if (!o)
 		return n;
 	impact_prom_mode(p, &prom);
-	if (!impact_mode_compile(p, &prom, o, false)) {
+	if (!impact_mode_compile(p, &prom, o, false, true)) {
 		memcpy(banks, o->banks, sizeof(o->banks));
 		n = o->total_banks;
 	}
 	kfree(o);
 	return n;
+}
+
+/* DRBpointers_main of the PROM mode's layout; 0xc8240 (fbdev, 2 RSS [T]) otherwise */
+u32 impact_mode_prom_drb(struct impact_device *p)
+{
+	struct drm_display_mode prom;
+	struct impact_vfc_out *o;
+	u32 drb = 0xc8240;
+
+	if (!p->chip->hq4)
+		return drb;
+	o = kmalloc_obj(*o);
+	if (!o)
+		return drb;
+	impact_prom_mode(p, &prom);
+	if (!impact_mode_compile(p, &prom, o, false, true))
+		drb = o->drb_main;
+	kfree(o);
+	return drb;
 }
 
 u32 impact_mode_banks(struct impact_device *p)

@@ -25,13 +25,37 @@
 
 static bool ge;
 module_param(ge, bool, 0444);
-MODULE_PARM_DESC(ge, "Load sgi/mgras/{hq3.bin,ge11.bin,hq3.u} and enable GE contexts [T downloads, S start word] (default off)");
+MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts [T downloads, S start word] (default off)");
 
 MODULE_FIRMWARE("sgi/mgras/hq3.bin");
 MODULE_FIRMWARE("sgi/mgras/ge11.bin");
 MODULE_FIRMWARE("sgi/mgras/hq3.u");
+MODULE_FIRMWARE("sgi/mgras/hq3_revB.bin");
+MODULE_FIRMWARE("sgi/mgras/ge11_revB.bin");
+MODULE_FIRMWARE("sgi/mgras/hq3_revB.u");
+MODULE_FIRMWARE("sgi/mgras/hq3_revB_HQ4.bin");
+MODULE_FIRMWARE("sgi/mgras/ge11_revB_HQ4.bin");
+MODULE_FIRMWARE("sgi/mgras/hq3_revB_HQ4.u");
 
-/* gfxinit config_args from the first 0x82c bytes of hq3.u (3D §3.5) */
+/*
+ * gfxinit's microcode choice (0x10009278 [S], DIR §6.3): Product ID 2/3
+ * _revB_HQ4; 0/1 _revB with a GE revision > 1, plain otherwise and always
+ * for 2 GE + 1 RSS.  The .u carries the matching config_args (§6.5).
+ */
+static const char *impact_ge_set(struct impact_device *p)
+{
+	if (p->board_class >= 2)
+		return "_revB_HQ4";
+	if (p->ge_rev > 1 && !(p->num_ge == 2 && p->num_rss == 1))
+		return "_revB";
+	return "";
+}
+
+/*
+ * gfxinit config_args from the first 0x82c bytes of the .u (3D §3.5): context
+ * count/base/size, then blockxy start/end, xfrsize, re_fillmode, crambackup,
+ * texmode1, emh_offset, em_screenres; HQ4 .u: every GE address +0x8c (§6.5).
+ */
 static int impact_ge_config(struct impact_device *p, const struct firmware *u)
 {
 	static const u16 off[8] = { 0x94, 0x98, 0x80, 0x180, 0x430, 0x100, 0x42c, 0x49c };
@@ -114,8 +138,8 @@ static const struct {
 };
 
 /*
- * GFX_START after a PROM boot (MgrasStart, kbringup-1ge GFX_START [T]):
- * 0xff04 {numge} and 0x8c04 {1}, HQ control, the switch to the idle
+ * GFX_START after a PROM boot (MgrasStart, kbringup-1ge/2ge [T]):
+ * 0xff04 {GEs} and 0x8c04 {RSS >> 1}, HQ control 0x41084 | GEs, the switch to the idle
  * context 0 (flag 0, zero words), 0xf400, 0xff04 {numge}, 0xf200, then of
  * MgrasInitRasterBackend only MgrasInitRSS: DAC, timing, VC3, XMAP and the
  * RDRAM current calibration (MgrasInitCCR) are the PROM's [I], then
@@ -130,8 +154,8 @@ static int impact_ge_start(struct impact_device *p)
 	if (ret)
 		return ret;
 	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
-	impact_fifo_cmd(p, imp_cmd(0x00008c04, 1));
-	imp_wr32(p, IMP4_HQ_CTL0, 0x41085);
+	impact_fifo_cmd(p, imp_cmd(0x00008c04, p->num_rss >> 1));
+	imp_wr32(p, IMP4_HQ_CTL0, 0x41084 | (p->num_ge & 3));
 	ret = impact_ge_switch_flag(p, 0, 0);
 	if (ret)
 		return ret;
@@ -157,7 +181,7 @@ static int impact_ge_start(struct impact_device *p)
 		else if (impact_init_rss[i].sz == SZ_WH1)
 			v = w1 << 16 | h1;
 		else if (impact_init_rss[i].sz == SZ_TRAM && p->tram_mb == 4)
-			v |= 0x40;	/* info+0x2e == 4 (MgrasInitRSS 0x6440) [S] */
+			v |= 0x40;	/* 4 MiB TRAM (MgrasInitRSS 0x6440 [S], T 0x40440) */
 		impact_fifo_cmd(p, imp_cmd(impact_init_rss[i].hdr, v));
 	}
 	ret = impact_wait_fifo(p, 2);
@@ -166,10 +190,10 @@ static int impact_ge_start(struct impact_device *p)
 	return ret;
 }
 
-/* MgrasInitialize HQ control and interrupt masks before the downloads (3D §3.1) */
+/* MgrasInitialize/MgrasInitHQ: HQ control 0x108c | GEs (0x108d/0x108e [T]), interrupt masks (3D §3.1) */
 static void impact_ge_initialize(struct impact_device *p)
 {
-	imp_wr32(p, IMP4_HQ_CTL0, 0x108c);
+	imp_wr32(p, IMP4_HQ_CTL0, 0x108c | (p->num_ge & 3));
 	imp_wr32(p, IMP4_HQ_CTL1, 0x765b900f);
 	imp_wr32(p, 0x060008, 2);
 	imp_wr32(p, IMP4_HQ_INTR_ACK, 0xffffffff);
@@ -198,13 +222,17 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 	return bad ? -EIO : 0;
 }
 
-/* GE11 microcode: 0x58044 load mode, words to 0x58040, busy 0x20200 bit 0 (3D §3.3) */
-static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw)
+/*
+ * GE11 microcode of GE n: HQ control 0x108c | GEs | 0x20 | n << 4 (0x10ad;
+ * 0x10ae/0x10be [T DIR §6.7]), 0x58044 load mode, words to 0x58040, busy
+ * 0x20200 bit 0 (3D §3.3).  The same file for every GE.
+ */
+static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw, u32 n)
 {
 	u32 i;
 	ktime_t end;
 
-	imp_wr32(p, IMP4_HQ_CTL0, imp_rd32(p, IMP4_HQ_CTL0) | 0x20);
+	imp_wr32(p, IMP4_HQ_CTL0, 0x108c | (p->num_ge & 3) | 0x20 | n << 4);
 	imp_wr32(p, IMP4_HQ_CTL1, imp_rd32(p, IMP4_HQ_CTL1) | 0x40);
 	imp_wr32(p, IMP4_GE_UCODE_ADDR, 0x00200000);
 	for (i = 0; i < GE11_BIN_SIZE / 4; i++) {
@@ -224,14 +252,26 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 int impact_ge_init(struct impact_device *p)
 {
 	const struct firmware *hq = NULL, *ge11 = NULL, *u = NULL;
+	const char *set;
+	char name[3][40];
+	u32 n;
 	int ret;
 
 	if (!ge || !p->chip->hq4)
 		return 0;
-	if (firmware_request_nowarn(&hq, "sgi/mgras/hq3.bin", p->dev) ||
-	    firmware_request_nowarn(&ge11, "sgi/mgras/ge11.bin", p->dev) ||
-	    firmware_request_nowarn(&u, "sgi/mgras/hq3.u", p->dev)) {
-		drm_info(&p->drm, "no IRIX microcode in sgi/mgras/, 3D disabled\n");
+	if (!p->num_ge) {
+		drm_info(&p->drm, "no GE on the board, 3D disabled\n");
+		return 0;
+	}
+	set = impact_ge_set(p);
+	snprintf(name[0], sizeof(name[0]), "sgi/mgras/hq3%s.bin", set);
+	snprintf(name[1], sizeof(name[1]), "sgi/mgras/ge11%s.bin", set);
+	snprintf(name[2], sizeof(name[2]), "sgi/mgras/hq3%s.u", set);
+	if (firmware_request_nowarn(&hq, name[0], p->dev) ||
+	    firmware_request_nowarn(&ge11, name[1], p->dev) ||
+	    firmware_request_nowarn(&u, name[2], p->dev)) {
+		drm_info(&p->drm, "no IRIX microcode %s, %s, %s: 3D disabled\n",
+			 name[0], name[1], name[2]);
 		goto out;
 	}
 	if (hq->size != HQ3_BIN_SIZE || ge11->size != GE11_BIN_SIZE || u->size < HQ3_U_MIN) {
@@ -240,7 +280,7 @@ int impact_ge_init(struct impact_device *p)
 		goto out;
 	}
 	if (impact_ge_config(p, u)) {
-		drm_err(&p->drm, "hq3.u: no usable context configuration\n");
+		drm_err(&p->drm, "%s: no usable context configuration\n", name[2]);
 		goto out;
 	}
 
@@ -250,10 +290,10 @@ int impact_ge_init(struct impact_device *p)
 		impact_ge_initialize(p);
 		ret = impact_ge_load_hq(p, hq);
 	}
-	if (!ret) {
+	if (!ret)
 		p->ge.hq_loaded = true;
-		ret = impact_ge_load_ge11(p, ge11);
-	}
+	for (n = 0; !ret && n < p->num_ge; n++)
+		ret = impact_ge_load_ge11(p, ge11, n);
 	if (!ret) {
 		p->ge.ge_loaded = true;
 		ret = impact_ge_start(p);
@@ -265,9 +305,9 @@ int impact_ge_init(struct impact_device *p)
 		p->ge.eram_init = true;
 	}
 	mutex_unlock(&p->hw_lock);
-	drm_info(&p->drm, "HQ3/GE11 microcode %s, %u GE contexts at 0x%x size 0x%x\n",
-		 p->ge.ge_loaded ? "loaded" : "failed", p->ge.ctx_count - 1,
-		 p->ge.ctx_base, p->ge.ctx_size);
+	drm_info(&p->drm, "microcode set \"%s\" %s for %u GE, %u GE contexts at 0x%x size 0x%x, emh 0x%x\n",
+		 set, p->ge.ge_loaded ? "loaded" : "failed", p->num_ge, p->ge.ctx_count - 1,
+		 p->ge.ctx_base, p->ge.ctx_size, p->ge.cfg[10]);
 out:
 	release_firmware(u);
 	release_firmware(ge11);

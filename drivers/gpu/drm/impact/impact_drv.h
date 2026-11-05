@@ -116,7 +116,7 @@ struct impact_mode_tables;
 
 struct impact_ge {
 	bool hq_loaded, ge_loaded;
-	u32 cfg[12];		/* config_args from hq3.u (3D §3.5) */
+	u32 cfg[12];		/* config_args from the .u (3D §3.5, DIR §6.5) */
 	u32 ctx_count, ctx_base, ctx_size;
 	unsigned long slot_mask;	/* free slots, slot 0 reserved */
 	u32 current_slot;	/* GE context in the board, 0: none */
@@ -136,7 +136,9 @@ struct impact_device {
 	phys_addr_t mmio_phys;
 	u32 cfifo;		/* user port offset in use */
 	u32 num_ge, num_rss;
-	u32 tram_mb;		/* MgrasGatherInfo info+0x2d [S] */
+	u32 tram_mb;		/* MgrasGatherInfo info+0x2d: TRAM MiB per RSS [S] */
+	u32 board_class;	/* Product ID, info+0x28: 0/1 Indigo2 type, 2/3 Octane [I] */
+	u32 ge_rev;		/* GE revision (ge_rev=), 0: unknown */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
 
@@ -364,6 +366,7 @@ void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v);
 void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n);
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term);
 u32 impact_mode_banks(struct impact_device *p);
+u32 impact_mode_prom_drb(struct impact_device *p);
 u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);
 struct drm_color_lut;

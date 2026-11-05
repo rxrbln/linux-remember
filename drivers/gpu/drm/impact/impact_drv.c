@@ -34,6 +34,10 @@ static bool boardinfo = true;
 module_param(boardinfo, bool, 0444);
 MODULE_PARM_DESC(boardinfo, "RSS count and TRAM size from the board configuration bits (MgrasGatherInfo) [S] (default on)");
 
+static unsigned int ge_rev;
+module_param(ge_rev, uint, 0444);
+MODULE_PARM_DESC(ge_rev, "GE revision as IRIX gfxinfo prints it (GE11 rev A = 1, B = 2, GE12 >= 3): board name and, on Product ID 0/1 boards, the _revB microcode (default 0: unknown)");
+
 static bool vendor_port;
 module_param(vendor_port, bool, 0444);
 MODULE_PARM_DESC(vendor_port, "HQ4 user command port at the IRIX offset +0x120400 instead of the fbdev +0x020400 (default off)");
@@ -215,26 +219,49 @@ static const struct drm_driver impact_driver = {
 };
 
 /*
- * MgrasGatherInfo [S 0xbbc..0x1094, DIR §3.1]: c = B+0x72488 >> 24 (GEs 1:0,
- * class 6:5), t = B+0x72408 >> 24 (RSS/TRAM codes).  Class 1: one RSS, no
- * TRAM; class 0: t[6:4] 3 or 7 one RSS else two, TRAM code 1 << t[1:0] per
- * RSS; class >= 2: RSS = GEs, TRAM 4 unless the code is 3.  info+0x2d (TRAM
- * of RSS 0) is taken as MB [I].  Read at probe, before the driver writes
- * 0x72408; whether the PROM leaves the probe or an echo of its own write
- * there is open (the emulator's 2 RSS came from such an echo [M]).
+ * hinv's "Graphics board" name from GE/RE/TRAM counts and the architecture
+ * (DIR §6.2 [S]): HQ3 Indigo2 names, HQ4 Octane names, the E-series (MOT)
+ * for GE revision >= 3 (GE12).
+ */
+static const char *impact_board_name(struct impact_device *p, int arch, char *buf, size_t n)
+{
+	static const char * const names[4][3] = {
+		{ "Solid Impact", "SI", "ESI" },
+		{ "High Impact", "SI with texture option", "ESI with texture option" },
+		{ "Super Solid Impact", "SSI", "ESSI" },
+		{ "Maximum Impact", "MXI", "EMXI" },
+	};
+	const char *name = "Impact";
+
+	if (p->num_ge == 1 && p->num_rss == 1)
+		name = names[!!p->tram_mb][arch];
+	else if (p->num_ge == 2 && p->num_rss == 2)
+		name = names[2 + !!p->tram_mb][arch];
+	else if (p->num_ge == 2 && p->num_rss == 1 && p->tram_mb)
+		name = "High-AA Impact";
+	snprintf(buf, n, "%s%s", name, !arch && p->tram_mb >= 3 ? "/TRAM option card" : "");
+	return buf;
+}
+
+/*
+ * MgrasGatherInfo [S 0xbbc..0x1094, DIR §3.1, §6.1; same decode on IP22/IP28
+ * and IP30]: c = probe byte at VC3 +0x488 (GEs 1:0, Product ID 6:5), t = VC3
+ * +0x408 (RSS/TRAM codes).  Product ID 1: one RSS, no TRAM; 0: t[6:4] 3 or 7
+ * one RSS else two, TRAM 1 << t[1:0] MiB per RSS; >= 2: RSS = GEs, TRAM 4 MiB
+ * unless the code is 3.  Read at probe, without IRIX's HQ reset before it;
+ * whether the PROM leaves the probe or an echo of its own write is open.
  */
 static void impact_board_info(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk, cls, rss, t34 = 7, t0 = 0, t1 = 0;
+	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk = imp_rd8(p, c->vc3 + 0x408);
+	u32 cls = (cfg >> 5) & 3, rss, t34 = 7, t0 = 0, t1 = 0;
+	char name[80], a[32], b[32];
 
-	/* board config byte as the fbdev driver reads it; RSS count = GE count there */
 	p->num_ge = cfg & 3;
 	p->num_rss = max(p->num_ge, 1u);
-	if (!c->hq4)
-		return;
-	clk = imp_rd8(p, c->vc3 + 0x408);
-	cls = (cfg >> 5) & 3;
+	p->board_class = cls;
+	p->ge_rev = ge_rev;
 	if (cls == 1) {
 		rss = 1;
 	} else if (cls == 0) {
@@ -249,15 +276,25 @@ static void impact_board_info(struct impact_device *p)
 		t0 = (clk & 3) == 3 ? 0 : 4;
 		t1 = ((clk >> 2) & 3) == 3 ? 0 : 4;
 	}
-	drm_info(&p->drm, "board config 0x%02x, clock config 0x%02x: class %u, %u GE, %u RSS (t[6:4] %u), TRAM codes %u/%u%s\n",
+	drm_info(&p->drm, "board config 0x%02x, clock config 0x%02x: Product ID %u, %u GE, %u RSS (t[6:4] %u), TRAM %u/%u MiB%s\n",
 		 cfg, clk, cls, p->num_ge, rss, t34, t0, t1, boardinfo ? "" : " (ignored)");
-	/* IRIX reports unequal TRAMs of two RSS (cmn_err 0xab1/0xab2) and keeps RSS 0's */
+	/* cmn_err 0xab1/0xab2 "TRAM mismatch detected"; IRIX keeps RSS-A's code */
 	if (rss == 2 && t0 != t1)
-		drm_warn(&p->drm, "RSS TRAM codes differ (%u/%u)\n", t0, t1);
-	if (!boardinfo)
-		return;
-	p->num_rss = max(rss, 1u);
-	p->tram_mb = t0;
+		drm_warn(&p->drm, "TRAM mismatch detected (%u/%u MiB), check TRAM numbers and seating\n", t0, t1);
+	if (boardinfo) {
+		p->num_rss = max(rss, 1u);
+		p->tram_mb = t0;
+	}
+	/* IP30 inventory arch HQ4, or MOT for a GE12 (GE revision >= 3, ge_rev=) */
+	if (!c->hq4)
+		impact_board_name(p, 0, name, sizeof(name));
+	else if (p->ge_rev)
+		impact_board_name(p, p->ge_rev >= 3 ? 2 : 1, name, sizeof(name));
+	else
+		snprintf(name, sizeof(name), "%s (%s with a GE12)",
+			 impact_board_name(p, 1, a, sizeof(a)), impact_board_name(p, 2, b, sizeof(b)));
+	drm_info(&p->drm, "Graphics board: %s, GL_RENDERER IMPACT/%u/%u/%u\n", name,
+		 p->num_ge, p->num_rss, p->tram_mb);
 }
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
@@ -292,7 +329,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->width = 1280;
 	p->height = 1024;
 	p->dib_topscan = 0x3ff;	/* PROM 1024 lines, mgrasBlackCmap's value [T] */
-	p->drb_draw = 0xc8240;
+	p->drb_draw = impact_mode_prom_drb(p);
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 
 	impact_rss_init(p);
