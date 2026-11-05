@@ -2,6 +2,8 @@
  * Nvidia AGPGART routines.
  * Based upon a 2.4 agpgart diff by the folks from NVIDIA, and hacked up
  * to work in 2.5 by Dave Jones.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/module.h>
@@ -153,13 +155,14 @@ static int nvidia_configure(void)
 	pci_read_config_dword(agp_bridge->dev, NVIDIA_0_APSIZE, &temp);
 	pci_write_config_dword(agp_bridge->dev, NVIDIA_0_APSIZE, temp | 0x100);
 
-	/* map aperture */
-	apbase_phys = pci_resource_start(agp_bridge->dev, AGP_APERTURE_BAR);
-	nvidia_private.aperture =
-		(volatile u32 __iomem *) ioremap(apbase_phys, 33 * PAGE_SIZE);
-
-	if (!nvidia_private.aperture)
-		return -ENOMEM;
+	/* map aperture, once: resume configures again */
+	if (!nvidia_private.aperture) {
+		apbase_phys = pci_resource_start(agp_bridge->dev, AGP_APERTURE_BAR);
+		nvidia_private.aperture =
+			(volatile u32 __iomem *) ioremap(apbase_phys, 33 * PAGE_SIZE);
+		if (!nvidia_private.aperture)
+			return -ENOMEM;
+	}
 
 	return 0;
 }
@@ -179,6 +182,7 @@ static void nvidia_cleanup(void)
 
 	/* unmap aperture */
 	iounmap((void __iomem *) nvidia_private.aperture);
+	nvidia_private.aperture = NULL;
 
 	/* restore previous aperture size */
 	previous_size = A_SIZE_8(agp_bridge->previous_size);
