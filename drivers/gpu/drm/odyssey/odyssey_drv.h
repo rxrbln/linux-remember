@@ -258,6 +258,9 @@ struct odsy_device {
 	u32 rev;			/* strap 27..24 */
 	u64 mem_bytes;
 	bool ucode;			/* our GFX_INITIALIZE ran */
+	struct odsy_trace *trace;	/* NULL: off */
+	u32 trace_ctx;			/* submitter of the stores being made */
+	u64 trace_client;
 	bool irq;			/* widget interrupts routed through HEART */
 	bool dead;			/* fatal flag or Xtalk error: board stopped */
 	int virq[ODSY_NIRQ];
@@ -337,13 +340,30 @@ struct odsy_device {
 #define to_odsy(d)	container_of(d, struct odsy_device, drm)
 #define to_odsy_bo(o)	container_of(o, struct odsy_bo, base)
 
+/* write trace (odyssey_trace.c) */
+enum { ODSY_TR_USER, ODSY_TR_KERNEL, ODSY_TR_CTX, ODSY_TR_DBE, ODSY_TR_MMIO, ODSY_TR_MEM, ODSY_TR_MARK };
+struct odsy_trace;
+void __odsy_trace_store(struct odsy_device *odsy, int kind, u32 off, u32 size, u64 val);
+void odsy_trace_mem(struct odsy_device *odsy, u64 bus, const void *p, u32 n);
+int odsy_trace_mark(struct odsy_device *odsy, struct drm_file *file, u64 uptr, u32 ndw);
+int odsy_trace_init(struct odsy_device *odsy);
+void odsy_trace_debugfs(struct odsy_device *odsy);
+void odsy_trace_fini(struct odsy_device *odsy);
+
 static inline u32 odsy_rd(struct odsy_device *odsy, u32 off)
 {
 	return __raw_readl(odsy->mmio + off);
 }
 
+static inline void odsy_trace_store(struct odsy_device *odsy, int kind, u32 off, u32 size, u64 val)
+{
+	if (unlikely(odsy->trace))
+		__odsy_trace_store(odsy, kind, off, size, val);
+}
+
 static inline void odsy_wr(struct odsy_device *odsy, u32 off, u32 val)
 {
+	odsy_trace_store(odsy, ODSY_TR_MMIO, off, 4, val);
 	__raw_writel(val, odsy->mmio + off);
 	wmb();
 }

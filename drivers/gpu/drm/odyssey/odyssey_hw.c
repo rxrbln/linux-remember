@@ -65,8 +65,11 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 			ret = odsy_wait_cfifo(odsy);
 		if (ret)
 			return ret;
-		for (j = i; j < n && j < i + CHUNK; j++)
+		for (j = i; j < n && j < i + CHUNK; j++) {
+			odsy_trace_store(odsy, port == ODSY_USER_PORT ? ODSY_TR_USER : ODSY_TR_KERNEL,
+					 port, 4, w[j]);
 			__raw_writel(w[j], p);
+		}
 		wmb();
 	}
 	return 0;
@@ -114,6 +117,7 @@ int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n)
 
 static void odsy_dbe_store(struct odsy_device *odsy, u32 hi, u32 lo)
 {
+	odsy_trace_store(odsy, ODSY_TR_DBE, ODSY_DBE_PORT, 8, (u64)hi << 32 | lo);
 	__raw_writeq((u64)hi << 32 | lo, odsy->mmio + ODSY_DBE_PORT);
 }
 

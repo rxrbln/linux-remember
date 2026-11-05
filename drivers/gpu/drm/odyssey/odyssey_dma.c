@@ -201,6 +201,9 @@ static int odsy_dma_submit(struct odsy_device *odsy, const struct odsy_xfer_desc
 	}
 	odsy_dma_build(d, h, off, op->desc, &ndesc);
 	wmb();
+	for (i = 0; i < ndesc; i++)
+		odsy_trace_mem(odsy, op->desc_bus + i * ODSY_DESC_SIZE,
+			       op->desc + i * ODSY_DESC_SIZE, ODSY_DESC_SIZE);
 	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
 	if (ret)
 		goto err;

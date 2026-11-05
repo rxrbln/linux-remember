@@ -181,6 +181,12 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 
 	if (READ_ONCE(odsy->dead))
 		return -EIO;
+	if (a->flags & ODYSSEY_SUBMIT_FLAG_MARK) {
+		if (a->flags != ODYSSEY_SUBMIT_FLAG_MARK || a->restore_ndw || a->nbos)
+			return -EINVAL;
+		a->fence = 0;
+		return odsy_trace_mark(odsy, file, a->cmds, a->ndw);
+	}
 	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
 	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
 	    a->buffers & ~0xfu)
@@ -242,6 +248,8 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 
 	mutex_lock(&odsy->submit_lock);
+	odsy->trace_ctx = ctx ? ctx->id : 0;
+	odsy->trace_client = file->client_id;
 	ctx_switch = odsy->cur_ctx != (ctx ? ctx->id : 0);
 	run_restore = ctx && ctx->restore && (ctx_switch || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
 	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + 3 + a->ndw + 3, sizeof(u32),
@@ -303,6 +311,8 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		read->last_use[ODSY_PORT_USER] = seq;
 	a->fence = seq << 1 | ODSY_PORT_USER;
 out_unlock:
+	odsy->trace_ctx = 0;
+	odsy->trace_client = 0;
 	mutex_unlock(&odsy->submit_lock);
 	mutex_unlock(&of->lock);
 out:

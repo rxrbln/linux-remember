@@ -185,11 +185,15 @@ static int odsy_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 	ret = odsy_identify(odsy);
+	if (!ret)
+		ret = odsy_trace_init(odsy);
 	if (ret)
 		return ret;
 	ret = odsy_hw_init(odsy);
-	if (ret)
+	if (ret) {
+		odsy_trace_fini(odsy);
 		return ret;
+	}
 	if (odsy_ucode_load) {
 		ret = odsy_ucode_init(odsy);
 		if (ret)
@@ -230,6 +234,7 @@ static int odsy_probe(struct platform_device *pdev)
 		goto err_poll;
 	drm_info(drm, "%s, DMA host write region at %pad%s\n", odsy->compositor ? "compositor" : "no compositor",
 		 &odsy->hwr_bus, odsy->fc ? ", user port flow control" : "");
+	odsy_trace_debugfs(odsy);
 	drm_client_setup(drm, NULL);
 	return 0;
 
@@ -244,6 +249,7 @@ err_irq:
 	if (odsy->irq)
 		odsy_irq_fini(odsy);
 	odsy_hw_fini(odsy);
+	odsy_trace_fini(odsy);
 	return ret;
 }
 
@@ -263,6 +269,7 @@ static void odsy_remove(struct platform_device *pdev)
 	odsy_mm_fini(odsy);
 	odsy_i2c_fini(odsy);
 	odsy_hw_fini(odsy);
+	odsy_trace_fini(odsy);
 }
 
 static void odsy_shutdown(struct platform_device *pdev)
