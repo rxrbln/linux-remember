@@ -92,9 +92,9 @@ static int impact_primary_atomic_check(struct drm_plane *plane, struct drm_atomi
 	if (!impact_fb_is_board(ps->fb))
 		return 0;
 
-	/* board scanout: a whole bank of DID 0 at the mode size */
+	/* board scanout: a whole screen bank (0/1) of DID 0 at the mode size */
 	bo = to_impact_bo(ps->fb->obj[0]);
-	if (bo->did || bo->x || bo->y || bo->width != cs->mode.hdisplay ||
+	if (bo->did || bo->bank >= 2 || bo->x || bo->y || bo->width != cs->mode.hdisplay ||
 	    bo->height != cs->mode.vdisplay || ps->src_x || ps->src_y)
 		return -EINVAL;
 	return 0;

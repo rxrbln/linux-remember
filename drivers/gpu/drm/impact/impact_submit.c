@@ -437,19 +437,29 @@ static int impact_restore_window(struct impact_device *p)
  */
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
 {
-	u32 did = ctx->bound ? to_impact_bo(ctx->bound)->did : 0;
+	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
+	bool pbuf = bo && bo->bank >= 2;
+	u32 did = bo ? bo->did : 0;
 	struct impact_did *d = &p->did[did];
 	s64 gen = atomic64_read(&d->gen);
+	u64 bo_id = pbuf ? bo->id : 0;
 	u32 w = did ? d->width : p->width, h = did ? d->height : p->height;
 	u32 back, s[44], n = 0, i;
 	unsigned long flags;
 	int ret;
 
-	if (!switched && ctx->win_did == did && ctx->win_gen == gen)
+	if (!switched && ctx->win_did == did && ctx->win_gen == gen && ctx->win_bo == bo_id)
 		return 0;
-	spin_lock_irqsave(&p->swap_lock, flags);
-	back = d->bank ^ 1;
-	spin_unlock_irqrestore(&p->swap_lock, flags);
+	if (pbuf) {
+		/* the bound object is the drawing bank of its pair [I] */
+		back = bo->bank & 1;
+		w = bo->width;
+		h = bo->height;
+	} else {
+		spin_lock_irqsave(&p->swap_lock, flags);
+		back = d->bank ^ 1;
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+	}
 
 	/* 0x7c08 {4, 13}: (index, value, tag) triples + trailing 0, padded */
 	s[n++] = 0x00007c08;
@@ -463,7 +473,10 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	s[n++] = 0;
 	s[n++] = 0;
 	s[n++] = 0x0000e43c;
-	impact_did_window_words(p, did, s + n);
+	if (pbuf)
+		impact_pbuf_window_words(p, bo, s + n);
+	else
+		impact_did_window_words(p, did, s + n);
 	n += 15;
 	ret = impact_fifo_stream(p, s, n);
 	if (ret)
@@ -480,6 +493,7 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	imp_wr32(p, p->chip->flags, 0x00100000);
 	ctx->win_did = did;
 	ctx->win_gen = gen;
+	ctx->win_bo = bo_id;
 	return 0;
 }
 
@@ -701,15 +715,23 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 	return 0;
 }
 
-static bool impact_file_owns_did(struct impact_file *f, u32 did)
+/* 1: a context of the file renders to a window bank of the DID, -1: only pbuffers */
+static int impact_file_owns_did(struct impact_file *f, u32 did)
 {
 	struct impact_ctx *ctx;
 	unsigned long id;
+	int r = 0;
 
-	xa_for_each(&f->ctxs, id, ctx)
-		if (ctx->bound && to_impact_bo(ctx->bound)->did == did)
-			return true;
-	return false;
+	xa_for_each(&f->ctxs, id, ctx) {
+		struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
+
+		if (!bo || bo->did != did)
+			continue;
+		if (bo->bank < 2)
+			return 1;
+		r = -1;
+	}
+	return r;
 }
 
 int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
@@ -724,8 +746,15 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 
 	if (args->did > p->num_dids || args->flags & ~IMPACT_SWAP_ASYNC)
 		return -EINVAL;
-	if (!drm_is_current_master(file) && !impact_file_owns_did(file->driver_priv, args->did))
-		return -EACCES;
+	if (!drm_is_current_master(file)) {
+		int own = impact_file_owns_did(file->driver_priv, args->did);
+
+		/* pbuffer swaps are a name exchange in the X server */
+		if (own < 0)
+			return -EINVAL;
+		if (!own)
+			return -EACCES;
+	}
 
 	e = kzalloc_obj(*e);
 	if (!e)

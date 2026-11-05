@@ -356,24 +356,36 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 }
 
 /* DRB_total_bank_count of the mode (mgras.def banks [S], 4 at 1280x1024 DB32 Z [T]) */
-u32 impact_mode_banks(struct impact_device *p)
+u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6])
 {
 	struct drm_display_mode prom;
 	struct impact_vfc_out *o;
 	u32 n = 2;
 
-	if (p->mode_tables)
+	memset(banks, 0, 6 * sizeof(*banks));
+	if (p->mode_tables) {
+		memcpy(banks, p->mode_tables->o.banks, sizeof(p->mode_tables->o.banks));
 		return p->mode_tables->o.total_banks;
+	}
 	if (!p->chip->hq4)
 		return n;
 	o = kmalloc_obj(*o);
 	if (!o)
 		return n;
 	impact_prom_mode(p, &prom);
-	if (!impact_mode_compile(p, &prom, o, false))
+	if (!impact_mode_compile(p, &prom, o, false)) {
+		memcpy(banks, o->banks, sizeof(o->banks));
 		n = o->total_banks;
+	}
 	kfree(o);
 	return n;
+}
+
+u32 impact_mode_banks(struct impact_device *p)
+{
+	u32 banks[6];
+
+	return impact_mode_drb_banks(p, banks);
 }
 
 void impact_mode_fini(struct impact_device *p)

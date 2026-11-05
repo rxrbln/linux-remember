@@ -63,8 +63,9 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 	size_t size;
 	int ret;
 
-	if (!args->width || !args->height || args->bank >= 2 ||
-	    args->did > p->num_dids ||
+	/* banks >= 2: pbuffer pairs {2 + 2k, 3 + 2k} of the screen (RE-PHASE2 §1.5) */
+	if (!args->width || !args->height || args->did > p->num_dids ||
+	    (args->bank >= 2 && (args->did || (args->bank | 1) >= impact_mode_banks(p))) ||
 	    args->x + args->width > p->width || args->y + args->height > p->height)
 		return -EINVAL;
 

@@ -289,19 +289,13 @@ static void impact_did_clip_words(struct impact_device *p, int x1, int y1, int x
  * pointers, 0, read XYWIN, read DRB pointers.  The hardware has four clip
  * rectangles; more visible rectangles are merged into four bands [I].
  */
-void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
+static void impact_window_words(struct impact_device *p, int x, int y, int ht,
+				const struct drm_impact_rect *rects, int nr, u32 drb, u32 w[15])
 {
-	struct impact_did *d = &p->did[did];
-	int x = did ? d->x : 0, y = did ? d->y : 0;
-	int ht = did ? d->height : p->height;
-	int by = (int)p->height - (y + ht), i, nr;
+	int by = (int)p->height - (y + ht), i;
 	u32 xw[4] = { 0 }, yw[4] = { 0 }, winmode = 0x10;
 
-	nr = did ? d->nr_rects : 1;
-	if (!did) {
-		impact_did_clip_words(p, 0, 0, p->width, p->height, &xw[0], &yw[0]);
-		winmode |= 1;
-	} else if (!nr) {
+	if (!nr) {
 		/* invisible: one empty rectangle (min > max) [I] */
 		xw[0] = 1 << 16;
 		yw[0] = 1 << 16;
@@ -309,18 +303,14 @@ void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
 	} else {
 		int per = DIV_ROUND_UP(nr, 4);
 
-		if (nr > 4)
-			drm_dbg_driver(&p->drm, "DID %u: %d visible rectangles, clip merged\n", did, nr);
 		for (i = 0; i < 4 && i * per < nr; i++) {
 			int k, x1 = INT_MAX, y1 = INT_MAX, x2 = INT_MIN, y2 = INT_MIN;
 
 			for (k = i * per; k < min((i + 1) * per, nr); k++) {
-				const struct drm_impact_rect *r = &d->rects[k];
-
-				x1 = min(x1, x + r->x1);
-				y1 = min(y1, y + r->y1);
-				x2 = max(x2, x + r->x2);
-				y2 = max(y2, y + r->y2);
+				x1 = min(x1, x + rects[k].x1);
+				y1 = min(y1, y + rects[k].y1);
+				x2 = max(x2, x + rects[k].x2);
+				y2 = max(y2, y + rects[k].y2);
 			}
 			impact_did_clip_words(p, x1, y1, x2, y2, &xw[i], &yw[i]);
 			winmode |= BIT(i);
@@ -334,11 +324,41 @@ void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
 		w[3 + 2 * i] = xw[3 - i];
 		w[4 + 2 * i] = yw[3 - i];
 	}
-	/* windows take DRBpointers_main (compute_drb_pointers 0x31ac [S]) */
-	w[11] = p->drb_draw;
+	w[11] = drb;
 	w[12] = 0;
 	w[13] = w[0];
-	w[14] = p->drb_draw;
+	w[14] = drb;
+}
+
+/* Windows take DRBpointers_main (compute_drb_pointers 0x31ac [S], T 0xc8240) */
+void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
+{
+	struct impact_did *d = &p->did[did];
+	struct drm_impact_rect screen = { 0, 0, p->width, p->height };
+
+	if (!did) {
+		impact_window_words(p, 0, 0, p->height, &screen, 1, p->drb_draw, w);
+		return;
+	}
+	if (d->nr_rects > 4)
+		drm_dbg_driver(&p->drm, "DID %u: %u visible rectangles, clip merged\n", did,
+			       d->nr_rects);
+	impact_window_words(p, d->x, d->y, d->height, d->rects, d->nr_rects, p->drb_draw, w);
+}
+
+/*
+ * Pbuffer bank pair P = {first, first + 1}: DRBPOINTERS = DRB_banks[first + 1]
+ * | DRB_banks[first] << 10 (compute_drb_pointers, DIR §1.6 [T]); origin and
+ * the one clip rectangle are the object's rectangle.
+ */
+void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15])
+{
+	struct drm_impact_rect r = { 0, 0, bo->width, bo->height };
+	u32 banks[6], first = bo->bank & ~1u, drb = 0;
+
+	if (impact_mode_drb_banks(p, banks) > first + 1)
+		drb = (banks[first + 1] & 0x3ff) | (banks[first] & 0x3ff) << 10;
+	impact_window_words(p, bo->x, bo->y, bo->height, &r, 1, drb, w);
 }
 
 void impact_did_fini(struct impact_device *p)

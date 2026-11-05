@@ -203,6 +203,7 @@ struct impact_ctx {
 	struct drm_gem_object *bound;
 	u32 win_did;		/* window state loaded for this DID and generation */
 	s64 win_gen;
+	u64 win_bo;		/* or for this pbuffer object */
 	struct impact_eram eram[IMPACT_ERAM_RES];
 };
 
@@ -325,6 +326,7 @@ void impact_did_layout(struct impact_device *p, u32 h);
 int impact_did_update(struct impact_device *p);
 void __impact_did_show(struct impact_device *p);
 void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15]);
+void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15]);
 void impact_did_fini(struct impact_device *p);
 
 /* impact_irq.c */
@@ -342,6 +344,7 @@ void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v);
 void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n);
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term);
 u32 impact_mode_banks(struct impact_device *p);
+u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);
 struct drm_color_lut;
 void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
