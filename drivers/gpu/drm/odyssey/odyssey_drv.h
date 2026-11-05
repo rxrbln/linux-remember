@@ -48,7 +48,16 @@
 
 /* widget registers (3D §1, MEM §1-3, reset-flow analysis) */
 #define ODSY_WID_ID		0x000004	/* rev 31..28, part 27..12 */
+#define ODSY_WID_STATUS		0x00000c
 #define ODSY_WID_CONTROL	0x000024
+#define ODSY_INTDEST_UPPER	0x000034	/* error interrupt: vector 31..24, target 19..16 */
+#define ODSY_INTDEST_LOWER	0x00003c	/* its Xtalk address, low 32 bits */
+#define ODSY_WID_ERR_CMD	0x000044
+#define ODSY_INT_5C		0x00005c
+#define ODSY_INT1_DEST		0x001044	/* flag/DMA/retrace/Ssync: target 28..25 */
+#define ODSY_INT1_ADDR		0x00104c
+#define ODSY_INT1_VECTORS	0x001054	/* Ssync, retrace, DMA, flag bytes */
+#define ODSY_INT_105C		0x00105c
 #define ODSY_FLAGS_EN		0x001004	/* written by odsyReset (T) */
 #define ODSY_FLAGS		0x001014	/* raw flags (S: DMA_DONE_FLAG 0x800 ...) */
 #define ODSY_FLAGS_CLR		0x00101c
@@ -65,7 +74,7 @@
 #define ODSY_FC_DETACH		0x00107c	/* 1 before detach, 0 after attach (T) */
 #define ODSY_PULSE		0x001084
 #define ODSY_SWAP_TOGGLE	0x0010b4	/* per slot (MEM §2.2, S/M) */
-#define ODSY_RETRACE_MASK	0x0010bc
+#define ODSY_SWAP_GROUP_MASK	0x0010bc	/* per swap slot, swap groups (not an IRQ enable) */
 #define ODSY_SWAP_SET		0x0010c4
 #define ODSY_SWAP_CLR		0x0010cc
 #define ODSY_SWAP_STATE		0x0010d4
@@ -148,6 +157,11 @@
 #define ODSY_UNIT		16	/* bytes per board address unit (MEM §1.1) */
 #define ODSY_FB_BASE_UNIT	0x2000	/* ConfigFb main base (MEM §1.2) */
 #define ODSY_SWAP_SLOT		0	/* first swap slot (T: gl-retrace, x-gl-share) */
+#define ODSY_GAMMA_SIZE		4096	/* 12-bit channel values of the 0x1a00 ramp */
+#define ODSY_FLAGS_FATAL	0x39f02587	/* odsyFlagInterrupt teardown mask (T) */
+#define ODSY_FLAGS_ENABLE	0x79e4259e	/* +0x1034 at init (T) */
+
+enum { ODSY_IRQ_ERROR, ODSY_IRQ_FLAG, ODSY_IRQ_DMA, ODSY_IRQ_RETRACE, ODSY_IRQ_SSYNC, ODSY_NIRQ };
 
 enum odsy_port {
 	ODSY_PORT_KERNEL,
@@ -240,6 +254,12 @@ struct odsy_device {
 	u32 rev;			/* strap 27..24 */
 	u64 mem_bytes;
 	bool ucode;			/* our GFX_INITIALIZE ran */
+	bool irq;			/* widget interrupts routed through HEART */
+	bool dead;			/* fatal flag or Xtalk error: board stopped */
+	int virq[ODSY_NIRQ];
+	u32 int34, int1044;		/* shadows for odsyDisableInterrupts */
+	atomic_t retraces;
+	wait_queue_head_t fence_wq;
 
 	struct mutex hw_lock;		/* DBE port, kernel port */
 	struct mutex submit_lock;	/* user port, fences, contexts */
@@ -264,6 +284,10 @@ struct odsy_device {
 
 	/* display */
 	struct drm_plane primary;
+	struct drm_plane cursor;
+	bool cursor_once;		/* control 3 instead of 1 after the first display */
+	bool cursor_shown;
+	u32 cursor_image[128], cursor_mask[64], cursor_color[2];	/* loaded */
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -325,6 +349,7 @@ int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
 int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
 u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);
 u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port);
+u32 odsy_slot_word(struct odsy_device *odsy, enum odsy_port port);
 bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq);
 int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns);
 int odsy_ucode_init(struct odsy_device *odsy);
@@ -336,6 +361,15 @@ int odsy_pll_write(struct odsy_device *odsy, u8 addr, u8 reg, u8 val);
 
 /* odyssey_kms.c */
 int odsy_kms_init(struct odsy_device *odsy);
+void odsy_retrace(struct odsy_device *odsy);
+
+/* odyssey_cursor.c */
+int odsy_cursor_init(struct odsy_device *odsy);
+void odsy_load_gamma(struct odsy_device *odsy, struct drm_property_blob *blob);
+
+/* odyssey_irq.c */
+int odsy_irq_init(struct odsy_device *odsy);
+void odsy_irq_fini(struct odsy_device *odsy);
 
 /* odyssey_gem.c */
 extern const struct drm_gem_object_funcs odsy_board_funcs;

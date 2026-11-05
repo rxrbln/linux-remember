@@ -38,6 +38,10 @@ static bool odsy_fc = true;
 module_param_named(fc, odsy_fc, bool, 0444);
 MODULE_PARM_DESC(fc, "Client streams through the user port with HEART flow control (default on); off: kernel port");
 
+static bool odsy_irq = true;
+module_param_named(irq, odsy_irq, bool, 0444);
+MODULE_PARM_DESC(irq, "Widget interrupts through HEART (default on); off: retrace and fences polled");
+
 static bool odsy_ucode_load;
 module_param_named(ucode, odsy_ucode_load, bool, 0444);
 MODULE_PARM_DESC(ucode, "Run GFX_INITIALIZE with sgi/odyssey_buzz.bin (default off: keep the PROM's engine)");
@@ -161,6 +165,8 @@ static int odsy_probe(struct platform_device *pdev)
 	odsy->widget = pdev->id;
 	odsy->fc = odsy_fc;
 	INIT_LIST_HEAD(&odsy->dma_ops);
+	spin_lock_init(&odsy->flip_lock);
+	init_waitqueue_head(&odsy->fence_wq);
 	ret = drmm_mutex_init(drm, &odsy->hw_lock);
 	if (!ret)
 		ret = drmm_mutex_init(drm, &odsy->submit_lock);
@@ -189,9 +195,24 @@ static int odsy_probe(struct platform_device *pdev)
 		if (ret)
 			drm_warn(drm, "GFX_INITIALIZE failed (%d), PROM engine state kept\n", ret);
 	}
+	if (odsy_irq) {
+		/* the enable bits are not hardware-verified: retraces must arrive */
+		ret = odsy_irq_init(odsy);
+		if (!ret) {
+			msleep(100);
+			if (!atomic_read(&odsy->retraces)) {
+				drm_warn(drm, "no retrace interrupt in 100 ms, polling\n");
+				odsy_irq_fini(odsy);
+				ret = -EIO;
+			}
+		}
+		odsy->irq = !ret;
+		if (ret)
+			drm_info(drm, "interrupts not used (%d)\n", ret);
+	}
 	ret = odsy_i2c_init(odsy);
 	if (ret)
-		goto err_hw;
+		goto err_irq;
 	ret = odsy_mm_init(odsy);
 	if (!ret)
 		ret = odsy_window_init(odsy);
@@ -217,7 +238,9 @@ err_mm:
 	odsy_mm_fini(odsy);
 err_i2c:
 	odsy_i2c_fini(odsy);
-err_hw:
+err_irq:
+	if (odsy->irq)
+		odsy_irq_fini(odsy);
 	odsy_hw_fini(odsy);
 	return ret;
 }
@@ -233,6 +256,8 @@ static void odsy_remove(struct platform_device *pdev)
 	drm_atomic_helper_shutdown(drm);
 	odsy_window_fini(odsy);
 	odsy_dma_fini(odsy);
+	if (odsy->irq)
+		odsy_irq_fini(odsy);
 	odsy_mm_fini(odsy);
 	odsy_i2c_fini(odsy);
 	odsy_hw_fini(odsy);

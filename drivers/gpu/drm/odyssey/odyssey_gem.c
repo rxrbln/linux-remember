@@ -282,6 +282,11 @@ int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file)
 	a->width = odsy->screen[0]->width;
 	a->height = odsy->screen[0]->height;
 	a->cpp = odsy->screen[0]->cpp;
-	a->pad = 0;
+	switch (odsy->scan_depth) {
+	case 4: a->depth = 32; break;
+	case 3: a->depth = 16; break;
+	case 2: a->depth = 8; break;
+	default: a->depth = 0; break;
+	}
 	return 0;
 }

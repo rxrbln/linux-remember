@@ -173,6 +173,8 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	u64 seq;
 	int ret;
 
+	if (READ_ONCE(odsy->dead))
+		return -EIO;
 	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
 	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
 	    a->buffers & ~0xfu)
@@ -275,7 +277,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	if (seq - READ_ONCE(odsy->retired[ODSY_PORT_USER]) >= 0x4000)
 		odsy_fence_wait(odsy, ODSY_PORT_USER, seq - 0x3000, -1);
 	buf[n++] = CMD_TOKEN;
-	buf[n++] = ODSY_SLOT_USER;
+	buf[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
 	buf[n++] = seq & 0xffff;
 	WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
 	ret = odsy_uport_write(odsy, buf, n);

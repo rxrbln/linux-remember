@@ -15,6 +15,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fourcc.h>
@@ -355,6 +356,8 @@ static int odsy_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commi
 	struct odsy_timing t;
 	int ret;
 
+	if (cs->gamma_lut && drm_color_lut_size(cs->gamma_lut) != ODSY_GAMMA_SIZE)
+		return -EINVAL;
 	if (!cs->enable)
 		return 0;
 	ret = drm_atomic_helper_check_crtc_primary_plane(cs);
@@ -418,6 +421,8 @@ static void odsy_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_comm
 	unsigned long flags;
 	bool pending;
 
+	if (cs->color_mgmt_changed)
+		odsy_load_gamma(odsy, cs->gamma_lut);
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	pending = (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT)) != odsy->flip_expect;
 	if (cs->event && pending && !odsy->flip_event && !drm_crtc_vblank_get(crtc)) {
@@ -434,12 +439,12 @@ static void odsy_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_comm
  * open): odsyRetraceHandler re-requests a slot that still mismatches after
  * two retraces and forces it after 301 (3D §12c, S).
  */
-static bool odsy_handle_vblank_timeout(struct drm_crtc *crtc)
+/* per retrace: KMS flip and window swap completion (the retrace interrupt or the timer) */
+void odsy_retrace(struct odsy_device *odsy)
 {
-	struct odsy_device *odsy = to_odsy(crtc->dev);
+	struct drm_crtc *crtc = &odsy->crtc;
 	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
-	bool ret = drm_crtc_handle_vblank(crtc);
 
 	odsy_window_vblank(odsy);
 
@@ -466,6 +471,13 @@ static bool odsy_handle_vblank_timeout(struct drm_crtc *crtc)
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		drm_crtc_vblank_put(crtc);
 	}
+}
+
+static bool odsy_handle_vblank_timeout(struct drm_crtc *crtc)
+{
+	bool ret = drm_crtc_handle_vblank(crtc);
+
+	odsy_retrace(to_odsy(crtc->dev));
 	return ret;
 }
 
@@ -533,6 +545,27 @@ static const struct drm_crtc_funcs odsy_crtc_funcs = {
 	.atomic_duplicate_state = odsy_crtc_duplicate_state,
 	.atomic_destroy_state = odsy_crtc_destroy_state,
 	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+/* the retrace interrupt arrives every frame: vblank on/off is bookkeeping only */
+static int odsy_enable_vblank(struct drm_crtc *crtc)
+{
+	return 0;
+}
+
+static void odsy_disable_vblank(struct drm_crtc *crtc)
+{
+}
+
+static const struct drm_crtc_funcs odsy_crtc_irq_funcs = {
+	ODSY_CRTC_STATE_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = odsy_crtc_duplicate_state,
+	.atomic_destroy_state = odsy_crtc_destroy_state,
+	.enable_vblank = odsy_enable_vblank,
+	.disable_vblank = odsy_disable_vblank,
 };
 
 static const struct drm_encoder_funcs odsy_encoder_funcs = {
@@ -635,7 +668,6 @@ int odsy_kms_init(struct odsy_device *odsy)
 
 	odsy->keep_prom = odsy_prom_mode;
 	odsy->displayed = 1;
-	spin_lock_init(&odsy->flip_lock);
 	odsy->flip_expect = odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT);
 
 	ret = drmm_mode_config_init(drm);
@@ -658,11 +690,17 @@ int odsy_kms_init(struct odsy_device *odsy)
 	drm_plane_helper_add(&odsy->primary, &odsy_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&odsy->primary);
 
-	ret = drm_crtc_init_with_planes(drm, &odsy->crtc, &odsy->primary, NULL,
-					&odsy_crtc_funcs, NULL);
+	ret = odsy_cursor_init(odsy);
+	if (ret)
+		return ret;
+	ret = drm_crtc_init_with_planes(drm, &odsy->crtc, &odsy->primary, &odsy->cursor,
+					odsy->irq ? &odsy_crtc_irq_funcs : &odsy_crtc_funcs, NULL);
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&odsy->crtc, &odsy_crtc_helper_funcs);
+	drm_mode_crtc_set_gamma_size(&odsy->crtc, ODSY_GAMMA_SIZE);
+	drm_crtc_enable_color_mgmt(&odsy->crtc, 0, false, ODSY_GAMMA_SIZE);
+	odsy_load_gamma(odsy, NULL);
 
 	ret = drm_encoder_init(drm, &odsy->encoder, &odsy_encoder_funcs, DRM_MODE_ENCODER_DAC, NULL);
 	if (ret)

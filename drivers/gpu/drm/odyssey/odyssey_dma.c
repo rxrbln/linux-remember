@@ -244,7 +244,7 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 
 	if (!op)
 		return -ENOMEM;
-	if (odsy->dma_stuck) {
+	if (odsy->dma_stuck || READ_ONCE(odsy->dead)) {
 		kfree(op);
 		return -EIO;
 	}
@@ -289,6 +289,53 @@ static const struct odsy_fmt odsy_fmts[] = {
 	{ ODYSSEY_FMT_STENCIL8, { 0, 0x10441000 }, { 0, 0x73050000 }, true },
 };
 
+/*
+ * GL pixel path words by drawable (memory reference 2a.2, gl-drawbuffer*,
+ * x-gl-drawbuffer captures; w4 bits 19..16 follow the buffer depth, I):
+ * double-buffered windows and the screen at depth 32 take odsy_fmts with
+ * bit 31 = logical front (T for RGBA, I for the others); the rest is only
+ * what was traced, RGBA: depth 16 windows read 0x92633042 / 0x12633042,
+ * single-buffered windows (depth 32) read 0x92243042 / draw 0x82243000,
+ * pbuffers (cpp 8) read 0x92623042 / 0x12623042.
+ */
+static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const struct odsy_fmt *f,
+			 u32 dirn, bool front, u32 *fmt, u32 *dir)
+{
+	bool rgba = f->format == ODYSSEY_FMT_RGBA8888, rd = dirn == ODYSSEY_XFER_TO_HOST;
+	u32 frontbit = front ? BIT(31) : 0;
+
+	if (bo->screen || (bo->win && bo->win->flags & ODYSSEY_WINDOW_DOUBLE)) {
+		if (odsy->scan_depth == 4) {
+			if (!f->dir[dirn])
+				return -EINVAL;
+			*fmt = f->fmt[dirn];
+			if (f->format != ODYSSEY_FMT_DEPTH && f->format != ODYSSEY_FMT_STENCIL8)
+				*fmt |= frontbit;
+			*dir = f->dir[dirn];
+			return 0;
+		}
+		if (odsy->scan_depth == 3 && rgba && rd) {
+			*fmt = 0x12633042 | frontbit;
+			*dir = 0x73010000;
+			return 0;
+		}
+		return -EINVAL;
+	}
+	if (bo->win) {
+		if (odsy->scan_depth != 4 || !rgba)
+			return -EINVAL;
+		*fmt = rd ? 0x92243042 : 0x82243000;
+		*dir = rd ? 0x73010000 : 0x7201004b;
+		return 0;
+	}
+	if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8 && rgba && rd) {
+		*fmt = 0x12623042 | frontbit;
+		*dir = 0x73010000;
+		return 0;
+	}
+	return -EINVAL;
+}
+
 /* GL buffer codes of the traced DrawPixels / ReadPixels descriptors */
 #define GL_DRAW_BUFFER_CODE	0x30000010
 #define GL_READ_BUFFER_CODE	0x30000019
@@ -310,6 +357,8 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	bool gl_path = false, front = false;
 	int ret;
 
+	if (READ_ONCE(odsy->dead))
+		return -EIO;
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
 	    x->width > 0xffff || x->height > 0xffff || x->x > 0xffff || x->y > 0xffff ||
 	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT))
@@ -358,15 +407,11 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		 * w4 bit 31 = logical front (MEM §2a.2: read 0x92643042 / 0x12643042,
 		 * draw 0x82643000 / 0x02643000, traced for RGBA; I for the others).
 		 */
-		ret = -EINVAL;
-		if ((!bo->screen && !bo->win) || !f->dir[dirn])
+		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
+		ret = odsy_gl_words(odsy, bo, f, dirn, front, &d.fmt, &d.dir);
+		if (ret)
 			goto out_board;
-		front = bo->win ? !!(x->flags & ODYSSEY_XFER_FLAG_FRONT) : bo->screen == 1;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
-		d.fmt = f->fmt[dirn];
-		if (front && f->format != ODYSSEY_FMT_DEPTH && f->format != ODYSSEY_FMT_STENCIL8)
-			d.fmt |= BIT(31);
-		d.dir = f->dir[dirn];
 		gl_path = true;
 	} else {
 		/* the back buffer of the display set and windows have no traced board address */
@@ -410,7 +455,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	odsy_dma_retire(odsy);
 	ret = 0;
 	if (gl_path)
-		ret = odsy_select(odsy, bo->win ? bo : NULL, bo->win ? bo : NULL,
+		ret = odsy_select(odsy, bo->screen ? NULL : bo, bo->screen ? NULL : bo,
 				  front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT, false);
 	if (!ret)
 		ret = odsy_dma_submit(odsy, &d, &h, x->host_offset, op);

@@ -212,16 +212,28 @@ int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 
 		}
 		if (signal_pending(current))
 			return -ERESTARTSYS;
-		usleep_range(20, 100);
+		/* Ssync wakes the waiters; the poll stays as the fallback */
+		if (odsy->irq)
+			wait_event_interruptible_timeout(odsy->fence_wq,
+							 odsy_fence_passed(odsy, port, seq),
+							 msecs_to_jiffies(10));
+		else
+			usleep_range(20, 100);
 	}
 	return 0;
+}
+
+/* token slot word: bit 15 requests the Ssync interrupt (3D §5, I device side) */
+u32 odsy_slot_word(struct odsy_device *odsy, enum odsy_port port)
+{
+	return odsy_slot[port] | (odsy->irq ? 0x8000 : 0);
 }
 
 /* caller holds submit_lock; the token goes out on its own port */
 u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port)
 {
 	u64 seq = odsy->emitted[port] + 1;
-	u32 w[3] = { CMD_TOKEN, odsy_slot[port], seq & 0xffff };
+	u32 w[3] = { CMD_TOKEN, odsy_slot_word(odsy, port), seq & 0xffff };
 
 	/* the 16-bit value tells completions apart while fewer than 0x8000 are in flight */
 	if (seq - READ_ONCE(odsy->retired[port]) >= 0x4000)
