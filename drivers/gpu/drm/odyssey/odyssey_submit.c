@@ -290,17 +290,6 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		memcpy(buf, ctx->restore, ctx->restore_ndw * sizeof(u32));
 		n = ctx->restore_ndw;
 	}
-	/*
-	 * odsyRestartContext: 0x10850 (id << 12) | mode, 0 after the restored
-	 * state, mode 0xf = no interrupted primitive (batches end outside
-	 * Begin/End); traced ids 0, 1, 2, 0x7f (MEM §4.2, T).
-	 */
-	if (ctx && ctx_switch) {
-		buf[n++] = CMD_RESTART;
-		buf[n++] = ctx->hwid << 12 | 0xf;
-		buf[n++] = 0;
-	}
-
 	odsy_dma_retire(odsy);
 	/*
 	 * The restore stream resets clip and origin state (X's odsyInitDefaultHW
@@ -311,9 +300,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		ret = odsy_uport_submit(odsy, buf, n, &seq);
 		if (ret)
 			goto out_unlock;
-		odsy->cur_ctx = ctx->id;
 		odsy->clip_dirty = true;
-		ctx_switch = true;
 	}
 	/* the root set's default is X's select 3 (A both eyes, logical front) */
 	m = a->buffers;
@@ -322,8 +309,19 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = odsy_select(odsy, draw, read, m, ctx_switch);
 	if (ret)
 		goto out_unlock;
-	memcpy(buf, cmds, a->ndw * sizeof(u32));
-	ret = odsy_uport_submit(odsy, buf, a->ndw, &seq);
+	/*
+	 * odsyRestartContext last, after the select as in IRIX's switch-in:
+	 * 0x10850 (id << 12) | mode, 0, mode 0xf = no interrupted primitive
+	 * (batches end outside Begin/End); traced ids 0, 1, 2, 0x7f (MEM §4.2, T).
+	 */
+	n = 0;
+	if (ctx && ctx_switch) {
+		buf[n++] = CMD_RESTART;
+		buf[n++] = ctx->hwid << 12 | 0xf;
+		buf[n++] = 0;
+	}
+	memcpy(buf + n, cmds, a->ndw * sizeof(u32));
+	ret = odsy_uport_submit(odsy, buf, n + a->ndw, &seq);
 	if (ret)
 		goto out_unlock;
 	odsy->cur_ctx = ctx ? ctx->id : 0;
