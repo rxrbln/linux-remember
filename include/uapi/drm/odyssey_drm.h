@@ -224,8 +224,8 @@ struct drm_odyssey_screen {
 	__u32 back_handle;	/* out, 0 without a back buffer */
 	__u32 width;		/* out */
 	__u32 height;		/* out */
-	__u32 cpp;		/* out */
-	__u32 pad;
+	__u32 cpp;		/* out: 4, host bytes per pixel of the XBGR8888 transfers */
+	__u32 depth;		/* out: the display set's ConfigFb depth 8, 16 or 32 (DBE 0x2809), 0 unknown */
 };
 
 /*
