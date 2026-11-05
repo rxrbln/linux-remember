@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey): pixel DMA between host memory and board memory with
+ * the 0x80-byte descriptors of odsyDMAOp (3D §6, §6a, X ref TrueColor; T),
+ * submitted on the kernel port and completed by a host write region token.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
+
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_print.h>
+#include <drm/odyssey_drm.h>
+
+#include "odyssey_drv.h"
+
+struct odsy_host {
+	struct sg_table *sgt;		/* or one contiguous bus range */
+	dma_addr_t bus;
+	u64 size;
+};
+
+/* pack(x) of odsy_DmaRegion_DoTransfer: 17 low bits, 7 high bits << 6 (S + T) */
+static u32 odsy_pack(u64 x)
+{
+	return (x & 0x1ffff) | ((x & 0xfe0000) << 6);
+}
+
+/*
+ * Page entries for host bytes [start, end): phys >> 16, (phys & 0xffff) << 16
+ * | length (generatePageTable, S + T), split at 16 KiB boundaries; returns
+ * the count, or -E2BIG above max.
+ */
+static int host_entries(const struct odsy_host *h, u64 start, u64 end, __be32 *out, int max)
+{
+	struct scatterlist *sg;
+	u64 pos = 0;
+	int n = 0, i;
+
+	if (end > h->size || start >= end)
+		return -EINVAL;
+	if (!h->sgt) {
+		dma_addr_t a = h->bus + start, e = h->bus + end;
+
+		while (a < e) {
+			u64 len = min_t(u64, e - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
+
+			if (n == max)
+				return -E2BIG;
+			if (out) {
+				out[2 * n] = cpu_to_be32(a >> 16);
+				out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
+			}
+			n++;
+			a += len;
+		}
+		return n;
+	}
+	for_each_sgtable_dma_sg(h->sgt, sg, i) {
+		u64 slen = sg_dma_len(sg), s0 = pos, s1 = pos + slen;
+		dma_addr_t a;
+		u64 a_end;
+
+		pos = s1;
+		if (s1 <= start)
+			continue;
+		if (s0 >= end)
+			break;
+		a = sg_dma_address(sg) + (max(start, s0) - s0);
+		a_end = sg_dma_address(sg) + (min(end, s1) - s0);
+		while (a < a_end) {
+			u64 len = min_t(u64, a_end - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
+
+			if (n == max)
+				return -E2BIG;
+			if (out) {
+				out[2 * n] = cpu_to_be32(a >> 16);
+				out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
+			}
+			n++;
+			a += len;
+		}
+	}
+	return n;
+}
+
+/* bytes per host pixel of a direction word: bits 23..16 class (3D §6a, I) */
+static u32 dir_cpp(u32 dir)
+{
+	switch ((dir >> 16) & 0xff) {
+	case 1: return 4;
+	case 7: return 3;
+	case 5: return 1;
+	case 0: return 2;
+	case 2: return 8;
+	}
+	return 0;
+}
+
+/*
+ * Rows per descriptor as far as the page list holds (at most 11 entries);
+ * the descriptor words: board address, start row << 16 | x, board pitch / 16,
+ * rows << 16 | width, format, 0, host pitch, direction, page list.
+ */
+static int odsy_dma_build(const struct odsy_xfer_desc *d, const struct odsy_host *h,
+			  u64 off, __be32 *desc, u32 *ndesc)
+{
+	u32 rowbytes = d->width * dir_cpp(d->dir), r0 = 0, n = 0;
+
+	if (!rowbytes || d->host_pitch < rowbytes)
+		return -EINVAL;
+	while (r0 < d->height) {
+		u64 s = off + (u64)r0 * d->host_pitch;
+		u32 rows = 1;
+		__be32 *p;
+		int ne;
+
+		ne = host_entries(h, s, s + rowbytes, NULL, ODSY_DESC_PAGES);
+		if (ne < 0)
+			return ne;
+		while (r0 + rows < d->height &&
+		       host_entries(h, s, s + (u64)rows * d->host_pitch + rowbytes, NULL,
+				    ODSY_DESC_PAGES) > 0)
+			rows++;
+		if (desc) {
+			p = desc + n * (ODSY_DESC_SIZE / 4);
+			memset(p, 0, ODSY_DESC_SIZE);
+			p[0] = cpu_to_be32(d->board_base);
+			p[1] = cpu_to_be32((d->y + r0) << 16 | d->x);
+			p[2] = cpu_to_be32(d->pitch16);
+			p[3] = cpu_to_be32(rows << 16 | d->width);
+			p[4] = cpu_to_be32(d->fmt);
+			p[6] = cpu_to_be32(d->host_pitch);
+			p[7] = cpu_to_be32(d->dir);
+			host_entries(h, s, s + (u64)(rows - 1) * d->host_pitch + rowbytes, p + 8,
+				     ODSY_DESC_PAGES);
+		}
+		n++;
+		r0 += rows;
+	}
+	*ndesc = n;
+	return 0;
+}
+
+void odsy_dma_retire(struct odsy_device *odsy)
+{
+	struct odsy_dma_op *op, *tmp;
+
+	lockdep_assert_held(&odsy->submit_lock);
+	list_for_each_entry_safe(op, tmp, &odsy->dma_ops, node) {
+		if (!odsy_fence_passed(odsy, ODSY_PORT_KERNEL, op->seq))
+			break;
+		list_del(&op->node);
+		dma_free_coherent(odsy->drm.dev, op->desc_size, op->desc, op->desc_bus);
+		if (op->host)
+			drm_gem_object_put(op->host);
+		if (op->board)
+			drm_gem_object_put(op->board);
+		kfree(op);
+	}
+}
+
+void odsy_dma_fini(struct odsy_device *odsy)
+{
+	struct odsy_dma_op *op;
+
+	mutex_lock(&odsy->submit_lock);
+	list_for_each_entry(op, &odsy->dma_ops, node)
+		odsy_fence_wait(odsy, ODSY_PORT_KERNEL, op->seq, NSEC_PER_SEC);
+	list_for_each_entry(op, &odsy->dma_ops, node)
+		WRITE_ONCE(odsy->retired[ODSY_PORT_KERNEL], max(odsy->retired[ODSY_PORT_KERNEL], op->seq));
+	odsy_dma_retire(odsy);
+	mutex_unlock(&odsy->submit_lock);
+}
+
+/*
+ * odsyDMAOp on the kernel port: 0x10658 0x120000, flags clear 0x800 at
+ * +0x101c, per descriptor 0x0e01 pack(P >> 24) pack(P) 0, then the token.
+ * User port work submitted before goes first (port order unknown).
+ */
+static int odsy_dma_submit(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			   const struct odsy_host *h, u64 off, struct odsy_dma_op *op)
+{
+	u32 ndesc, i, n = 0, *w;
+	int ret;
+
+	lockdep_assert_held(&odsy->submit_lock);
+	ret = odsy_dma_build(d, h, off, NULL, &ndesc);
+	if (ret)
+		return ret;
+	op->desc_size = ndesc * ODSY_DESC_SIZE;
+	op->desc = dma_alloc_coherent(odsy->drm.dev, op->desc_size, &op->desc_bus, GFP_KERNEL);
+	w = kmalloc_array(2 + 4 * ndesc, sizeof(u32), GFP_KERNEL);
+	if (!op->desc || !w) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	odsy_dma_build(d, h, off, op->desc, &ndesc);
+	wmb();
+	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
+	if (ret)
+		goto err;
+	w[n++] = CMD_UNIT_SEL;
+	w[n++] = 0x00120000;
+	for (i = 0; i < ndesc; i++) {
+		u64 p = op->desc_bus + i * ODSY_DESC_SIZE;
+
+		w[n++] = CMD_DMA_ADDR;
+		w[n++] = odsy_pack(p >> 24);
+		w[n++] = odsy_pack(p);
+		w[n++] = 0;
+	}
+	ret = odsy_kport_write(odsy, w, 2);
+	if (!ret) {
+		odsy_wr(odsy, ODSY_FLAGS_CLR, 0x800);
+		ret = odsy_kport_write(odsy, w + 2, n - 2);
+	}
+	kfree(w);
+	if (ret)
+		goto err_nofree;
+	op->seq = odsy_fence_emit(odsy, ODSY_PORT_KERNEL);
+	list_add_tail(&op->node, &odsy->dma_ops);
+	return 0;
+err:
+	kfree(w);
+err_nofree:
+	if (op->desc)
+		dma_free_coherent(odsy->drm.dev, op->desc_size, op->desc, op->desc_bus);
+	op->desc = NULL;
+	return ret;
+}
+
+/* contiguous host buffer (the KMS staging buffer), waits for completion */
+int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			  dma_addr_t bus, u64 *seq)
+{
+	struct odsy_host h = { .bus = bus, .size = odsy->stage_size };
+	struct odsy_dma_op *op = kzalloc(sizeof(*op), GFP_KERNEL);
+	int ret;
+
+	if (!op)
+		return -ENOMEM;
+	mutex_lock(&odsy->submit_lock);
+	ret = odsy_dma_submit(odsy, d, &h, bus - odsy->stage_bus, op);
+	if (ret)
+		kfree(op);
+	else
+		*seq = op->seq;
+	mutex_unlock(&odsy->submit_lock);
+	if (!ret)
+		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, *seq, -1);
+	return ret;
+}
+
+struct odsy_fmt {
+	u32 format;
+	u32 fmt[2], dir[2];	/* [ODYSSEY_XFER_TO_BOARD], [ODYSSEY_XFER_TO_HOST]; 0: not traced */
+	bool screen_only;	/* GL pixel path words: the client's drawable and pixel state */
+};
+
+/*
+ * 3D §6a (GL DrawPixels / ReadPixels through the pixel path, board word a
+ * GL buffer code) and X ref TrueColor PutImage/GetImage (board memory).
+ */
+static const struct odsy_fmt odsy_fmts[] = {
+	{ ODYSSEY_FMT_XBGR8888, { 0x8223305a, 0x8223305a }, { 0x3201004c, 0x3301004c }, false },
+	{ ODYSSEY_FMT_RGBA8888, { 0x02643000, 0x12643042 }, { 0x7201004b, 0x73010000 }, true },
+	{ ODYSSEY_FMT_BGRA8888, { 0x02643000, 0x12643022 }, { 0x72010051, 0x73010000 }, true },
+	{ ODYSSEY_FMT_ABGR8888, { 0x02643000, 0x1264305a }, { 0x7201004c, 0x73010000 }, true },
+	{ ODYSSEY_FMT_RGB888, { 0x02643000, 0x1264300a }, { 0x72070049, 0x73070000 }, true },
+	{ ODYSSEY_FMT_L8, { 0x02643000, 0 }, { 0x72050242, 0 }, true },
+	{ ODYSSEY_FMT_LA88, { 0x02643000, 0 }, { 0x72000248, 0 }, true },
+	{ ODYSSEY_FMT_A8, { 0x02643000, 0 }, { 0x72050047, 0 }, true },
+	{ ODYSSEY_FMT_DEPTH, { 0, 0x10443012 }, { 0, 0x73010000 }, true },
+	{ ODYSSEY_FMT_STENCIL8, { 0, 0x10441000 }, { 0, 0x73050000 }, true },
+};
+
+/* GL buffer codes of the traced DrawPixels / ReadPixels descriptors */
+#define GL_DRAW_BUFFER_CODE	0x30000010
+#define GL_READ_BUFFER_CODE	0x30000019
+/* texture upload, host RGBA bytes -> texture memory (3D §6, T) */
+#define TEX_UPLOAD_FMT		0x80013000
+#define TEX_UPLOAD_DIR		0x3201004b
+
+int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct drm_odyssey_xfer *x = data;
+	struct drm_gem_object *hobj, *bobj = NULL;
+	const struct odsy_fmt *f = NULL;
+	struct odsy_xfer_desc d = { };
+	struct odsy_host h = { };
+	struct odsy_dma_op *op;
+	struct odsy_bo *bo;
+	u32 dirn = x->direction, i;
+	int ret;
+
+	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
+	    x->width > 0xffff || x->height > 0xffff || x->x > 0xffff || x->y > 0xffff ||
+	    x->flags & ~ODYSSEY_XFER_FLAG_WAIT)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(odsy_fmts); i++)
+		if (odsy_fmts[i].format == x->format)
+			f = &odsy_fmts[i];
+	if (!f)
+		return -EINVAL;
+
+	if (x->board_handle == ODYSSEY_XFER_SCREEN_FRONT || x->board_handle == ODYSSEY_XFER_SCREEN_BACK) {
+		bo = odsy->screen[x->board_handle == ODYSSEY_XFER_SCREEN_BACK];
+		if (!bo)
+			return -ENODEV;
+		bobj = &bo->base;
+		drm_gem_object_get(bobj);
+	} else {
+		bobj = drm_gem_object_lookup(file, x->board_handle);
+		if (!bobj)
+			return -ENOENT;
+		if (!odsy_is_board(bobj)) {
+			ret = -EINVAL;
+			goto out_board;
+		}
+		bo = to_odsy_bo(bobj);
+	}
+	if (x->x + x->width > bo->width || x->y + x->height > bo->height) {
+		ret = -EINVAL;
+		goto out_board;
+	}
+
+	d.x = x->x;
+	d.y = x->y;
+	d.width = x->width;
+	d.height = x->height;
+	d.pitch16 = bo->pitch16;
+	d.host_pitch = x->host_pitch;
+	if (f->format == ODYSSEY_FMT_RGBA8888 && !bo->screen && bo->type == ODYSSEY_GEM_TYPE_TEXTURE &&
+	    dirn == ODYSSEY_XFER_TO_BOARD) {
+		d.board_base = bo->board_base;
+		d.fmt = TEX_UPLOAD_FMT;
+		d.dir = TEX_UPLOAD_DIR;
+	} else if (f->screen_only) {
+		/* the GL pixel path draws into / reads from the client's current buffer */
+		ret = -EINVAL;
+		if (!bo->screen || !f->dir[dirn])
+			goto out_board;
+		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
+		d.fmt = f->fmt[dirn];
+		d.dir = f->dir[dirn];
+	} else {
+		/* the back buffer of the display set has no traced board address */
+		ret = -EINVAL;
+		if (bo->screen == 2)
+			goto out_board;
+		d.board_base = bo->board_base;
+		d.fmt = f->fmt[dirn];
+		d.dir = f->dir[dirn];
+	}
+
+	hobj = drm_gem_object_lookup(file, x->host_handle);
+	if (!hobj) {
+		ret = -ENOENT;
+		goto out_board;
+	}
+	if (odsy_is_board(hobj)) {
+		ret = -EINVAL;
+		goto out_host;
+	}
+	h.sgt = drm_gem_shmem_get_pages_sgt(to_drm_gem_shmem_obj(hobj));
+	if (IS_ERR(h.sgt)) {
+		ret = PTR_ERR(h.sgt);
+		goto out_host;
+	}
+	h.size = hobj->size;
+	op = kzalloc(sizeof(*op), GFP_KERNEL);
+	if (!op) {
+		ret = -ENOMEM;
+		goto out_host;
+	}
+	op->host = hobj;
+	op->board = bobj;
+	dma_sync_sgtable_for_device(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
+	mutex_lock(&odsy->submit_lock);
+	odsy_dma_retire(odsy);
+	ret = odsy_dma_submit(odsy, &d, &h, x->host_offset, op);
+	if (!ret) {
+		x->fence = op->seq << 1 | ODSY_PORT_KERNEL;
+		bo->last_use[ODSY_PORT_KERNEL] = op->seq;
+	}
+	mutex_unlock(&odsy->submit_lock);
+	if (ret) {
+		kfree(op);
+		goto out_host;
+	}
+	if (x->flags & ODYSSEY_XFER_FLAG_WAIT) {
+		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, x->fence >> 1, -1);
+		if (!ret && dirn == ODYSSEY_XFER_TO_HOST)
+			dma_sync_sgtable_for_cpu(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
+	}
+	/* the references go with the op */
+	return ret;
+
+out_host:
+	drm_gem_object_put(hobj);
+out_board:
+	drm_gem_object_put(bobj);
+	return ret;
+}

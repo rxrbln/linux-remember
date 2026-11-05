@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_ODYSSEY
+	tristate "SGI VPro (Odyssey) graphics of the Octane"
+	depends on DRM && SGI_IP30
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	select FW_LOADER
+	select I2C
+	help
+	  KMS and render driver for the SGI VPro (Odyssey) boards of the
+	  Octane (IP30): mode setting with the VTG table generator, DDC,
+	  dumb buffers uploaded by the board's DMA (fbcon, modesetting X),
+	  validated command stream submission and pixel DMA for the Mesa
+	  and X drivers.
+
+	  The built-in odysseyfb driver binds the board first; the module
+	  takes the widget over at load (parameter takeover, default on).
+	  Build without CONFIG_FB_ODYSSEY to avoid that.  Parameters:
+	  prom_mode (keep the PROM's video timing, default on), fc (client
+	  streams through the HEART flow controlled user port, default on),
+	  ucode (GFX_INITIALIZE with sgi/odyssey_buzz.bin, default off).
+
+	  If M is selected the module will be called odyssey-drm.

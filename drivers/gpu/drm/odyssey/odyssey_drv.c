@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey) DRM driver for the Octane (IP30): Crosstalk widget
+ * probe, board identification, ioctls.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The IP30 platform code registers the widget as platform device
+ * "odyssey" (id = widget number, no resources).  The built-in odysseyfb
+ * binds it first: at load this module unregisters that frame buffer and
+ * releases the device from it (takeover=1), then binds as odyssey-drm.
+ */
+#include <linux/delay.h>
+#include <linux/fb.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+
+#include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/odyssey_drm.h>
+
+#include "odyssey_drv.h"
+
+static bool odsy_takeover = true;
+module_param_named(takeover, odsy_takeover, bool, 0444);
+MODULE_PARM_DESC(takeover, "Take the widget over from odysseyfb at load (default on)");
+
+static bool odsy_fc = true;
+module_param_named(fc, odsy_fc, bool, 0444);
+MODULE_PARM_DESC(fc, "Client streams through the user port with HEART flow control (default on); off: kernel port");
+
+static bool odsy_ucode_load;
+module_param_named(ucode, odsy_ucode_load, bool, 0444);
+MODULE_PARM_DESC(ucode, "Run GFX_INITIALIZE with sgi/odyssey_buzz.bin (default off: keep the PROM's engine)");
+
+#define ODSY_XTALK_PART		0xc013
+
+static int odsy_ioctl_getparam(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct drm_odyssey_getparam *a = data;
+
+	switch (a->param) {
+	case ODYSSEY_PARAM_BOARD:
+		a->value = odsy->widget_id;
+		break;
+	case ODYSSEY_PARAM_BOARD_MEM:
+		a->value = odsy->mem_bytes;
+		break;
+	case ODYSSEY_PARAM_TEX_MEM:
+		a->value = odsy->mm_ready ? (odsy->mem_bytes - odsy->fb_end_units * ODSY_UNIT) : 0;
+		break;
+	case ODYSSEY_PARAM_UCODE:
+		a->value = odsy->ucode;
+		break;
+	case ODYSSEY_PARAM_MAX_SUBMIT_DW:
+		a->value = ODSY_MAX_SUBMIT_DW;
+		break;
+	case ODYSSEY_PARAM_DUAL_CHANNEL:
+		/* the DCD option board is not supported */
+		a->value = 0;
+		break;
+	default:
+		return -EINVAL;
+	}
+	a->pad = 0;
+	return 0;
+}
+
+static const struct drm_ioctl_desc odsy_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GETPARAM, odsy_ioctl_getparam, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_CREATE, odsy_ioctl_gem_create, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_INFO, odsy_ioctl_gem_info, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_GEM_MMAP_OFFSET, odsy_ioctl_gem_mmap_offset, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_CREATE, odsy_ioctl_ctx_create, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_CTX_DESTROY, odsy_ioctl_ctx_destroy, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_SUBMIT, odsy_ioctl_submit, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_WAIT, odsy_ioctl_wait, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_XFER, odsy_ioctl_xfer, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ODYSSEY_SCREEN, odsy_ioctl_screen, DRM_AUTH),
+};
+
+static int odsy_open(struct drm_device *drm, struct drm_file *file)
+{
+	struct odsy_file *of = kzalloc(sizeof(*of), GFP_KERNEL);
+
+	if (!of)
+		return -ENOMEM;
+	idr_init(&of->ctx_idr);
+	mutex_init(&of->lock);
+	file->driver_priv = of;
+	return 0;
+}
+
+static void odsy_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct odsy_file *of = file->driver_priv;
+
+	odsy_file_ctx_fini(to_odsy(drm), of);
+	mutex_destroy(&of->lock);
+	kfree(of);
+}
+
+DEFINE_DRM_GEM_FOPS(odsy_fops);
+
+static const struct drm_driver odsy_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_RENDER,
+	.fops = &odsy_fops,
+	.open = odsy_open,
+	.postclose = odsy_postclose,
+	.ioctls = odsy_ioctls,
+	.num_ioctls = ARRAY_SIZE(odsy_ioctls),
+	.name = "odyssey",
+	.desc = DRIVER_DESC,
+	.major = 1,
+	.minor = 0,
+	DRM_GEM_SHMEM_DRIVER_OPS,
+	DRM_FBDEV_SHMEM_DRIVER_OPS,
+};
+
+/* odsyGatherInfo: widget ID revision 31..28, strap word +0x106c (DDC §2, MEM §1.1) */
+static int odsy_identify(struct odsy_device *odsy)
+{
+	u32 id = odsy_rd(odsy, ODSY_WID_ID);
+
+	odsy->widget_id = id;
+	if (((id >> 12) & 0xffff) != ODSY_XTALK_PART) {
+		drm_err(&odsy->drm, "widget %x: ID %08x is not an Odyssey\n", odsy->widget, id);
+		return -ENODEV;
+	}
+	odsy->strap = odsy_rd(odsy, ODSY_STRAP);
+	odsy->rev = ODSY_STRAP_REV(odsy->strap);
+	drm_info(&odsy->drm, "widget %x: Odyssey rev %u, strap %08x (board revision %u, memory code %u, %s PLL)\n",
+		 odsy->widget, id >> 28, odsy->strap, odsy->rev, ODSY_STRAP_MEM(odsy->strap),
+		 odsy->rev > 0 ? "AMI" : "ICS");
+	return 0;
+}
+
+static int odsy_probe(struct platform_device *pdev)
+{
+	struct odsy_device *odsy;
+	struct drm_device *drm;
+	int ret;
+
+	odsy = devm_drm_dev_alloc(&pdev->dev, &odsy_driver, struct odsy_device, drm);
+	if (IS_ERR(odsy))
+		return PTR_ERR(odsy);
+	drm = &odsy->drm;
+	odsy->pdev = pdev;
+	odsy->widget = pdev->id;
+	odsy->fc = odsy_fc;
+	INIT_LIST_HEAD(&odsy->dma_ops);
+	ret = drmm_mutex_init(drm, &odsy->hw_lock);
+	if (!ret)
+		ret = drmm_mutex_init(drm, &odsy->submit_lock);
+	if (!ret)
+		ret = drmm_mutex_init(drm, &odsy->mm_lock);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, drm);
+
+	odsy->mmio = devm_ioremap(&pdev->dev, IP30_SWIN_BASE(odsy->widget), ODSY_MAP_SIZE);
+	if (!odsy->mmio)
+		return -ENOMEM;
+	if (odsy->fc) {
+		odsy->heart = devm_ioremap(&pdev->dev, IP30_HEART_BASE, IP30_HEART_SIZE);
+		if (!odsy->heart)
+			return -ENOMEM;
+	}
+	ret = odsy_identify(odsy);
+	if (ret)
+		return ret;
+	ret = odsy_hw_init(odsy);
+	if (ret)
+		return ret;
+	if (odsy_ucode_load) {
+		ret = odsy_ucode_init(odsy);
+		if (ret)
+			drm_warn(drm, "GFX_INITIALIZE failed (%d), PROM engine state kept\n", ret);
+	}
+	ret = odsy_i2c_init(odsy);
+	if (ret)
+		goto err_hw;
+	ret = odsy_mm_init(odsy);
+	if (ret)
+		goto err_i2c;
+	ret = odsy_kms_init(odsy);
+	if (ret)
+		goto err_mm;
+	if (odsy->rev > 0)
+		drm_kms_helper_poll_init(drm);
+	ret = drm_dev_register(drm, 0);
+	if (ret)
+		goto err_poll;
+	drm_info(drm, "%s, DMA host write region at %pad%s\n", odsy->compositor ? "compositor" : "no compositor",
+		 &odsy->hwr_bus, odsy->fc ? ", user port flow control" : "");
+	drm_client_setup(drm, NULL);
+	return 0;
+
+err_poll:
+	if (odsy->rev > 0)
+		drm_kms_helper_poll_fini(drm);
+err_mm:
+	odsy_mm_fini(odsy);
+err_i2c:
+	odsy_i2c_fini(odsy);
+err_hw:
+	odsy_hw_fini(odsy);
+	return ret;
+}
+
+static void odsy_remove(struct platform_device *pdev)
+{
+	struct drm_device *drm = platform_get_drvdata(pdev);
+	struct odsy_device *odsy = to_odsy(drm);
+
+	drm_dev_unplug(drm);
+	if (odsy->rev > 0)
+		drm_kms_helper_poll_fini(drm);
+	drm_atomic_helper_shutdown(drm);
+	odsy_dma_fini(odsy);
+	odsy_mm_fini(odsy);
+	odsy_i2c_fini(odsy);
+	odsy_hw_fini(odsy);
+}
+
+static void odsy_shutdown(struct platform_device *pdev)
+{
+	drm_atomic_helper_shutdown(platform_get_drvdata(pdev));
+}
+
+static const struct platform_device_id odsy_ids[] = {
+	{ .name = "odyssey" },
+	{ }
+};
+MODULE_DEVICE_TABLE(platform, odsy_ids);
+
+static struct platform_driver odsy_platform_driver = {
+	.driver.name = DRIVER_NAME,
+	.id_table = odsy_ids,
+	.probe = odsy_probe,
+	.remove = odsy_remove,
+	.shutdown = odsy_shutdown,
+};
+
+/*
+ * odysseyfb has no remove callback: releasing the device leaves its frame
+ * buffer (and fbcon drawing through the kernel port) registered.  Its
+ * drvdata is the fb_info, unregistered here before the release.
+ */
+static int odsy_takeover_one(struct device *dev, void *unused)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+
+	if (strcmp(pdev->name, "odyssey") || !dev->driver || strcmp(dev->driver->name, "odyssey"))
+		return 0;
+#if IS_REACHABLE(CONFIG_FB)
+	{
+		struct fb_info *info = dev_get_drvdata(dev);
+
+		if (info && info->device == dev) {
+			dev_info(dev, "taking over from odysseyfb (fb%d)\n", info->node);
+			unregister_framebuffer(info);
+		}
+	}
+#endif
+	device_release_driver(dev);
+	return 0;
+}
+
+static int __init odsy_init(void)
+{
+	if (drm_firmware_drivers_only())
+		return -ENODEV;
+	if (odsy_takeover)
+		bus_for_each_dev(&platform_bus_type, NULL, NULL, odsy_takeover_one);
+	return platform_driver_register(&odsy_platform_driver);
+}
+
+static void __exit odsy_exit(void)
+{
+	platform_driver_unregister(&odsy_platform_driver);
+}
+
+module_init(odsy_init);
+module_exit(odsy_exit);
+
+MODULE_AUTHOR("René Rebe <rene@exactco.de>");
+MODULE_DESCRIPTION(DRIVER_DESC);
+MODULE_LICENSE("GPL");

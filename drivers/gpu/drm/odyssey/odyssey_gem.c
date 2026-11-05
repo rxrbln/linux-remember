@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey) GEM: SYSTEM objects in shmem, BOARD objects in the
+ * board memory pool after the display set, and the display set's screen
+ * buffers (MEM §1-2).
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/slab.h>
+
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_vma_manager.h>
+#include <drm/odyssey_drm.h>
+
+#include "odyssey_drv.h"
+
+#define TILE_PX		16
+#define POOL_ALIGN	0x400	/* 16 KiB in units: safe for every traced placement (MEM §1.4) */
+
+/* 16x16 pixel tiles, columns even and at least 2 (MEM §1.2, §1.3) */
+static u32 tile_cols(u32 w)
+{
+	return max(2u, ALIGN(DIV_ROUND_UP(w, TILE_PX), 2));
+}
+
+static void odsy_board_free(struct drm_gem_object *obj)
+{
+	struct odsy_device *odsy = to_odsy(obj->dev);
+	struct odsy_bo *bo = to_odsy_bo(obj);
+	int p;
+
+	/* the board may still read or write it */
+	for (p = 0; p < ODSY_NPORTS; p++)
+		if (bo->last_use[p])
+			odsy_fence_wait(odsy, p, bo->last_use[p], 2LL * NSEC_PER_SEC);
+	if (drm_mm_node_allocated(&bo->node)) {
+		mutex_lock(&odsy->mm_lock);
+		drm_mm_remove_node(&bo->node);
+		mutex_unlock(&odsy->mm_lock);
+	}
+	drm_gem_object_release(obj);
+	kfree(bo);
+}
+
+const struct drm_gem_object_funcs odsy_board_funcs = {
+	.free = odsy_board_free,
+};
+
+static struct odsy_bo *odsy_bo_alloc(struct odsy_device *odsy, u64 bytes)
+{
+	struct odsy_bo *bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+
+	if (!bo)
+		return NULL;
+	bo->base.funcs = &odsy_board_funcs;
+	drm_gem_private_object_init(&odsy->drm, &bo->base, PAGE_ALIGN(bytes));
+	return bo;
+}
+
+static u32 depth_bytes(u32 code)
+{
+	switch (code) {
+	case 4: return 32;
+	case 3: return 16;
+	case 2: return 8;
+	}
+	return 0;
+}
+
+/*
+ * The display set is the PROM's ConfigFb (DBE 0x2801 main base, 0x2807
+ * pitch in tiles, 0x2809 depth code; not rewritten): its end follows the
+ * ConfigFb rules with the extra buffers unknown, so code 2 (four 8-byte
+ * buffers) is assumed first, none if that does not fit.
+ */
+int odsy_mm_init(struct odsy_device *odsy)
+{
+	static const u32 mib[] = { 32, 64, 128 };
+	u32 m = ODSY_STRAP_MEM(odsy->strap), bpp, rows, cols, ovl_rd;
+	u64 units, main, ovl, ovl_end, extras, end;
+	struct odsy_bo *bo;
+	int i;
+
+	drm_mm_init(&odsy->mm, 0, 0);
+	odsy->scan_base = odsy_dbe_read(odsy, DBE_MAIN_BASE);
+	odsy->scan_pitch16 = odsy_dbe_read(odsy, DBE_PITCH);
+	odsy->scan_depth = odsy_dbe_read(odsy, DBE_DEPTH);
+	ovl_rd = odsy_dbe_read(odsy, DBE_OVL_BASE);
+	odsy->prom_w = odsy_dbe_read(odsy, DBE_WIDTH);
+	odsy->prom_h = odsy_dbe_read(odsy, DBE_HEIGHT);
+	if (odsy->scan_base != ODSY_FB_BASE_UNIT || !odsy->scan_pitch16 || odsy->scan_pitch16 > 256) {
+		drm_warn(&odsy->drm, "display set reads base %x pitch %x, ConfigFb layout assumed\n",
+			 odsy->scan_base, odsy->scan_pitch16);
+		odsy->scan_base = ODSY_FB_BASE_UNIT;
+		odsy->scan_pitch16 = tile_cols(odsy->prom_w ? odsy->prom_w : 1280);
+	}
+	if (odsy->prom_w < 640 || odsy->prom_w > odsy->scan_pitch16 * TILE_PX ||
+	    odsy->prom_h < 480 || odsy->prom_h > 2048) {
+		drm_warn(&odsy->drm, "PROM size reads %ux%u, 1280x1024 assumed\n",
+			 odsy->prom_w, odsy->prom_h);
+		odsy->prom_w = min(1280u, odsy->scan_pitch16 * TILE_PX);
+		odsy->prom_h = 1024;
+	}
+	odsy->cur_w = odsy->prom_w;
+	odsy->cur_h = odsy->prom_h;
+
+	/* the screen buffers: front and back of the main buffer (MEM §2.2) */
+	for (i = 0; i < 2; i++) {
+		bo = odsy_bo_alloc(odsy, (u64)odsy->scan_pitch16 * TILE_PX * 4 * odsy->prom_h);
+		if (!bo)
+			return -ENOMEM;
+		bo->screen = i + 1;
+		bo->type = ODYSSEY_GEM_TYPE_COLOR;
+		bo->width = odsy->prom_w;
+		bo->height = odsy->prom_h;
+		bo->cpp = 4;
+		bo->board_base = odsy->scan_base;
+		bo->pitch16 = odsy->scan_pitch16;
+		odsy->screen[i] = bo;
+	}
+
+	bpp = depth_bytes(odsy->scan_depth);
+	if (m == 3 || !bpp) {
+		drm_warn(&odsy->drm, "memory strap %u / depth code %u unknown: no board memory objects\n",
+			 m, odsy->scan_depth);
+		return 0;
+	}
+	odsy->mem_bytes = (u64)mib[m] << 20;
+	units = odsy->mem_bytes / ODSY_UNIT;
+	cols = odsy->scan_pitch16;
+	rows = DIV_ROUND_UP(odsy->prom_h, TILE_PX);
+	main = (u64)cols * rows * TILE_PX * TILE_PX * bpp / ODSY_UNIT;
+	ovl = ALIGN(odsy->scan_base + main, 0x800);
+	if (ovl_rd && ovl_rd != ovl)
+		drm_info(&odsy->drm, "overlay base %x, ConfigFb rule gives %llx\n", ovl_rd, ovl);
+	ovl_end = ovl + (u64)cols * rows * TILE_PX * TILE_PX * 2 / ODSY_UNIT;
+	extras = 4ull * cols * rows * TILE_PX * TILE_PX * 8 / ODSY_UNIT;
+	end = ALIGN(ovl_end + extras, 4 * 512);
+	if (end >= units)
+		end = ALIGN(ovl_end, 4 * 512);
+	if (end >= units) {
+		drm_warn(&odsy->drm, "display set ends beyond %llu MiB: no board memory objects\n",
+			 odsy->mem_bytes >> 20);
+		return 0;
+	}
+	odsy->fb_end_units = end;
+	drm_mm_takedown(&odsy->mm);
+	drm_mm_init(&odsy->mm, end, units - end);
+	odsy->mm_ready = true;
+	drm_info(&odsy->drm, "%llu MiB board memory, display set %ux%u depth code %u, pool from unit %llx\n",
+		 odsy->mem_bytes >> 20, odsy->prom_w, odsy->prom_h, odsy->scan_depth, end);
+	return 0;
+}
+
+void odsy_mm_fini(struct odsy_device *odsy)
+{
+	int i;
+
+	for (i = 0; i < 2; i++)
+		if (odsy->screen[i])
+			drm_gem_object_put(&odsy->screen[i]->base);
+	drm_mm_takedown(&odsy->mm);
+}
+
+int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct drm_odyssey_gem_create *a = data;
+	struct drm_gem_shmem_object *shmem;
+	struct odsy_bo *bo;
+	u64 bytes;
+	u32 cols;
+	int ret;
+
+	if (a->domain == ODYSSEY_GEM_DOMAIN_SYSTEM) {
+		if (!a->size || a->size > (1ull << 31))
+			return -EINVAL;
+		shmem = drm_gem_shmem_create(drm, PAGE_ALIGN(a->size));
+		if (IS_ERR(shmem))
+			return PTR_ERR(shmem);
+		ret = drm_gem_handle_create(file, &shmem->base, &a->handle);
+		drm_gem_object_put(&shmem->base);
+		return ret;
+	}
+	if (a->domain != ODYSSEY_GEM_DOMAIN_BOARD || a->size ||
+	    a->type > ODYSSEY_GEM_TYPE_TEXTURE || !a->width || !a->height ||
+	    a->width > 4096 || a->height > 4096)
+		return -EINVAL;
+	/* 2, 4, 8 bytes per element; 1 is refused by MMalloc too (MEM §1.3) */
+	if (a->cpp != 2 && a->cpp != 4 && a->cpp != 8)
+		return -EINVAL;
+	if (!odsy->mm_ready)
+		return -ENODEV;
+	cols = tile_cols(a->width);
+	bytes = (u64)cols * DIV_ROUND_UP(a->height, TILE_PX) * TILE_PX * TILE_PX * a->cpp;
+	bo = odsy_bo_alloc(odsy, bytes);
+	if (!bo)
+		return -ENOMEM;
+	mutex_lock(&odsy->mm_lock);
+	ret = drm_mm_insert_node_generic(&odsy->mm, &bo->node, bytes / ODSY_UNIT, POOL_ALIGN, 0,
+					 DRM_MM_INSERT_BEST);
+	mutex_unlock(&odsy->mm_lock);
+	if (ret) {
+		drm_gem_object_put(&bo->base);
+		return ret == -ENOSPC ? -ENOMEM : ret;
+	}
+	bo->type = a->type;
+	bo->width = a->width;
+	bo->height = a->height;
+	bo->cpp = a->cpp;
+	bo->board_base = bo->node.start;
+	bo->pitch16 = cols;
+	ret = drm_gem_handle_create(file, &bo->base, &a->handle);
+	drm_gem_object_put(&bo->base);
+	return ret;
+}
+
+int odsy_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_odyssey_gem_info *a = data;
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, a->handle);
+	struct odsy_bo *bo;
+
+	if (!obj)
+		return -ENOENT;
+	a->size = obj->size;
+	if (odsy_is_board(obj)) {
+		bo = to_odsy_bo(obj);
+		a->domain = ODYSSEY_GEM_DOMAIN_BOARD;
+		a->board_base = bo->board_base;
+		a->pitch16 = bo->pitch16;
+		a->width = bo->width;
+		a->height = bo->height;
+	} else {
+		a->domain = ODYSSEY_GEM_DOMAIN_SYSTEM;
+		a->board_base = a->pitch16 = a->width = a->height = 0;
+	}
+	drm_gem_object_put(obj);
+	return 0;
+}
+
+int odsy_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_odyssey_gem_mmap_offset *a = data;
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, a->handle);
+	int ret;
+
+	if (!obj)
+		return -ENOENT;
+	ret = odsy_is_board(obj) ? -EINVAL : drm_gem_create_mmap_offset(obj);
+	if (!ret)
+		a->offset = drm_vma_node_offset_addr(&obj->vma_node);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct drm_odyssey_screen *a = data;
+	int ret;
+
+	if (!odsy->screen[0])
+		return -ENODEV;
+	ret = drm_gem_handle_create(file, &odsy->screen[0]->base, &a->front_handle);
+	if (ret)
+		return ret;
+	ret = drm_gem_handle_create(file, &odsy->screen[1]->base, &a->back_handle);
+	if (ret) {
+		drm_gem_handle_delete(file, a->front_handle);
+		return ret;
+	}
+	a->width = odsy->screen[0]->width;
+	a->height = odsy->screen[0]->height;
+	a->cpp = odsy->screen[0]->cpp;
+	a->pad = 0;
+	return 0;
+}

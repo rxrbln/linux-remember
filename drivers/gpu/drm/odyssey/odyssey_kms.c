@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey) KMS: one CRTC driven by the 21-step timing load of
+ * BRDMGRloadTimingTable (MS §4), the primary plane uploaded by DMA from
+ * system memory or shown from the board's display set, a VGA connector
+ * with DDC on I2C port 0.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/delay.h>
+#include <linux/iosys-map.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/version.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_edid.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
+
+#include "odyssey_drv.h"
+
+static bool odsy_prom_mode = true;
+module_param_named(prom_mode, odsy_prom_mode, bool, 0444);
+MODULE_PARM_DESC(prom_mode, "Keep the PROM's video timing, no timing load (default on, first bring-up)");
+
+/*
+ * Plane formats: RGBX8888 (bytes X, B, G, R) is the board's 32-bit word
+ * 0xXXBBGGRR of the IRIX TrueColor visuals and goes out as is; XRGB8888
+ * and the host order BGRX8888 (fbcon, legacy AddFB on big-endian) are
+ * rearranged into it on the CPU.  All of them use the X server's traced
+ * TrueColor image descriptor (X ref: 0x8223305a / 0x3201004c).
+ */
+static const u32 odsy_formats[] = {
+	DRM_FORMAT_RGBX8888,
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_BGRX8888,
+	DRM_FORMAT_XBGR8888,
+};
+
+#define XBGR_FMT	0x8223305a
+#define XBGR_TO_BOARD	0x3201004c
+
+/* IRIX fallback format 1280x1024_60 (modesetting reference §1, MS §5 example) */
+static const struct drm_display_mode odsy_fallback_mode = {
+	DRM_MODE("1280x1024", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED, 108000,
+		 1280, 1328, 1440, 1688, 0, 1024, 1025, 1028, 1066, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
+};
+
+struct odsy_crtc_state {
+	struct drm_crtc_state base;
+	struct odsy_vtg *vtg;		/* tables and records of a new mode */
+};
+
+#define to_odsy_crtc_state(s)	container_of(s, struct odsy_crtc_state, base)
+
+static void odsy_timing_from_mode(const struct drm_display_mode *m, struct odsy_timing *t)
+{
+	t->hact = m->hdisplay;
+	t->hfp = m->hsync_start - m->hdisplay;
+	t->hs = m->hsync_end - m->hsync_start;
+	t->hbp = m->htotal - m->hsync_end;
+	t->vact = m->vdisplay;
+	t->vfp = m->vsync_start - m->vdisplay;
+	t->vs = m->vsync_end - m->vsync_start;
+	t->vbp = m->vtotal - m->vsync_end;
+	t->clock_hz = m->clock * 1000;
+	/* TTL_Sync 3 in the presets with negative VESA syncs (MS §9, I) */
+	t->ttl_sync = (m->flags & DRM_MODE_FLAG_NHSYNC) && (m->flags & DRM_MODE_FLAG_NVSYNC) ? 3 : 1;
+	t->style = ODSY_VSYNC_BLOCK;
+}
+
+static bool odsy_is_prom_mode(struct odsy_device *odsy, const struct drm_display_mode *m)
+{
+	return odsy->keep_prom && m->hdisplay == odsy->prom_w && m->vdisplay == odsy->prom_h;
+}
+
+/* the display set ConfigFb left (MEM §2.1): width and rows it covers */
+static bool odsy_fits_fb(struct odsy_device *odsy, u32 w, u32 h)
+{
+	return w <= odsy->scan_pitch16 * 16 && h <= ALIGN(odsy->prom_h, 16);
+}
+
+/* odsyLoadTimingTable stream (MS §4, 71 presets x 2 boards T) and BRDMGRVTGcontrol {1, 0} */
+static int odsy_load_timing(struct odsy_device *odsy, const struct odsy_vtg *v)
+{
+	static const u8 ics_order[8] = { 5, 4, 2, 3, 0, 1, 7, 6 };
+	u32 nfw = (v->nframe + 1) / 2, nlw = (v->nline + 1) / 2, n = 0, i, c, c3;
+	u32 *w;
+	int ret;
+
+	w = kvmalloc_array(4 + 128 + 1024 + nfw + nlw + 1, sizeof(u32), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+
+	mutex_lock(&odsy->hw_lock);
+	c = odsy_dbe_read(odsy, DBE_CONTROL);
+	odsy_dbe_write(odsy, DBE_DCB_CLOCK, v->dcb & 7);
+	/* DDC divider 14..12, I2C divider 17..15, bit 18 off while the clock changes */
+	c3 = (c & ~(0x7000 | 0x38000 | 0x40000)) | (v->ddc & 7) << 12 | (v->i2c & 7) << 15;
+	odsy_dbe_write(odsy, DBE_CONTROL, c3);
+	odsy_dbe_write(odsy, DBE_27CC, 0);
+	mutex_unlock(&odsy->hw_lock);
+
+	/* pixel PLL by the strap (board+0x124): > 0 AMI 0x58, else ICS 0x26 (MS §5, S) */
+	ret = 0;
+	if (odsy->rev > 0) {
+		for (i = 0; i < 8 && !ret; i++)
+			ret = odsy_pll_write(odsy, 0x58, i, v->ami[i]);
+	} else {
+		for (i = 0; i < 8 && !ret; i++)
+			ret = odsy_pll_write(odsy, 0x26, ics_order[i], v->ics[i]);
+		if (!ret)
+			ret = odsy_pll_write(odsy, 0x26, 8, 0x5a);
+	}
+	if (ret)
+		drm_err(&odsy->drm, "pixel PLL write failed (%d)\n", ret);
+	/* odsy_usdelay(100000), no lock status is read (S/T) */
+	msleep(100);
+
+	mutex_lock(&odsy->hw_lock);
+	odsy_dbe_write(odsy, DBE_CONTROL, c3 | 0x40000);
+	odsy_dbe_write(odsy, DBE_VTG_CONTROL, 1);
+	/* clear 256 frame and 2048 line halfwords, then the tables */
+	w[n++] = DBE_HDR(3, DBE_FRAMETAB, 128);
+	for (i = 0; i < 128; i++)
+		w[n++] = 0;
+	w[n++] = DBE_HDR(3, DBE_LINESEQ, 1024);
+	for (i = 0; i < 1024; i++)
+		w[n++] = 0;
+	w[n++] = DBE_HDR(3, DBE_FRAMETAB, nfw);
+	for (i = 0; i < nfw; i++)
+		w[n++] = (2 * i + 1 < v->nframe ? v->frame[2 * i + 1] : 0) << 16 | v->frame[2 * i];
+	w[n++] = DBE_HDR(3, DBE_LINESEQ, nlw);
+	for (i = 0; i < nlw; i++)
+		w[n++] = (2 * i + 1 < v->nline ? v->line[2 * i + 1] : 0) << 16 | v->line[2 * i];
+	/* the load ends on a 64-bit store: empty line table header */
+	if (n & 1)
+		w[n++] = DBE_HDR(3, DBE_LINESEQ, 0);
+	ret = odsy_dbe_stream(odsy, w, n);
+	odsy_dbe_write(odsy, DBE_WIDTH, v->width);
+	odsy_dbe_write(odsy, DBE_HEIGHT, v->height);
+	odsy_dbe_write(odsy, DBE_INTERLACE, 0);
+	odsy_dbe_write(odsy, DBE_2805, 0);
+	odsy_dbe_write(odsy, DBE_2806, 0);
+	odsy_dbe_write(odsy, DBE_2929, 0);
+	odsy_dbe_write(odsy, DBE_CURSOR_ENABLE, 0);
+	odsy_dbe_write(odsy, DBE_DAC_CNTRL, v->dac);
+	/* kernel 0x45f4: stereo enable 0x40 also sets 0x80 (S) */
+	odsy_dbe_write(odsy, DBE_DP_CNTRL, v->dp | (v->dp & 0x40 ? 0x80 : 0));
+	odsy_dbe_write(odsy, DBE_SM_CNTRL, v->sm);
+	for (i = 0; i < 12; i++)
+		odsy_dbe_write(odsy, DBE_GENLOCK + i, v->gen[i]);
+	odsy_dbe_write(odsy, DBE_VTG_CONTROL, v->vtg_control);
+	odsy_dbe_write(odsy, DBE_VTG_INIT, v->vtg_init);
+	odsy_dbe_write(odsy, DBE_VTG_CHANEN, v->vtg_chanen);
+	odsy_dbe_write(odsy, DBE_VTG_CONTROL, v->vtg_control & ~1);
+	odsy_dbe_write(odsy, DBE_VTG_CHANEN, v->vtg_chanen | 0x20000);
+	mutex_unlock(&odsy->hw_lock);
+	kvfree(w);
+	return ret;
+}
+
+/* BRDMGRsetBlanking (X ref SaveScreen, T) */
+static void odsy_blank(struct odsy_device *odsy, bool blank)
+{
+	mutex_lock(&odsy->hw_lock);
+	if (blank) {
+		odsy_dbe_write(odsy, DBE_VTG_INIT, 0);
+		odsy_dbe_write(odsy, DBE_VTG_CHANEN, 0x3fffdf);
+	} else {
+		/*
+		 * The traced unblank reads 0x26c0 and writes it back (the emulator read
+		 * 0, 0 was written): the DAC_Cntrl of our timing load, else the read value.
+		 */
+		odsy_dbe_write(odsy, DBE_DAC_CNTRL,
+			       odsy->dac_valid ? odsy->dac : odsy_dbe_read(odsy, DBE_DAC_CNTRL));
+		odsy_dbe_write(odsy, DBE_VTG_CHANEN, 0x3fffff);
+	}
+	odsy->blanked = blank;
+	mutex_unlock(&odsy->hw_lock);
+}
+
+/* ---- primary plane */
+
+static int odsy_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+	int ret;
+
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING, false, false);
+	if (ret || !ps->visible)
+		return ret;
+	/* a screen object of the display set scans out itself: whole screen only */
+	if (odsy_is_board(ps->fb->obj[0])) {
+		struct odsy_bo *bo = to_odsy_bo(ps->fb->obj[0]);
+
+		if (!bo->screen || ps->src.x1 || ps->src.y1 || ps->fb->offsets[0] ||
+		    ps->crtc_x || ps->crtc_y)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+static void odsy_convert_row(u32 format, const void *src, u32 *dst, u32 n)
+{
+	const __le32 *le = src;
+	const u32 *he = src;
+	u32 i, v;
+
+	switch (format) {
+	case DRM_FORMAT_RGBX8888:
+		memcpy(dst, src, n * 4);
+		break;
+	case DRM_FORMAT_XBGR8888:
+		for (i = 0; i < n; i++)
+			dst[i] = le32_to_cpu(le[i]);
+		break;
+	case DRM_FORMAT_XRGB8888:
+		for (i = 0; i < n; i++) {
+			v = le32_to_cpu(le[i]);
+			dst[i] = (v & 0xff) << 16 | (v & 0xff00) | ((v >> 16) & 0xff);
+		}
+		break;
+	default:	/* BGRX8888: host order 0x00RRGGBB */
+		for (i = 0; i < n; i++) {
+			v = he[i];
+			dst[i] = (v & 0xff) << 16 | (v & 0xff00) | ((v >> 16) & 0xff);
+		}
+		break;
+	}
+}
+
+/* rows of a damage rectangle through the staging buffer, X TrueColor PutImage words */
+static int odsy_upload_rect(struct odsy_device *odsy, struct drm_framebuffer *fb,
+			    const struct iosys_map *map, const struct drm_rect *r, int dx, int dy)
+{
+	u32 w = drm_rect_width(r), h = drm_rect_height(r), rows_max, y;
+	struct odsy_bo *front = odsy->screen[0];
+	int ret = 0;
+
+	if (!front || !w || !h)
+		return 0;
+	rows_max = odsy->stage_size / (w * 4);
+	if (!rows_max)
+		return -EINVAL;
+	for (y = 0; y < h && !ret; ) {
+		u32 rows = min(rows_max, h - y), i;
+		struct odsy_xfer_desc d = {
+			.board_base = front->board_base, .x = r->x1 + dx, .y = r->y1 + y + dy,
+			.pitch16 = front->pitch16, .width = w, .height = rows,
+			.fmt = XBGR_FMT, .dir = XBGR_TO_BOARD, .host_pitch = w * 4,
+		};
+		u64 seq;
+
+		for (i = 0; i < rows; i++)
+			odsy_convert_row(fb->format->format,
+					 map->vaddr + (r->y1 + y + i) * fb->pitches[0] + r->x1 * 4,
+					 odsy->stage + i * w * 4, w);
+		wmb();
+		ret = odsy_dma_stage_upload(odsy, &d, odsy->stage_bus, &seq);
+		y += rows;
+	}
+	return ret;
+}
+
+/* request the slot toggle (odsySwapBuffer: +0x10b4 = slot mask, MEM §2.2) */
+static void odsy_flip_to(struct odsy_device *odsy, int screen)
+{
+	u32 bit = BIT(ODSY_SWAP_SLOT);
+	unsigned long flags;
+
+	if (odsy->displayed == screen)
+		return;
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	odsy->flip_expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
+	odsy->flip_wait = 0;
+	odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
+	odsy->displayed = screen;
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+}
+
+static void odsy_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct odsy_device *odsy = to_odsy(plane->dev);
+	struct drm_plane_state *ps = plane->state;
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_framebuffer *fb = ps->fb;
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_rect damage;
+
+	if (!fb || !ps->visible)
+		return;
+	if (odsy_is_board(fb->obj[0])) {
+		odsy_flip_to(odsy, to_odsy_bo(fb->obj[0])->screen);
+		return;
+	}
+	odsy_flip_to(odsy, 1);
+	drm_atomic_helper_damage_iter_init(&iter, old, ps);
+	drm_atomic_for_each_plane_damage(&iter, &damage) {
+		if (odsy_upload_rect(odsy, fb, &to_drm_shadow_plane_state(ps)->data[0], &damage,
+				     ps->crtc_x - (ps->src.x1 >> 16), ps->crtc_y - (ps->src.y1 >> 16)))
+			drm_err_ratelimited(&odsy->drm, "damage upload failed\n");
+	}
+}
+
+static int odsy_begin_fb_access(struct drm_plane *plane, struct drm_plane_state *ps)
+{
+	if (ps->fb && odsy_is_board(ps->fb->obj[0]))
+		return 0;
+	return drm_gem_begin_shadow_fb_access(plane, ps);
+}
+
+static void odsy_end_fb_access(struct drm_plane *plane, struct drm_plane_state *ps)
+{
+	if (ps->fb && odsy_is_board(ps->fb->obj[0]))
+		return;
+	drm_gem_end_shadow_fb_access(plane, ps);
+}
+
+static const struct drm_plane_helper_funcs odsy_plane_helper_funcs = {
+	.begin_fb_access = odsy_begin_fb_access,
+	.end_fb_access = odsy_end_fb_access,
+	.atomic_check = odsy_plane_atomic_check,
+	.atomic_update = odsy_plane_atomic_update,
+};
+
+static const struct drm_plane_funcs odsy_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
+/* ---- CRTC */
+
+static int odsy_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct odsy_crtc_state *ocs = to_odsy_crtc_state(cs);
+	struct odsy_device *odsy = to_odsy(crtc->dev);
+	struct odsy_timing t;
+	int ret;
+
+	if (!cs->enable)
+		return 0;
+	ret = drm_atomic_helper_check_crtc_primary_plane(cs);
+	if (ret)
+		return ret;
+	if (!drm_atomic_crtc_needs_modeset(cs) || odsy_is_prom_mode(odsy, &cs->mode) || ocs->vtg)
+		return 0;
+	/* tables and PLL words now, so the commit cannot fail on them */
+	odsy_timing_from_mode(&cs->mode, &t);
+	ocs->vtg = kzalloc(sizeof(*ocs->vtg), GFP_KERNEL);
+	if (!ocs->vtg)
+		return -ENOMEM;
+	ret = odsy_vtg_build(&t, ocs->vtg);
+	if (ret) {
+		kfree(ocs->vtg);
+		ocs->vtg = NULL;
+		drm_dbg_kms(&odsy->drm, "no VTG program for " DRM_MODE_FMT ": %d\n",
+			    DRM_MODE_ARG(&cs->mode), ret);
+	}
+	return ret;
+}
+
+static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct odsy_crtc_state *ocs = to_odsy_crtc_state(cs);
+	struct odsy_device *odsy = to_odsy(crtc->dev);
+
+	if (ocs->vtg) {
+		if (odsy_load_timing(odsy, ocs->vtg)) {
+			drm_err(&odsy->drm, "timing load failed\n");
+		} else {
+			odsy->keep_prom = false;
+			odsy->dac = ocs->vtg->dac;
+			odsy->dac_valid = true;
+			odsy->blanked = false;
+		}
+		drm_dbg_kms(&odsy->drm, "timing loaded: pixel clock %u kHz (AMI), %u kHz (ICS)\n",
+			    ocs->vtg->ami_khz, ocs->vtg->ics_khz);
+	} else if (odsy->blanked) {
+		odsy_blank(odsy, false);
+	}
+	odsy->cur_w = cs->mode.hdisplay;
+	odsy->cur_h = cs->mode.vdisplay;
+	drm_crtc_vblank_on(crtc);
+}
+
+static void odsy_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct odsy_device *odsy = to_odsy(crtc->dev);
+
+	drm_crtc_vblank_off(crtc);
+	odsy_blank(odsy, true);
+}
+
+/* a flip's event waits for the slot's display state; others go with the next vblank */
+static void odsy_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct odsy_device *odsy = to_odsy(crtc->dev);
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	pending = (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT)) != odsy->flip_expect;
+	if (cs->event && pending && !odsy->flip_event && !drm_crtc_vblank_get(crtc)) {
+		odsy->flip_event = cs->event;
+		cs->event = NULL;
+	}
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	if (cs->event)
+		drm_crtc_vblank_atomic_flush(crtc, state);
+}
+
+/*
+ * Retrace handling on the vblank timer (the retrace interrupt routing is
+ * open): odsyRetraceHandler re-requests a slot that still mismatches after
+ * two retraces and forces it after 301 (3D §12c, S).
+ */
+static bool odsy_handle_vblank_timeout(struct drm_crtc *crtc)
+{
+	struct odsy_device *odsy = to_odsy(crtc->dev);
+	struct drm_pending_vblank_event *ev = NULL;
+	unsigned long flags;
+	bool ret = drm_crtc_handle_vblank(crtc);
+
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	if (odsy->flip_event) {
+		u32 bit = BIT(ODSY_SWAP_SLOT);
+		bool done = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) == odsy->flip_expect;
+
+		odsy->flip_wait++;
+		if (!done && odsy->flip_wait % 2 == 0 && odsy->flip_wait < 301)
+			odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
+		if (done || odsy->flip_wait >= 301) {
+			if (!done)
+				drm_warn_once(&odsy->drm, "display state of slot %d does not follow +0x10b4\n",
+					      ODSY_SWAP_SLOT);
+			ev = odsy->flip_event;
+			odsy->flip_event = NULL;
+		}
+	}
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	if (ev) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		drm_crtc_vblank_put(crtc);
+	}
+	return ret;
+}
+
+static const struct drm_crtc_helper_funcs odsy_crtc_helper_funcs = {
+	.atomic_check = odsy_crtc_atomic_check,
+	.atomic_flush = odsy_crtc_atomic_flush,
+	.atomic_enable = odsy_crtc_atomic_enable,
+	.atomic_disable = odsy_crtc_atomic_disable,
+	.handle_vblank_timeout = odsy_handle_vblank_timeout,
+};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+static struct drm_crtc_state *odsy_crtc_create_state(struct drm_crtc *crtc)
+{
+	struct odsy_crtc_state *ocs = kzalloc(sizeof(*ocs), GFP_KERNEL);
+
+	if (!ocs)
+		return ERR_PTR(-ENOMEM);
+	__drm_atomic_helper_crtc_state_init(&ocs->base, crtc);
+	return &ocs->base;
+}
+#define ODSY_CRTC_STATE_FUNCS	.atomic_create_state = odsy_crtc_create_state
+#else
+static void odsy_crtc_reset(struct drm_crtc *crtc)
+{
+	struct odsy_crtc_state *ocs = kzalloc(sizeof(*ocs), GFP_KERNEL);
+
+	if (crtc->state)
+		crtc->funcs->atomic_destroy_state(crtc, crtc->state);
+	if (ocs)
+		__drm_atomic_helper_crtc_reset(crtc, &ocs->base);
+	else
+		__drm_atomic_helper_crtc_reset(crtc, NULL);
+}
+#define ODSY_CRTC_STATE_FUNCS	.reset = odsy_crtc_reset
+#endif
+
+static struct drm_crtc_state *odsy_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct odsy_crtc_state *ocs = kzalloc(sizeof(*ocs), GFP_KERNEL);
+
+	if (!ocs)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &ocs->base);
+	return &ocs->base;
+}
+
+static void odsy_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_state *s)
+{
+	struct odsy_crtc_state *ocs = to_odsy_crtc_state(s);
+
+	if (ocs->vtg) {
+		odsy_vtg_free(ocs->vtg);
+		kfree(ocs->vtg);
+	}
+	__drm_atomic_helper_crtc_destroy_state(s);
+	kfree(ocs);
+}
+
+static const struct drm_crtc_funcs odsy_crtc_funcs = {
+	ODSY_CRTC_STATE_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = odsy_crtc_duplicate_state,
+	.atomic_destroy_state = odsy_crtc_destroy_state,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_encoder_funcs odsy_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
+/* ---- connector */
+
+static int odsy_add_mode(struct drm_connector *connector, const struct drm_display_mode *m)
+{
+	struct drm_display_mode *dup = drm_mode_duplicate(connector->dev, m);
+
+	if (!dup)
+		return 0;
+	drm_mode_probed_add(connector, dup);
+	return 1;
+}
+
+/*
+ * EDID through DDC port 0 only with the strap > 0 (DDC §1, T); without one
+ * the IRIX default 1280x1024_60.  With prom_mode only the PROM's size.
+ */
+static int odsy_connector_get_modes(struct drm_connector *connector)
+{
+	struct odsy_device *odsy = to_odsy(connector->dev);
+	const struct drm_edid *edid = NULL;
+	struct drm_display_mode *m;
+	int count = 0;
+
+	if (odsy->keep_prom) {
+		if (odsy->prom_w == 1280 && odsy->prom_h == 1024)
+			return odsy_add_mode(connector, &odsy_fallback_mode);
+		m = drm_cvt_mode(connector->dev, odsy->prom_w, odsy->prom_h, 60, false, false, false);
+		if (!m)
+			return 0;
+		m->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_probed_add(connector, m);
+		return 1;
+	}
+	if (odsy->rev > 0)
+		edid = drm_edid_read_ddc(connector, &odsy->i2c[0].adap);
+	drm_edid_connector_update(connector, edid);
+	if (edid) {
+		count = drm_edid_connector_add_modes(connector);
+		drm_edid_free(edid);
+	}
+	if (!count) {
+		count = odsy_add_mode(connector, &odsy_fallback_mode);
+		count += drm_add_modes_noedid(connector, 1280, 1024);
+	}
+	return count;
+}
+
+static const struct drm_connector_helper_funcs odsy_connector_helper_funcs = {
+	.get_modes = odsy_connector_get_modes,
+};
+
+static const struct drm_connector_funcs odsy_connector_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+/* MS §9 limits, the generator's cheap checks, and the PROM's display set */
+static enum drm_mode_status odsy_mode_valid(struct drm_device *drm, const struct drm_display_mode *m)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct odsy_timing t;
+
+	if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))
+		return MODE_NO_INTERLACE;
+	if (odsy->keep_prom)
+		return odsy_is_prom_mode(odsy, m) ? MODE_OK : MODE_BAD;
+	if (!odsy_fits_fb(odsy, m->hdisplay, m->vdisplay))
+		return MODE_MEM;
+	odsy_timing_from_mode(m, &t);
+	switch (odsy_vtg_check(&t)) {
+	case 0:
+		return MODE_OK;
+	case -ERANGE:
+		return MODE_CLOCK_RANGE;
+	default:
+		return MODE_BAD;
+	}
+}
+
+static const struct drm_mode_config_funcs odsy_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create_with_dirty,
+	.mode_valid = odsy_mode_valid,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+int odsy_kms_init(struct odsy_device *odsy)
+{
+	struct drm_device *drm = &odsy->drm;
+	int ret;
+
+	odsy->keep_prom = odsy_prom_mode;
+	odsy->displayed = 1;
+	spin_lock_init(&odsy->flip_lock);
+	odsy->flip_expect = odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT);
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		return ret;
+	drm->mode_config.min_width = 640;
+	drm->mode_config.min_height = 480;
+	drm->mode_config.max_width = 4096;
+	drm->mode_config.max_height = 2048;
+	drm->mode_config.preferred_depth = 24;
+	/* fbcon and legacy AddFB draw host order pixels (BGRX8888 here) */
+	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
+	drm->mode_config.funcs = &odsy_mode_config_funcs;
+
+	ret = drm_universal_plane_init(drm, &odsy->primary, 0, &odsy_plane_funcs,
+				       odsy_formats, ARRAY_SIZE(odsy_formats), NULL,
+				       DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&odsy->primary, &odsy_plane_helper_funcs);
+	drm_plane_enable_fb_damage_clips(&odsy->primary);
+
+	ret = drm_crtc_init_with_planes(drm, &odsy->crtc, &odsy->primary, NULL,
+					&odsy_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&odsy->crtc, &odsy_crtc_helper_funcs);
+
+	ret = drm_encoder_init(drm, &odsy->encoder, &odsy_encoder_funcs, DRM_MODE_ENCODER_DAC, NULL);
+	if (ret)
+		return ret;
+	odsy->encoder.possible_crtcs = drm_crtc_mask(&odsy->crtc);
+
+	ret = drm_connector_init_with_ddc(drm, &odsy->connector, &odsy_connector_funcs,
+					  DRM_MODE_CONNECTOR_VGA, &odsy->i2c[0].adap);
+	if (ret)
+		return ret;
+	drm_connector_helper_add(&odsy->connector, &odsy_connector_helper_funcs);
+	if (odsy->rev > 0)
+		odsy->connector.polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
+	drm_connector_attach_encoder(&odsy->connector, &odsy->encoder);
+
+	ret = drm_vblank_init(drm, 1);
+	if (ret)
+		return ret;
+	drm_mode_config_reset(drm);
+	return 0;
+}

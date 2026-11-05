@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey): command ports, DBE display port, HEART flow control,
+ * host write region fences and the GFX_INITIALIZE microcode load.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/module.h>
+#include <linux/sched.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_print.h>
+
+#include "odyssey_drv.h"
+
+static bool odsy_cfifo_poll = true;
+module_param_named(cfifo_poll, odsy_cfifo_poll, bool, 0444);
+MODULE_PARM_DESC(cfifo_poll, "Wait for the command FIFO low water bit (+0x1064 bit 17, odysseyfb) every 32 words (default on)");
+
+#define CHUNK	32
+
+/* odsy_poll_dfifo_level: while level > n, 5 us, 10000 tries (S + T) */
+int odsy_poll_level(struct odsy_device *odsy, u32 n)
+{
+	int i;
+
+	for (i = 0; i < 10000; i++) {
+		if (ODSY_STRAP_LEVEL(odsy_rd(odsy, ODSY_STRAP)) <= n)
+			return 0;
+		udelay(5);
+	}
+	drm_err_once(&odsy->drm, "FIFO level stays above %u (+0x106c %08x)\n", n,
+		     odsy_rd(odsy, ODSY_STRAP));
+	return -ETIMEDOUT;
+}
+
+static int odsy_wait_cfifo(struct odsy_device *odsy)
+{
+	int i;
+
+	if (!odsy_cfifo_poll)
+		return 0;
+	for (i = 0; i < 10000; i++) {
+		if (odsy_rd(odsy, ODSY_STATUS0) & ODSY_STATUS0_CFIFO_LW)
+			return 0;
+		udelay(5);
+	}
+	drm_err_once(&odsy->drm, "command FIFO stays above low water (+0x1064 %08x)\n",
+		     odsy_rd(odsy, ODSY_STATUS0));
+	return -ETIMEDOUT;
+}
+
+static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32 n, bool level)
+{
+	void __iomem *p = odsy->mmio + port;
+	u32 i, j;
+	int ret;
+
+	for (i = 0; i < n; i += CHUNK) {
+		ret = level ? odsy_poll_level(odsy, 0) : 0;
+		if (!ret)
+			ret = odsy_wait_cfifo(odsy);
+		if (ret)
+			return ret;
+		for (j = i; j < n && j < i + CHUNK; j++)
+			__raw_writel(w[j], p);
+		wmb();
+	}
+	return 0;
+}
+
+/* kernel port bursts with the level poll IRIX does (odsyInitCfifo, odsyDMAOp) */
+int odsy_kport_write(struct odsy_device *odsy, const u32 *w, u32 n)
+{
+	int ret;
+
+	mutex_lock(&odsy->hw_lock);
+	ret = odsy_port_burst(odsy, ODSY_KERNEL_PORT, w, n, true);
+	mutex_unlock(&odsy->hw_lock);
+	return ret;
+}
+
+struct uport_work {
+	struct odsy_device *odsy;
+	const u32 *w;
+	u32 n;
+};
+
+static long uport_fn(void *arg)
+{
+	struct uport_work *uw = arg;
+
+	return odsy_port_burst(uw->odsy, ODSY_USER_PORT, uw->w, uw->n, false);
+}
+
+/*
+ * Client streams: the user port +0x100000 is the address HEART flow control
+ * throttles (3D §4: FC0_ADDR); the CPU attached to it is fc_cpu, the writer
+ * runs there.  Without flow control the kernel port takes them.
+ */
+int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n)
+{
+	struct uport_work uw = { odsy, w, n };
+
+	if (!odsy->fc)
+		return odsy_kport_write(odsy, w, n);
+	if (raw_smp_processor_id() == odsy->fc_cpu && !preemptible())
+		return uport_fn(&uw);
+	return work_on_cpu(odsy->fc_cpu, uport_fn, &uw);
+}
+
+static void odsy_dbe_store(struct odsy_device *odsy, u32 hi, u32 lo)
+{
+	__raw_writeq((u64)hi << 32 | lo, odsy->mmio + ODSY_DBE_PORT);
+}
+
+/* one register: (3 << 28) | (reg << 14) | 1, value; one 64-bit store (MS §2) */
+int odsy_dbe_write(struct odsy_device *odsy, u32 reg, u32 val)
+{
+	int ret;
+
+	lockdep_assert_held(&odsy->hw_lock);
+	ret = odsy_poll_level(odsy, 0);
+	odsy_dbe_store(odsy, DBE_HDR(3, reg, 1), val);
+	wmb();
+	return ret;
+}
+
+/* opcode 7 single word (cursor enable, LUT: X ref, T; meaning not decoded) */
+int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val)
+{
+	int ret;
+
+	lockdep_assert_held(&odsy->hw_lock);
+	ret = odsy_poll_level(odsy, 0);
+	odsy_dbe_store(odsy, DBE_HDR(7, reg, 1), val);
+	wmb();
+	return ret;
+}
+
+/* a word stream (headers and data) as 64-bit stores, n even; level 0 every 16 stores */
+int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n)
+{
+	u32 i;
+	int ret;
+
+	lockdep_assert_held(&odsy->hw_lock);
+	if (n & 1)
+		return -EINVAL;
+	for (i = 0; i < n; i += 2) {
+		if (!(i % 32)) {
+			ret = odsy_poll_level(odsy, 0);
+			if (ret)
+				return ret;
+		}
+		odsy_dbe_store(odsy, w[i], w[i + 1]);
+	}
+	wmb();
+	return 0;
+}
+
+u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg)
+{
+	return odsy_rd(odsy, ODSY_DBE_RD(reg));
+}
+
+/*
+ * Fences: token packet 0x10a5a, slot, value; the board writes the 16-bit
+ * value at host write region + 2 * slot (3D §5, T path, I device side).
+ * Slot without bit 15: no Ssync interrupt is requested, the CPU polls (as
+ * libGLcore's __glOdyGetFromHardware does).
+ */
+static const u32 odsy_slot[ODSY_NPORTS] = {
+	[ODSY_PORT_KERNEL] = ODSY_SLOT_KERNEL,
+	[ODSY_PORT_USER] = ODSY_SLOT_USER,
+};
+
+static void odsy_fence_update(struct odsy_device *odsy, enum odsy_port port)
+{
+	u16 h = READ_ONCE(((u16 *)odsy->hwr)[odsy_slot[port]]);
+	u64 e = READ_ONCE(odsy->emitted[port]);
+	u64 c = e - (u16)((u16)e - h);
+
+	if (c <= e && c > READ_ONCE(odsy->retired[port]))
+		WRITE_ONCE(odsy->retired[port], c);
+}
+
+bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq)
+{
+	rmb();
+	odsy_fence_update(odsy, port);
+	return READ_ONCE(odsy->retired[port]) >= seq;
+}
+
+int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)
+{
+	ktime_t end = ktime_add_ns(ktime_get(), timeout_ns < 0 ? 5LL * NSEC_PER_SEC : timeout_ns);
+
+	if (seq > READ_ONCE(odsy->emitted[port]))
+		return -EINVAL;
+	while (!odsy_fence_passed(odsy, port, seq)) {
+		if (ktime_after(ktime_get(), end)) {
+			if (timeout_ns >= 0)
+				return -ETIMEDOUT;
+			drm_err_ratelimited(&odsy->drm, "%s port fence %llu not reached (slot %04x)\n",
+					    port == ODSY_PORT_KERNEL ? "kernel" : "user", seq,
+					    ((u16 *)odsy->hwr)[odsy_slot[port]]);
+			return -EIO;
+		}
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+		usleep_range(20, 100);
+	}
+	return 0;
+}
+
+/* caller holds submit_lock; the token goes out on its own port */
+u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port)
+{
+	u64 seq = odsy->emitted[port] + 1;
+	u32 w[3] = { CMD_TOKEN, odsy_slot[port], seq & 0xffff };
+
+	/* the 16-bit value tells completions apart while fewer than 0x8000 are in flight */
+	if (seq - READ_ONCE(odsy->retired[port]) >= 0x4000)
+		odsy_fence_wait(odsy, port, seq - 0x3000, -1);
+	WRITE_ONCE(odsy->emitted[port], seq);
+	if (port == ODSY_PORT_KERNEL)
+		odsy_kport_write(odsy, w, 3);
+	else
+		odsy_uport_write(odsy, w, 3);
+	return seq;
+}
+
+/* HEART flow control for the user port, as gfx_flow_init/alloc/attach_me (3D §4, T) */
+static void odsy_fc_attach(struct odsy_device *odsy)
+{
+	u64 addr = 0x000fff0000000000ull | (u32)(IP30_SWIN_BASE(odsy->widget) + ODSY_USER_PORT);
+	u64 mode;
+
+	__raw_writeq(0x45, odsy->heart + HEART_FC_MODE);
+	__raw_writeq(2, odsy->heart + HEART_CLR_ISR);
+	__raw_writeq(4, odsy->heart + HEART_CLR_ISR);
+	__raw_writeq(0x3e8, odsy->heart + HEART_FC_TIMER_LIMIT);
+	__raw_writeq(0x100, odsy->heart + HEART_FC0_CR_CNT);
+	__raw_writeq(addr, odsy->heart + HEART_FC0_ADDR);
+	/* the attached CPU's bit: 0x100 for the traced CPU 0 */
+	mode = __raw_readq(odsy->heart + HEART_FC_MODE);
+	__raw_writeq(mode | 0x100, odsy->heart + HEART_FC_MODE);
+	wmb();
+	odsy_wr(odsy, ODSY_FC_ATTACH, 0x8180c8);
+	odsy_wr(odsy, ODSY_FC_DETACH, 0);
+}
+
+static void odsy_fc_detach(struct odsy_device *odsy)
+{
+	odsy_wr(odsy, ODSY_FC_DETACH, 1);
+	odsy_rd(odsy, ODSY_STRAP);
+	__raw_writeq(0xc00, odsy->heart + HEART_FC_MODE);
+	wmb();
+}
+
+static int odsy_hwr_init(struct odsy_device *odsy)
+{
+	struct device *dev = odsy->drm.dev;
+	dma_addr_t bus;
+	void *cpu;
+
+	/* 64 KiB aligned part of twice the size, as odsyInitHwWrRgn */
+	cpu = dmam_alloc_coherent(dev, 2 * ODSY_HWR_SIZE, &bus, GFP_KERNEL);
+	if (!cpu)
+		return -ENOMEM;
+	odsy->hwr_bus = ALIGN(bus, ODSY_HWR_SIZE);
+	odsy->hwr = cpu + (odsy->hwr_bus - bus);
+	memset(odsy->hwr, 0, ODSY_HWR_SIZE);
+	wmb();
+	odsy_wr(odsy, ODSY_HWR_HI, upper_32_bits(odsy->hwr_bus));
+	odsy_wr(odsy, ODSY_HWR_LO, lower_32_bits(odsy->hwr_bus));
+	return 0;
+}
+
+int odsy_hw_init(struct odsy_device *odsy)
+{
+	struct device *dev = odsy->drm.dev;
+	int ret;
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
+	if (ret)
+		return ret;
+	ret = odsy_hwr_init(odsy);
+	if (ret)
+		return ret;
+	odsy->stage_size = 256 * 1024;
+	odsy->stage = dmam_alloc_coherent(dev, odsy->stage_size, &odsy->stage_bus, GFP_KERNEL);
+	if (!odsy->stage)
+		return -ENOMEM;
+	if (odsy->fc) {
+		odsy->fc_cpu = 0;
+		odsy_fc_attach(odsy);
+	}
+	return 0;
+}
+
+void odsy_hw_fini(struct odsy_device *odsy)
+{
+	if (odsy->fc)
+		odsy_fc_detach(odsy);
+	odsy_wr(odsy, ODSY_HWR_LO, 0);
+	odsy_wr(odsy, ODSY_HWR_HI, 0);
+}
+
+/*
+ * GFX_INITIALIZE without the Crossbow link reset and the display reset
+ * (odsyLowLevelReset, odsyInitDBE): the widget registers of odsyReset, the
+ * +0x1084 pulse, then the odsyInitCfifo kernel FIFO stream with the Buzz
+ * microcode (3D §3-4, kernel-boot report, T).
+ *
+ * sgi/odyssey_buzz.bin: the 2048 instruction table buzz_ucode from the
+ * .data of odsy_init.o in IRIX 6.5.22 IP30boot/odyssey.a, 12 bytes per
+ * 96-bit instruction, big-endian, instruction 0 first (its first 2047
+ * instructions equal /usr/gfx/ucode/ODSY/buzz_xform.bin).  Files of up to
+ * 2048 whole instructions are accepted.
+ */
+static const u32 odsy_reset_regs[][2] = {
+	{ 0x103c, 0xffffffff }, { 0x101c, 0xffffffff }, { 0x1044, 0 }, { 0x104c, 0 },
+	{ 0x1054, 0 }, { 0x105c, 0 }, { 0x1074, 0 }, { 0x107c, 0 }, { 0x108c, 0 },
+	{ 0x109c, 0 }, { 0x10a4, 0 }, { 0x10ac, 0 }, { 0x401c, 0 }, { 0x4024, 0 },
+	{ 0x402c, 0 }, { 0x4034, 0 }, { 0x403c, 0 }, { 0x4044, 0x1c08c },
+	{ 0x4014, 0x1840012 }, { 0x404c, 0 }, { 0x4054, 0 }, { 0x405c, 0 },
+	{ 0x10bc, 0 }, { 0x10cc, 0xffffffff }, { 0x1004, 0x400010 }, { 0x1004, 0x400030 },
+	{ 0x1004, 0x400030 }, { 0x1004, 0x400010 }, { 0x1004, 0x400110 }, { 0x1044, 0 },
+	{ 0x103c, 0xffffffff }, { 0x1074, 0 }, { 0x1084, 0 }, { 0x1084, 1 }, { 0x1084, 0 },
+	{ 0x101c, 0xffffffff },
+};
+
+static int odsy_wait_strap_idle(struct odsy_device *odsy)
+{
+	int i;
+
+	for (i = 0; i < 200000; i++) {
+		if (!ODSY_STRAP_BUSY(odsy_rd(odsy, ODSY_STRAP)))
+			return 0;
+		udelay(5);
+	}
+	return -ETIMEDOUT;
+}
+
+static u32 ucode_word(u32 base, u32 v)
+{
+	return base | (v & 0x3ff) | (v >> 10) << 23;
+}
+
+int odsy_ucode_init(struct odsy_device *odsy)
+{
+	static const u32 head[] = {
+		0x00010854, 0, 0x0fffffff,
+		0x000006b0, 0, 0x000006b1, 0x100, 0x000006b3, 0x5e50, 0x000006b2, 0x7dc0,
+		0x000007b5, 1, 0x00010046, 0x2e008380, 0x2600807f,
+	};
+	static const u32 tail[] = { 0x000007f0, 0x3b9aca00, 0x00000740, 0x1c0 };
+	const struct firmware *fw;
+	u32 *w, n = 0, ninst, i, k, id;
+	int ret;
+
+	ret = request_firmware(&fw, "sgi/odyssey_buzz.bin", odsy->drm.dev);
+	if (ret)
+		return ret;
+	ninst = fw->size / 12;
+	ret = -EINVAL;
+	if (!ninst || fw->size % 12 || ninst > 2048)
+		goto out_fw;
+	ret = -ENOMEM;
+	w = kvmalloc_array(ARRAY_SIZE(head) + 1 + ninst * 6 + ARRAY_SIZE(tail) + 40 * 17 + 5,
+			   sizeof(u32), GFP_KERNEL);
+	if (!w)
+		goto out_fw;
+
+	mutex_lock(&odsy->hw_lock);
+	odsy_wr(odsy, ODSY_WID_CONTROL, 0x4200 | odsy->widget);
+	odsy_wr(odsy, ODSY_FLAGS_EN, 0x400000);
+	for (i = 0; i < ARRAY_SIZE(odsy_reset_regs); i++)
+		odsy_wr(odsy, odsy_reset_regs[i][0], odsy_reset_regs[i][1]);
+	ret = odsy_wait_strap_idle(odsy);
+	if (!ret) {
+		odsy_wr(odsy, ODSY_PULSE, 0);
+		odsy_wr(odsy, ODSY_PULSE, 1);
+		odsy_wr(odsy, ODSY_PULSE, 0);
+	}
+	mutex_unlock(&odsy->hw_lock);
+	if (ret) {
+		drm_err(&odsy->drm, "+0x106c bits 15..7 stay set (%08x)\n", odsy_rd(odsy, ODSY_STRAP));
+		goto out;
+	}
+	if (odsy->fc)
+		odsy_fc_attach(odsy);
+
+	id = odsy_rd(odsy, ODSY_CFIFO_ID);
+	if (id != 0x003d0046)
+		drm_warn(&odsy->drm, "+0x201594 reads %08x, IRIX expects 003d0046\n", id);
+	memcpy(w, head, sizeof(head));
+	n = ARRAY_SIZE(head);
+	w[n++] = ucode_word(0x27008000, 0);
+	for (i = 0; i < ninst; i++) {
+		const u8 *r = fw->data + 12 * i;
+
+		/* six halfwords, the last of the big-endian record first */
+		for (k = 6; k-- > 0; )
+			w[n++] = ucode_word(0x40008000, r[2 * k] << 8 | r[2 * k + 1]);
+	}
+	memcpy(w + n, tail, sizeof(tail));
+	n += ARRAY_SIZE(tail);
+	for (i = 0; i < 40; i++) {
+		w[n++] = 0x00003f41;
+		for (k = 0; k < 16; k++)
+			w[n++] = 0;
+	}
+	w[n++] = 0xcf809014;
+	for (k = 0; k < 4; k++)
+		w[n++] = 0;
+	ret = odsy_kport_write(odsy, w, n);
+	if (!ret) {
+		/* odsyReset cleared the host write region (GFX_START programs it again) */
+		memset(odsy->hwr, 0, ODSY_HWR_SIZE);
+		wmb();
+		odsy_wr(odsy, ODSY_HWR_HI, upper_32_bits(odsy->hwr_bus));
+		odsy_wr(odsy, ODSY_HWR_LO, lower_32_bits(odsy->hwr_bus));
+		odsy->emitted[0] = odsy->retired[0] = 0;
+		odsy->emitted[1] = odsy->retired[1] = 0;
+		odsy->ucode = true;
+		drm_info(&odsy->drm, "Buzz microcode loaded (%u instructions)\n", ninst);
+	}
+out:
+	kvfree(w);
+out_fw:
+	release_firmware(fw);
+	return ret;
+}
+
+MODULE_FIRMWARE("sgi/odyssey_buzz.bin");

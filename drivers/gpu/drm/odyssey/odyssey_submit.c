@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI VPro (Odyssey): validated command stream submission, per-context
+ * restore streams, fences and waits.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_print.h>
+#include <drm/odyssey_drm.h>
+
+#include "odyssey_drv.h"
+
+static atomic_t odsy_ctx_ids = ATOMIC_INIT(0);
+
+/*
+ * Command grammar (3D §2): header register bits 9..0, payload count bits
+ * 13..10 (15 = 16 words).  Headers with bit 15 clear that make the board
+ * address host memory are kernel only: 0x201/0x203 DMA descriptor address,
+ * 0x25a host write region token (MEM §3).  Begin/End must balance: the
+ * device save area, not the restore stream, holds an open primitive.
+ */
+int odsy_validate(const u32 *w, u32 n)
+{
+	u32 i = 0, depth = 0;
+
+	while (i < n) {
+		u32 h = w[i], reg = CMD_REG(h), cnt = CMD_COUNT(h);
+
+		if (!(h & CMD_ATTR)) {
+			if (reg == 0x201 || reg == 0x203 || reg == 0x25a)
+				return -EACCES;
+			if (h == CMD_BEGIN) {
+				if (depth)
+					return -EINVAL;
+				depth = 1;
+			} else if (h == CMD_END) {
+				if (!depth)
+					return -EINVAL;
+				depth = 0;
+			}
+		}
+		if (cnt > n - i - 1)
+			return -EINVAL;
+		i += 1 + cnt;
+	}
+	return depth ? -EINVAL : 0;
+}
+
+static u32 *odsy_copy_stream(u64 uptr, u32 ndw)
+{
+	u32 *w;
+
+	if (!ndw)
+		return NULL;
+	w = kvmalloc_array(ndw, sizeof(u32), GFP_KERNEL);
+	if (!w)
+		return ERR_PTR(-ENOMEM);
+	if (copy_from_user(w, u64_to_user_ptr(uptr), ndw * sizeof(u32))) {
+		kvfree(w);
+		return ERR_PTR(-EFAULT);
+	}
+	return w;
+}
+
+int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_file *of = file->driver_priv;
+	struct drm_odyssey_ctx_create *a = data;
+	struct odsy_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	int ret;
+
+	if (!ctx)
+		return -ENOMEM;
+	ctx->id = atomic_inc_return(&odsy_ctx_ids);
+	mutex_lock(&of->lock);
+	ret = idr_alloc(&of->ctx_idr, ctx, 1, 0, GFP_KERNEL);
+	mutex_unlock(&of->lock);
+	if (ret < 0) {
+		kfree(ctx);
+		return ret;
+	}
+	a->ctx = ret;
+	return 0;
+}
+
+static void odsy_ctx_free(struct odsy_device *odsy, struct odsy_ctx *ctx)
+{
+	mutex_lock(&odsy->submit_lock);
+	if (odsy->cur_ctx == ctx->id)
+		odsy->cur_ctx = 0;
+	mutex_unlock(&odsy->submit_lock);
+	kvfree(ctx->restore);
+	kfree(ctx);
+}
+
+int odsy_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_file *of = file->driver_priv;
+	struct drm_odyssey_ctx_destroy *a = data;
+	struct odsy_ctx *ctx;
+
+	mutex_lock(&of->lock);
+	ctx = idr_remove(&of->ctx_idr, a->ctx);
+	mutex_unlock(&of->lock);
+	if (!ctx)
+		return -ENOENT;
+	odsy_ctx_free(to_odsy(drm), ctx);
+	return 0;
+}
+
+void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of)
+{
+	struct odsy_ctx *ctx;
+	int id;
+
+	idr_for_each_entry(&of->ctx_idr, ctx, id)
+		odsy_ctx_free(odsy, ctx);
+	idr_destroy(&of->ctx_idr);
+}
+
+int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct odsy_file *of = file->driver_priv;
+	struct drm_odyssey_submit *a = data;
+	struct drm_gem_object **objs = NULL;
+	u32 *cmds = NULL, *restore = NULL, *buf = NULL, *handles = NULL;
+	struct odsy_ctx *ctx = NULL;
+	u32 i, n = 0, nb = 0;
+	bool run_restore;
+	u64 seq;
+	int ret;
+
+	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
+	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw))
+		return -EINVAL;
+	cmds = odsy_copy_stream(a->cmds, a->ndw);
+	restore = odsy_copy_stream(a->restore, a->restore_ndw);
+	if (IS_ERR(cmds) || IS_ERR(restore)) {
+		ret = IS_ERR(cmds) ? PTR_ERR(cmds) : PTR_ERR(restore);
+		cmds = IS_ERR(cmds) ? NULL : cmds;
+		restore = IS_ERR(restore) ? NULL : restore;
+		goto out;
+	}
+	ret = odsy_validate(cmds, a->ndw);
+	if (!ret)
+		ret = odsy_validate(restore, a->restore_ndw);
+	if (ret)
+		goto out;
+
+	if (a->nbos) {
+		handles = kvmalloc_array(a->nbos, sizeof(u32), GFP_KERNEL);
+		objs = kvcalloc(a->nbos, sizeof(*objs), GFP_KERNEL);
+		ret = -ENOMEM;
+		if (!handles || !objs)
+			goto out;
+		ret = -EFAULT;
+		if (copy_from_user(handles, u64_to_user_ptr(a->bos), a->nbos * sizeof(u32)))
+			goto out;
+		for (nb = 0; nb < a->nbos; nb++) {
+			objs[nb] = drm_gem_object_lookup(file, handles[nb]);
+			ret = -ENOENT;
+			if (!objs[nb])
+				goto out;
+		}
+	}
+
+	mutex_lock(&of->lock);
+	if (a->ctx) {
+		ctx = idr_find(&of->ctx_idr, a->ctx);
+		if (!ctx) {
+			mutex_unlock(&of->lock);
+			ret = -ENOENT;
+			goto out;
+		}
+		if (restore) {
+			kvfree(ctx->restore);
+			ctx->restore = restore;
+			ctx->restore_ndw = a->restore_ndw;
+			restore = NULL;
+		}
+	}
+
+	mutex_lock(&odsy->submit_lock);
+	run_restore = ctx && ctx->restore &&
+		      (odsy->cur_ctx != ctx->id || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
+	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + a->ndw + 3, sizeof(u32),
+			     GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+	if (run_restore) {
+		memcpy(buf, ctx->restore, ctx->restore_ndw * sizeof(u32));
+		n = ctx->restore_ndw;
+	}
+	memcpy(buf + n, cmds, a->ndw * sizeof(u32));
+	n += a->ndw;
+
+	odsy_dma_retire(odsy);
+	/* port order is unknown: kernel port DMA before goes first */
+	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	if (ret)
+		goto out_unlock;
+	seq = odsy->emitted[ODSY_PORT_USER] + 1;
+	if (seq - READ_ONCE(odsy->retired[ODSY_PORT_USER]) >= 0x4000)
+		odsy_fence_wait(odsy, ODSY_PORT_USER, seq - 0x3000, -1);
+	buf[n++] = CMD_TOKEN;
+	buf[n++] = ODSY_SLOT_USER;
+	buf[n++] = seq & 0xffff;
+	WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+	ret = odsy_uport_write(odsy, buf, n);
+	if (ret) {
+		drm_err_ratelimited(drm, "command FIFO write failed (%d)\n", ret);
+		goto out_unlock;
+	}
+	odsy->cur_ctx = ctx ? ctx->id : 0;
+	for (i = 0; i < nb; i++)
+		if (odsy_is_board(objs[i]))
+			to_odsy_bo(objs[i])->last_use[ODSY_PORT_USER] = seq;
+	a->fence = seq << 1 | ODSY_PORT_USER;
+out_unlock:
+	mutex_unlock(&odsy->submit_lock);
+	mutex_unlock(&of->lock);
+out:
+	for (i = 0; i < nb; i++)
+		if (objs[i])
+			drm_gem_object_put(objs[i]);
+	kvfree(objs);
+	kvfree(handles);
+	kvfree(buf);
+	kvfree(restore);
+	kvfree(cmds);
+	return ret;
+}
+
+int odsy_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct odsy_device *odsy = to_odsy(drm);
+	struct drm_odyssey_wait *a = data;
+	u64 seq[ODSY_NPORTS] = { };
+	int p, ret = 0;
+
+	if (a->flags & ~ODYSSEY_WAIT_NOWAIT)
+		return -EINVAL;
+	if (a->handle) {
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, a->handle);
+		struct odsy_dma_op *op;
+
+		if (!obj)
+			return -ENOENT;
+		mutex_lock(&odsy->submit_lock);
+		if (odsy_is_board(obj)) {
+			for (p = 0; p < ODSY_NPORTS; p++)
+				seq[p] = to_odsy_bo(obj)->last_use[p];
+		} else {
+			list_for_each_entry(op, &odsy->dma_ops, node)
+				if (op->host == obj)
+					seq[ODSY_PORT_KERNEL] = op->seq;
+		}
+		mutex_unlock(&odsy->submit_lock);
+		drm_gem_object_put(obj);
+	} else {
+		p = a->fence & 1;
+		seq[p] = a->fence >> 1;
+		if (seq[p] > READ_ONCE(odsy->emitted[p]))
+			return -EINVAL;
+	}
+	for (p = 0; p < ODSY_NPORTS && !ret; p++) {
+		if (!seq[p])
+			continue;
+		if (a->flags & ODYSSEY_WAIT_NOWAIT)
+			ret = odsy_fence_passed(odsy, p, seq[p]) ? 0 : -EBUSY;
+		else
+			ret = odsy_fence_wait(odsy, p, seq[p], a->timeout_ns);
+	}
+	if (!ret && !(a->flags & ODYSSEY_WAIT_NOWAIT)) {
+		mutex_lock(&odsy->submit_lock);
+		odsy_dma_retire(odsy);
+		mutex_unlock(&odsy->submit_lock);
+	}
+	return ret;
+}

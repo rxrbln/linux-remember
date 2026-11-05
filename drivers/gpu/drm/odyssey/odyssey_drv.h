@@ -1,0 +1,319 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * SGI VPro (Odyssey) DRM driver
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Register offsets, values and sequences are from the IRIX 6.5.22 traces
+ * in /home/ai/src/sgi/docs/octane-odyssey-*.md; grades: T traced in the
+ * emulator, S static disassembly, I inference, M emulator model.
+ * MS = modesetting reference, DDC = DDC reference, 3D = 3D command
+ * reference, X = X command reference, MEM = memory reference.
+ */
+#ifndef ODYSSEY_DRV_H
+#define ODYSSEY_DRV_H
+
+#include <linux/i2c.h>
+#include <linux/idr.h>
+#include <linux/io.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/spinlock.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_mm.h>
+#include <drm/drm_plane.h>
+
+#include "odyssey_vtg.h"
+
+#define DRIVER_NAME	"odyssey-drm"
+#define DRIVER_DESC	"SGI VPro (Odyssey)"
+
+/* IP30 widget window (arch/mips/sgi-ip30/ip30-xtalk.c IP30_SWIN_BASE) */
+#define IP30_SWIN_BASE(w)	(0x10000000ul | ((unsigned long)(w) << 24))
+#define ODSY_MAP_SIZE		0x401000	/* odsy_attach mapping (3D §1, S/T) */
+#define IP30_HEART_BASE		0x0ff00000ul	/* asm/sgi/heart.h HEART_XKPHYS_BASE */
+#define IP30_HEART_SIZE		0x10040
+
+/* widget registers (3D §1, MEM §1-3, reset-flow analysis) */
+#define ODSY_WID_ID		0x000004	/* rev 31..28, part 27..12 */
+#define ODSY_WID_CONTROL	0x000024
+#define ODSY_FLAGS_EN		0x001004	/* written by odsyReset (T) */
+#define ODSY_FLAGS		0x001014	/* raw flags (S: DMA_DONE_FLAG 0x800 ...) */
+#define ODSY_FLAGS_CLR		0x00101c
+#define ODSY_FLAGS_MASK		0x001034
+#define ODSY_FLAGS_DIS		0x00103c
+#define ODSY_STATUS0		0x001064	/* odysseyfb: bit 17 command FIFO low water */
+#define  ODSY_STATUS0_CFIFO_LW	0x00020000
+#define ODSY_STRAP		0x00106c
+#define  ODSY_STRAP_MEM(v)	(((v) >> 30) & 3)	/* 0 32, 1 64, 2 128 MiB (S) */
+#define  ODSY_STRAP_REV(v)	(((v) >> 24) & 0xf)	/* PLL / DDC selection (S) */
+#define  ODSY_STRAP_BUSY(v)	(((v) >> 7) & 0x1ff)	/* polled 0 before +0x1084 (S) */
+#define  ODSY_STRAP_LEVEL(v)	((v) & 0x7f)		/* FIFO level (S+T, I: display) */
+#define ODSY_FC_ATTACH		0x001074	/* 0x8180c8 (T) */
+#define ODSY_FC_DETACH		0x00107c	/* 1 before detach, 0 after attach (T) */
+#define ODSY_PULSE		0x001084
+#define ODSY_SWAP_TOGGLE	0x0010b4	/* per slot (MEM §2.2, S/M) */
+#define ODSY_RETRACE_MASK	0x0010bc
+#define ODSY_SWAP_SET		0x0010c4
+#define ODSY_SWAP_CLR		0x0010cc
+#define ODSY_SWAP_STATE		0x0010d4
+#define ODSY_CTXSAVE_HI		0x004004
+#define ODSY_CTXSAVE_LO		0x00400c
+#define ODSY_HWR_HI		0x004034	/* host write region (GFX_START, T) */
+#define ODSY_HWR_LO		0x00403c
+#define ODSY_USER_PORT		0x100000
+#define ODSY_KERNEL_PORT	0x110000
+#define ODSY_CTX_PORT		0x118000
+#define ODSY_CFIFO_ID		0x201594	/* 0x003d0046 checked by odsyInitCfifo (T) */
+#define ODSY_DBE_PORT		0x400000
+#define ODSY_DBE_RD(reg)	(0x220000 + (reg) * 8 + 4)	/* low word (MS §2) */
+#define ODSY_DBE_RDHI(reg)	(0x220000 + (reg) * 8)
+
+/* HEART flow control (3D §4; names from asm/sgi/heart.h, I; values T) */
+#define HEART_FC_MODE		0x40
+#define HEART_FC_TIMER_LIMIT	0x48
+#define HEART_FC0_ADDR		0x50
+#define HEART_FC0_CR_CNT	0x60
+#define HEART_CLR_ISR		0x10028
+
+/* DBE registers (MS §2, §4; MEM §2.1; X ref) */
+#define DBE_LINESEQ		0x2000
+#define DBE_FRAMETAB		0x2400
+#define DBE_VTG_CONTROL		0x2481
+#define DBE_VTG_INIT		0x2482
+#define DBE_VTG_CHANEN		0x2483
+#define DBE_CURSOR_ENABLE	0x2581
+#define DBE_DP_CNTRL		0x2600
+#define DBE_SM_CNTRL		0x2680
+#define DBE_DAC_CNTRL		0x26c0
+#define DBE_CONTROL		0x2700
+#define DBE_I2C1		0x2740	/* board bus: PLL, option board */
+#define DBE_I2C0		0x2780	/* monitor DDC */
+#define DBE_GENLOCK		0x27c0
+#define DBE_27CC		0x27cc
+#define DBE_OVL_BASE		0x2800
+#define DBE_MAIN_BASE		0x2801
+#define DBE_WIDTH		0x2802
+#define DBE_HEIGHT		0x2803
+#define DBE_INTERLACE		0x2804
+#define DBE_2805		0x2805
+#define DBE_2806		0x2806
+#define DBE_PITCH		0x2807
+#define DBE_DEPTH		0x2809
+#define DBE_2929		0x2929
+#define DBE_DCB_CLOCK		0x2b00
+
+#define DBE_HDR(op, reg, n)	((u32)(op) << 28 | (u32)(reg) << 14 | (n))
+
+/* command words (3D §2, §5, §6) */
+#define CMD_COUNT(h)		((((h) >> 10) & 0xf) == 15 ? 16 : (((h) >> 10) & 0xf))
+#define CMD_REG(h)		((h) & 0x3ff)
+#define CMD_ATTR		0x8000
+#define CMD_UNIT_SEL		0x00010658	/* 1 word: 0x120000 before DMA (T) */
+#define CMD_DMA_ADDR		0x00000e01	/* pack(P >> 24), pack(P), 0 (T) */
+#define CMD_TOKEN		0x00010a5a	/* slot, token (T) */
+#define CMD_BEGIN		0x00014400
+#define CMD_END			0x00014001
+
+#define ODSY_DESC_SIZE		0x80
+#define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
+#define ODSY_SPAN_MAX		0x4000	/* 16 KiB alenlist chunks (S) */
+#define ODSY_HWR_SIZE		0x10000	/* 64 KiB aligned region (3D §5) */
+#define ODSY_SLOT_KERNEL	2	/* DMA completion slot (T) */
+#define ODSY_SLOT_USER		3	/* our fences of user port work */
+#define ODSY_MAX_SUBMIT_DW	(1u << 20)
+
+#define ODSY_UNIT		16	/* bytes per board address unit (MEM §1.1) */
+#define ODSY_FB_BASE_UNIT	0x2000	/* ConfigFb main base (MEM §1.2) */
+#define ODSY_SWAP_SLOT		0	/* first swap slot (T: gl-retrace, x-gl-share) */
+
+enum odsy_port {
+	ODSY_PORT_KERNEL,
+	ODSY_PORT_USER,
+	ODSY_NPORTS,
+};
+
+struct odsy_device;
+
+struct odsy_i2c {
+	struct i2c_adapter adap;
+	struct odsy_device *odsy;
+	u32 reg;			/* DBE control register */
+	u32 shadow;			/* CPU shadow of the control word */
+	bool ddc;			/* port 0: 0x2700 probe value around transfers */
+	bool recovered;			/* 9-pulse SCL recovery done */
+};
+
+/* a pending kernel port DMA: freed when its token passed */
+struct odsy_dma_op {
+	struct list_head node;
+	u64 seq;
+	void *desc;
+	dma_addr_t desc_bus;
+	size_t desc_size;
+	struct drm_gem_object *host;	/* reference held */
+	struct drm_gem_object *board;
+};
+
+struct odsy_ctx {
+	u32 id;
+	u32 *restore;			/* last restore stream */
+	u32 restore_ndw;
+};
+
+struct odsy_bo {
+	struct drm_gem_object base;
+	struct drm_mm_node node;	/* board memory, 512-byte extents */
+	u32 type;
+	u32 width, height, cpp;
+	u32 board_base;			/* 16-byte units */
+	u32 pitch16;
+	int screen;			/* 0 none, 1 front, 2 back */
+	u64 last_use[ODSY_NPORTS];	/* fences that reference the object */
+};
+
+struct odsy_file {
+	struct idr ctx_idr;
+	struct mutex lock;
+};
+
+struct odsy_device {
+	struct drm_device drm;
+	struct platform_device *pdev;
+	int widget;
+	void __iomem *mmio;
+	void __iomem *heart;
+
+	u32 widget_id;
+	u32 strap;
+	u32 rev;			/* strap 27..24 */
+	u64 mem_bytes;
+	bool ucode;			/* our GFX_INITIALIZE ran */
+
+	struct mutex hw_lock;		/* DBE port, kernel port */
+	struct mutex submit_lock;	/* user port, fences, contexts */
+	bool fc;			/* client streams through the flow controlled user port */
+	int fc_cpu;
+
+	void *hwr;			/* host write region */
+	dma_addr_t hwr_bus;
+	u64 emitted[ODSY_NPORTS];
+	u64 retired[ODSY_NPORTS];
+	struct list_head dma_ops;	/* under submit_lock */
+	u32 cur_ctx;			/* board context of the last submission, 0 none */
+
+	/* staging buffer of the KMS damage upload */
+	void *stage;
+	dma_addr_t stage_bus;
+	size_t stage_size;
+
+	struct odsy_i2c i2c[2];
+	bool compositor;
+
+	/* display */
+	struct drm_plane primary;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+	bool keep_prom;			/* timing kept from the PROM until the first real mode set */
+	u32 prom_w, prom_h;
+	u32 scan_base, scan_pitch16, scan_depth;	/* DBE 0x2801, 0x2807, 0x2809 */
+	u32 cur_w, cur_h;
+	bool blanked;			/* by us; the PROM leaves the display on */
+	bool dac_valid;
+	u32 dac;			/* DAC_Cntrl of the last timing load */
+	spinlock_t flip_lock;
+	struct drm_pending_vblank_event *flip_event;
+	u32 flip_expect;		/* display state expected in +0x10d4 */
+	u32 flip_wait;			/* vblanks waited */
+	int displayed;			/* screen buffer shown: 1 front, 2 back */
+
+	/* board memory pool after the frame buffer set */
+	struct drm_mm mm;
+	struct mutex mm_lock;
+	u64 fb_end_units;
+	bool mm_ready;
+	struct odsy_bo *screen[2];
+};
+
+#define to_odsy(d)	container_of(d, struct odsy_device, drm)
+#define to_odsy_bo(o)	container_of(o, struct odsy_bo, base)
+
+static inline u32 odsy_rd(struct odsy_device *odsy, u32 off)
+{
+	return __raw_readl(odsy->mmio + off);
+}
+
+static inline void odsy_wr(struct odsy_device *odsy, u32 off, u32 val)
+{
+	__raw_writel(val, odsy->mmio + off);
+	wmb();
+}
+
+/* odyssey_hw.c */
+int odsy_hw_init(struct odsy_device *odsy);
+void odsy_hw_fini(struct odsy_device *odsy);
+int odsy_poll_level(struct odsy_device *odsy, u32 n);
+int odsy_kport_write(struct odsy_device *odsy, const u32 *w, u32 n);
+int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n);
+int odsy_dbe_write(struct odsy_device *odsy, u32 reg, u32 val);
+int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
+int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
+u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);
+u64 odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port);
+bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq);
+int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns);
+int odsy_ucode_init(struct odsy_device *odsy);
+
+/* odyssey_i2c.c */
+int odsy_i2c_init(struct odsy_device *odsy);
+void odsy_i2c_fini(struct odsy_device *odsy);
+int odsy_pll_write(struct odsy_device *odsy, u8 addr, u8 reg, u8 val);
+
+/* odyssey_kms.c */
+int odsy_kms_init(struct odsy_device *odsy);
+
+/* odyssey_gem.c */
+extern const struct drm_gem_object_funcs odsy_board_funcs;
+static inline bool odsy_is_board(struct drm_gem_object *obj)
+{
+	return obj->funcs == &odsy_board_funcs;
+}
+int odsy_mm_init(struct odsy_device *odsy);
+void odsy_mm_fini(struct odsy_device *odsy);
+int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* odyssey_dma.c */
+struct odsy_xfer_desc {
+	u32 board_base, x, y, pitch16, width, height;
+	u32 fmt, dir;			/* descriptor +0x10, +0x1c */
+	u32 host_pitch;
+};
+int odsy_dma_run(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+		 struct sg_table *sgt, u64 host_offset, u64 *seq);
+int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			  dma_addr_t bus, u64 *seq);
+void odsy_dma_retire(struct odsy_device *odsy);
+void odsy_dma_fini(struct odsy_device *odsy);
+int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* odyssey_submit.c */
+int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
+int odsy_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);
+void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of);
+int odsy_validate(const u32 *w, u32 n);
+
+#endif
