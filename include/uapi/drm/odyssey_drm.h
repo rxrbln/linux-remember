@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * SGI VPro (Odyssey) DRM uAPI.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The board has no CPU-visible frame buffer: clients build command streams
+ * in the board's 32-bit word grammar (header bits 9..0 register, 13..10
+ * payload count, 15 = 16 words) and the kernel validates them and writes
+ * them to the command FIFO.  Words that make the board touch host memory
+ * (DMA descriptor addresses, host write region tokens) are rejected; pixel
+ * and texture transfers go through DRM_ODYSSEY_XFER, for which the kernel
+ * builds the DMA descriptors.  Each submission may carry a state stream that
+ * the kernel replays when the board switches to that context.
+ */
+#ifndef _UAPI_ODYSSEY_DRM_H_
+#define _UAPI_ODYSSEY_DRM_H_
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define DRM_ODYSSEY_GETPARAM		0x00
+#define DRM_ODYSSEY_GEM_CREATE		0x01
+#define DRM_ODYSSEY_GEM_INFO		0x02
+#define DRM_ODYSSEY_GEM_MMAP_OFFSET	0x03
+#define DRM_ODYSSEY_CTX_CREATE		0x04
+#define DRM_ODYSSEY_CTX_DESTROY		0x05
+#define DRM_ODYSSEY_SUBMIT		0x06
+#define DRM_ODYSSEY_WAIT		0x07
+#define DRM_ODYSSEY_XFER		0x08
+#define DRM_ODYSSEY_SCREEN		0x09
+
+/* DRM_ODYSSEY_GETPARAM */
+#define ODYSSEY_PARAM_BOARD		0x01	/* widget part / revision word */
+#define ODYSSEY_PARAM_BOARD_MEM		0x02	/* board memory bytes (frame buffer and textures) */
+#define ODYSSEY_PARAM_TEX_MEM		0x03	/* bytes of board memory usable for textures */
+#define ODYSSEY_PARAM_UCODE		0x04	/* 1: Buzz microcode loaded, 3D usable */
+#define ODYSSEY_PARAM_MAX_SUBMIT_DW	0x05	/* largest command stream per submission */
+#define ODYSSEY_PARAM_DUAL_CHANNEL	0x06	/* 1: DCD dual channel option board */
+
+struct drm_odyssey_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;
+};
+
+/*
+ * DRM_ODYSSEY_GEM_CREATE
+ *
+ * SYSTEM objects are host memory, CPU-mappable through GEM_MMAP_OFFSET, and
+ * serve as DMA source or destination of DRM_ODYSSEY_XFER.  BOARD objects
+ * live in board memory and are not CPU-visible: a 2D surface (colour,
+ * depth, pbuffer, texture) of width x height pixels of cpp bytes; the kernel
+ * returns the board addressing the command stream needs (GEM_INFO).
+ */
+#define ODYSSEY_GEM_DOMAIN_SYSTEM	0x1
+#define ODYSSEY_GEM_DOMAIN_BOARD	0x2
+
+#define ODYSSEY_GEM_TYPE_COLOR		0x0	/* colour buffer (render target) */
+#define ODYSSEY_GEM_TYPE_DEPTH		0x1	/* depth / stencil buffer */
+#define ODYSSEY_GEM_TYPE_TEXTURE	0x2	/* texture memory */
+
+struct drm_odyssey_gem_create {
+	__u64 size;		/* SYSTEM: bytes; BOARD: 0 (derived) */
+	__u32 domain;		/* ODYSSEY_GEM_DOMAIN_* */
+	__u32 type;		/* BOARD: ODYSSEY_GEM_TYPE_* */
+	__u32 width;		/* BOARD: pixels */
+	__u32 height;		/* BOARD: rows */
+	__u32 cpp;		/* BOARD: bytes per pixel (1, 2, 4, 8) */
+	__u32 handle;		/* out */
+};
+
+/*
+ * DRM_ODYSSEY_GEM_INFO: board addressing of a BOARD object as the command
+ * stream uses it (base word of the 0x11017 buffer packet or the texture
+ * address of 0x11c16, pitch in 16 pixel units), stable for the object's
+ * life.  For SYSTEM objects only size is valid.
+ */
+struct drm_odyssey_gem_info {
+	__u32 handle;
+	__u32 domain;		/* out */
+	__u64 size;		/* out */
+	__u32 board_base;	/* out */
+	__u32 pitch16;		/* out: row pitch / 16 pixels */
+	__u32 width;		/* out */
+	__u32 height;		/* out */
+};
+
+struct drm_odyssey_gem_mmap_offset {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out: fake offset for mmap on the DRM fd */
+};
+
+/* DRM_ODYSSEY_CTX_CREATE / DESTROY: one hardware state context */
+struct drm_odyssey_ctx_create {
+	__u32 ctx;		/* out */
+	__u32 pad;
+};
+
+struct drm_odyssey_ctx_destroy {
+	__u32 ctx;
+	__u32 pad;
+};
+
+/*
+ * DRM_ODYSSEY_SUBMIT
+ *
+ * cmds/ndw: command stream; restore/restore_ndw: state stream of ctx, run
+ * first when the board's current context is another one (or was reset).
+ * Both are validated.  bos lists every BOARD object the streams address;
+ * the kernel keeps them resident until the returned fence passed.
+ */
+#define ODYSSEY_SUBMIT_FLAG_RESTORE	0x1	/* run the restore stream always */
+
+struct drm_odyssey_submit {
+	__u64 cmds;		/* user pointer to __u32 words */
+	__u64 restore;		/* user pointer, may be 0 */
+	__u64 bos;		/* user pointer to __u32 handles */
+	__u32 ndw;
+	__u32 restore_ndw;
+	__u32 nbos;
+	__u32 ctx;
+	__u32 flags;
+	__u32 pad;
+	__u64 fence;		/* out: sequence number of this submission */
+};
+
+/* DRM_ODYSSEY_WAIT: fence passed, or the last use of bo when handle != 0 */
+struct drm_odyssey_wait {
+	__u64 fence;
+	__u32 handle;
+	__u32 flags;		/* ODYSSEY_WAIT_NOWAIT: -EBUSY instead of sleeping */
+	__s64 timeout_ns;	/* relative, < 0: no limit */
+};
+#define ODYSSEY_WAIT_NOWAIT		0x1
+
+/*
+ * DRM_ODYSSEY_XFER: pixel rectangle between host memory and board memory
+ * by DMA.  The board side is a BOARD object or one of the screen buffers
+ * (ODYSSEY_XFER_SCREEN_*), at (x, y) from the top left; the host side is a
+ * SYSTEM object at offset with pitch bytes per row.  format selects the
+ * host pixel layout and conversion; the kernel issues the traced descriptor
+ * words for it.
+ */
+#define ODYSSEY_XFER_TO_BOARD		0x0	/* host -> board */
+#define ODYSSEY_XFER_TO_HOST		0x1	/* board -> host */
+
+#define ODYSSEY_XFER_SCREEN_FRONT	0xffffffff	/* board_handle values */
+#define ODYSSEY_XFER_SCREEN_BACK	0xfffffffe
+
+#define ODYSSEY_FMT_RGBA8888		0x01	/* bytes R, G, B, A */
+#define ODYSSEY_FMT_BGRA8888		0x02
+#define ODYSSEY_FMT_ABGR8888		0x03
+#define ODYSSEY_FMT_RGB888		0x04
+#define ODYSSEY_FMT_L8			0x05
+#define ODYSSEY_FMT_LA88		0x06
+#define ODYSSEY_FMT_A8			0x07
+#define ODYSSEY_FMT_DEPTH		0x08	/* 32-bit depth words */
+#define ODYSSEY_FMT_STENCIL8		0x09
+#define ODYSSEY_FMT_XRGB8888		0x0a	/* 32-bit words 0x00RRGGBB, host byte order */
+
+#define ODYSSEY_XFER_FLAG_WAIT		0x1	/* return after the transfer completed */
+
+struct drm_odyssey_xfer {
+	__u32 direction;	/* ODYSSEY_XFER_TO_* */
+	__u32 format;		/* ODYSSEY_FMT_* */
+	__u32 board_handle;	/* BOARD object or ODYSSEY_XFER_SCREEN_* */
+	__u32 host_handle;	/* SYSTEM object */
+	__u64 host_offset;
+	__u32 host_pitch;	/* bytes */
+	__u32 x, y;		/* board side */
+	__u32 width, height;
+	__u32 flags;
+	__u64 fence;		/* out */
+};
+
+/*
+ * DRM_ODYSSEY_SCREEN: the screen buffers of the board's display set as
+ * BOARD objects (front and back are switched by a KMS page flip at the
+ * vertical retrace), for KMS frame buffers and as copy targets.
+ */
+struct drm_odyssey_screen {
+	__u32 front_handle;	/* out */
+	__u32 back_handle;	/* out, 0 without a back buffer */
+	__u32 width;		/* out */
+	__u32 height;		/* out */
+	__u32 cpp;		/* out */
+	__u32 pad;
+};
+
+#define DRM_IOCTL_ODYSSEY_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GETPARAM, struct drm_odyssey_getparam)
+#define DRM_IOCTL_ODYSSEY_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GEM_CREATE, struct drm_odyssey_gem_create)
+#define DRM_IOCTL_ODYSSEY_GEM_INFO	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GEM_INFO, struct drm_odyssey_gem_info)
+#define DRM_IOCTL_ODYSSEY_GEM_MMAP_OFFSET DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GEM_MMAP_OFFSET, struct drm_odyssey_gem_mmap_offset)
+#define DRM_IOCTL_ODYSSEY_CTX_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_CTX_CREATE, struct drm_odyssey_ctx_create)
+#define DRM_IOCTL_ODYSSEY_CTX_DESTROY	DRM_IOW(DRM_COMMAND_BASE + DRM_ODYSSEY_CTX_DESTROY, struct drm_odyssey_ctx_destroy)
+#define DRM_IOCTL_ODYSSEY_SUBMIT	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_SUBMIT, struct drm_odyssey_submit)
+#define DRM_IOCTL_ODYSSEY_WAIT		DRM_IOW(DRM_COMMAND_BASE + DRM_ODYSSEY_WAIT, struct drm_odyssey_wait)
+#define DRM_IOCTL_ODYSSEY_XFER		DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_XFER, struct drm_odyssey_xfer)
+#define DRM_IOCTL_ODYSSEY_SCREEN	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_SCREEN, struct drm_odyssey_screen)
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* _UAPI_ODYSSEY_DRM_H_ */
