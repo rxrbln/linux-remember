@@ -322,9 +322,9 @@ static int serverworks_insert_memory(struct agp_memory *mem,
 
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
 
-	if (type != 0 || mem->type != 0) {
+	/* user memory types (TTM) map to the one GATT entry format */
+	if (agp_generic_type_to_mask_type(mem->bridge, type) != 0 || type != mem->type)
 		return -EINVAL;
-	}
 	if ((pg_start + mem->page_count) > num_entries) {
 		return -EINVAL;
 	}
@@ -361,9 +361,8 @@ static int serverworks_remove_memory(struct agp_memory *mem, off_t pg_start,
 	unsigned long __iomem *cur_gatt;
 	unsigned long addr;
 
-	if (type != 0 || mem->type != 0) {
+	if (agp_generic_type_to_mask_type(mem->bridge, type) != 0 || type != mem->type)
 		return -EINVAL;
-	}
 
 	global_cache_flush();
 	serverworks_tlbflush(mem);
