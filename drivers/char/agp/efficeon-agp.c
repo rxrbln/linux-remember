@@ -157,21 +157,33 @@ static int efficeon_configure(void)
 	return 0;
 }
 
+/* point GATT directory entry index at its 2nd level page, or clear it */
+static void efficeon_set_l1(int index)
+{
+	unsigned long page = efficeon_private.l1_table[index];
+	u32 value = index;
+
+	if (page)
+		value |= virt_to_phys((void *)page) | EFFICEON_PATI | EFFICEON_PRESENT;
+	pci_write_config_dword(agp_bridge->dev, EFFICEON_ATTPAGE, value);
+}
+
 static int efficeon_free_gatt_table(struct agp_bridge_data *bridge)
 {
 	int index, freed = 0;
 
 	for (index = 0; index < EFFICEON_L1_SIZE; index++) {
 		unsigned long page = efficeon_private.l1_table[index];
+
+		/* the chipset must not walk the page once it is freed */
+		efficeon_private.l1_table[index] = 0;
+		pr_debug(PFX "efficeon_free_gatt_table(%p, %02x, %08x)\n",
+			agp_bridge->dev, EFFICEON_ATTPAGE, index);
+		efficeon_set_l1(index);
 		if (page) {
-			efficeon_private.l1_table[index] = 0;
 			free_page(page);
 			freed++;
 		}
-		pr_debug(PFX "efficeon_free_gatt_table(%p, %02x, %08x)\n",
-			agp_bridge->dev, EFFICEON_ATTPAGE, index);
-		pci_write_config_dword(agp_bridge->dev,
-			EFFICEON_ATTPAGE, index);
 	}
 	pr_debug(PFX "efficeon_free_gatt_table() freed %d pages\n", freed);
 	return 0;
@@ -194,8 +206,6 @@ static int efficeon_free_gatt_table(struct agp_bridge_data *bridge)
 static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 {
 	int index;
-	const int pati    = EFFICEON_PATI;
-	const int present = EFFICEON_PRESENT;
 	const int clflush_chunk = boot_cpu_data.x86_clflush_size;
 	int num_entries, l1_pages;
 
@@ -210,7 +220,6 @@ static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 	for (index = 0 ; index < l1_pages ; index++) {
 		int offset;
 		unsigned long page;
-		unsigned long value;
 
 		page = efficeon_private.l1_table[index];
 		BUG_ON(page);
@@ -225,11 +234,7 @@ static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 			clflush((char *)page+offset);
 
 		efficeon_private.l1_table[index] = page;
-
-		value = virt_to_phys((unsigned long *)page) | pati | present | index;
-
-		pci_write_config_dword(agp_bridge->dev,
-			EFFICEON_ATTPAGE, value);
+		efficeon_set_l1(index);
 	}
 
 	return 0;
