@@ -174,6 +174,20 @@ static int ati_fetch_size(void)
 	return 0;
 }
 
+/* aperture size and GART enable, lost in suspend (beyond the PCI header) */
+static void ati_set_aperture(void)
+{
+	struct aper_size_info_lvl2 *current_size = A_SIZE_LVL2(agp_bridge->current_size);
+	int reg = is_r200() ? ATI_RS100_APSIZE : ATI_RS300_APSIZE;
+	u32 temp;
+
+	pci_read_config_dword(agp_bridge->dev, reg, &temp);
+	temp = (((temp & ~(0x0000000e)) | current_size->size_value)
+		| 0x00000001);
+	pci_write_config_dword(agp_bridge->dev, reg, temp);
+	pci_read_config_dword(agp_bridge->dev, reg, &temp);
+}
+
 static void ati_tlbflush(struct agp_memory * mem)
 {
 	writel(1, ati_generic_private.registers+ATI_GART_CACHE_CNTRL);
@@ -243,6 +257,8 @@ static int ati_configure(void)
 
 static int agp_ati_resume(struct device *dev)
 {
+	/* in the order of the initial setup */
+	ati_set_aperture();
 	return ati_configure();
 }
 
@@ -340,9 +356,7 @@ static int ati_create_gatt_table(struct agp_bridge_data *bridge)
 	unsigned long __iomem *cur_gatt;
 	unsigned long addr;
 	int retval;
-	u32 temp;
 	int i;
-	struct aper_size_info_lvl2 *current_size;
 
 	value = A_SIZE_LVL2(agp_bridge->current_size);
 	retval = ati_create_page_map(&page_dir);
@@ -360,21 +374,7 @@ static int ati_create_gatt_table(struct agp_bridge_data *bridge)
 	agp_bridge->gatt_bus_addr = virt_to_phys(page_dir.real);
 
 	/* Write out the size register */
-	current_size = A_SIZE_LVL2(agp_bridge->current_size);
-
-	if (is_r200()) {
-		pci_read_config_dword(agp_bridge->dev, ATI_RS100_APSIZE, &temp);
-		temp = (((temp & ~(0x0000000e)) | current_size->size_value)
-			| 0x00000001);
-		pci_write_config_dword(agp_bridge->dev, ATI_RS100_APSIZE, temp);
-		pci_read_config_dword(agp_bridge->dev, ATI_RS100_APSIZE, &temp);
-	} else {
-		pci_read_config_dword(agp_bridge->dev, ATI_RS300_APSIZE, &temp);
-		temp = (((temp & ~(0x0000000e)) | current_size->size_value)
-			| 0x00000001);
-		pci_write_config_dword(agp_bridge->dev, ATI_RS300_APSIZE, temp);
-		pci_read_config_dword(agp_bridge->dev, ATI_RS300_APSIZE, &temp);
-	}
+	ati_set_aperture();
 
 	/*
 	 * Get the address for the gart region.
