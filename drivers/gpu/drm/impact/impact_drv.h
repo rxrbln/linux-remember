@@ -105,6 +105,7 @@ struct impact_did {
 	u64 swap_msc;		/* retrace count to flip at */
 	u64 swap_seq;		/* rendering submitted before the swap */
 	struct impact_swap_event *swap_event;
+	u64 stack;		/* p->did_stack at the last DID_SET */
 };
 
 struct impact_mode_tables;
@@ -121,7 +122,7 @@ struct impact_ge {
 	bool eram_init;
 };
 
-#define IMPACT_ERAM_RES		2	/* IMPACT_ERAM_PIXEL, IMPACT_ERAM_SELECT */
+#define IMPACT_ERAM_RES		8	/* resource variables per context (MgrasPrivate 0x6304) [S] */
 
 struct impact_device {
 	struct drm_device drm;
@@ -184,6 +185,9 @@ struct impact_device {
 	struct impact_did did[IMPACT_HW_DIDS];
 	u32 num_dids;		/* client display IDs 1..num_dids */
 	bool did_tables;	/* kernel layout of the VC3 DID tables */
+	u32 did_mode;		/* XMAP mode word of client DIDs */
+	u64 did_stack;		/* DID_SET count, stacking order of overlaps */
+	u8 xmap_index;		/* XMAP index byte outside the retrace, under swap_lock */
 	u16 did_frame[2];	/* DID frame tables (VC3 reg 4/5) */
 	u16 did_heap[3];	/* table-0 line list halves */
 	u16 did_lines;
@@ -198,12 +202,18 @@ struct impact_eram {
 	struct drm_mm_node node;
 };
 
+/* window state of a pane loaded into a GE context: DID and generation, or pbuffer object */
+struct impact_pane_key {
+	u32 did;
+	s64 gen;
+	u64 bo;
+};
+
 struct impact_ctx {
 	u32 slot;
-	struct drm_gem_object *bound;
-	u32 win_did;		/* window state loaded for this DID and generation */
-	s64 win_gen;
-	u64 win_bo;		/* or for this pbuffer object */
+	struct drm_gem_object *bound;		/* drawn object */
+	struct drm_gem_object *bound_read;	/* read object, NULL: the drawn one */
+	struct impact_pane_key win[2];		/* draw, read pane loaded */
 	struct impact_eram eram[IMPACT_ERAM_RES];
 };
 
@@ -316,7 +326,7 @@ int impact_ioctl_tex_free(struct drm_device *drm, void *data, struct drm_file *f
 
 /* impact_kms.c */
 int impact_kms_init(struct impact_device *p);
-void impact_show_bank(struct impact_device *p, u32 did, u32 bank);
+void impact_show_bank(struct impact_device *p, u32 did, u32 bank, bool retrace);
 void impact_retrace(struct impact_device *p);
 
 /* impact_did.c */
@@ -324,9 +334,10 @@ void impact_did_init(struct impact_device *p);
 u32 impact_did_count(struct impact_device *p);
 void impact_did_layout(struct impact_device *p, u32 h);
 int impact_did_update(struct impact_device *p);
-void __impact_did_show(struct impact_device *p);
+void __impact_did_show(struct impact_device *p, u32 slots);
 void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15]);
 void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15]);
+void impact_pane_read_words(struct impact_device *p, const struct impact_bo *bo, u32 *xywin, u32 *drb);
 void impact_did_fini(struct impact_device *p);
 
 /* impact_irq.c */

@@ -49,6 +49,8 @@ extern "C" {
 #define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* highest data DMA selector (1..n) */
 #define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
 #define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
+/* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
+#define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 
 #define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
 #define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
@@ -157,11 +159,15 @@ struct drm_impact_did_set {
 /*
  * CTX_BIND: a context renders into a board object of a display ID (the
  * drawable's buffer the client got through DRI2): origin and clip come
- * from that display ID; handle 0 unbinds.
+ * from that display ID; handle 0 unbinds.  read_handle names the board
+ * object read by ReadPixels/CopyPixels when it differs from the drawn one
+ * (glXMakeContextCurrent), 0: the drawn object.
  */
 struct drm_impact_ctx_bind {
 	__u32 ctx;
 	__u32 handle;
+	__u32 read_handle;
+	__u32 pad;
 };
 
 /*
@@ -197,23 +203,22 @@ struct drm_impact_tex_free {
 
 /*
  * ERAM_ALLOC/ERAM_FREE: a block of the GE's free ERAM for a resource of a
- * GE context (imaging pixel pipe, selection); the kernel writes the block
- * address into the context's resource variable before later submissions.
- * One block per context and index; freed with the context.
+ * GE context (colour table, convolution, histogram, pixel map, selection
+ * buffer); the kernel takes the context's lowest free resource variable,
+ * returns its index and writes the block address into it.  -E2BIG when
+ * all resource variables of the context are taken, -ENOSPC when ERAM is
+ * full; freed by index or with the context.
  */
-#define IMPACT_ERAM_PIXEL		0	/* pixel pipe: colour table, convolution, histogram, ... */
-#define IMPACT_ERAM_SELECT		4	/* selection hit records */
-
 struct drm_impact_eram_alloc {
 	__u32 ctx;		/* GE context from CTX_CREATE */
-	__u32 index;		/* IMPACT_ERAM_* */
-	__u32 size;		/* ERAM words, rounded up to a power of two */
+	__u32 index;		/* out: resource variable of the context */
+	__u32 size;		/* ERAM words, at least 0x100, rounded up to a power of two */
 	__u32 addr;		/* out: ERAM address of the block */
 };
 
 struct drm_impact_eram_free {
 	__u32 ctx;
-	__u32 index;
+	__u32 index;		/* from ERAM_ALLOC */
 };
 
 #define DRM_IMPACT_EVENT_SWAP		0x80000000

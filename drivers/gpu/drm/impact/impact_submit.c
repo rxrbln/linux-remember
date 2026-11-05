@@ -429,36 +429,58 @@ static int impact_restore_window(struct impact_device *p)
 	return impact_fifo_write(p, w, ARRAY_SIZE(w));
 }
 
+/* Key and bank not shown of a pane: a window bank pair of a DID or a pbuffer pair */
+static u32 impact_pane(struct impact_device *p, const struct impact_bo *bo, struct impact_pane_key *k)
+{
+	bool pbuf = bo && bo->bank >= 2;
+	unsigned long flags;
+	u32 back;
+
+	k->did = bo ? bo->did : 0;
+	k->gen = atomic64_read(&p->did[k->did].gen);
+	k->bo = pbuf ? bo->id : 0;
+	/* the bound object is the drawing bank of its pair [I] */
+	if (pbuf)
+		return bo->bank & 1;
+	spin_lock_irqsave(&p->swap_lock, flags);
+	back = p->did[k->did].bank ^ 1;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	return back;
+}
+
+static bool impact_pane_same(const struct impact_pane_key *a, const struct impact_pane_key *b)
+{
+	return a->did == b->did && a->gen == b->gen && a->bo == b->bo;
+}
+
 /*
  * Window state of a GE context (RE-PHASE2 §1): the MakeCurrent register
  * list words the kernel owns [T values, visual 0x200013], the
- * MgrasValidateClip window token 0xe43c and MgrasValidateBanks 0x9808
- * {draw, read} = bank not shown [S], each followed by the 0x20010 flush.
+ * MgrasValidateClip window token 0xe43c (read pane in words 13/14) and
+ * MgrasValidateBanks 0x9808 {draw, read} = bank not shown of each pane [S],
+ * each followed by the 0x20010 flush.  A swap of either pane's DID bumps
+ * its generation, so the next submission sends the new bank state.
  */
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
 {
 	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
+	struct impact_bo *rbo = ctx->bound_read ? to_impact_bo(ctx->bound_read) : bo;
 	bool pbuf = bo && bo->bank >= 2;
-	u32 did = bo ? bo->did : 0;
-	struct impact_did *d = &p->did[did];
-	s64 gen = atomic64_read(&d->gen);
-	u64 bo_id = pbuf ? bo->id : 0;
-	u32 w = did ? d->width : p->width, h = did ? d->height : p->height;
-	u32 back, s[44], n = 0, i;
-	unsigned long flags;
+	struct impact_pane_key k[2];
+	u32 back[2], s[44], n = 0, i, w, h;
 	int ret;
 
-	if (!switched && ctx->win_did == did && ctx->win_gen == gen && ctx->win_bo == bo_id)
+	back[0] = impact_pane(p, bo, &k[0]);
+	back[1] = impact_pane(p, rbo, &k[1]);
+	if (!switched && impact_pane_same(&ctx->win[0], &k[0]) &&
+	    impact_pane_same(&ctx->win[1], &k[1]))
 		return 0;
 	if (pbuf) {
-		/* the bound object is the drawing bank of its pair [I] */
-		back = bo->bank & 1;
 		w = bo->width;
 		h = bo->height;
 	} else {
-		spin_lock_irqsave(&p->swap_lock, flags);
-		back = d->bank ^ 1;
-		spin_unlock_irqrestore(&p->swap_lock, flags);
+		w = k[0].did ? p->did[k[0].did].width : p->width;
+		h = k[0].did ? p->did[k[0].did].height : p->height;
 	}
 
 	/* 0x7c08 {4, 13}: (index, value, tag) triples + trailing 0, padded */
@@ -476,7 +498,9 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	if (pbuf)
 		impact_pbuf_window_words(p, bo, s + n);
 	else
-		impact_did_window_words(p, did, s + n);
+		impact_did_window_words(p, k[0].did, s + n);
+	if (rbo != bo)
+		impact_pane_read_words(p, rbo, &s[n + 13], &s[n + 14]);
 	n += 15;
 	ret = impact_fifo_stream(p, s, n);
 	if (ret)
@@ -485,15 +509,14 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 
 	i = 0;
 	s[i++] = 0x00009808;
-	s[i++] = back;
-	s[i++] = back;
+	s[i++] = back[0];
+	s[i++] = back[1];
 	ret = impact_fifo_stream(p, s, i);
 	if (ret)
 		return ret;
 	imp_wr32(p, p->chip->flags, 0x00100000);
-	ctx->win_did = did;
-	ctx->win_gen = gen;
-	ctx->win_bo = bo_id;
+	ctx->win[0] = k[0];
+	ctx->win[1] = k[1];
 	return 0;
 }
 
@@ -683,6 +706,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	d->y = args->y;
 	d->width = args->width;
 	d->height = args->height;
+	d->stack = ++p->did_stack;
 	atomic64_inc(&d->gen);
 	ret = impact_did_update(p);
 	mutex_unlock(&p->hw_lock);
@@ -694,9 +718,12 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 {
 	struct impact_file *f = file->driver_priv;
 	struct drm_impact_ctx_bind *args = data;
-	struct drm_gem_object *obj = NULL;
+	struct drm_gem_object *obj = NULL, *robj = NULL;
 	struct impact_ctx *ctx;
+	int ret;
 
+	if (args->pad || (!args->handle && args->read_handle))
+		return -EINVAL;
 	ctx = xa_load(&f->ctxs, args->ctx);
 	if (!ctx)
 		return -ENOENT;
@@ -704,15 +731,27 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 		obj = drm_gem_object_lookup(file, args->handle);
 		if (!obj)
 			return -ENOENT;
-		if (!impact_bo_is_board(obj)) {
-			drm_gem_object_put(obj);
-			return -EINVAL;
+		if (args->read_handle && args->read_handle != args->handle) {
+			robj = drm_gem_object_lookup(file, args->read_handle);
+			if (!robj) {
+				ret = -ENOENT;
+				goto err;
+			}
+		}
+		if (!impact_bo_is_board(obj) || (robj && !impact_bo_is_board(robj))) {
+			ret = -EINVAL;
+			goto err;
 		}
 	}
 	swap(ctx->bound, obj);
+	swap(ctx->bound_read, robj);
+	ret = 0;
+err:
 	if (obj)
 		drm_gem_object_put(obj);
-	return 0;
+	if (robj)
+		drm_gem_object_put(robj);
+	return ret;
 }
 
 /* 1: a context of the file renders to a window bank of the DID, -1: only pbuffers */
@@ -822,7 +861,7 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 	}
 	/* one mask write for all DIDs flipped at this retrace */
 	if (woke)
-		__impact_did_show(p);
+		__impact_did_show(p, 5);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 	if (woke)
 		wake_up_all(&p->swap_wq);

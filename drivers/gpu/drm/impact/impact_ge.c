@@ -355,7 +355,7 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
-	ctx->win_gen = -1;
+	ctx->win[0].gen = -1;
 
 	mutex_lock(&p->hw_lock);
 	ctx->slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
@@ -394,6 +394,8 @@ static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 	mutex_unlock(&p->hw_lock);
 	if (ctx->bound)
 		drm_gem_object_put(ctx->bound);
+	if (ctx->bound_read)
+		drm_gem_object_put(ctx->bound_read);
 	kfree(ctx);
 }
 
@@ -424,22 +426,13 @@ void impact_ge_file_close(struct impact_device *p, struct impact_file *f)
 	xa_destroy(&f->ctxs);
 }
 
-static int impact_eram_res(u32 index)
-{
-	switch (index) {
-	case IMPACT_ERAM_PIXEL:
-		return 0;
-	case IMPACT_ERAM_SELECT:
-		return 1;
-	}
-	return -EINVAL;
-}
-
 /*
- * MgrasValidateEramRes [S 0x1458..0x14c0, T scene-ext-1ge]: per GE
- * 0xfd04 {2}, raw block {address, 0}, 0xfb08 {variable, 1}, 0xfa00; the
- * variable is slot base + emh (config_args word 10) + index.  The block
- * is power-of-two sized and aligned [I placement].  No host backing store.
+ * MgrasPrivate 0x6d670012 [S 0x62f4..0x6338, 0x6944; T disp-20261106/eram.txt]:
+ * size max(0x100, power of two), the lowest free of the context's resource
+ * variables, returned to the caller.  MgrasValidateEramRes [S 0x1458..0x14c0,
+ * T scene-ext-1ge]: per GE 0xfd04 {2}, raw block {address, 0}, 0xfb08
+ * {variable, 1}, 0xfa00; variable = slot base + emh (config_args word 10) +
+ * index.  Block placement: lowest aligned fit [I]; no host backing store.
  */
 int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file)
 {
@@ -449,11 +442,10 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 	struct impact_ge *g = &p->ge;
 	struct impact_ctx *ctx;
 	struct drm_mm_node *node;
-	u32 size, var, i;
-	int res, ret;
+	u32 size, var, i, res;
+	int ret;
 
-	res = impact_eram_res(args->index);
-	if (res < 0 || !args->size)
+	if (!args->size)
 		return -EINVAL;
 	if (!g->eram_init)
 		return -ENODEV;
@@ -462,12 +454,19 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 	ctx = xa_load(&f->ctxs, args->ctx);
 	if (!ctx)
 		return -ENOENT;
-	size = roundup_pow_of_two(args->size);
+	size = max_t(u32, roundup_pow_of_two(args->size), 0x100);
+	if (size > g->eram_free)
+		return -EINVAL;
 
 	mutex_lock(&p->hw_lock);
+	for (res = 0; res < IMPACT_ERAM_RES; res++)
+		if (!drm_mm_node_allocated(&ctx->eram[res].node))
+			break;
+	if (res == IMPACT_ERAM_RES) {
+		ret = -E2BIG;
+		goto out;
+	}
 	node = &ctx->eram[res].node;
-	if (drm_mm_node_allocated(node))
-		drm_mm_remove_node(node);
 	ret = drm_mm_insert_node_generic(&g->eram_mm, node, size, size, 0, DRM_MM_INSERT_LOW);
 	if (ret) {
 		ret = -ENOSPC;
@@ -477,20 +476,21 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 		ret = impact_ge_switch(p, ctx->slot);
 		if (ret)
 			goto err;
-		ctx->win_gen = -1;
+		ctx->win[0].gen = -1;
 	}
-	var = g->ctx_base + ctx->slot * g->ctx_size + g->cfg[10] + args->index;
+	var = g->ctx_base + ctx->slot * g->ctx_size + g->cfg[10] + res;
 	for (i = 0; i < p->num_ge; i++) {
 		ret = impact_wait_fifo(p, 8);
 		if (ret)
 			goto err;
-		impact_fifo_cmd(p, imp_cmd(0x00fd0400, 2));
+		impact_fifo_cmd(p, imp_cmd(0x0000fd04, 2));
 		impact_fifo_w32(p, 0, 0x80000008);
 		impact_fifo_w32(p, 0, node->start);
 		impact_fifo_w32(p, 0, 0);
-		impact_fifo_cmd(p, imp_cmd(0x00fb0800, var));
-		impact_fifo_cmd(p, imp_cmd(1, 0xfa00));
+		impact_fifo_cmd(p, imp_cmd(0x0000fb08, var));
+		impact_fifo_cmd(p, imp_cmd(1, 0x0000fa00));
 	}
+	args->index = res;
 	args->addr = node->start;
 	goto out;
 err:
@@ -506,16 +506,19 @@ int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *
 	struct impact_file *f = file->driver_priv;
 	struct drm_impact_eram_free *args = data;
 	struct impact_ctx *ctx;
-	int res = impact_eram_res(args->index);
+	int ret = 0;
 
-	if (res < 0)
+	if (args->index >= IMPACT_ERAM_RES)
 		return -EINVAL;
 	ctx = xa_load(&f->ctxs, args->ctx);
 	if (!ctx)
 		return -ENOENT;
+	/* MgrasEramBufFree: no board access [S, T] */
 	mutex_lock(&p->hw_lock);
-	if (drm_mm_node_allocated(&ctx->eram[res].node))
-		drm_mm_remove_node(&ctx->eram[res].node);
+	if (drm_mm_node_allocated(&ctx->eram[args->index].node))
+		drm_mm_remove_node(&ctx->eram[args->index].node);
+	else
+		ret = -EINVAL;
 	mutex_unlock(&p->hw_lock);
-	return 0;
+	return ret;
 }

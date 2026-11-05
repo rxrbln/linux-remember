@@ -35,24 +35,54 @@ MODULE_PARM_DESC(irq, "HEART interrupts for retrace and HQ status [S MgrasSetHQ4
 #include <asm/sn/types.h>
 #include <asm/sn/irq_alloc.h>
 
-/* MgrasGeneralInterrupt [S]: status & mask, acknowledge per bit at 0x11028 */
+/*
+ * MgrasGeneralInterrupt [S mgras.o 0x7fa4]: pending = status & mask, one
+ * cause per call in this order: bit 16 (DMA flag), bit 28, bit 10 (swap
+ * token: disable 0x400, ack 0x401), the error group (ack, report and
+ * disable per bit; IRIX then calls mgras_error unless bit 14 was set, not
+ * ported), bit 19; anything else is not acknowledged.
+ */
 static irqreturn_t impact_irq_general(int irqn, void *data)
 {
+	static const struct { u32 bit; const char *what; } err[] = {
+		{ BIT(29), "0xaa5" }, { BIT(9), "0xaa6" }, { BIT(13), "0xaa7" },
+		{ BIT(14), "0xaa8" }, { BIT(15), "0xaa9" },
+	};
 	struct impact_device *p = data;
-	u32 st = imp_rd32(p, IMP4_HQ_INTR_STATUS) & imp_rd32(p, IMP4_HQ_INTR_MASK);
+	u32 st = imp_rd32(p, IMP4_HQ_INTR_STATUS) & imp_rd32(p, IMP4_HQ_INTR_MASK), i;
 
 	if (!st)
 		return IRQ_NONE;
-	if (st & HQ_ERR_BITS) {
-		/* error causes are disabled after the report, as IRIX does */
-		imp_wr32(p, IMP4_HQ_INTR_DISABLE, st & HQ_ERR_BITS);
-		drm_err_ratelimited(&p->drm, "HQ4 error status 0x%08x\n", st & HQ_ERR_BITS);
+	if (st & BIT(16)) {
+		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(16));
+	} else if (st & BIT(28)) {
+		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(28));
+	} else if (st & BIT(10)) {
+		/* swap token 0x3700 done; the driver swaps by buffer select, not the token */
+		imp_wr32(p, IMP4_HQ_INTR_DISABLE, BIT(10));
+		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(10) | BIT(0));
+	} else if (st & HQ_ERR_BITS) {
+		imp_wr32(p, IMP4_HQ_INTR_ACK, st & HQ_ERR_BITS);
+		for (i = 0; i < ARRAY_SIZE(err); i++) {
+			if (!(st & err[i].bit))
+				continue;
+			drm_err_ratelimited(&p->drm, "HQ4 error status 0x%08x (IRIX %s), disabled\n",
+					    err[i].bit, err[i].what);
+			imp_wr32(p, IMP4_HQ_INTR_DISABLE, err[i].bit);
+			if (err[i].bit == BIT(14))
+				break;
+		}
+	} else if (st & BIT(19)) {
+		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(19));
+	} else {
+		drm_dbg_driver(&p->drm, "unexpected HQ4 interrupt, status & mask 0x%08x\n", st);
+		return IRQ_NONE;
 	}
-	imp_wr32(p, IMP4_HQ_INTR_ACK, st);
 	wake_up_all(&p->fence_wq);
 	return IRQ_HANDLED;
 }
 
+/* MgrasRetraceHandler writes no acknowledge [S]; the periodic mgras_update_pp1ccv is not ported */
 static irqreturn_t impact_irq_retrace(int irqn, void *data)
 {
 	impact_retrace(data);
@@ -86,13 +116,17 @@ static int impact_irq_alloc(struct impact_device *p)
 	return irq_domain_alloc_irqs(dom, 1, NUMA_NO_NODE, &info);
 }
 
-/* MgrasSetHQ4IntrVectors [S 0x83c..0x920] with the HEART vector numbers */
+/*
+ * MgrasSetHQ4IntrVectors [S mgras_init.o 0x86c..0x8c0]: 0x11070 = low water
+ * 7:0 | general 15:8 | retrace 23:16 (board +0x7da/+0x7d8/+0x7dc as
+ * mgras_attach stores them, 0x6e4..0x710), with the HEART vector numbers.
+ */
 static void impact_irq_route(struct impact_device *p, const u32 vec[4])
 {
 	u32 hi = 0, lo = HEART_INTR_ADDR;
 
-	imp_wr32(p, IMP4_HQ_IRQ_VECTORS, (vec[IMPACT_IRQ_GENERAL] & 0xff) |
-		 (vec[IMPACT_IRQ_LOWATER] & 0xff) << 8 | (vec[IMPACT_IRQ_RETRACE] & 0xff) << 16);
+	imp_wr32(p, IMP4_HQ_IRQ_VECTORS, (vec[IMPACT_IRQ_LOWATER] & 0xff) |
+		 (vec[IMPACT_IRQ_GENERAL] & 0xff) << 8 | (vec[IMPACT_IRQ_RETRACE] & 0xff) << 16);
 	imp_wr32(p, IMP4_HQ_IRQ_DEST, 0x20000000 | (HEART_WIDGET & 0xf) << 24 | (hi & 0xffff));
 	imp_wr32(p, IMP4_HQ_IRQ_ADDR, lo);
 	imp_wr32(p, IMP4_WID_INTDEST_UPPER, (hi & 0xffff) | (HEART_WIDGET & 0xf) << 16 |

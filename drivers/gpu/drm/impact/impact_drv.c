@@ -90,9 +90,17 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 {
 	struct impact_device *p = to_impact(drm);
 	struct drm_impact_getparam *args = data;
+	u32 banks[6];
 
 	if (args->pad)
 		return -EINVAL;
+	/* DRB_banks of the mode's bank record (DIR §1.6 [T]) */
+	if (args->param >= IMPACT_PARAM_DRB_BANK(0) && args->param < IMPACT_PARAM_DRB_BANK(ARRAY_SIZE(banks))) {
+		if (args->param - IMPACT_PARAM_DRB_BANK(0) >= impact_mode_drb_banks(p, banks))
+			return -EINVAL;
+		args->value = banks[args->param - IMPACT_PARAM_DRB_BANK(0)] & 0x3ff;
+		return 0;
+	}
 	switch (args->param) {
 	case IMPACT_PARAM_CHIP:
 		args->value = p->chip->hq4 ? IMPACT_CHIP_HQ4 : IMPACT_CHIP_HQ3;
@@ -197,15 +205,18 @@ static const struct drm_driver impact_driver = {
 };
 
 /*
- * MgrasGatherInfo [S 0xcd4..0x1094]: B+0x72488 bits 31:24 = cfg (GEs 1:0,
- * board type 6:5), B+0x72408 bits 31:24 = TRAM codes; type 1: no TRAM,
- * one RSS; type 0: two RSS, TRAM 1 << code per RSS; else TRAM 4 unless
- * code 3.  info+0x2d is taken as MB [I].  Read before any 0x72408 write.
+ * MgrasGatherInfo [S 0xbbc..0x1094, DIR §3.1]: c = B+0x72488 >> 24 (GEs 1:0,
+ * class 6:5), t = B+0x72408 >> 24 (RSS/TRAM codes).  Class 1: one RSS, no
+ * TRAM; class 0: t[6:4] 3 or 7 one RSS else two, TRAM code 1 << t[1:0] per
+ * RSS; class >= 2: RSS = GEs, TRAM 4 unless the code is 3.  info+0x2d (TRAM
+ * of RSS 0) is taken as MB [I].  Read at probe, before the driver writes
+ * 0x72408; whether the PROM leaves the probe or an echo of its own write
+ * there is open (the emulator's 2 RSS came from such an echo [M]).
  */
 static void impact_board_info(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk, type, t0, t1;
+	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk, cls, rss, t34 = 7, t0 = 0, t1 = 0;
 
 	/* board config byte as the fbdev driver reads it; RSS count = GE count there */
 	p->num_ge = cfg & 3;
@@ -213,24 +224,30 @@ static void impact_board_info(struct impact_device *p)
 	if (!c->hq4)
 		return;
 	clk = imp_rd8(p, c->vc3 + 0x408);
-	type = (cfg >> 5) & 3;
-	if (type == 1) {
-		t0 = t1 = 0;
-	} else if (type == 0) {
+	cls = (cfg >> 5) & 3;
+	if (cls == 1) {
+		rss = 1;
+	} else if (cls == 0) {
+		t34 = (clk >> 4) & 7;
 		t0 = 1 << (clk & 3);
 		t1 = 1 << ((clk >> 2) & 3);
+		rss = t34 == 7 || t34 == 3 ? 1 : 2;
+		if (rss == 1)
+			t1 = 0;
 	} else {
+		rss = p->num_ge;
 		t0 = (clk & 3) == 3 ? 0 : 4;
 		t1 = ((clk >> 2) & 3) == 3 ? 0 : 4;
 	}
-	drm_info(&p->drm, "board config 0x%02x, clock config 0x%02x: type %u, TRAM %u/%u MB%s\n",
-		 cfg, clk, type, t0, t1, boardinfo ? "" : " (ignored)");
+	drm_info(&p->drm, "board config 0x%02x, clock config 0x%02x: class %u, %u GE, %u RSS (t[6:4] %u), TRAM codes %u/%u%s\n",
+		 cfg, clk, cls, p->num_ge, rss, t34, t0, t1, boardinfo ? "" : " (ignored)");
+	/* IRIX reports unequal TRAMs of two RSS (cmn_err 0xab1/0xab2) and keeps RSS 0's */
+	if (rss == 2 && t0 != t1)
+		drm_warn(&p->drm, "RSS TRAM codes differ (%u/%u)\n", t0, t1);
 	if (!boardinfo)
 		return;
-	if (type == 0)
-		p->num_rss = 2;
-	/* two RSS with different TRAM: IRIX reports an error and disables it [I] */
-	p->tram_mb = t0 == t1 || type != 0 ? t0 : 0;
+	p->num_rss = max(rss, 1u);
+	p->tram_mb = t0;
 }
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,

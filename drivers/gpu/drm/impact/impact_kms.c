@@ -49,7 +49,7 @@ static bool impact_fb_is_board(struct drm_framebuffer *fb)
 }
 
 /* Displayed buffer of a DID: bit of the XMAP buffer mask (RE-PHASE2 §1) [I: DID 0 is the screen] */
-void impact_show_bank(struct impact_device *p, u32 did, u32 bank)
+void impact_show_bank(struct impact_device *p, u32 did, u32 bank, bool retrace)
 {
 	unsigned long flags;
 
@@ -57,7 +57,7 @@ void impact_show_bank(struct impact_device *p, u32 did, u32 bank)
 	if (p->did[did].bank != bank) {
 		p->did[did].bank = bank;
 		atomic64_inc(&p->did[did].gen);
-		__impact_did_show(p);
+		__impact_did_show(p, retrace ? 5 : 7);
 	}
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
@@ -123,14 +123,14 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 		if (cs && cs->event)
 			atomic_set(&p->flip_bank, bank);
 		else
-			impact_show_bank(p, 0, bank);
+			impact_show_bank(p, 0, bank, false);
 		goto out;
 	}
 
 	sx = ps->src.x1 >> 16;
 	sy = ps->src.y1 >> 16;
 	mutex_lock(&p->hw_lock);
-	impact_show_bank(p, 0, 0);
+	impact_show_bank(p, 0, 0, false);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
 		const u8 *src = shadow->data[0].vaddr;
@@ -334,7 +334,7 @@ static bool impact_retrace_work(struct impact_device *p)
 	bool ret;
 
 	if (bank >= 0)
-		impact_show_bank(p, 0, bank);
+		impact_show_bank(p, 0, bank, true);
 	ret = drm_crtc_handle_vblank(&p->crtc);
 	impact_swap_retrace(p, drm_crtc_vblank_count(&p->crtc), ktime_get());
 	return ret;

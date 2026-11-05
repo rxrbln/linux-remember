@@ -101,6 +101,7 @@ void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v)
 	unsigned long flags;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
+	p->xmap_index = idx;
 	imp_wr8(p, p->chip->xmap + IMP_XMAP_INDEX, idx);
 	imp_wr32(p, p->chip->xmap + reg, v);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
@@ -288,6 +289,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_dcb_wait(p, 8);
 	spin_lock_irqsave(&p->swap_lock, flags);
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
+	p->xmap_index = 1;
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
 	imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 0x48);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
