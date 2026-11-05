@@ -7,8 +7,9 @@
  * The board has no CPU-visible frame buffer: host buffer objects live in
  * system memory and reach the board by DMA through the translation tables,
  * board objects name regions of the on-board frame buffer banks.  Commands
- * are the board's FIFO words (64-bit: header << 32 | payload), validated by
- * the kernel per unit (header bits 23:16).
+ * are the board's 32-bit FIFO word stream (a header, bits 7:0 = payload
+ * bytes, then the payload words), validated by the kernel per unit and,
+ * for RSS register writes, per register.
  */
 #ifndef _IMPACT_DRM_H_
 #define _IMPACT_DRM_H_
@@ -41,7 +42,8 @@ extern "C" {
 #define IMPACT_PARAM_GE_UCODE		0x08	/* 1: HQ3/GE11 microcode loaded, 3D usable */
 #define IMPACT_PARAM_GE_CONTEXTS	0x09	/* free GE context slots */
 #define IMPACT_PARAM_NUM_DIDS		0x0a	/* display IDs available to clients */
-#define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* DMA selectors per submission */
+#define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* highest data DMA selector (1..n) */
+#define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
 
 #define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
 #define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
@@ -74,11 +76,13 @@ struct drm_impact_gem_mmap_offset {
 };
 
 /*
- * SUBMIT: cmds points to ndw 64-bit FIFO words.  Each listed host object is
+ * SUBMIT: cmds points to ndw 32-bit FIFO words.  Each listed host object is
  * mapped into the DMA translation table of its selector (1..MAX_SELECTORS)
  * for this submission; DMA tokens of the stream may only name those
- * selectors, within the object.  Board objects are listed so the kernel
- * can order rendering against swaps and scanout.
+ * selectors, within the object.  The kernel performs the completion waits
+ * a DMA start needs before the following words.  Board objects are listed
+ * so the kernel can order rendering against swaps and scanout: rendering
+ * to a display ID's banks after a SWAP waits for that swap's retrace.
  */
 #define IMPACT_SUBMIT_BO_READ		0x1	/* the board reads the object (host->board) */
 #define IMPACT_SUBMIT_BO_WRITE		0x2	/* the board writes the object (readback) */
@@ -91,9 +95,9 @@ struct drm_impact_submit_bo {
 };
 
 struct drm_impact_submit {
-	__u64 cmds;		/* user pointer to __u64 FIFO words */
+	__u64 cmds;		/* user pointer to __u32 FIFO words */
 	__u64 bos;		/* user pointer to struct drm_impact_submit_bo[nr_bos] */
-	__u32 ndw;		/* number of 64-bit FIFO words */
+	__u32 ndw;		/* number of 32-bit FIFO words */
 	__u32 nr_bos;
 	__u32 ctx;		/* GE context from CTX_CREATE, 0: none (2D only) */
 	__u32 flags;
@@ -110,7 +114,8 @@ struct drm_impact_wait {
 	__s64 timeout_ns;	/* absolute CLOCK_MONOTONIC, 0: forever */
 };
 
-/* CTX_CREATE: a GE context slot (needs IMPACT_PARAM_GE_UCODE) */
+/* CTX_CREATE: a GE context slot (needs IMPACT_PARAM_GE_UCODE).  Depth and
+ * stencil are planes of the window's own pixels, not separate objects. */
 struct drm_impact_ctx_create {
 	__u32 flags;
 	__u32 ctx;		/* out */
