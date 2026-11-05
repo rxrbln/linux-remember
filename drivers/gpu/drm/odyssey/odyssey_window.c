@@ -550,19 +550,37 @@ void odsy_select_invalidate(struct odsy_device *odsy)
 }
 
 /*
- * DID planes, odsyClearPlanes DID path (MEM §2b.3, S): 0x1204b slot 0 = the
- * extents, 0x10404 0x80000, 0x10424 3, GE 0x22008001 0x23008003, colour
- * 0xce80cc08 {0, 0, 0} and index 0xc580c406 {did << 3}, plane mask 0x11023
- * {0xf8 << 12, 1, 0, 0xff}, logic op 0x10422 3, the overlay drawable 0x11017
- * {overlay base, pitch, 0x20080080, 0}, one QUADS per rectangle.  Clip
- * origin and compare are reset first as the X root has them (T), so the
- * paint itself is not DID-clipped.  User port batch from the kernel; the
- * client state it clobbers comes back with the next restore stream.
+ * DID planes, the odsyClearPlanes DID path as traced (X ref "ClearPlanes DID
+ * path", T): 0x10404 0x80000, 0x10424 3, 0xce80cc08 {0, 0, 0}, colour
+ * 0xc580c406 {did << 3}, plane mask 0x11023 {0xf8 << 12, 1, 0, 0xff}, logic
+ * op 0x10422 3, the drawable bracket on the overlay buffer 0x11017 {overlay
+ * base, pitch, 0x20080080, 0} / {.., 0, 0} / {.., 0x20880080, 0} /
+ * {.., 0x20080080, 0} with the traced preambles, one QUADS per rectangle in
+ * screen coordinates.  X's clip is the full screen there: the root clip
+ * words go first (a window clip may be loaded).  User port batch from the
+ * kernel; the client state it clobbers comes back with the next restore
+ * stream.
  */
+static u32 odsy_put(u32 *w, u32 n, const u32 *src, u32 cnt)
+{
+	memcpy(w + n, src, cnt * sizeof(u32));
+	return n + cnt;
+}
+
+static u32 odsy_put_drawable(struct odsy_device *odsy, u32 *w, u32 n, u32 w2)
+{
+	w[n++] = 0x00011017;
+	w[n++] = odsy->ovl_base;
+	w[n++] = odsy->scan_pitch16;
+	w[n++] = w2;
+	w[n++] = 0;
+	return n;
+}
+
 static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
 			  int did)
 {
-	struct drm_odyssey_rect ext = { S32_MAX, S32_MAX, S32_MIN, S32_MIN };
+	static const u32 short_pre[] = { 0x00010443, 0xfa, 0x00010046, 0x00010046 };
 	u32 *w, n = 0, i, seq;
 	int ret;
 
@@ -571,34 +589,17 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 		return 0;
 	if (nr > ODSY_MAX_RECTS)
 		return -E2BIG;
-	w = kvmalloc_array(40 + 15 * (size_t)nr + 3, sizeof(u32), GFP_KERNEL);
+	w = kvmalloc_array(200 + 15 * (size_t)nr + 3, sizeof(u32), GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
-	for (i = 0; i < nr; i++) {
-		ext.x1 = min(ext.x1, rc[i].x1);
-		ext.y1 = min(ext.y1, rc[i].y1);
-		ext.x2 = max(ext.x2, rc[i].x2);
-		ext.y2 = max(ext.y2, rc[i].y2);
-	}
-	w[n++] = 0x0001204b;
-	odsy_slot(odsy, &ext, &w[n]);
-	n += 2;
-	for (i = 0; i < 3; i++) {
-		w[n++] = SLOT_EMPTY_MIN;
-		w[n++] = 0;
-	}
-	w[n++] = 0x00010841;
-	w[n++] = 0;
-	w[n++] = 0;
-	w[n++] = 0x00010840;
-	w[n++] = 0;
-	w[n++] = 0;
+	n = odsy_clip_reset(odsy, NULL, w);
+	n = odsy_put(w, n, short_pre, ARRAY_SIZE(short_pre));
 	w[n++] = 0x00010404;
 	w[n++] = 0x00080000;
+	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
 	w[n++] = CMD_SELECT;
 	w[n++] = 3;
-	w[n++] = 0x22008001;
-	w[n++] = 0x23008003;
+	n = odsy_put(w, n, odsy_pre, ARRAY_SIZE(odsy_pre));
 	w[n++] = 0xce80cc08;
 	w[n++] = 0;
 	w[n++] = 0;
@@ -612,11 +613,14 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 	w[n++] = 0xff;
 	w[n++] = 0x00010422;
 	w[n++] = 3;
-	w[n++] = 0x00011017;
-	w[n++] = odsy->ovl_base;
-	w[n++] = odsy->scan_pitch16;
-	w[n++] = 0x20080080;
-	w[n++] = 0;
+	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
+	n = odsy_put_drawable(odsy, w, n, 0x20080080);
+	n = odsy_put(w, n, odsy_pre, ARRAY_SIZE(odsy_pre));
+	n = odsy_put_drawable(odsy, w, n, 0);
+	n = odsy_put_drawable(odsy, w, n, 0x20880080);
+	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
+	n = odsy_put_drawable(odsy, w, n, 0x20080080);
+	n = odsy_put(w, n, odsy_pre, ARRAY_SIZE(odsy_pre));
 	for (i = 0; i < nr; i++) {
 		s32 x1 = clamp_t(s32, rc[i].x1, 0, odsy->prom_w), y1 = clamp_t(s32, rc[i].y1, 0, odsy->prom_h);
 		s32 x2 = clamp_t(s32, rc[i].x2, 0, odsy->prom_w), y2 = clamp_t(s32, rc[i].y2, 0, odsy->prom_h);
