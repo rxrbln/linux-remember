@@ -118,7 +118,8 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		args->value = p->ge.ge_loaded ? hweight_long(p->ge.slot_mask) : 0;
 		break;
 	case IMPACT_PARAM_NUM_DIDS:
-		args->value = IMPACT_NUM_DIDS;
+		/* client display IDs 1..n; DID 0 (the screen) belongs to the master */
+		args->value = IMPACT_NUM_DIDS - 1;
 		break;
 	case IMPACT_PARAM_MAX_SELECTORS:
 		args->value = 3;

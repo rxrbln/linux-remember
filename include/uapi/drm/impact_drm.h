@@ -43,7 +43,7 @@ extern "C" {
 #define IMPACT_PARAM_TEX_MEM		0x07	/* texture memory bytes, 0 without TRAM */
 #define IMPACT_PARAM_GE_UCODE		0x08	/* 1: HQ3/GE11 microcode loaded, 3D usable */
 #define IMPACT_PARAM_GE_CONTEXTS	0x09	/* free GE context slots */
-#define IMPACT_PARAM_NUM_DIDS		0x0a	/* display IDs available to clients */
+#define IMPACT_PARAM_NUM_DIDS		0x0a	/* client display IDs 1..n; 0 is the screen (master) */
 #define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* highest data DMA selector (1..n) */
 #define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
 
