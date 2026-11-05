@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * UniNorth AGPGART routines.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 #include <linux/module.h>
 #include <linux/of.h>
@@ -407,11 +409,11 @@ static int uninorth_create_gatt_table(struct agp_bridge_data *bridge)
 	if (table == NULL)
 		return -ENOMEM;
 
+	table_end = table + ((PAGE_SIZE * (1 << page_order)) - 1);
+
 	uninorth_priv.pages_arr = kmalloc_objs(struct page *, 1 << page_order);
 	if (uninorth_priv.pages_arr == NULL)
 		goto enomem;
-
-	table_end = table + ((PAGE_SIZE * (1 << page_order)) - 1);
 
 	for (page = virt_to_page(table), i = 0; page <= virt_to_page(table_end);
 	     page++, i++) {
@@ -441,7 +443,13 @@ static int uninorth_create_gatt_table(struct agp_bridge_data *bridge)
 	return 0;
 
 enomem:
+	/* as uninorth_free_gatt_table(): reserved pages must not be freed */
+	if (uninorth_priv.pages_arr) {
+		for (page = virt_to_page(table); page <= virt_to_page(table_end); page++)
+			ClearPageReserved(page);
+	}
 	kfree(uninorth_priv.pages_arr);
+	uninorth_priv.pages_arr = NULL;
 	if (table)
 		free_pages((unsigned long)table, page_order);
 	return -ENOMEM;
