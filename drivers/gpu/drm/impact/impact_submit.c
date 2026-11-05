@@ -164,7 +164,8 @@ static int impact_check_payload(struct impact_parse *ps)
 	u32 unit = IMP_HDR_UNIT(ps->hdr), op = IMP_HDR_OP(ps->hdr), v = ps->pl[0];
 
 	if (unit == IMP_UNIT_GE) {
-		u32 want = op == 0x7c ? 3 * v + 1 : 2 * v;
+		/* 0x7c08: 3n words rounded up to even, 0x7f08: 2n (T n = 1, 2, 3, 5, 33 / 1..4) */
+		u32 want = op == 0x7c ? (3 * v + 1) & ~1u : 2 * v;
 
 		if (!v || v > IMPACT_MAX_LIST || ps->pl[1] != want)
 			return -EINVAL;
@@ -483,17 +484,15 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 		h = k[0].did ? p->did[k[0].did].height : p->height;
 	}
 
-	/* 0x7c08 {4, 13}: (index, value, tag) triples + trailing 0, padded */
+	/* 0x7c08 {4, 12}: (index, value, tag) triples, 3n rounded up to even words */
 	s[n++] = 0x00007c08;
 	s[n++] = 4;
-	s[n++] = 13;
-	s[n++] = IMP_RAW_BLOCK | 13 * 4;
+	s[n++] = 12;
+	s[n++] = IMP_RAW_BLOCK | 12 * 4;
 	s[n++] = 0x112; s[n++] = 4; s[n++] = 0x318;
 	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = 0x28c;
 	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = 0x28e;
 	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = 0x288;
-	s[n++] = 0;
-	s[n++] = 0;
 	s[n++] = 0x0000e43c;
 	if (pbuf)
 		impact_pbuf_window_words(p, bo, s + n);
