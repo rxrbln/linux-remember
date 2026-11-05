@@ -31,8 +31,11 @@ static bool odsy_kernel_reg(u32 reg)
  * 0x25a host write region token (MEM §3); so is the buffer select 0x10424,
  * 0x608, 0x609 (MEM §2a).  Begin/End must balance: the
  * device save area, not the restore stream, holds an open primitive.
+ * Writes of the window clip registers 0x10840/0x10841/0x1204b (the null clip
+ * of a texture upload, X's own clip) are reported in *clip: the kernel
+ * pushes the window clip again before the next window batch.
  */
-int odsy_validate(const u32 *w, u32 n)
+int odsy_validate(const u32 *w, u32 n, bool *clip)
 {
 	u32 i = 0, depth = 0;
 
@@ -42,6 +45,8 @@ int odsy_validate(const u32 *w, u32 n)
 		if (!(h & CMD_ATTR)) {
 			if (odsy_kernel_reg(reg))
 				return -EACCES;
+			if (reg == 0x040 || reg == 0x041 || reg == 0x04b)
+				*clip = true;
 			if (h == CMD_BEGIN) {
 				if (depth)
 					return -EINVAL;
@@ -85,7 +90,8 @@ int odsy_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *f
 
 	if (!ctx)
 		return -ENOMEM;
-	ret = ida_alloc_range(&odsy->hwctx_ida, 1, ODSY_HWCTX_MAX, GFP_KERNEL);
+	/* lowest free 0..0x7e as gf_OdsyCreateDDRN; 0x7f is the SaveHwShadow id (MEM §2b.3) */
+	ret = ida_alloc_range(&odsy->hwctx_ida, 0, ODSY_HWCTX_MAX, GFP_KERNEL);
 	if (ret < 0) {
 		kfree(ctx);
 		return ret == -ENOSPC ? -EBUSY : ret;
@@ -169,7 +175,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
 	u32 i, n = 0, nb = 0, m;
-	bool run_restore, ctx_switch;
+	bool run_restore, ctx_switch, clip = false;
 	u64 seq;
 	int ret;
 
@@ -196,9 +202,9 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		restore = IS_ERR(restore) ? NULL : restore;
 		goto out;
 	}
-	ret = odsy_validate(cmds, a->ndw);
+	ret = odsy_validate(cmds, a->ndw, &clip);
 	if (!ret)
-		ret = odsy_validate(restore, a->restore_ndw);
+		ret = odsy_validate(restore, a->restore_ndw, &clip);
 	if (ret)
 		goto out;
 
@@ -286,6 +292,8 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto out_unlock;
 	}
 	odsy->cur_ctx = ctx ? ctx->id : 0;
+	if (clip || run_restore)
+		odsy->clip_dirty = true;
 	for (i = 0; i < nb; i++)
 		if (odsy_is_board(objs[i]))
 			to_odsy_bo(objs[i])->last_use[ODSY_PORT_USER] = seq;

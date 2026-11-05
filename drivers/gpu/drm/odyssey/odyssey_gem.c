@@ -125,6 +125,18 @@ int odsy_mm_init(struct odsy_device *odsy)
 	}
 
 	bpp = depth_bytes(odsy->scan_depth);
+	cols = odsy->scan_pitch16;
+	rows = DIV_ROUND_UP(odsy->prom_h, TILE_PX);
+	/* overlay entry: DBE 0x2800 as ConfigFb wrote it, else the ConfigFb rule */
+	if (bpp) {
+		main = (u64)cols * rows * TILE_PX * TILE_PX * bpp / ODSY_UNIT;
+		ovl = ALIGN(odsy->scan_base + main, 0x800);
+		if (ovl_rd && ovl_rd != ovl)
+			drm_info(&odsy->drm, "overlay base %x, ConfigFb rule gives %llx\n", ovl_rd, ovl);
+		odsy->ovl_base = ovl_rd ? ovl_rd : ovl;
+	} else {
+		odsy->ovl_base = ovl_rd;
+	}
 	if (m == 3 || !bpp) {
 		drm_warn(&odsy->drm, "memory strap %u / depth code %u unknown: no board memory objects\n",
 			 m, odsy->scan_depth);
@@ -132,13 +144,7 @@ int odsy_mm_init(struct odsy_device *odsy)
 	}
 	odsy->mem_bytes = (u64)mib[m] << 20;
 	units = odsy->mem_bytes / ODSY_UNIT;
-	cols = odsy->scan_pitch16;
-	rows = DIV_ROUND_UP(odsy->prom_h, TILE_PX);
-	main = (u64)cols * rows * TILE_PX * TILE_PX * bpp / ODSY_UNIT;
-	ovl = ALIGN(odsy->scan_base + main, 0x800);
-	if (ovl_rd && ovl_rd != ovl)
-		drm_info(&odsy->drm, "overlay base %x, ConfigFb rule gives %llx\n", ovl_rd, ovl);
-	ovl_end = ovl + (u64)cols * rows * TILE_PX * TILE_PX * 2 / ODSY_UNIT;
+	ovl_end = odsy->ovl_base + (u64)cols * rows * TILE_PX * TILE_PX * 2 / ODSY_UNIT;
 	extras = 4ull * cols * rows * TILE_PX * TILE_PX * 8 / ODSY_UNIT;
 	end = ALIGN(ovl_end + extras, 4 * 512);
 	if (end >= units)

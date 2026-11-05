@@ -139,12 +139,13 @@
 #define CMD_SELECT		0x00010424	/* buffer write enables (MEM §2a.1) */
 #define CMD_DRAW_BASE		0x00000608	/* draw base | (A shown) << 31 */
 #define CMD_READ_BASE		0x00000609	/* read base | (A shown) << 31 */
-#define ODSY_HWCTX_MAX		0x7e	/* traced ids 0, 1, 2, 0x7f; ours 1..0x7e (I) */
+#define ODSY_HWCTX_MAX		0x7e	/* CreateDDRN ids 0..0x7e (S), 0x7f SaveHwShadow */
 
 #define DBE_DPY_MODE(d)		(0x2900 + (d))	/* per-DID display mode (MEM §2a.3) */
 #define ODSY_DPY_MODE_GL	0x1a0	/* double-buffered GL window, A shown (T) */
 #define ODSY_NDID		32	/* DIDs that are swap slots */
 #define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
+#define ODSY_PBUF_DID		1	/* SetReservedID (pbuffer, T); 32..39 overlay */
 
 #define ODSY_DESC_SIZE		0x80
 #define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
@@ -214,12 +215,15 @@ struct odsy_swap;
 
 /* a GL window of the main layer (MEM §2a): DID = swap slot, parity p */
 struct odsy_window {
+	struct list_head node;		/* odsy->windows, under submit_lock */
+	struct list_head dead;		/* odsy->windows_dead after the GEM free */
 	int did;			/* ODSY_ROOT_DID for single-buffered windows */
 	u32 flags;			/* ODYSSEY_WINDOW_* */
 	s32 x, y;
 	u32 width, height;
-	struct drm_odyssey_rect *clips;
+	struct drm_odyssey_rect *clips;	/* visible part, screen coordinates */
 	u32 nclips;
+	bool clip_set;			/* a WINDOW_UPDATE came: else the window rectangle */
 	u32 serial;			/* changes with origin, size, clips */
 	u32 parity;			/* 1: B shown (pairs exchanged) */
 	struct odsy_swap *swap;		/* pending, under flip_lock */
@@ -315,6 +319,12 @@ struct odsy_device {
 	u32 sel_s, sel_d, sel_r;
 	struct odsy_bo *sel_draw, *sel_read;	/* identity only, not referenced */
 	u32 sel_serial;
+	struct list_head windows;
+	struct list_head windows_dead;	/* under flip_lock */
+	struct work_struct window_work;
+	u32 ovl_base;			/* ConfigFb overlay entry (units), 0 unknown */
+	bool clip_dirty;		/* a client batch wrote 0x10840/0x10841/0x1204b */
+	bool did0_mode;			/* 0x1a0 loaded into DID 0 for root flips */
 
 	/* board memory pool after the frame buffer set */
 	struct drm_mm mm;
@@ -418,6 +428,8 @@ int odsy_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *
 int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
 int odsy_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);
 void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of);
-int odsy_validate(const u32 *w, u32 n);
+int odsy_validate(const u32 *w, u32 n, bool *clip);
+void odsy_did_clear_screen(struct odsy_device *odsy);
+void odsy_root_flip_mode(struct odsy_device *odsy);
 
 #endif

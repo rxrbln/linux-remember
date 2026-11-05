@@ -218,6 +218,8 @@ static int odsy_probe(struct platform_device *pdev)
 		ret = odsy_window_init(odsy);
 	if (ret)
 		goto err_i2c;
+	/* as X init's odsyClearPlanes: every pixel to the root DID */
+	odsy_did_clear_screen(odsy);
 	ret = odsy_kms_init(odsy);
 	if (ret)
 		goto err_mm;

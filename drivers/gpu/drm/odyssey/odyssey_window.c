@@ -19,11 +19,22 @@
 #include "odyssey_drv.h"
 
 static void odsy_swap_work(struct work_struct *work);
+static void odsy_window_work(struct work_struct *work);
+static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
+			  int did);
+static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
+			   const struct drm_odyssey_rect *old, u32 nold,
+			   const struct drm_odyssey_rect *new, u32 nnew);
+static const struct drm_odyssey_rect *odsy_win_rects(struct odsy_window *win,
+						     struct drm_odyssey_rect *tmp, u32 *n);
 
 int odsy_window_init(struct odsy_device *odsy)
 {
 	/* the root's DID and the KMS flip slot are not handed out */
-	odsy->did_map = BIT(ODSY_ROOT_DID) | BIT(ODSY_SWAP_SLOT);
+	odsy->did_map = BIT(ODSY_ROOT_DID) | BIT(ODSY_SWAP_SLOT) | BIT(ODSY_PBUF_DID);
+	INIT_LIST_HEAD(&odsy->windows);
+	INIT_LIST_HEAD(&odsy->windows_dead);
+	INIT_WORK(&odsy->window_work, odsy_window_work);
 	ida_init(&odsy->hwctx_ida);
 	INIT_LIST_HEAD(&odsy->swaps);
 	INIT_LIST_HEAD(&odsy->swaps_done);
@@ -35,10 +46,11 @@ int odsy_window_init(struct odsy_device *odsy)
 void odsy_window_fini(struct odsy_device *odsy)
 {
 	flush_work(&odsy->swap_work);
+	flush_work(&odsy->window_work);
 	ida_destroy(&odsy->hwctx_ida);
 }
 
-/* highest free DID first, away from the low DIDs X loads display modes into */
+/* highest free DID first, away from the low DIDs X loads display modes into; 1 is the pbuffer's */
 static int odsy_did_alloc(struct odsy_device *odsy)
 {
 	unsigned long flags;
@@ -115,28 +127,73 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 	bo->pitch16 = odsy->scan_pitch16;
 	bo->base.funcs = &odsy_board_funcs;
 	drm_gem_private_object_init(&odsy->drm, &bo->base, PAGE_SIZE);
+	/* its DID over the window rectangle until X sends the visible part */
+	mutex_lock(&odsy->submit_lock);
+	list_add_tail(&win->node, &odsy->windows);
+	if (win->did != ODSY_ROOT_DID) {
+		struct drm_odyssey_rect tmp;
+		const struct drm_odyssey_rect *rc;
+		u32 nr;
+
+		rc = odsy_win_rects(win, &tmp, &nr);
+		if (odsy_did_paint(odsy, rc, nr, win->did))
+			drm_err_ratelimited(&odsy->drm, "DID %d plane paint failed\n", win->did);
+	}
+	mutex_unlock(&odsy->submit_lock);
 	ret = drm_gem_handle_create(file, &bo->base, &a->handle);
 	drm_gem_object_put(&bo->base);
 	return ret;
 }
 
 /* from the GEM free: no swap is pending (it holds a reference) */
+/*
+ * May run under submit_lock (DMA retire): the DID planes of its area are
+ * given back and the DID released from a work item.
+ */
 void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo)
 {
 	struct odsy_window *win = bo->win;
 	unsigned long flags;
 
-	if (win->did != ODSY_ROOT_DID) {
-		spin_lock_irqsave(&odsy->flip_lock, flags);
-		odsy->did_map &= ~BIT(win->did);
-		spin_unlock_irqrestore(&odsy->flip_lock, flags);
-	}
-	/* may run under submit_lock (DMA retire): the cache only compares identity */
 	if (READ_ONCE(odsy->sel_draw) == bo || READ_ONCE(odsy->sel_read) == bo)
 		WRITE_ONCE(odsy->sel_valid, false);
-	kvfree(win->clips);
-	kfree(win);
 	bo->win = NULL;
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	list_add_tail(&win->dead, &odsy->windows_dead);
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	schedule_work(&odsy->window_work);
+}
+
+static void odsy_window_work(struct work_struct *work)
+{
+	struct odsy_device *odsy = container_of(work, struct odsy_device, window_work);
+	struct odsy_window *win, *tmp;
+	struct drm_odyssey_rect r;
+	const struct drm_odyssey_rect *rc;
+	unsigned long flags;
+	LIST_HEAD(dead);
+	u32 nr;
+
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	list_splice_init(&odsy->windows_dead, &dead);
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	list_for_each_entry_safe(win, tmp, &dead, dead) {
+		mutex_lock(&odsy->submit_lock);
+		list_del(&win->node);
+		if (win->did != ODSY_ROOT_DID) {
+			rc = odsy_win_rects(win, &r, &nr);
+			if (odsy_did_vacate(odsy, win, rc, nr, NULL, 0))
+				drm_err_ratelimited(&odsy->drm, "DID %d plane release failed\n", win->did);
+		}
+		mutex_unlock(&odsy->submit_lock);
+		if (win->did != ODSY_ROOT_DID) {
+			spin_lock_irqsave(&odsy->flip_lock, flags);
+			odsy->did_map &= ~BIT(win->did);
+			spin_unlock_irqrestore(&odsy->flip_lock, flags);
+		}
+		kvfree(win->clips);
+		kfree(win);
+	}
 }
 
 int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file *file)
@@ -176,16 +233,38 @@ int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file
 		}
 	}
 	mutex_lock(&odsy->submit_lock);
-	kvfree(win->clips);
-	win->clips = clips;
-	win->nclips = a->nclips;
-	win->x = a->x;
-	win->y = a->y;
-	win->width = a->width;
-	win->height = a->height;
-	to_odsy_bo(obj)->width = a->width;
-	to_odsy_bo(obj)->height = a->height;
-	win->serial++;
+	{
+		struct drm_odyssey_rect otmp;
+		const struct drm_odyssey_rect *old;
+		struct drm_odyssey_rect *old_copy = NULL;
+		u32 nold;
+
+		old = odsy_win_rects(win, &otmp, &nold);
+		if (win->did != ODSY_ROOT_DID && nold) {
+			old_copy = kvmalloc_array(nold, sizeof(*old_copy), GFP_KERNEL);
+			if (old_copy)
+				memcpy(old_copy, old, nold * sizeof(*old_copy));
+		}
+		kvfree(win->clips);
+		win->clips = clips;
+		win->nclips = a->nclips;
+		win->clip_set = true;
+		win->x = a->x;
+		win->y = a->y;
+		win->width = a->width;
+		win->height = a->height;
+		to_odsy_bo(obj)->width = a->width;
+		to_odsy_bo(obj)->height = a->height;
+		win->serial++;
+		/* the new visible part takes the window's DID, the rest goes back */
+		if (win->did != ODSY_ROOT_DID) {
+			if (old_copy)
+				ret = odsy_did_vacate(odsy, win, old_copy, nold, clips, a->nclips);
+			if (!ret)
+				ret = odsy_did_paint(odsy, clips, a->nclips, win->did);
+		}
+		kvfree(old_copy);
+	}
 	mutex_unlock(&odsy->submit_lock);
 out:
 	drm_gem_object_put(obj);
@@ -204,62 +283,193 @@ static u32 odsy_parity(struct odsy_device *odsy, struct odsy_bo *bo)
 	return 0;	/* a pbuffer is never swapped */
 }
 
-/*
- * Window clipping, origin and DID plane words (memory reference §2b, being
- * traced): none until the words are known.
- */
-static u32 odsy_window_emit_clip_origin(struct odsy_device *odsy, struct odsy_bo *bo, u32 *w)
+static const u32 odsy_flush[] = {
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96,
+	0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
+	0x00010046, 0x00010046,
+};
+
+static const u32 odsy_pre[] = {
+	0x00010443, 0x96, 0x00010046, 0x00010046, 0x00010046, 0x00010046,
+	0x00010443, 0xfa, 0x00010046, 0x00010046,
+};
+
+#define SLOT_EMPTY_MIN	0x1001	/* unused 0x1204b slot of odsyClipPush: min > max */
+#define CLIP_PUSH_DW	(ARRAY_SIZE(odsy_flush) + 2 + 16 + 2 + ARRAY_SIZE(odsy_pre) + 16)
+
+/* the visible part of a window; without an update yet the window rectangle */
+static const struct drm_odyssey_rect *odsy_win_rects(struct odsy_window *win,
+						     struct drm_odyssey_rect *tmp, u32 *n)
 {
-	return 0;
+	if (win->clip_set) {
+		*n = win->nclips;
+		return win->clips;
+	}
+	*tmp = (struct drm_odyssey_rect){ win->x, win->y, win->x + win->width, win->y + win->height };
+	*n = 1;
+	return tmp;
+}
+
+/* inclusive 12-bit slot of a rectangle, clamped to the main record size */
+static void odsy_slot(struct odsy_device *odsy, const struct drm_odyssey_rect *r, u32 *w)
+{
+	s32 x1 = clamp_t(s32, r->x1, 0, odsy->prom_w), y1 = clamp_t(s32, r->y1, 0, odsy->prom_h);
+	s32 x2 = clamp_t(s32, r->x2, 0, odsy->prom_w), y2 = clamp_t(s32, r->y2, 0, odsy->prom_h);
+
+	if (x2 <= x1 || y2 <= y1) {
+		w[0] = SLOT_EMPTY_MIN;
+		w[1] = 0;
+		return;
+	}
+	w[0] = x1 << 12 | y1;
+	w[1] = (x2 - 1) << 12 | (y2 - 1);
+}
+
+/*
+ * odsyClipPush (MEM §2b.1, words T): flush, GE control 0x31008140 and GE
+ * data 0x9000bda2 with the 16 words 0x10019, 0x10841 origin, 0x10840 overlay
+ * base + DID compare, 0x1204b four inclusive absolute rectangles; the GE
+ * program word 0x31008000 (s = 0 as traced), 0x90008116, preamble, then the
+ * 64-bit stores 0x608 D, 0x60a draw origin, 0x609 R, 0x60b read origin,
+ * 0x60c..0x60f = 0.  Slots as odsyValidateClip: 1..4 rectangles one each,
+ * 5 or more the window bounds with DID compare (0x1f800 | did << 3), fully
+ * obscured four empty slots, compare off (0xf800).
+ */
+static u32 odsy_clip_push(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
+			  u32 d, u32 r, u32 *w)
+{
+	struct odsy_window *win = draw->win;
+	struct drm_odyssey_rect tmp, bounds;
+	const struct drm_odyssey_rect *rc;
+	u32 nr, n = 0, i, cmp = 0, slots[8];
+	u32 dorg = ((u32)win->y & 0xffff) << 16 | ((u32)win->x & 0xffff);
+	u32 rorg = read && read->win ? ((u32)read->win->y & 0xffff) << 16 | ((u32)read->win->x & 0xffff) : 0;
+
+	for (i = 0; i < 4; i++) {
+		slots[2 * i] = SLOT_EMPTY_MIN;
+		slots[2 * i + 1] = 0;
+	}
+	rc = odsy_win_rects(win, &tmp, &nr);
+	if (!nr) {
+		cmp = 0xf800;
+	} else if (nr <= 4) {
+		for (i = 0; i < nr; i++)
+			odsy_slot(odsy, &rc[i], &slots[2 * i]);
+	} else {
+		bounds = (struct drm_odyssey_rect){ win->x, win->y, win->x + win->width,
+						    win->y + win->height };
+		odsy_slot(odsy, &bounds, slots);
+		cmp = 0x10000 | 0xf8 << 8 | win->did << 3;
+	}
+	memcpy(w, odsy_flush, sizeof(odsy_flush));
+	n = ARRAY_SIZE(odsy_flush);
+	w[n++] = 0x31008140;
+	w[n++] = 0x9000bda2;
+	w[n++] = 0x00010019;
+	w[n++] = 0x00010841;
+	w[n++] = win->x & 0x1fff;
+	w[n++] = win->y & 0x1fff;
+	w[n++] = 0x00010840;
+	w[n++] = odsy->ovl_base;
+	w[n++] = cmp;
+	w[n++] = 0x0001204b;
+	for (i = 0; i < 8; i++)
+		w[n++] = slots[i];
+	w[n++] = 0x31008000;
+	w[n++] = 0x90008116;
+	memcpy(w + n, odsy_pre, sizeof(odsy_pre));
+	n += ARRAY_SIZE(odsy_pre);
+	w[n++] = CMD_DRAW_BASE;
+	w[n++] = d;
+	w[n++] = 0x0000060a;
+	w[n++] = dorg;
+	w[n++] = CMD_READ_BASE;
+	w[n++] = r;
+	w[n++] = 0x0000060b;
+	w[n++] = rorg;
+	for (i = 0x60c; i <= 0x60f; i++) {
+		w[n++] = i;
+		w[n++] = 0;
+	}
+	return n;
+}
+
+/*
+ * Leaving a window for the root set or a pbuffer: the root clip X's context
+ * restore loads (0x1204b screen rectangle, unused slots {0xffffff, 0},
+ * 0x10841 {0, 0}, 0x10840 {0, 0}, T), the null clip of a texture upload
+ * for a pbuffer (I: no pbuffer clip is traced).
+ */
+static u32 odsy_clip_reset(struct odsy_device *odsy, struct odsy_bo *draw, u32 *w)
+{
+	u32 n = 0, i;
+
+	w[n++] = 0x0001204b;
+	if (draw && !draw->screen) {
+		w[n++] = 0;
+		w[n++] = 0xffffff;
+		for (i = 0; i < 6; i++)
+			w[n++] = 0;
+	} else {
+		w[n++] = 0;
+		w[n++] = (odsy->prom_w - 1) << 12 | (odsy->prom_h - 1);
+		for (i = 0; i < 3; i++) {
+			w[n++] = 0xffffff;
+			w[n++] = 0;
+		}
+	}
+	w[n++] = 0x00010841;
+	w[n++] = 0;
+	w[n++] = 0;
+	w[n++] = 0x00010840;
+	w[n++] = 0;
+	w[n++] = 0;
+	return n;
 }
 
 /*
  * odsyPushBufferSelect (MEM §2a.1, words T): the long flush preamble,
- * 0x10424 S, the preamble, then the 64-bit stores 0x608 D and 0x609 R.
- * S = m, pairs exchanged (bit 0 <-> 2, 1 <-> 3) while the draw side shows B;
- * D/R = base | (A shown) << 31.  Kernel port, after the user port batches
- * before; the caller holds submit_lock.
+ * 0x10424 S, the preamble, then the 64-bit stores 0x608 D and 0x609 R;
+ * for a window followed by its odsyClipPush.  S = m, pairs exchanged
+ * (bit 0 <-> 2, 1 <-> 3) while the draw side shows B; D/R = base | (A shown)
+ * << 31.  Kernel port, after the user port batches before; the caller holds
+ * submit_lock.
  */
 int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
 		u32 m, bool force)
 {
-	static const u32 flush[] = {
-		0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96,
-		0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
-		0x00010046, 0x00010046,
-	};
-	static const u32 pre[] = {
-		0x00010443, 0x96, 0x00010046, 0x00010046, 0x00010046, 0x00010046,
-		0x00010443, 0xfa, 0x00010046, 0x00010046,
-	};
 	u32 pd = odsy_parity(odsy, draw), pr = odsy_parity(odsy, read);
 	u32 s = pd ? ((m & 3) << 2) | ((m >> 2) & 3) : m;
 	u32 d = (draw ? draw->board_base : odsy->scan_base) | (pd ? 0 : BIT(31));
 	u32 r = (read ? read->board_base : odsy->scan_base) | (pr ? 0 : BIT(31));
 	u32 serial = draw && draw->win ? draw->win->serial : 0;
-	u32 w[ARRAY_SIZE(flush) + 2 + ARRAY_SIZE(pre) + 4 + 64], n = 0;
+	bool win = draw && draw->win;
+	u32 w[ARRAY_SIZE(odsy_flush) + 2 + ARRAY_SIZE(odsy_pre) + 4 + CLIP_PUSH_DW], n = 0;
 	int ret;
 
 	lockdep_assert_held(&odsy->submit_lock);
 	if (!force && odsy->sel_valid && odsy->sel_s == s && odsy->sel_d == d &&
 	    odsy->sel_r == r && odsy->sel_draw == draw && odsy->sel_read == read &&
-	    odsy->sel_serial == serial)
+	    odsy->sel_serial == serial && !(win && odsy->clip_dirty))
 		return 0;
 	/* batches before still draw with the old select */
 	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
 	if (ret)
 		return ret;
-	memcpy(w, flush, sizeof(flush));
-	n = ARRAY_SIZE(flush);
+	memcpy(w, odsy_flush, sizeof(odsy_flush));
+	n = ARRAY_SIZE(odsy_flush);
 	w[n++] = CMD_SELECT;
 	w[n++] = s;
-	memcpy(w + n, pre, sizeof(pre));
-	n += ARRAY_SIZE(pre);
+	memcpy(w + n, odsy_pre, sizeof(odsy_pre));
+	n += ARRAY_SIZE(odsy_pre);
 	w[n++] = CMD_DRAW_BASE;
 	w[n++] = d;
 	w[n++] = CMD_READ_BASE;
 	w[n++] = r;
-	n += odsy_window_emit_clip_origin(odsy, draw, w + n);
+	if (win)
+		n += odsy_clip_push(odsy, draw, read, d, r, w + n);
+	else if (odsy->sel_valid && odsy->sel_draw && odsy->sel_draw->win)
+		n += odsy_clip_reset(odsy, draw, w + n);
 	ret = odsy_kport_write(odsy, w, n);
 	if (ret) {
 		odsy->sel_valid = false;
@@ -273,12 +483,260 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 	odsy->sel_draw = draw;
 	odsy->sel_read = read;
 	odsy->sel_serial = serial;
+	if (win)
+		odsy->clip_dirty = false;
 	return 0;
 }
 
 void odsy_select_invalidate(struct odsy_device *odsy)
 {
 	odsy->sel_valid = false;
+}
+
+/*
+ * DID planes, odsyClearPlanes DID path (MEM §2b.3, S): 0x1204b slot 0 = the
+ * extents, 0x10404 0x80000, 0x10424 3, GE 0x22008001 0x23008003, colour
+ * 0xce80cc08 {0, 0, 0} and index 0xc580c406 {did << 3}, plane mask 0x11023
+ * {0xf8 << 12, 1, 0, 0xff}, logic op 0x10422 3, the overlay drawable 0x11017
+ * {overlay base, pitch, 0x20080080, 0}, one QUADS per rectangle.  Clip
+ * origin and compare are reset first as the X root has them (T), so the
+ * paint itself is not DID-clipped.  User port batch from the kernel; the
+ * client state it clobbers comes back with the next restore stream.
+ */
+static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
+			  int did)
+{
+	struct drm_odyssey_rect ext = { S32_MAX, S32_MAX, S32_MIN, S32_MIN };
+	u32 *w, n = 0, i, seq;
+	int ret;
+
+	lockdep_assert_held(&odsy->submit_lock);
+	if (!nr || !odsy->ovl_base || READ_ONCE(odsy->dead))
+		return 0;
+	w = kvmalloc_array(40 + 15 * nr + 3, sizeof(u32), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	for (i = 0; i < nr; i++) {
+		ext.x1 = min(ext.x1, rc[i].x1);
+		ext.y1 = min(ext.y1, rc[i].y1);
+		ext.x2 = max(ext.x2, rc[i].x2);
+		ext.y2 = max(ext.y2, rc[i].y2);
+	}
+	w[n++] = 0x0001204b;
+	odsy_slot(odsy, &ext, &w[n]);
+	n += 2;
+	for (i = 0; i < 3; i++) {
+		w[n++] = SLOT_EMPTY_MIN;
+		w[n++] = 0;
+	}
+	w[n++] = 0x00010841;
+	w[n++] = 0;
+	w[n++] = 0;
+	w[n++] = 0x00010840;
+	w[n++] = 0;
+	w[n++] = 0;
+	w[n++] = 0x00010404;
+	w[n++] = 0x00080000;
+	w[n++] = CMD_SELECT;
+	w[n++] = 3;
+	w[n++] = 0x22008001;
+	w[n++] = 0x23008003;
+	w[n++] = 0xce80cc08;
+	w[n++] = 0;
+	w[n++] = 0;
+	w[n++] = 0;
+	w[n++] = 0xc580c406;
+	w[n++] = did << 3;
+	w[n++] = 0x00011023;
+	w[n++] = 0xf8 << 12;
+	w[n++] = 1;
+	w[n++] = 0;
+	w[n++] = 0xff;
+	w[n++] = 0x00010422;
+	w[n++] = 3;
+	w[n++] = 0x00011017;
+	w[n++] = odsy->ovl_base;
+	w[n++] = odsy->scan_pitch16;
+	w[n++] = 0x20080080;
+	w[n++] = 0;
+	for (i = 0; i < nr; i++) {
+		s32 x1 = clamp_t(s32, rc[i].x1, 0, odsy->prom_w), y1 = clamp_t(s32, rc[i].y1, 0, odsy->prom_h);
+		s32 x2 = clamp_t(s32, rc[i].x2, 0, odsy->prom_w), y2 = clamp_t(s32, rc[i].y2, 0, odsy->prom_h);
+
+		if (x2 <= x1 || y2 <= y1)
+			continue;
+		w[n++] = CMD_BEGIN;
+		w[n++] = 7;
+		w[n++] = 0x8080c800;
+		w[n++] = x1;
+		w[n++] = y1;
+		w[n++] = 0x8080c800;
+		w[n++] = x1;
+		w[n++] = y2;
+		w[n++] = 0x8080c800;
+		w[n++] = x2;
+		w[n++] = y2;
+		w[n++] = 0x8080c800;
+		w[n++] = x2;
+		w[n++] = y1;
+		w[n++] = CMD_END;
+	}
+	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	if (!ret) {
+		seq = odsy->emitted[ODSY_PORT_USER] + 1;
+		w[n++] = CMD_TOKEN;
+		w[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
+		w[n++] = seq & 0xffff;
+		WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+		ret = odsy_uport_write(odsy, w, n);
+	}
+	kvfree(w);
+	/* the next batch restores its context and selects again */
+	odsy->cur_ctx = 0;
+	odsy->sel_valid = false;
+	odsy->clip_dirty = true;
+	return ret;
+}
+
+/* a - b as up to four rectangles appended to out */
+static u32 odsy_rect_sub(const struct drm_odyssey_rect *a, const struct drm_odyssey_rect *b,
+			 struct drm_odyssey_rect *out)
+{
+	struct drm_odyssey_rect r = *a;
+	u32 n = 0;
+
+	if (b->x2 <= a->x1 || b->x1 >= a->x2 || b->y2 <= a->y1 || b->y1 >= a->y2) {
+		out[n++] = *a;
+		return n;
+	}
+	if (b->y1 > r.y1) {
+		out[n++] = (struct drm_odyssey_rect){ r.x1, r.y1, r.x2, b->y1 };
+		r.y1 = b->y1;
+	}
+	if (b->y2 < r.y2) {
+		out[n++] = (struct drm_odyssey_rect){ r.x1, b->y2, r.x2, r.y2 };
+		r.y2 = b->y2;
+	}
+	if (b->x1 > r.x1)
+		out[n++] = (struct drm_odyssey_rect){ r.x1, r.y1, b->x1, r.y2 };
+	if (b->x2 < r.x2)
+		out[n++] = (struct drm_odyssey_rect){ b->x2, r.y1, r.x2, r.y2 };
+	return n;
+}
+
+/* region a minus region b, both rectangle lists; *out dynamically sized */
+static int odsy_region_sub(const struct drm_odyssey_rect *a, u32 na,
+			   const struct drm_odyssey_rect *b, u32 nb,
+			   struct drm_odyssey_rect **out, u32 *nout)
+{
+	struct drm_odyssey_rect *cur, *next;
+	u32 n = na, i, j, m;
+
+	cur = kvmalloc_array(max(na, 1u), sizeof(*cur), GFP_KERNEL);
+	if (!cur)
+		return -ENOMEM;
+	memcpy(cur, a, na * sizeof(*cur));
+	for (j = 0; j < nb && n; j++) {
+		next = kvmalloc_array(4 * n, sizeof(*next), GFP_KERNEL);
+		if (!next) {
+			kvfree(cur);
+			return -ENOMEM;
+		}
+		for (i = 0, m = 0; i < n; i++)
+			m += odsy_rect_sub(&cur[i], &b[j], next + m);
+		kvfree(cur);
+		cur = next;
+		n = m;
+	}
+	*out = cur;
+	*nout = n;
+	return 0;
+}
+
+/* the intersection of a with the rectangles of b */
+static int odsy_region_and(const struct drm_odyssey_rect *a, u32 na,
+			   const struct drm_odyssey_rect *b, u32 nb,
+			   struct drm_odyssey_rect **out, u32 *nout)
+{
+	struct drm_odyssey_rect *o;
+	u32 i, j, n = 0;
+
+	o = kvmalloc_array(max(na * nb, 1u), sizeof(*o), GFP_KERNEL);
+	if (!o)
+		return -ENOMEM;
+	for (i = 0; i < na; i++)
+		for (j = 0; j < nb; j++) {
+			struct drm_odyssey_rect r = {
+				max(a[i].x1, b[j].x1), max(a[i].y1, b[j].y1),
+				min(a[i].x2, b[j].x2), min(a[i].y2, b[j].y2),
+			};
+
+			if (r.x2 > r.x1 && r.y2 > r.y1)
+				o[n++] = r;
+		}
+	*out = o;
+	*nout = n;
+	return 0;
+}
+
+/*
+ * The area a window gave up (old minus new) goes back to the root DID 0,
+ * then to every other window whose current visible part covers it, so the
+ * order of updates between windows does not matter.
+ */
+static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
+			   const struct drm_odyssey_rect *old, u32 nold,
+			   const struct drm_odyssey_rect *new, u32 nnew)
+{
+	struct drm_odyssey_rect *vac = NULL, *own, tmp;
+	const struct drm_odyssey_rect *rc;
+	struct odsy_window *w;
+	u32 nvac = 0, nown, nr;
+	int ret;
+
+	ret = odsy_region_sub(old, nold, new, nnew, &vac, &nvac);
+	if (!ret && nvac)
+		ret = odsy_did_paint(odsy, vac, nvac, ODSY_ROOT_DID);
+	list_for_each_entry(w, &odsy->windows, node) {
+		if (ret || !nvac)
+			break;
+		if (w == self || w->did == ODSY_ROOT_DID)
+			continue;
+		rc = odsy_win_rects(w, &tmp, &nr);
+		ret = odsy_region_and(vac, nvac, rc, nr, &own, &nown);
+		if (ret)
+			break;
+		ret = odsy_did_paint(odsy, own, nown, w->did);
+		kvfree(own);
+	}
+	kvfree(vac);
+	return ret;
+}
+
+/* X init's odsyClearPlanes: the whole screen to DID 0 */
+void odsy_did_clear_screen(struct odsy_device *odsy)
+{
+	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
+
+	mutex_lock(&odsy->submit_lock);
+	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID))
+		drm_warn(&odsy->drm, "DID plane clear failed\n");
+	mutex_unlock(&odsy->submit_lock);
+}
+
+/*
+ * Full-screen flips toggle DID 0: the first flip to B loads the display mode
+ * the vendor uses for a flipped TrueColor 24 window (0x1a0, MEM §2b.3); the
+ * PROM's word (odysseyfb 0x905215a6) may already show B (hardware question).
+ */
+void odsy_root_flip_mode(struct odsy_device *odsy)
+{
+	if (odsy->did0_mode)
+		return;
+	mutex_lock(&odsy->hw_lock);
+	odsy_dbe_write(odsy, DBE_DPY_MODE(ODSY_ROOT_DID), ODSY_DPY_MODE_GL);
+	mutex_unlock(&odsy->hw_lock);
+	odsy->did0_mode = true;
 }
 
 /* the vendor keeps a client unmapped until its swap completed */

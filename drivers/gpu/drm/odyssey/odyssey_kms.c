@@ -286,6 +286,8 @@ static void odsy_flip_to(struct odsy_device *odsy, int screen)
 
 	if (odsy->displayed == screen)
 		return;
+	if (screen == 2)
+		odsy_root_flip_mode(odsy);
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	odsy->flip_expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
 	odsy->flip_wait = 0;
