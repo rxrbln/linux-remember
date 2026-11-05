@@ -165,6 +165,34 @@ static int odsy_lookup_drawable(struct drm_file *file, u32 handle, struct odsy_b
 	return 0;
 }
 
+/*
+ * One user port submission: after the kernel port work before it (port
+ * order unknown), followed by its fence token; buf has 3 spare words.
+ */
+static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seqp)
+{
+	u64 seq;
+	int ret;
+
+	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	if (ret)
+		return ret;
+	seq = odsy->emitted[ODSY_PORT_USER] + 1;
+	if (seq - READ_ONCE(odsy->retired[ODSY_PORT_USER]) >= 0x4000)
+		odsy_fence_wait(odsy, ODSY_PORT_USER, seq - 0x3000, -1);
+	buf[n++] = CMD_TOKEN;
+	buf[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
+	buf[n++] = seq & 0xffff;
+	WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+	ret = odsy_uport_write(odsy, buf, n);
+	if (ret) {
+		drm_err_ratelimited(&odsy->drm, "command FIFO write failed (%d)\n", ret);
+		return ret;
+	}
+	*seqp = seq;
+	return 0;
+}
+
 int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
@@ -175,7 +203,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
 	u32 i, n = 0, nb = 0, m;
-	bool run_restore, ctx_switch, clip = false;
+	bool run_restore, ctx_switch, clip = false, clip_restore = false;
 	u64 seq;
 	int ret;
 
@@ -210,7 +238,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 	ret = odsy_validate(cmds, a->ndw, &clip);
 	if (!ret)
-		ret = odsy_validate(restore, a->restore_ndw, &clip);
+		ret = odsy_validate(restore, a->restore_ndw, &clip_restore);
 	if (ret)
 		goto out;
 
@@ -252,7 +280,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	odsy->trace_client = file->client_id;
 	ctx_switch = odsy->cur_ctx != (ctx ? ctx->id : 0);
 	run_restore = ctx && ctx->restore && (ctx_switch || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
-	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + 3 + a->ndw + 3, sizeof(u32),
+	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + 3 + 3 + a->ndw + 3, sizeof(u32),
 			     GFP_KERNEL);
 	if (!buf) {
 		ret = -ENOMEM;
@@ -272,10 +300,21 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		buf[n++] = ctx->hwid << 12 | 0xf;
 		buf[n++] = 0;
 	}
-	memcpy(buf + n, cmds, a->ndw * sizeof(u32));
-	n += a->ndw;
 
 	odsy_dma_retire(odsy);
+	/*
+	 * The restore stream resets clip and origin state (X's odsyInitDefaultHW
+	 * words carry 0x10840/0x10841/0x1204b): it goes first with its own token,
+	 * the select and clip push of the kernel port follow it.
+	 */
+	if (n) {
+		ret = odsy_uport_submit(odsy, buf, n, &seq);
+		if (ret)
+			goto out_unlock;
+		odsy->cur_ctx = ctx->id;
+		odsy->clip_dirty = true;
+		ctx_switch = true;
+	}
 	/* the root set's default is X's select 3 (A both eyes, logical front) */
 	m = a->buffers;
 	if (!draw && !m)
@@ -283,24 +322,13 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = odsy_select(odsy, draw, read, m, ctx_switch);
 	if (ret)
 		goto out_unlock;
-	/* port order is unknown: kernel port DMA before goes first */
-	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	memcpy(buf, cmds, a->ndw * sizeof(u32));
+	ret = odsy_uport_submit(odsy, buf, a->ndw, &seq);
 	if (ret)
 		goto out_unlock;
-	seq = odsy->emitted[ODSY_PORT_USER] + 1;
-	if (seq - READ_ONCE(odsy->retired[ODSY_PORT_USER]) >= 0x4000)
-		odsy_fence_wait(odsy, ODSY_PORT_USER, seq - 0x3000, -1);
-	buf[n++] = CMD_TOKEN;
-	buf[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
-	buf[n++] = seq & 0xffff;
-	WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
-	ret = odsy_uport_write(odsy, buf, n);
-	if (ret) {
-		drm_err_ratelimited(drm, "command FIFO write failed (%d)\n", ret);
-		goto out_unlock;
-	}
 	odsy->cur_ctx = ctx ? ctx->id : 0;
-	if (clip || run_restore)
+	/* clip words of the commands themselves: push again before the next */
+	if (clip)
 		odsy->clip_dirty = true;
 	for (i = 0; i < nb; i++)
 		if (odsy_is_board(objs[i]))
