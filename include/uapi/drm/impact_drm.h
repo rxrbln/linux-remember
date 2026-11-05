@@ -30,6 +30,8 @@ extern "C" {
 #define DRM_IMPACT_CTX_BIND		0x07
 #define DRM_IMPACT_SWAP			0x08
 #define DRM_IMPACT_DID_SET		0x09
+#define DRM_IMPACT_TEX_ALLOC		0x0a
+#define DRM_IMPACT_TEX_FREE		0x0b
 
 /* GETPARAM */
 #define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
@@ -83,7 +85,11 @@ struct drm_impact_gem_mmap_offset {
  * a DMA start needs before the following words.  Board objects are listed
  * so the kernel can order rendering against swaps and scanout: rendering
  * to a display ID's banks after a SWAP waits for that swap's retrace.
+ * Render clients' GE register lists (0x7c08/0x7f08) may not name the
+ * window state the kernel keeps for the display ID.
  */
+#define IMPACT_SUBMIT_MAX_DW		(1 << 20)	/* ndw limit */
+#define IMPACT_SUBMIT_FLUSH		0x1	/* flush the GE pipeline after the stream (glFlush) */
 #define IMPACT_SUBMIT_BO_READ		0x1	/* the board reads the object (host->board) */
 #define IMPACT_SUBMIT_BO_WRITE		0x2	/* the board writes the object (readback) */
 
@@ -170,6 +176,22 @@ struct drm_impact_swap {
 	__u64 msc;		/* out: retrace count the swap is scheduled for */
 };
 
+/*
+ * TEX_ALLOC/TEX_FREE: a range of the board's texture memory for this file
+ * (freed on close); offsets are what the GE texture tokens address.
+ */
+struct drm_impact_tex_alloc {
+	__u32 size;		/* bytes */
+	__u32 align;		/* bytes, power of two, 0: default */
+	__u32 offset;		/* out */
+	__u32 pad;
+};
+
+struct drm_impact_tex_free {
+	__u32 offset;
+	__u32 pad;
+};
+
 #define DRM_IMPACT_EVENT_SWAP		0x80000000
 
 struct drm_impact_event_swap {
@@ -191,6 +213,8 @@ struct drm_impact_event_swap {
 #define DRM_IOCTL_IMPACT_CTX_BIND	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CTX_BIND, struct drm_impact_ctx_bind)
 #define DRM_IOCTL_IMPACT_SWAP		DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_SWAP, struct drm_impact_swap)
 #define DRM_IOCTL_IMPACT_DID_SET	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_DID_SET, struct drm_impact_did_set)
+#define DRM_IOCTL_IMPACT_TEX_ALLOC	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_TEX_ALLOC, struct drm_impact_tex_alloc)
+#define DRM_IOCTL_IMPACT_TEX_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_TEX_FREE, struct drm_impact_tex_free)
 
 #if defined(__cplusplus)
 }
