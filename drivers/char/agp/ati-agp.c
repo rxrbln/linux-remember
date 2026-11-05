@@ -66,7 +66,9 @@ static int ati_create_page_map(struct ati_page_map *page_map)
 	set_memory_uc((unsigned long)page_map->real, 1);
 	err = map_page_into_agp(virt_to_page(page_map->real));
 	if (err) {
+		set_memory_wb((unsigned long)page_map->real, 1);
 		free_page((unsigned long)page_map->real);
+		page_map->real = NULL;
 		return err;
 	}
 	page_map->remapped = page_map->real;
@@ -129,7 +131,8 @@ static int ati_create_gatt_pages(int nr_tables)
 		if (retval != 0)
 			break;
 	}
-	ati_generic_private.num_tables = i;
+	/* all slots: the failing entry is freed too, unused ones are NULL */
+	ati_generic_private.num_tables = nr_tables;
 	ati_generic_private.gatt_pages = tables;
 
 	if (retval != 0)
