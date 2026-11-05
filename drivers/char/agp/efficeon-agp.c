@@ -195,14 +195,6 @@ static int efficeon_free_gatt_table(struct agp_bridge_data *bridge)
  * to get the gatt table once
  */
 
-#define GET_PAGE_DIR_OFF(addr) (addr >> 22)
-#define GET_PAGE_DIR_IDX(addr) (GET_PAGE_DIR_OFF(addr) - \
-	GET_PAGE_DIR_OFF(agp_bridge->gart_bus_addr))
-#define GET_GATT_OFF(addr) ((addr & 0x003ff000) >> 12)
-#undef  GET_GATT
-#define GET_GATT(addr) (efficeon_private.gatt_pages[\
-	GET_PAGE_DIR_IDX(addr)]->remapped)
-
 static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 {
 	int index;
@@ -412,11 +404,7 @@ static int agp_efficeon_probe(struct pci_dev *pdev,
 	}
 
 	/* Fill in the mode register */
-	if (cap_ptr) {
-		pci_read_config_dword(pdev,
-				bridge->capndx+PCI_AGP_STATUS,
-				&bridge->mode);
-	}
+	pci_read_config_dword(pdev, bridge->capndx + PCI_AGP_STATUS, &bridge->mode);
 
 	pci_set_drvdata(pdev, bridge);
 	return agp_add_bridge(bridge);
