@@ -244,6 +244,10 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 
 	if (!op)
 		return -ENOMEM;
+	if (odsy->dma_stuck) {
+		kfree(op);
+		return -EIO;
+	}
 	mutex_lock(&odsy->submit_lock);
 	ret = odsy_dma_submit(odsy, d, &h, bus - odsy->stage_bus, op);
 	if (ret)
@@ -252,7 +256,13 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 		*seq = op->seq;
 	mutex_unlock(&odsy->submit_lock);
 	if (!ret)
-		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, *seq, -1);
+		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, *seq, NSEC_PER_SEC);
+	/* no completion token: stop the uploads instead of stalling every commit */
+	if (ret == -ETIMEDOUT) {
+		odsy->dma_stuck = true;
+		drm_err(&odsy->drm, "DMA completion token %llu not written (slot %04x), uploads stopped\n",
+			*seq, ((u16 *)odsy->hwr)[ODSY_SLOT_KERNEL]);
+	}
 	return ret;
 }
 

@@ -208,6 +208,7 @@ struct odsy_device {
 	u64 emitted[ODSY_NPORTS];
 	u64 retired[ODSY_NPORTS];
 	struct list_head dma_ops;	/* under submit_lock */
+	bool dma_stuck;			/* a KMS upload's token never came */
 	u32 cur_ctx;			/* board context of the last submission, 0 none */
 
 	/* staging buffer of the KMS damage upload */
