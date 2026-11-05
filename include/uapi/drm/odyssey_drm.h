@@ -65,6 +65,10 @@ struct drm_odyssey_getparam {
  * live in board memory and are not CPU-visible: a 2D surface (colour,
  * depth, pbuffer, texture) of width x height pixels of cpp bytes; the kernel
  * returns the board addressing the command stream needs (GEM_INFO).
+ * TEXTURE objects may give size: the bytes of the whole texture (all mip
+ * levels and 3-D slices, levels contiguous as the vendor places them:
+ * tiles · 256 · bytes per texel each, one-byte texels stored in two
+ * bytes); width/height/cpp then describe level 0.
  *
  * WINDOW objects (DRM master only) are GL-drawn windows of the screen's
  * double-buffered main layer as IRIX renders them: no memory of their own,
@@ -84,7 +88,7 @@ struct drm_odyssey_getparam {
 #define ODYSSEY_GEM_TYPE_TEXTURE	0x2	/* texture memory */
 
 struct drm_odyssey_gem_create {
-	__u64 size;		/* SYSTEM: bytes; BOARD: 0 (derived) */
+	__u64 size;		/* SYSTEM: bytes; BOARD: 0 (derived), TEXTURE: 0 or the whole texture */
 	__u32 domain;		/* ODYSSEY_GEM_DOMAIN_* */
 	__u32 type;		/* BOARD: ODYSSEY_GEM_TYPE_* */
 	__u32 width;		/* BOARD: pixels */
@@ -186,8 +190,19 @@ struct drm_odyssey_wait {
  * by DMA.  The board side is a BOARD object or one of the screen buffers
  * (ODYSSEY_XFER_SCREEN_*), at (x, y) from the top left; the host side is a
  * SYSTEM object at offset with pitch bytes per row.  format selects the
- * host pixel layout and conversion; the kernel issues the traced descriptor
- * words for it.
+ * host pixel layout; the kernel issues the traced descriptor words for it
+ * and the target (texture reference §3: window, screen or pbuffer, its
+ * depth, double/single, front/back) or, for TEXTURE objects, for the
+ * texture storage tex_format at level_offset (16-byte units within the
+ * object) with level_pitch16 tile columns (texture reference §1.4, §1.6).
+ * Conversions between GL types and these layouts are the client's (as
+ * libGLcore does); rows go as the client orders them.
+ *
+ * Host bytes per pixel: RGBA8888/BGRA8888/ABGR8888/XBGR8888/RGBA1010102/
+ * BGRA1010102/DEPTH 4, RGB888 3, LA88 and the 16-bit packed formats 2, L8,
+ * A8, R8, G8, B8, RGB332 1, RGBA16 8, RGB16 6, RGBA32 16, RGB32 12;
+ * STENCIL8 reads 1 byte per pixel and draws 32-bit words index << 16.
+ * DEPTH words carry EyeZ24 in bits 23..0 (texture reference §3.1).
  */
 #define ODYSSEY_XFER_TO_BOARD		0x0	/* host -> board */
 #define ODYSSEY_XFER_TO_HOST		0x1	/* board -> host */
@@ -207,6 +222,29 @@ struct drm_odyssey_wait {
 /* X server TrueColor: 32-bit words 0xXXBBGGRR (SGI visual masks, red in the
  * low byte), the board's native colour layout; IRIX X image descriptor words */
 #define ODYSSEY_FMT_XBGR8888		0x0a
+/* host layouts of DrawPixels (to the board only, texture reference §3.4) */
+#define ODYSSEY_FMT_R8			0x0b
+#define ODYSSEY_FMT_G8			0x0c
+#define ODYSSEY_FMT_B8			0x0d
+#define ODYSSEY_FMT_RGBA4444		0x0e	/* GL UNSIGNED_SHORT_4_4_4_4 words */
+#define ODYSSEY_FMT_RGBA5551		0x0f
+#define ODYSSEY_FMT_BGRA4444		0x10
+#define ODYSSEY_FMT_BGRA5551		0x11
+#define ODYSSEY_FMT_ABGR4444		0x12
+#define ODYSSEY_FMT_RGB332		0x13	/* GL UNSIGNED_BYTE_3_3_2 */
+#define ODYSSEY_FMT_RGBA1010102		0x14	/* GL UNSIGNED_INT_10_10_10_2 words */
+#define ODYSSEY_FMT_BGRA1010102		0x15
+#define ODYSSEY_FMT_RGBA16		0x16	/* 16-bit components */
+#define ODYSSEY_FMT_RGB16		0x17
+#define ODYSSEY_FMT_RGBA32		0x18	/* 32-bit components (GL UNSIGNED_INT) */
+#define ODYSSEY_FMT_RGB32		0x19
+
+/* texture storage of a TEXTURE object's level (tex_format, texture reference §1.6) */
+#define ODYSSEY_TEX_RGBA8		0x1	/* RGBA8, RGB8: 4 bytes per texel */
+#define ODYSSEY_TEX_RGB10_A2		0x2	/* 4 bytes */
+#define ODYSSEY_TEX_RGBA12		0x3	/* RGBA12/16, RGB12/16: 8 bytes */
+#define ODYSSEY_TEX_16BIT		0x4	/* RGBA4/2, RGB4, R3_G3_B2, RGB5(_A1), L, I, LA 4/8, L/I 12/16: 2 bytes */
+#define ODYSSEY_TEX_LA16		0x5	/* LUMINANCE12_ALPHA4, LUMINANCE16_ALPHA16: 4 bytes */
 
 #define ODYSSEY_XFER_FLAG_WAIT		0x1	/* return after the transfer completed */
 /*
@@ -215,6 +253,8 @@ struct drm_odyssey_wait {
  * front object is front.
  */
 #define ODYSSEY_XFER_FLAG_FRONT		0x2
+/* GL UNPACK_SWAP_BYTES: the board swaps (host layout bit 10), to the board only */
+#define ODYSSEY_XFER_FLAG_SWAP_BYTES	0x4
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */
@@ -226,6 +266,10 @@ struct drm_odyssey_xfer {
 	__u32 x, y;		/* board side */
 	__u32 width, height;
 	__u32 flags;
+	__u32 tex_format;	/* TEXTURE objects: ODYSSEY_TEX_*, else 0 */
+	__u32 level_offset;	/* TEXTURE: level (or 3-D slice) start, 16-byte units */
+	__u32 level_pitch16;	/* TEXTURE: tile columns of the level, max(2, w / 16) */
+	__u32 pad;
 	__u64 fence;		/* out */
 };
 
