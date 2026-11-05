@@ -5,6 +5,8 @@
  *
  * Ported to the 2.6 kernel by Carlos Puchol <cpglinux@puchol.com>
  * and H. Peter Anvin <hpa@transmeta.com>.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 /*
@@ -109,7 +111,7 @@ static int efficeon_fetch_size(void)
 
 static void efficeon_tlbflush(struct agp_memory * mem)
 {
-	printk(KERN_DEBUG PFX "efficeon_tlbflush()\n");
+	pr_debug(PFX "efficeon_tlbflush()\n");
 	pci_write_config_dword(agp_bridge->dev, INTEL_AGPCTRL, 0x2200);
 	pci_write_config_dword(agp_bridge->dev, INTEL_AGPCTRL, 0x2280);
 }
@@ -119,7 +121,7 @@ static void efficeon_cleanup(void)
 	u16 temp;
 	struct aper_size_info_lvl2 *previous_size;
 
-	printk(KERN_DEBUG PFX "efficeon_cleanup()\n");
+	pr_debug(PFX "efficeon_cleanup()\n");
 	previous_size = A_SIZE_LVL2(agp_bridge->previous_size);
 	pci_read_config_word(agp_bridge->dev, INTEL_NBXCFG, &temp);
 	pci_write_config_word(agp_bridge->dev, INTEL_NBXCFG, temp & ~(1 << 9));
@@ -132,7 +134,7 @@ static int efficeon_configure(void)
 	u16 temp2;
 	struct aper_size_info_lvl2 *current_size;
 
-	printk(KERN_DEBUG PFX "efficeon_configure()\n");
+	pr_debug(PFX "efficeon_configure()\n");
 
 	current_size = A_SIZE_LVL2(agp_bridge->current_size);
 
@@ -167,12 +169,12 @@ static int efficeon_free_gatt_table(struct agp_bridge_data *bridge)
 			free_page(page);
 			freed++;
 		}
-		printk(KERN_DEBUG PFX "efficeon_free_gatt_table(%p, %02x, %08x)\n",
+		pr_debug(PFX "efficeon_free_gatt_table(%p, %02x, %08x)\n",
 			agp_bridge->dev, EFFICEON_ATTPAGE, index);
 		pci_write_config_dword(agp_bridge->dev,
 			EFFICEON_ATTPAGE, index);
 	}
-	printk(KERN_DEBUG PFX "efficeon_free_gatt_table() freed %d pages\n", freed);
+	pr_debug(PFX "efficeon_free_gatt_table() freed %d pages\n", freed);
 	return 0;
 }
 
@@ -200,7 +202,7 @@ static int efficeon_create_gatt_table(struct agp_bridge_data *bridge)
 
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
 
-	printk(KERN_DEBUG PFX "efficeon_create_gatt_table(%d)\n", num_entries);
+	pr_debug(PFX "efficeon_create_gatt_table(%d)\n", num_entries);
 
 	/* There are 2^10 PTE pages per PDE page */
 	BUG_ON(num_entries & 0x3ff);
@@ -241,7 +243,7 @@ static int efficeon_insert_memory(struct agp_memory * mem, off_t pg_start, int t
 	const int clflush_chunk = ((cpuid_ebx(1) >> 8) & 0xff) << 3;
 	const unsigned long clflush_mask = ~(clflush_chunk-1);
 
-	printk(KERN_DEBUG PFX "efficeon_insert_memory(%lx, %d)\n", pg_start, count);
+	pr_debug(PFX "efficeon_insert_memory(%lx, %d)\n", pg_start, count);
 
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
 	if ((pg_start + mem->page_count) > num_entries)
@@ -288,7 +290,7 @@ static int efficeon_remove_memory(struct agp_memory * mem, off_t pg_start, int t
 {
 	int i, count = mem->page_count, num_entries;
 
-	printk(KERN_DEBUG PFX "efficeon_remove_memory(%lx, %d)\n", pg_start, count);
+	pr_debug(PFX "efficeon_remove_memory(%lx, %d)\n", pg_start, count);
 
 	num_entries = A_SIZE_LVL2(agp_bridge->current_size)->num_entries;
 
@@ -416,7 +418,7 @@ static void agp_efficeon_remove(struct pci_dev *pdev)
 
 static int agp_efficeon_resume(struct device *dev)
 {
-	printk(KERN_DEBUG PFX "agp_efficeon_resume()\n");
+	pr_debug(PFX "agp_efficeon_resume()\n");
 	return efficeon_configure();
 }
 
