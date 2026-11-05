@@ -32,6 +32,8 @@ extern "C" {
 #define DRM_ODYSSEY_WAIT		0x07
 #define DRM_ODYSSEY_XFER		0x08
 #define DRM_ODYSSEY_SCREEN		0x09
+#define DRM_ODYSSEY_WINDOW_UPDATE	0x0a
+#define DRM_ODYSSEY_SWAP		0x0b
 
 /* DRM_ODYSSEY_GETPARAM */
 #define ODYSSEY_PARAM_BOARD		0x01	/* widget part / revision word */
@@ -55,9 +57,19 @@ struct drm_odyssey_getparam {
  * live in board memory and are not CPU-visible: a 2D surface (colour,
  * depth, pbuffer, texture) of width x height pixels of cpp bytes; the kernel
  * returns the board addressing the command stream needs (GEM_INFO).
+ *
+ * WINDOW objects (DRM master only) are GL-drawn windows of the screen's
+ * double-buffered main layer as IRIX renders them: no memory of their own,
+ * a display ID (swap slot) and a swap parity in the kernel; front and back
+ * are picked by the buffer select the kernel emits for SUBMIT, a swap is
+ * DRM_ODYSSEY_SWAP.  x, y, width, height: the window on the screen.
  */
 #define ODYSSEY_GEM_DOMAIN_SYSTEM	0x1
 #define ODYSSEY_GEM_DOMAIN_BOARD	0x2
+#define ODYSSEY_GEM_DOMAIN_WINDOW	0x4
+
+#define ODYSSEY_WINDOW_DOUBLE		0x1	/* double buffered */
+#define ODYSSEY_WINDOW_STEREO		0x2	/* left and right buffers */
 
 #define ODYSSEY_GEM_TYPE_COLOR		0x0	/* colour buffer (render target) */
 #define ODYSSEY_GEM_TYPE_DEPTH		0x1	/* depth / stencil buffer */
@@ -71,13 +83,18 @@ struct drm_odyssey_gem_create {
 	__u32 height;		/* BOARD: rows */
 	__u32 cpp;		/* BOARD: bytes per pixel (1, 2, 4, 8) */
 	__u32 handle;		/* out */
+	__s32 x;		/* WINDOW: screen origin */
+	__s32 y;
+	__u32 flags;		/* WINDOW: ODYSSEY_WINDOW_* */
+	__u32 pad;
 };
 
 /*
  * DRM_ODYSSEY_GEM_INFO: board addressing of a BOARD object as the command
  * stream uses it (base word of the 0x11017 buffer packet or the texture
  * address of 0x11c16, pitch in 16 pixel units), stable for the object's
- * life.  For SYSTEM objects only size is valid.
+ * life.  WINDOW objects report the main layer's base and pitch and the
+ * window's size.  For SYSTEM objects only size is valid.
  */
 struct drm_odyssey_gem_info {
 	__u32 handle;
@@ -116,6 +133,15 @@ struct drm_odyssey_ctx_destroy {
  */
 #define ODYSSEY_SUBMIT_FLAG_RESTORE	0x1	/* run the restore stream always */
 
+/*
+ * Logical draw buffers (SetDrawBuffer request m); the kernel maps them to
+ * the physical buffers with the draw window's parity.
+ */
+#define ODYSSEY_BUF_FRONT_LEFT		0x1
+#define ODYSSEY_BUF_FRONT_RIGHT		0x2
+#define ODYSSEY_BUF_BACK_LEFT		0x4
+#define ODYSSEY_BUF_BACK_RIGHT		0x8
+
 struct drm_odyssey_submit {
 	__u64 cmds;		/* user pointer to __u32 words */
 	__u64 restore;		/* user pointer, may be 0 */
@@ -125,7 +151,9 @@ struct drm_odyssey_submit {
 	__u32 nbos;
 	__u32 ctx;
 	__u32 flags;
-	__u32 pad;
+	__u32 draw_window;	/* WINDOW object drawn into, 0: the root set */
+	__u32 read_window;	/* WINDOW object read from, 0: the root set */
+	__u32 buffers;		/* ODYSSEY_BUF_* drawn (draw window) */
 	__u64 fence;		/* out: sequence number of this submission */
 };
 
@@ -194,6 +222,47 @@ struct drm_odyssey_screen {
 	__u32 pad;
 };
 
+/*
+ * DRM_ODYSSEY_WINDOW_UPDATE (DRM master): new origin and size of a WINDOW
+ * object and its visible part, nclips rectangles of struct
+ * drm_odyssey_rect at clips, screen coordinates, x2/y2 exclusive.
+ */
+struct drm_odyssey_rect {
+	__s32 x1, y1, x2, y2;
+};
+
+struct drm_odyssey_window_update {
+	__u32 handle;
+	__u32 flags;		/* ODYSSEY_WINDOW_* */
+	__s32 x, y;
+	__u32 width, height;
+	__u64 clips;		/* user pointer to struct drm_odyssey_rect */
+	__u32 nclips;
+	__u32 pad;
+};
+
+/*
+ * DRM_ODYSSEY_SWAP: exchange front and back of a double-buffered WINDOW
+ * object after the submissions before it, at the retrace with msc >=
+ * target_msc (0: the next one).  Completion is a DRM_ODYSSEY_EVENT_SWAP
+ * event on the fd.
+ */
+struct drm_odyssey_swap {
+	__u32 handle;
+	__u32 flags;		/* 0 */
+	__u64 target_msc;
+	__u64 user_data;	/* returned in the event */
+};
+
+#define DRM_ODYSSEY_EVENT_SWAP		0x80000000
+
+struct drm_odyssey_event_swap {
+	struct drm_event base;	/* type DRM_ODYSSEY_EVENT_SWAP */
+	__u64 user_data;
+	__u64 msc;		/* retrace counter of the CRTC at the swap */
+	__u64 ust;		/* CLOCK_MONOTONIC microseconds of that retrace */
+};
+
 #define DRM_IOCTL_ODYSSEY_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GETPARAM, struct drm_odyssey_getparam)
 #define DRM_IOCTL_ODYSSEY_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GEM_CREATE, struct drm_odyssey_gem_create)
 #define DRM_IOCTL_ODYSSEY_GEM_INFO	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_GEM_INFO, struct drm_odyssey_gem_info)
@@ -204,6 +273,8 @@ struct drm_odyssey_screen {
 #define DRM_IOCTL_ODYSSEY_WAIT		DRM_IOW(DRM_COMMAND_BASE + DRM_ODYSSEY_WAIT, struct drm_odyssey_wait)
 #define DRM_IOCTL_ODYSSEY_XFER		DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_XFER, struct drm_odyssey_xfer)
 #define DRM_IOCTL_ODYSSEY_SCREEN	DRM_IOWR(DRM_COMMAND_BASE + DRM_ODYSSEY_SCREEN, struct drm_odyssey_screen)
+#define DRM_IOCTL_ODYSSEY_WINDOW_UPDATE	DRM_IOW(DRM_COMMAND_BASE + DRM_ODYSSEY_WINDOW_UPDATE, struct drm_odyssey_window_update)
+#define DRM_IOCTL_ODYSSEY_SWAP		DRM_IOW(DRM_COMMAND_BASE + DRM_ODYSSEY_SWAP, struct drm_odyssey_swap)
 
 #if defined(__cplusplus)
 }
