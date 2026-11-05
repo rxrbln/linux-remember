@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT command FIFO, flow control, idle waits and fences.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/ktime.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_print.h>
+
+#include "impact_drv.h"
+
+#define IMPACT_POLL_TIMEOUT_US		200000
+#define IMPACT_IDLE_POLL_NS		(100 * NSEC_PER_USEC)
+#define IMPACT_FIFO_BATCH		16
+
+void impact_hw_fault(struct impact_device *p, const char *what)
+{
+	if (!p->hung)
+		drm_err(&p->drm, "board does not respond: %s (status %08x fifo %08x dma %08x)\n",
+			what, imp_rd32(p, p->chip->status), imp_rd32(p, p->chip->fifostatus),
+			imp_rd32(p, p->chip->dmabusy));
+	p->hung = true;
+}
+
+static int imp_poll(struct impact_device *p, u32 off, u32 mask, u32 want,
+		    const char *what)
+{
+	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	unsigned int n = 0;
+
+	if (p->hung)
+		return -EIO;
+	for (;;) {
+		if ((imp_rd32(p, off) & mask) == want)
+			return 0;
+		if (!(++n & 0xff) && ktime_after(ktime_get(), end))
+			break;
+		cpu_relax();
+	}
+	impact_hw_fault(p, what);
+	return -ETIMEDOUT;
+}
+
+int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what)
+{
+	return imp_poll(p, off, mask, want, what);
+}
+
+int impact_wait_fifo(struct impact_device *p, u32 slots)
+{
+	const struct impact_chip *c = p->chip;
+	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	unsigned int n = 0;
+
+	if (p->hung)
+		return -EIO;
+	while ((imp_rd32(p, c->fifostatus) & c->cnt_mask) > c->cfifo_max - slots) {
+		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
+			impact_hw_fault(p, "FIFO space");
+			return -ETIMEDOUT;
+		}
+		cpu_relax();
+	}
+	return 0;
+}
+
+int impact_wait_fifo_empty(struct impact_device *p)
+{
+	return imp_poll(p, p->chip->fifostatus, p->chip->cnt_mask, 0, "FIFO empty");
+}
+
+/* fbdev impact_wait_dma_done */
+int impact_wait_dma_done(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+
+	return imp_poll(p, c->dmabusy, 0x1f, 0, "DMA busy") ?:
+	       imp_poll(p, c->status, 1, 1, "status bit 0") ?:
+	       imp_poll(p, c->status, 2, 2, "RSS idle") ?:
+	       imp_poll(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "RE status");
+}
+
+/* fbdev impact_wait_dma_ready */
+int impact_wait_dma_ready(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+
+	impact_fifo_w32(p, 0, IMP_HQ_DMA_READY);
+	return imp_poll(p, c->dmabusy, 0x1eff, 0, "DMA ready") ?:
+	       imp_poll(p, c->status, 2, 2, "RSS idle");
+}
+
+int impact_wait_idle(struct impact_device *p)
+{
+	return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
+}
+
+bool impact_is_idle(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+
+	return !(imp_rd32(p, c->fifostatus) & c->cnt_mask) &&
+	       !(imp_rd32(p, c->dmabusy) & 0x1f) &&
+	       (imp_rd32(p, c->status) & 3) == 3 &&
+	       (imp_rd32(p, c->rss + RSS_RESTATUS) & 0x100);
+}
+
+/* DCB/VC3/DDC accesses: ((giostatus & 0x1f) + 1) >> 1 below a limit (MS §3, DDC §2) */
+int impact_dcb_wait(struct impact_device *p, u32 limit)
+{
+	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	unsigned int n = 0;
+
+	if (p->hung)
+		return -EIO;
+	while ((((imp_rd32(p, p->chip->giostatus) & 0x1f) + 1) >> 1) >= limit) {
+		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
+			impact_hw_fault(p, "DCB FIFO");
+			return -ETIMEDOUT;
+		}
+		cpu_relax();
+	}
+	return 0;
+}
+
+void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v)
+{
+	imp_wr32(p, p->cfifo + lo, v);
+}
+
+void impact_fifo_cmd(struct impact_device *p, u64 w)
+{
+	imp_wr64(p, p->cfifo, w);
+}
+
+void impact_kport_cmd(struct impact_device *p, u64 w)
+{
+	imp_wr64(p, p->chip->cfifop, w);
+}
+
+void impact_kport_w32(struct impact_device *p, u32 lo, u32 v)
+{
+	imp_wr32(p, p->chip->cfifop + lo, v);
+}
+
+/* Kernel command words (header << 32 | payload) with flow control */
+int impact_fifo_write(struct impact_device *p, const u64 *w, u32 n)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		if (!(i % IMPACT_FIFO_BATCH)) {
+			ret = impact_wait_fifo(p, 2 * IMPACT_FIFO_BATCH);
+			if (ret)
+				return ret;
+		}
+		impact_fifo_cmd(p, w[i]);
+	}
+	return 0;
+}
+
+static int impact_fence_kick(struct impact_device *p)
+{
+	if (!hrtimer_is_queued(&p->idle_timer))
+		hrtimer_start(&p->idle_timer, ns_to_ktime(IMPACT_IDLE_POLL_NS),
+			      HRTIMER_MODE_REL_SOFT);
+	return 0;
+}
+
+static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
+{
+	struct impact_device *p = container_of(t, struct impact_device, idle_timer);
+	struct impact_job *job, *tmp;
+	unsigned long flags;
+	bool again = false, done = false;
+
+	spin_lock_irqsave(&p->fence_lock, flags);
+	if (p->seq_retired < p->seq_written) {
+		if (impact_is_idle(p)) {
+			p->seq_retired = p->seq_written;
+			list_for_each_entry_safe(job, tmp, &p->jobs, node) {
+				if (job->seq > p->seq_retired)
+					break;
+				list_move_tail(&job->node, &p->retired_jobs);
+			}
+			done = true;
+		} else {
+			again = true;
+		}
+	}
+	spin_unlock_irqrestore(&p->fence_lock, flags);
+
+	if (done) {
+		wake_up_all(&p->fence_wq);
+		schedule_work(&p->retire_work);
+	}
+	if (!again)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(IMPACT_IDLE_POLL_NS));
+	return HRTIMER_RESTART;
+}
+
+static void impact_free_job(struct impact_device *p, struct impact_job *job)
+{
+	unsigned int i;
+
+	for (i = 0; i < job->nr_objs; i++) {
+		struct drm_gem_object *obj = job->objs[i].obj;
+
+		if ((job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE) && !impact_bo_is_board(obj) &&
+		    to_impact_bo(obj)->base.sgt)
+			dma_sync_sgtable_for_cpu(p->dev, to_impact_bo(obj)->base.sgt,
+						 DMA_BIDIRECTIONAL);
+		drm_gem_object_put(obj);
+	}
+	kfree(job);
+}
+
+static void impact_retire_work(struct work_struct *work)
+{
+	struct impact_device *p = container_of(work, struct impact_device, retire_work);
+	struct impact_job *job, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+
+	spin_lock_irqsave(&p->fence_lock, flags);
+	list_splice_init(&p->retired_jobs, &done);
+	spin_unlock_irqrestore(&p->fence_lock, flags);
+
+	list_for_each_entry_safe(job, tmp, &done, node)
+		impact_free_job(p, job);
+}
+
+/* Called under hw_lock after the job's words are completely in the FIFO */
+u64 impact_fence_emit(struct impact_device *p, struct impact_job *job)
+{
+	unsigned long flags;
+	u64 seq;
+
+	spin_lock_irqsave(&p->fence_lock, flags);
+	seq = ++p->seq_emitted;
+	if (job) {
+		job->seq = seq;
+		list_add_tail(&job->node, &p->jobs);
+	}
+	p->seq_written = seq;
+	impact_fence_kick(p);
+	spin_unlock_irqrestore(&p->fence_lock, flags);
+	return seq;
+}
+
+bool impact_seq_retired(struct impact_device *p, u64 seq)
+{
+	unsigned long flags;
+	bool r;
+
+	spin_lock_irqsave(&p->fence_lock, flags);
+	r = seq <= p->seq_retired;
+	spin_unlock_irqrestore(&p->fence_lock, flags);
+	return r;
+}
+
+int impact_fence_wait(struct impact_device *p, u64 seq, s64 timeout_ns, bool nowait)
+{
+	long ret;
+
+	if (impact_seq_retired(p, seq))
+		return 0;
+	if (nowait)
+		return -EBUSY;
+
+	if (!timeout_ns) {
+		ret = wait_event_interruptible(p->fence_wq, impact_seq_retired(p, seq));
+		return ret;
+	}
+	for (;;) {
+		s64 left = timeout_ns - ktime_get_ns();
+
+		if (left <= 0)
+			return -ETIME;
+		ret = wait_event_interruptible_timeout(p->fence_wq, impact_seq_retired(p, seq),
+						       nsecs_to_jiffies(left) + 1);
+		if (ret < 0)
+			return ret;
+		if (ret > 0)
+			return 0;
+	}
+}
+
+int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_wait *args = data;
+	u64 seq = args->seq;
+
+	if (args->flags & ~IMPACT_WAIT_NOWAIT)
+		return -EINVAL;
+	if (args->handle) {
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+
+		if (!obj)
+			return -ENOENT;
+		seq = atomic64_read(&to_impact_bo(obj)->last_seq);
+		drm_gem_object_put(obj);
+	} else if (seq > READ_ONCE(p->seq_emitted)) {
+		return -EINVAL;
+	}
+	return impact_fence_wait(p, seq, args->timeout_ns, args->flags & IMPACT_WAIT_NOWAIT);
+}
+
+int impact_fence_init(struct impact_device *p)
+{
+	spin_lock_init(&p->fence_lock);
+	INIT_LIST_HEAD(&p->jobs);
+	INIT_LIST_HEAD(&p->retired_jobs);
+	init_waitqueue_head(&p->fence_wq);
+	INIT_WORK(&p->retire_work, impact_retire_work);
+	hrtimer_setup(&p->idle_timer, impact_idle_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
+	return 0;
+}
+
+void impact_fence_fini(struct impact_device *p)
+{
+	struct impact_job *job, *tmp;
+	unsigned long flags;
+
+	hrtimer_cancel(&p->idle_timer);
+	mutex_lock(&p->hw_lock);
+	impact_wait_idle(p);
+	mutex_unlock(&p->hw_lock);
+
+	spin_lock_irqsave(&p->fence_lock, flags);
+	p->seq_retired = p->seq_written;
+	list_splice_tail_init(&p->jobs, &p->retired_jobs);
+	spin_unlock_irqrestore(&p->fence_lock, flags);
+	flush_work(&p->retire_work);
+	impact_retire_work(&p->retire_work);
+	wake_up_all(&p->fence_wq);
+
+	list_for_each_entry_safe(job, tmp, &p->retired_jobs, node)
+		impact_free_job(p, job);
+}

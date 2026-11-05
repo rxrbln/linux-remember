@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT command submission: streaming validation, per-submission DMA
+ * tables, kernel DMA waits, display IDs and swaps.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_auth.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_print.h>
+#include <drm/drm_vblank.h>
+
+#include "impact_drv.h"
+
+#define IMPACT_MAX_BOS		64
+#define IMPACT_MAX_RECTS	1024
+#define IMPACT_DATA_SELECTORS	3
+#define IMPACT_CHUNK		4096	/* words copied and validated per step */
+#define IMPACT_MAX_LIST		1024	/* GE register list entries held until checked */
+#define IMPACT_HOLD		(3 * IMPACT_MAX_LIST + 16)
+#define IMPACT_NSYNC		1024
+
+enum impact_sync_kind {
+	SYNC_FLAG_CLEAR,	/* host->board start follows: clear the bit-16 flag */
+	SYNC_WAIT_WRITE,	/* after a host->board start: flag, then DMA done */
+	SYNC_WAIT_READ,		/* after a board->host trigger: FIFO empty, DMA done */
+	SYNC_WAIT_STATUS0,	/* after 0xf200: status bit 0 (3D §5.4) */
+	SYNC_WAIT_READ_IDLE,	/* after 0x000e0100: read DMA idle */
+};
+
+enum impact_parse_state {
+	ST_HDR,
+	ST_DATA,		/* payload without checks */
+	ST_CHECK,		/* payload the validator needs */
+	ST_RAW,			/* raw block */
+};
+
+struct impact_sync {
+	u32 pos;		/* before stream word pos */
+	u32 kind;
+};
+
+struct impact_sel {
+	struct drm_gem_object *obj;
+	u32 flags;
+};
+
+struct impact_parse {
+	bool master, ge;
+	struct impact_sel sel[IMPACT_DATA_SELECTORS + 1];
+	u32 pitch, start, rows, bpr, pix_bpr, pix_rows;
+	int pending;		/* SYNC_WAIT_* to place, -1 none */
+	enum impact_parse_state state;
+	u32 left, hdr, hdr_pos, npl, pl[2];
+	u32 list_op, list_n, list_words, list_pos;
+	bool in_list;
+	u32 hold;		/* first word not yet released to the FIFO */
+	u32 ndw;
+	struct impact_sync *sync;
+	u32 nsync;
+};
+
+static void impact_parse_sync(struct impact_parse *ps, u32 pos, u32 kind)
+{
+	ps->sync[ps->nsync].pos = pos;
+	ps->sync[ps->nsync].kind = kind;
+	ps->nsync++;
+}
+
+/* Words that belong to a DMA start and come before the kernel's wait */
+static bool impact_dma_trailer(struct impact_parse *ps, u32 hdr)
+{
+	if (hdr == IMP_HQ_DMA_START)
+		return true;
+	if (ps->pending != SYNC_WAIT_READ)
+		return false;
+	return hdr == IMP_HDR_RSS(RSS_XFRCONTROL) || hdr == 0x000a0504u ||
+	       hdr == IMP_HQ_DMA_READY;
+}
+
+static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
+{
+	u32 base = v & ~0x06u, s = (v >> 1) & 3;
+	bool rd = base == 0xb9;
+	struct impact_sel *sel;
+	u64 end;
+
+	/* (s << 1) | 0xb1 host->RSS, | 0xa1 host->GE, | 0xb9 board->host [T values] */
+	if (v > 0xff || (base != 0xa1 && base != 0xb1 && base != 0xb9) || !s)
+		return -EINVAL;
+	sel = &ps->sel[s];
+	if (!sel->obj || !(sel->flags & (rd ? IMPACT_SUBMIT_BO_WRITE : IMPACT_SUBMIT_BO_READ)))
+		return -EINVAL;
+	if (!ps->rows || !ps->bpr || (ps->bpr > ps->pitch && ps->rows > 1))
+		return -EINVAL;
+	end = ps->start + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
+	if (end > sel->obj->size)
+		return -EINVAL;
+	if (rd && ps->pix_rows && ps->pix_bpr &&
+	    ps->start + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
+		return -EINVAL;
+
+	if (!rd)
+		impact_parse_sync(ps, pos, SYNC_FLAG_CLEAR);
+	ps->pending = rd ? SYNC_WAIT_READ : SYNC_WAIT_WRITE;
+	return 0;
+}
+
+/* Header checks; 1: the payload must be checked too */
+static int impact_check_header(struct impact_parse *ps, u32 hdr)
+{
+	u32 unit = IMP_HDR_UNIT(hdr), op = IMP_HDR_OP(hdr), bytes = IMP_HDR_BYTES(hdr);
+
+	if (IMP_HDR_PREFIX(hdr)) {
+		/* typed GE vertex/attribute tokens (3D §4.1), e.g. Color4ub 0x14800204 */
+		u32 u = (hdr >> 16) & 0xff;
+
+		return ps->ge && (u == 0x00 || u == 0x80) ? 0 : -EINVAL;
+	}
+
+	switch (unit) {
+	case IMP_UNIT_GE:
+		if (!ps->ge)
+			return -EINVAL;
+		/* register lists 0x7c08 / 0x7f08 {n, words} (3D §4.6) */
+		if (!ps->master && (op == 0x7c || op == 0x7f))
+			return bytes == 8 ? 1 : -EINVAL;
+		return 0;
+	case IMP_UNIT_DMA:
+		if (bytes != 4 || (op != 0x00 && (op < 0x04 || op > 0x08) && op != 0x0b))
+			return -EINVAL;	/* 0x0c display-list execute: selector 4 is the kernel's */
+		return 1;
+	case IMP_UNIT_PIX:
+		return bytes == 4 && op >= 0x02 && op <= 0x07 ? 1 : -EINVAL;
+	case IMP_UNIT_HQFMT:
+		return op == 0x00 && bytes == 4 ? 0 : -EINVAL;
+	case IMP_UNIT_DMACTL:
+		return (op == 0x01 || op == 0x04) && !bytes ? 0 : -EINVAL;
+	case IMP_UNIT_RSS:
+	case IMP_UNIT_RSS_EXEC:
+		if (bytes != 4)
+			return -EINVAL;
+		if (ps->master)
+			return 0;
+		/* render clients: window state is kernel state of the display ID */
+		return unit == IMP_UNIT_RSS && op == RSS_XFRCONTROL ? 0 : -EINVAL;
+	}
+	return -EINVAL;
+}
+
+static int impact_check_payload(struct impact_parse *ps)
+{
+	u32 unit = IMP_HDR_UNIT(ps->hdr), op = IMP_HDR_OP(ps->hdr), v = ps->pl[0];
+
+	if (unit == IMP_UNIT_GE) {
+		u32 want = op == 0x7c ? 3 * v + 1 : 2 * v;
+
+		if (!v || v > IMPACT_MAX_LIST || ps->pl[1] != want)
+			return -EINVAL;
+		ps->list_op = op;
+		ps->list_n = v;
+		ps->list_words = want;
+		return 0;
+	}
+	if (unit == IMP_UNIT_PIX) {
+		if (op == 0x02)
+			ps->pix_bpr = v;
+		else if (op == 0x03)
+			ps->pix_rows = v >> 16;
+		return 0;
+	}
+	switch (op) {
+	case 0x00:
+		return v == 0x80000000 ? 0 : -EINVAL;
+	case 0x04:
+		ps->pitch = v;
+		return 0;
+	case 0x05:
+		return v ? -EINVAL : 0;
+	case 0x06:
+		ps->start = v;
+		return 0;
+	case 0x07:
+		ps->rows = v;
+		return 0;
+	case 0x08:
+		ps->bpr = v;
+		return 0;
+	default:
+		return impact_check_dma(ps, ps->hdr_pos, v);
+	}
+}
+
+/* RSS indices of the window state a render client's GE list may not name */
+static bool impact_list_index_ok(u32 idx)
+{
+	switch (idx & 0xfff) {
+	case 0x112: case 0x113: case 0x114: case 0x115:
+	case 0x147: case 0x148: case 0x14f: case 0x161: case 0x16d:
+		return false;
+	}
+	return true;
+}
+
+/* One stream word at position g; advances ps->hold past released words */
+static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
+{
+	u32 n;
+	int ret;
+
+	switch (ps->state) {
+	case ST_HDR:
+		if (ps->pending >= 0 && !impact_dma_trailer(ps, w)) {
+			impact_parse_sync(ps, g, ps->pending);
+			ps->pending = -1;
+		}
+		if (w & IMP_RAW_BLOCK) {
+			n = DIV_ROUND_UP(IMP_RAW_BYTES(w), 4);
+			if (ps->list_words) {
+				if (n != ps->list_words)
+					return -EINVAL;
+				ps->in_list = true;
+				ps->list_pos = 0;
+			} else if (!ps->ge) {
+				return -EINVAL;
+			}
+			/* odd word counts carry a zero pad */
+			ps->left = n + (n & 1);
+			if (ps->left > ps->ndw - g - 1)
+				return -EINVAL;
+			ps->state = ps->left ? ST_RAW : ST_HDR;
+			if (!ps->in_list)
+				ps->hold = g + 1;
+			return 0;
+		}
+		if (ps->list_words)
+			return -EINVAL;	/* a register list header without its block */
+		ret = impact_check_header(ps, w);
+		if (ret < 0)
+			return ret;
+		ps->hdr = w;
+		ps->hdr_pos = g;
+		ps->left = DIV_ROUND_UP(IMP_HDR_BYTES(w), 4);
+		if (ps->left > ps->ndw - g - 1)
+			return -EINVAL;
+		if (ret) {
+			ps->npl = 0;
+			ps->state = ST_CHECK;
+			return 0;
+		}
+		ps->state = ps->left ? ST_DATA : ST_HDR;
+		ps->hold = g + 1;
+		if (w == 0x0000f200)
+			impact_parse_sync(ps, g + 1, SYNC_WAIT_STATUS0);
+		else if (w == IMP_HQ_DMA_READY)
+			impact_parse_sync(ps, g + 1, SYNC_WAIT_READ_IDLE);
+		return 0;
+	case ST_DATA:
+		if (!--ps->left)
+			ps->state = ST_HDR;
+		ps->hold = g + 1;
+		return 0;
+	case ST_CHECK:
+		ps->pl[ps->npl++] = w;
+		if (--ps->left)
+			return 0;
+		ps->state = ST_HDR;
+		ret = impact_check_payload(ps);
+		if (ret)
+			return ret;
+		if (!ps->list_words)
+			ps->hold = g + 1;
+		return 0;
+	case ST_RAW:
+		if (ps->in_list) {
+			u32 i = ps->list_pos++;
+
+			if (i < ps->list_words &&
+			    ((ps->list_op == 0x7c && i % 3 == 0 && i < 3 * ps->list_n) ||
+			     (ps->list_op == 0x7f && !(i & 1))) &&
+			    !impact_list_index_ok(w))
+				return -EINVAL;
+		} else {
+			ps->hold = g + 1;
+		}
+		if (--ps->left)
+			return 0;
+		ps->state = ST_HDR;
+		ps->in_list = false;
+		ps->list_words = 0;
+		ps->hold = g + 1;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* 64-bit stores for word pairs, lone words as fbdev does (DMA start at +4) */
+static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
+{
+	u32 i = 0, k = 0;
+	int ret;
+
+	while (i < n) {
+		if (!(k++ % 16)) {
+			ret = impact_wait_fifo(p, 32);
+			if (ret)
+				return ret;
+		}
+		if (i + 1 < n) {
+			impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
+			i += 2;
+		} else {
+			impact_fifo_w32(p, w[i] == IMP_HQ_DMA_START ? 4 : 0, w[i]);
+			i++;
+		}
+	}
+	return 0;
+}
+
+static int impact_run_sync(struct impact_device *p, u32 kind)
+{
+	const struct impact_chip *c = p->chip;
+
+	switch (kind) {
+	case SYNC_FLAG_CLEAR:
+		impact_dma_flag_clear(p);
+		return 0;
+	case SYNC_WAIT_WRITE:
+		return impact_dma_flag_wait(p) ?: impact_wait_dma_done(p);
+	case SYNC_WAIT_READ:
+		return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
+	case SYNC_WAIT_STATUS0:
+		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
+	default:
+		return impact_wait_reg(p, c->dmabusy, 0x1eff, 0, "read DMA idle");
+	}
+}
+
+/* Write buf (stream words from bufg) up to the parser's hold, running the waits in order */
+static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
+			       const u32 *buf, u32 bufg, u32 *written)
+{
+	u32 i, k = 0;
+	int ret;
+
+	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
+		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written) ?:
+		      impact_run_sync(p, ps->sync[i].kind);
+		*written = ps->sync[i].pos;
+		if (ret)
+			return ret;
+	}
+	for (; i < ps->nsync; i++)
+		ps->sync[k++] = ps->sync[i];
+	ps->nsync = k;
+	ret = impact_fifo_stream(p, buf + (*written - bufg), ps->hold - *written);
+	*written = ps->hold;
+	return ret;
+}
+
+static int impact_submit_stream(struct impact_device *p, struct impact_parse *ps,
+				const u32 __user *ucmds, u32 ndw, u32 *buf)
+{
+	u32 bufg = 0, nbuf = 0, written = 0, g = 0;
+	int ret = 0;
+
+	ps->pending = -1;
+	ps->ndw = ndw;
+	while (g < ndw) {
+		u32 carry = nbuf - (written - bufg), n = min(ndw - g, (u32)IMPACT_CHUNK), i;
+
+		/* keep the held words (a packet still being checked) at the start */
+		memmove(buf, buf + (written - bufg), carry * sizeof(u32));
+		bufg = written;
+		if (copy_from_user(buf + carry, ucmds + g, n * sizeof(u32)))
+			return -EFAULT;
+		nbuf = carry + n;
+
+		for (i = 0; i < n; i++, g++) {
+			ret = impact_parse_word(ps, g, buf[carry + i]);
+			if (ret)
+				break;
+			if (ps->nsync >= IMPACT_NSYNC - 4) {
+				ret = impact_stream_flush(p, ps, buf, bufg, &written);
+				if (ret)
+					break;
+			}
+		}
+		/* also on a rejected word: release the validated packets before it */
+		if (!ret)
+			ret = impact_stream_flush(p, ps, buf, bufg, &written);
+		else if (ret == -EINVAL)
+			impact_stream_flush(p, ps, buf, bufg, &written);
+		if (ret)
+			return ret;
+	}
+	if (ps->state != ST_HDR || ps->list_words)
+		return -EINVAL;	/* truncated packet: held words are dropped */
+	if (ps->pending >= 0)
+		impact_parse_sync(ps, ndw, ps->pending);
+	ps->hold = ndw;
+	return impact_stream_flush(p, ps, buf, bufg, &written);
+}
+
+/* Window state of a render context: full-screen DID 0 (fbdev init values, X §3 clip) */
+static int impact_restore_window(struct impact_device *p)
+{
+	u64 w[7] = {
+		IMP_WRITERSS(RSS_CONFIG, 0xcac),
+		IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16),
+		IMP_WRITERSS(RSS_DRBPOINTERS, p->drb_draw),
+		IMP_WRITERSS(0x113, p->width - 1),
+		IMP_WRITERSS(0x114, p->height - 1),
+		IMP_WRITERSS(0x147, p->width - 1),
+		IMP_WRITERSS(0x148, p->height - 1),
+	};
+
+	return impact_fifo_write(p, w, ARRAY_SIZE(w));
+}
+
+static bool impact_swap_pending(struct impact_device *p, u32 did)
+{
+	unsigned long flags;
+	bool r;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	r = p->did[did].swap_pending;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	return r;
+}
+
+int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_submit *args = data;
+	struct drm_impact_submit_bo *ubos = NULL;
+	struct impact_parse ps = { };
+	struct impact_ctx *ctx = NULL;
+	struct impact_job *job = NULL;
+	u32 *buf = NULL, i;
+	int ret;
+
+	if (!args->ndw || args->ndw > IMPACT_SUBMIT_MAX_DW || args->nr_bos > IMPACT_MAX_BOS ||
+	    args->flags & ~IMPACT_SUBMIT_FLUSH)
+		return -EINVAL;
+	if (args->ctx) {
+		ctx = xa_load(&f->ctxs, args->ctx);
+		if (!ctx)
+			return -ENOENT;
+	}
+	ps.master = drm_is_current_master(file);
+	ps.ge = ctx && p->ge.ge_loaded;
+
+	buf = kvmalloc_array(IMPACT_CHUNK + IMPACT_HOLD, sizeof(u32), GFP_KERNEL);
+	ps.sync = kvmalloc_array(IMPACT_NSYNC, sizeof(*ps.sync), GFP_KERNEL);
+	job = kzalloc_flex(*job, objs, args->nr_bos);
+	if (!buf || !ps.sync || !job) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (args->nr_bos) {
+		ubos = vmemdup_array_user(u64_to_user_ptr(args->bos), args->nr_bos, sizeof(*ubos));
+		if (IS_ERR(ubos)) {
+			ret = PTR_ERR(ubos);
+			ubos = NULL;
+			goto out;
+		}
+	}
+
+	for (i = 0; i < args->nr_bos; i++) {
+		struct drm_gem_object *obj;
+		bool board;
+
+		if (ubos[i].pad || !ubos[i].flags ||
+		    ubos[i].flags & ~(IMPACT_SUBMIT_BO_READ | IMPACT_SUBMIT_BO_WRITE)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		obj = drm_gem_object_lookup(file, ubos[i].handle);
+		if (!obj) {
+			ret = -ENOENT;
+			goto out;
+		}
+		job->objs[job->nr_objs].obj = obj;
+		job->objs[job->nr_objs].flags = ubos[i].flags;
+		job->nr_objs++;
+		board = impact_bo_is_board(obj);
+		if (board != !ubos[i].selector || ubos[i].selector > IMPACT_DATA_SELECTORS ||
+		    (!board && ps.sel[ubos[i].selector].obj)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (!board) {
+			ps.sel[ubos[i].selector].obj = obj;
+			ps.sel[ubos[i].selector].flags = ubos[i].flags;
+		}
+	}
+
+	/* pin and map host objects, rendering to a DID waits for its pending swap */
+	for (i = 0; i < job->nr_objs; i++) {
+		struct drm_gem_object *obj = job->objs[i].obj;
+		struct sg_table *sgt;
+
+		if (impact_bo_is_board(obj)) {
+			u32 did = to_impact_bo(obj)->did;
+
+			ret = wait_event_interruptible(p->swap_wq, !impact_swap_pending(p, did));
+			if (ret)
+				goto out;
+			continue;
+		}
+		sgt = drm_gem_shmem_get_pages_sgt(&to_impact_bo(obj)->base);
+		if (IS_ERR(sgt)) {
+			ret = PTR_ERR(sgt);
+			goto out;
+		}
+		if (p->noncoherent)
+			dma_sync_sgtable_for_device(p->dev, sgt, DMA_BIDIRECTIONAL);
+	}
+
+	mutex_lock(&p->hw_lock);
+	if (p->hung && impact_is_idle(p))
+		p->hung = false;
+	for (i = 1; i <= IMPACT_DATA_SELECTORS && !ret; i++) {
+		struct impact_bo *bo;
+
+		if (!ps.sel[i].obj)
+			continue;
+		bo = to_impact_bo(ps.sel[i].obj);
+		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id);
+	}
+	if (!ret && ctx && ctx->slot != p->ge.current_slot)
+		ret = impact_ge_switch(p, ctx->slot);
+	if (!ret && !ps.master)
+		ret = impact_restore_window(p);
+	if (!ret)
+		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
+	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
+		imp_wr32(p, p->chip->flags, 0x00100000);	/* glFlush (3D §4.7) */
+
+	args->seq = impact_fence_emit(p, job);
+	atomic64_set(&f->last_seq, args->seq);
+	for (i = 0; i < job->nr_objs; i++)
+		atomic64_set(&to_impact_bo(job->objs[i].obj)->last_seq, args->seq);
+	job = NULL;
+	mutex_unlock(&p->hw_lock);
+	if (ret)
+		drm_dbg_driver(drm, "submission %llu stopped: %d\n", args->seq, ret);
+
+out:
+	if (job) {
+		for (i = 0; i < job->nr_objs; i++)
+			drm_gem_object_put(job->objs[i].obj);
+		kfree(job);
+	}
+	kvfree(ubos);
+	kvfree(ps.sync);
+	kvfree(buf);
+	return ret;
+}
+
+int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_did_set *args = data;
+	struct drm_impact_rect *rects = NULL;
+	struct impact_did *d;
+	unsigned long flags;
+
+	if (args->did >= IMPACT_NUM_DIDS || args->flags || args->pad ||
+	    args->nr_rects > IMPACT_MAX_RECTS)
+		return -EINVAL;
+	if (args->nr_rects) {
+		rects = memdup_array_user(u64_to_user_ptr(args->rects), args->nr_rects,
+					  sizeof(*rects));
+		if (IS_ERR(rects))
+			return PTR_ERR(rects);
+	}
+
+	d = &p->did[args->did];
+	spin_lock_irqsave(&p->swap_lock, flags);
+	swap(d->rects, rects);
+	d->nr_rects = args->nr_rects;
+	d->x = args->x;
+	d->y = args->y;
+	d->width = args->width;
+	d->height = args->height;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	kfree(rects);
+	return 0;
+}
+
+int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_ctx_bind *args = data;
+	struct drm_gem_object *obj = NULL;
+	struct impact_ctx *ctx;
+
+	ctx = xa_load(&f->ctxs, args->ctx);
+	if (!ctx)
+		return -ENOENT;
+	if (args->handle) {
+		obj = drm_gem_object_lookup(file, args->handle);
+		if (!obj)
+			return -ENOENT;
+		if (!impact_bo_is_board(obj)) {
+			drm_gem_object_put(obj);
+			return -EINVAL;
+		}
+	}
+	swap(ctx->bound, obj);
+	if (obj)
+		drm_gem_object_put(obj);
+	return 0;
+}
+
+static bool impact_file_owns_did(struct impact_file *f, u32 did)
+{
+	struct impact_ctx *ctx;
+	unsigned long id;
+
+	xa_for_each(&f->ctxs, id, ctx)
+		if (ctx->bound && to_impact_bo(ctx->bound)->did == did)
+			return true;
+	return false;
+}
+
+int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_swap *args = data;
+	struct impact_swap_event *e;
+	struct impact_did *d;
+	unsigned long flags;
+	u64 cur;
+	int ret;
+
+	if (args->did >= IMPACT_NUM_DIDS || args->flags & ~IMPACT_SWAP_ASYNC)
+		return -EINVAL;
+	if (!drm_is_current_master(file) && !impact_file_owns_did(file->driver_priv, args->did))
+		return -EACCES;
+
+	e = kzalloc_obj(*e);
+	if (!e)
+		return -ENOMEM;
+	e->event.base.type = DRM_IMPACT_EVENT_SWAP;
+	e->event.base.length = sizeof(e->event);
+	e->event.user_data = args->user_data;
+	e->event.did = args->did;
+	ret = drm_event_reserve_init(drm, file, &e->base, &e->event.base);
+	if (ret) {
+		kfree(e);
+		return ret;
+	}
+	ret = drm_crtc_vblank_get(&p->crtc);
+	if (ret) {
+		drm_event_cancel_free(drm, &e->base);
+		return ret;
+	}
+
+	d = &p->did[args->did];
+	spin_lock_irqsave(&p->swap_lock, flags);
+	if (d->swap_pending) {
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		drm_crtc_vblank_put(&p->crtc);
+		drm_event_cancel_free(drm, &e->base);
+		return -EBUSY;
+	}
+	cur = drm_crtc_vblank_count(&p->crtc);
+	d->swap_msc = (args->flags & IMPACT_SWAP_ASYNC) || args->target_msc <= cur ?
+		      cur + 1 : args->target_msc;
+	d->swap_seq = READ_ONCE(p->seq_emitted);
+	d->swap_event = e;
+	d->swap_pending = true;
+	args->msc = d->swap_msc;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	return 0;
+}
+
+/* Retrace (vblank timer): flip DIDs whose rendering retired (MgrasRetraceHandler) */
+void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
+{
+	unsigned long flags;
+	bool woke = false;
+	u32 i;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	for (i = 0; i < IMPACT_NUM_DIDS; i++) {
+		struct impact_did *d = &p->did[i];
+		struct impact_swap_event *e = d->swap_event;
+
+		if (!d->swap_pending || msc < d->swap_msc || !impact_seq_retired(p, d->swap_seq))
+			continue;
+		d->bank ^= 1;
+		impact_show_bank(p, i, d->bank);
+		e->event.msc = msc;
+		e->event.ust = ktime_to_ns(now);
+		e->event.bank = d->bank;
+		spin_lock(&p->drm.event_lock);
+		drm_send_event_timestamp_locked(&p->drm, &e->base, now);
+		spin_unlock(&p->drm.event_lock);
+		d->swap_event = NULL;
+		d->swap_pending = false;
+		drm_crtc_vblank_put(&p->crtc);
+		woke = true;
+	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	if (woke)
+		wake_up_all(&p->swap_wq);
+}
+
+void impact_did_fini(struct impact_device *p)
+{
+	u32 i;
+
+	for (i = 0; i < IMPACT_NUM_DIDS; i++) {
+		if (p->did[i].swap_event)
+			drm_event_cancel_free(&p->drm, &p->did[i].swap_event->base);
+		p->did[i].swap_event = NULL;
+		kfree(p->did[i].rects);
+		p->did[i].rects = NULL;
+	}
+}

@@ -1,0 +1,330 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * SGI IMPACT (MGRAS) DRM/KMS driver.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef _IMPACT_DRV_H_
+#define _IMPACT_DRV_H_
+
+#include <linux/hrtimer.h>
+#include <linux/i2c.h>
+#include <linux/i2c-algo-pcf.h>
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/version.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_mm.h>
+#include <drm/drm_plane.h>
+
+#include <drm/impact_drm.h>
+
+#include "impact_regs.h"
+
+#define DRIVER_NAME		"impact"
+#define DRIVER_DESC		"SGI IMPACT (MGRAS)"
+#define DRIVER_MAJOR		1
+#define DRIVER_MINOR		0
+
+/* 7.2 still has the .reset hook, drm-next replaced it with atomic_create_state */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+#define IMPACT_CRTC_STATE_FUNCS	.reset = drm_atomic_helper_crtc_reset
+#else
+#define IMPACT_CRTC_STATE_FUNCS	.atomic_create_state = drm_atomic_helper_crtc_create_state
+#endif
+
+#define IMPACT_NUM_DIDS		1	/* DID 0 = whole screen (kernel DID tables) */
+#define IMPACT_CURSOR_SIZE	32
+#define IMPACT_MAX_CTX		16
+
+struct impact_chip {
+	const char *name;
+	u8 hq;
+	u32 status, fifostatus, giostatus, dmabusy, flags, flags_clr;
+	u32 cfifo, cfifop;
+	u32 fifo_reg[6], fifo_val[6];
+	u32 cnt_mask, cfifo_max;
+	u32 xmap, vc3, rss, dac_index, dac_data;
+	u8 pools;
+	bool kp_484;	/* HQ4 kernel-port 484A/484B words */
+	bool hq4;	/* modeset, DDC, GE paths traced on HQ4 only */
+};
+
+/* One DMA translation table (selector) */
+struct impact_dma_table {
+	u32 *vaddr;
+	dma_addr_t dma;
+	u32 capacity;		/* entries allocated, power of two */
+	u32 entries;		/* entries valid on the board */
+	u64 owner_id;		/* BO id installed, 0: kernel or none */
+};
+
+struct impact_bo {
+	struct drm_gem_shmem_object base;	/* first: shmem frees by this pointer */
+	u64 id;
+	atomic64_t last_seq;
+	bool board;
+	u16 x, y, width, height;
+	u32 bank, did;
+};
+
+struct impact_job_obj {
+	struct drm_gem_object *obj;
+	u32 flags;		/* IMPACT_SUBMIT_BO_* */
+};
+
+struct impact_job {
+	struct list_head node;
+	u64 seq;
+	unsigned int nr_objs;
+	struct impact_job_obj objs[] __counted_by(nr_objs);
+};
+
+struct impact_swap_event {
+	struct drm_pending_event base;
+	struct drm_impact_event_swap event;
+};
+
+struct impact_did {
+	s16 x, y;
+	u16 width, height;
+	u32 nr_rects;
+	struct drm_impact_rect *rects;
+	u32 bank;		/* bank shown */
+	bool swap_pending;
+	u64 swap_msc;		/* retrace count to flip at */
+	u64 swap_seq;		/* rendering submitted before the swap */
+	struct impact_swap_event *swap_event;
+};
+
+struct impact_mode_tables;
+
+struct impact_ge {
+	bool hq_loaded, ge_loaded;
+	u32 cfg[12];		/* config_args from hq3.u (3D §3.5) */
+	u32 ctx_count, ctx_base, ctx_size;
+	unsigned long slot_mask;	/* free slots, slot 0 reserved */
+	u32 current_slot;	/* GE context in the board, 0: none */
+	unsigned long started;	/* slots switched in at least once */
+};
+
+struct impact_device {
+	struct drm_device drm;
+	struct device *dev;
+	const struct impact_chip *chip;
+	void __iomem *mmio;
+	phys_addr_t mmio_phys;
+	u32 cfifo;		/* user port offset in use */
+	u32 num_ge, num_rss;
+	u8 monitor_id;
+	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
+
+	struct mutex hw_lock;	/* command FIFO, DMA tables, kernel pool */
+	bool hung;
+	bool dma_flag_ok;
+
+	struct impact_dma_table tbl[IMP_MAX_POOLS];
+	void *kpool;		/* selector 0: bounce buffer for uploads */
+	dma_addr_t kpool_dma;
+	size_t kpool_size;
+	atomic64_t bo_ids;
+
+	spinlock_t fence_lock;
+	u64 seq_emitted;	/* under hw_lock */
+	u64 seq_written;	/* stream complete in the FIFO */
+	u64 seq_retired;
+	struct list_head jobs;
+	struct list_head retired_jobs;
+	wait_queue_head_t fence_wq;
+	struct hrtimer idle_timer;
+	struct work_struct retire_work;
+
+	struct drm_plane primary;
+	struct drm_plane cursor;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+	u16 width, height;	/* current scanout size */
+	u8 vc3_ctl;
+	u8 dac_mask;
+	bool blanked;
+	bool edid_dpms;
+	u32 shown_bank;
+	atomic_t flip_bank;	/* board scanout bank for the next retrace, -1 none */
+	u32 drb_draw;		/* RSS DRBPOINTERS for 2D drawing */
+	struct impact_mode_tables *mode_tables;
+	u32 cursor_image[IMPACT_CURSOR_SIZE * IMPACT_CURSOR_SIZE / 16];
+
+	struct i2c_adapter ddc;
+	struct i2c_algo_pcf_data pcf;
+	bool ddc_registered;
+
+	struct impact_ge ge;
+	struct mutex tex_lock;
+	struct drm_mm tex_mm;		/* board texture memory */
+	struct list_head tex_deferred;	/* freed ranges still read by submissions */
+	u32 tex_mem;
+	spinlock_t swap_lock;	/* DID state against the retrace */
+	wait_queue_head_t swap_wq;
+	struct impact_did did[IMPACT_NUM_DIDS];
+};
+
+struct impact_ctx {
+	u32 slot;
+	struct drm_gem_object *bound;
+};
+
+struct impact_file {
+	struct xarray ctxs;
+	struct list_head tex;		/* texture memory ranges, under tex_lock */
+	atomic64_t last_seq;		/* last submission of this file */
+};
+
+static inline struct impact_device *to_impact(struct drm_device *drm)
+{
+	return container_of(drm, struct impact_device, drm);
+}
+
+static inline struct impact_bo *to_impact_bo(struct drm_gem_object *obj)
+{
+	return container_of(obj, struct impact_bo, base.base);
+}
+
+/* MMIO: the status registers only answer full-width reads (T2 fbdev fix) */
+static inline u32 imp_rd32(struct impact_device *p, u32 off)
+{
+	u32 v = __raw_readl(p->mmio + off);
+
+	barrier();
+	return v;
+}
+
+static inline u8 imp_rd8(struct impact_device *p, u32 off)
+{
+	return __raw_readb(p->mmio + off);
+}
+
+static inline u16 imp_rd16(struct impact_device *p, u32 off)
+{
+	u16 v = __raw_readw(p->mmio + off);
+
+	barrier();
+	return v;
+}
+
+static inline void imp_wr32(struct impact_device *p, u32 off, u32 v)
+{
+	__raw_writel(v, p->mmio + off);
+}
+
+static inline void imp_wr16(struct impact_device *p, u32 off, u16 v)
+{
+	__raw_writew(v, p->mmio + off);
+}
+
+static inline void imp_wr8(struct impact_device *p, u32 off, u8 v)
+{
+	__raw_writeb(v, p->mmio + off);
+}
+
+static inline void imp_wr64(struct impact_device *p, u32 off, u64 v)
+{
+#ifdef CONFIG_64BIT
+	__raw_writeq(v, p->mmio + off);
+#else
+	__raw_writel(v >> 32, p->mmio + off);
+	__raw_writel(v, p->mmio + off + 4);
+#endif
+}
+
+/* impact_fifo.c */
+int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what);
+int impact_wait_fifo(struct impact_device *p, u32 slots);
+int impact_wait_fifo_empty(struct impact_device *p);
+int impact_wait_dma_done(struct impact_device *p);
+int impact_wait_dma_ready(struct impact_device *p);
+int impact_wait_idle(struct impact_device *p);
+bool impact_is_idle(struct impact_device *p);
+int impact_dcb_wait(struct impact_device *p, u32 limit);
+int impact_fifo_write(struct impact_device *p, const u64 *w, u32 n);
+void impact_fifo_cmd(struct impact_device *p, u64 w);
+void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v);
+void impact_kport_cmd(struct impact_device *p, u64 w);
+void impact_kport_w32(struct impact_device *p, u32 lo, u32 v);
+void impact_hw_fault(struct impact_device *p, const char *what);
+int impact_fence_init(struct impact_device *p);
+void impact_fence_fini(struct impact_device *p);
+u64 impact_fence_emit(struct impact_device *p, struct impact_job *job);
+bool impact_seq_retired(struct impact_device *p, u64 seq);
+int impact_fence_wait(struct impact_device *p, u64 seq, s64 timeout_ns, bool nowait);
+int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* impact_dma.c */
+int impact_dma_init(struct impact_device *p);
+void impact_dma_fini(struct impact_device *p);
+int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
+		       size_t size, u64 owner);
+int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
+		       u32 cpp, bool xrgb, int x, int y, int w, int h);
+void impact_rss_init(struct impact_device *p);
+void impact_dma_flag_clear(struct impact_device *p);
+int impact_dma_flag_wait(struct impact_device *p);
+
+/* impact_gem.c */
+struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t size);
+bool impact_bo_is_board(struct drm_gem_object *obj);
+int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file);
+void impact_tex_init(struct impact_device *p);
+void impact_tex_fini(struct impact_device *p);
+void impact_tex_file_close(struct impact_device *p, struct impact_file *f);
+int impact_ioctl_tex_alloc(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_tex_free(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* impact_kms.c */
+int impact_kms_init(struct impact_device *p);
+void impact_show_bank(struct impact_device *p, u32 did, u32 bank);
+
+/* impact_mode.c */
+int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_mode *m);
+int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m);
+void impact_mode_fini(struct impact_device *p);
+void impact_prom_mode(struct impact_device *p, struct drm_display_mode *m);
+void impact_vc3_write(struct impact_device *p, u8 reg, u16 data);
+void impact_set_blank(struct impact_device *p, bool blank);
+struct drm_color_lut;
+void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
+
+/* impact_ddc.c */
+int impact_ddc_init(struct impact_device *p);
+void impact_ddc_fini(struct impact_device *p);
+const struct drm_edid *impact_ddc_read_edid(struct impact_device *p);
+
+/* impact_submit.c */
+int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
+void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now);
+void impact_did_fini(struct impact_device *p);
+
+/* impact_ge.c */
+int impact_ge_init(struct impact_device *p);
+void impact_ge_fini(struct impact_device *p);
+int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ge_switch(struct impact_device *p, u32 slot);
+void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
+
+extern bool impact_modeset;
+
+#endif /* _IMPACT_DRV_H_ */

@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT (MGRAS) DRM/KMS driver: Octane IMPACTSR (HQ4, XIO platform
+ * device "impact") and Indigo2 IMPACT (HQ3, GIO id 0x10).
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Hardware sequences from drivers/video/fbdev/impact.c (Skowronek, Fuerst,
+ * Dickgreber, Bogendoerfer, Kinard) and the IRIX 6.5.22 RE notes.
+ */
+
+#include <linux/dma-mapping.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+
+#include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_print.h>
+
+#if IS_ENABLED(CONFIG_SGI_IP22) || IS_ENABLED(CONFIG_SGI_IP28)
+#include <asm/gio_device.h>
+#define IMPACT_GIO 1
+#endif
+
+#include "impact_drv.h"
+
+static bool vendor_port;
+module_param(vendor_port, bool, 0444);
+MODULE_PARM_DESC(vendor_port, "HQ4 user command port at the IRIX offset +0x120400 instead of the fbdev +0x020400 (default off)");
+
+static const struct impact_chip impact_hq4 = {
+	.name = "IMPACTSR (HQ4)",
+	.hq = 4,
+	.status = IMP4_STATUS,
+	.fifostatus = IMP4_FIFOSTATUS,
+	.giostatus = IMP4_GIOSTATUS,
+	.dmabusy = IMP4_DMABUSY,
+	.flags = IMP4_FLAGS,
+	.flags_clr = IMP4_FLAGS_CLR,
+	.cfifo = IMP4_CFIFO,
+	.cfifop = IMP4_CFIFOP,
+	.fifo_reg = { 0x040000, 0x040008, 0x040010, 0x040020, 0x040028, 0x040030 },
+	.fifo_val = { 0x47, 0x14, 0x64, 0x40, 0x10, 0 },
+	.cnt_mask = 0xff,
+	.cfifo_max = 128,
+	.xmap = IMP4_XMAP,
+	.vc3 = IMP4_VC3,
+	.rss = 0x02c000,
+	.dac_index = IMP4_DAC_INDEX,
+	.dac_data = IMP4_DAC_DATA,
+	.pools = 5,
+	.kp_484 = true,
+	.hq4 = true,
+};
+
+#ifdef IMPACT_GIO
+static const struct impact_chip impact_hq3 = {
+	.name = "IMPACT (HQ3)",
+	.hq = 3,
+	.status = 0x070000,
+	.fifostatus = 0x070004,
+	.giostatus = 0x070100,
+	.dmabusy = 0x070104,
+	.cfifo = 0x070080,
+	.cfifop = 0x050080,
+	.fifo_reg = { 0x050020, 0x050024, 0x050028, 0x05002c, 0x050030, 0x050034 },
+	.fifo_val = { 0x20, 0x14, 0x64, 0x28, 0x14, 0xfff },
+	.cnt_mask = 0x7f,
+	.cfifo_max = 64,
+	.xmap = 0x061c00,
+	.vc3 = 0x062000,
+	.rss = 0x07c000,
+	.dac_index = 0x061811,
+	.dac_data = 0x061910,
+	.pools = 4,
+};
+#endif
+
+static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_getparam *args = data;
+
+	if (args->pad)
+		return -EINVAL;
+	switch (args->param) {
+	case IMPACT_PARAM_CHIP:
+		args->value = p->chip->hq4 ? IMPACT_CHIP_HQ4 : IMPACT_CHIP_HQ3;
+		break;
+	case IMPACT_PARAM_NUM_GE:
+		args->value = p->num_ge;
+		break;
+	case IMPACT_PARAM_NUM_RSS:
+		args->value = p->num_rss;
+		break;
+	case IMPACT_PARAM_FB_WIDTH:
+		args->value = p->width;
+		break;
+	case IMPACT_PARAM_FB_HEIGHT:
+		args->value = p->height;
+		break;
+	case IMPACT_PARAM_FB_BANKS:
+		args->value = 2;
+		break;
+	case IMPACT_PARAM_TEX_MEM:
+		args->value = p->tex_mem;
+		break;
+	case IMPACT_PARAM_GE_UCODE:
+		args->value = p->ge.ge_loaded;
+		break;
+	case IMPACT_PARAM_GE_CONTEXTS:
+		args->value = p->ge.ge_loaded ? hweight_long(p->ge.slot_mask) : 0;
+		break;
+	case IMPACT_PARAM_NUM_DIDS:
+		args->value = IMPACT_NUM_DIDS;
+		break;
+	case IMPACT_PARAM_MAX_SELECTORS:
+		args->value = 3;
+		break;
+	case IMPACT_PARAM_DRB_POINTERS:
+		args->value = p->drb_draw;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int impact_open(struct drm_device *drm, struct drm_file *file)
+{
+	struct impact_file *f = kzalloc_obj(*f);
+
+	if (!f)
+		return -ENOMEM;
+	xa_init_flags(&f->ctxs, XA_FLAGS_ALLOC1);
+	INIT_LIST_HEAD(&f->tex);
+	file->driver_priv = f;
+	return 0;
+}
+
+static void impact_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct impact_file *f = file->driver_priv;
+
+	impact_ge_file_close(to_impact(drm), f);
+	impact_tex_file_close(to_impact(drm), f);
+	kfree(f);
+}
+
+static const struct drm_ioctl_desc impact_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(IMPACT_GETPARAM, impact_ioctl_getparam, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_GEM_CREATE, impact_ioctl_gem_create, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_GEM_MMAP_OFFSET, impact_ioctl_gem_mmap_offset, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_SUBMIT, impact_ioctl_submit, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_WAIT, impact_ioctl_wait, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_CREATE, impact_ioctl_ctx_create, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_DESTROY, impact_ioctl_ctx_destroy, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_BIND, impact_ioctl_ctx_bind, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_SWAP, impact_ioctl_swap, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_DID_SET, impact_ioctl_did_set, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(IMPACT_TEX_ALLOC, impact_ioctl_tex_alloc, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_TEX_FREE, impact_ioctl_tex_free, DRM_RENDER_ALLOW),
+};
+
+DEFINE_DRM_GEM_FOPS(impact_fops);
+
+static const struct drm_driver impact_driver = {
+	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC | DRIVER_RENDER,
+	.open = impact_open,
+	.postclose = impact_postclose,
+	.ioctls = impact_ioctls,
+	.num_ioctls = ARRAY_SIZE(impact_ioctls),
+	.fops = &impact_fops,
+	.name = DRIVER_NAME,
+	.desc = DRIVER_DESC,
+	.major = DRIVER_MAJOR,
+	.minor = DRIVER_MINOR,
+	.gem_create_object = impact_gem_create_object,
+	DRM_GEM_SHMEM_DRIVER_OPS,
+	DRM_FBDEV_SHMEM_DRIVER_OPS,
+};
+
+static int impact_probe(struct device *dev, const struct impact_chip *chip,
+			phys_addr_t phys, bool noncoherent, u64 dma_mask)
+{
+	struct impact_device *p;
+	int ret;
+
+	ret = dma_set_mask_and_coherent(dev, dma_mask);
+	if (ret)
+		return ret;
+	p = devm_drm_dev_alloc(dev, &impact_driver, struct impact_device, drm);
+	if (IS_ERR(p))
+		return PTR_ERR(p);
+	dev_set_drvdata(dev, p);
+	p->dev = dev;
+	p->chip = chip;
+	p->noncoherent = noncoherent;
+	p->mmio_phys = phys;
+	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
+	if (!p->mmio)
+		return -ENOMEM;
+	p->cfifo = chip->hq4 && vendor_port ? IMP4_CFIFO_VENDOR : chip->cfifo;
+
+	mutex_init(&p->hw_lock);
+	spin_lock_init(&p->swap_lock);
+	init_waitqueue_head(&p->swap_wq);
+	impact_fence_init(p);
+	impact_tex_init(p);
+
+	/* board config byte as the fbdev driver reads it; RSS count = GE count there */
+	p->num_ge = imp_rd8(p, chip->vc3 + 0x488) & 3;
+	p->num_rss = max(p->num_ge, 1u);
+	p->width = 1280;
+	p->height = 1024;
+	p->drb_draw = 0xc8240;
+	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
+
+	impact_rss_init(p);
+	ret = impact_ge_init(p);
+	if (ret)
+		goto err_fence;
+	ret = impact_dma_init(p);
+	if (ret)
+		goto err_dma;
+	ret = impact_ddc_init(p);
+	if (ret)
+		goto err_dma;
+	ret = impact_kms_init(p);
+	if (ret)
+		goto err_ddc;
+	ret = drm_dev_register(&p->drm, 0);
+	if (ret)
+		goto err_ddc;
+
+	drm_info(&p->drm, "%s at %pa, %u GE, monitor ID 0x%x%s\n", chip->name, &phys,
+		 p->num_ge, p->monitor_id, p->ddc_registered ? ", DDC" : "");
+	drm_client_setup(&p->drm, NULL);
+	return 0;
+
+err_ddc:
+	impact_ddc_fini(p);
+err_dma:
+	impact_dma_fini(p);
+err_fence:
+	impact_fence_fini(p);
+	impact_tex_fini(p);
+	return ret;
+}
+
+static void impact_remove(struct device *dev)
+{
+	struct impact_device *p = dev_get_drvdata(dev);
+
+	drm_dev_unplug(&p->drm);
+	drm_atomic_helper_shutdown(&p->drm);
+	impact_did_fini(p);
+	impact_fence_fini(p);
+	impact_tex_fini(p);
+	impact_ge_fini(p);
+	impact_dma_fini(p);
+	impact_ddc_fini(p);
+	impact_mode_fini(p);
+}
+
+/*
+ * Octane: platform device "impact" with the widget ID as id, created by the
+ * T2 ip30-xtalk patch; its xtalk_get_swin() is IP30_SWIN_BASE(widget).
+ */
+static int impact_xio_probe(struct platform_device *pdev)
+{
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	phys_addr_t phys;
+
+	if (res)
+		phys = res->start;
+	else if (IS_ENABLED(CONFIG_SGI_IP30) && pdev->id >= 0 && pdev->id < 16)
+		phys = 0x10000000ull | ((u64)pdev->id << 24);
+	else
+		return -ENODEV;
+	/* page table entries are 32-bit 4 KiB frame numbers (3D §5.2) */
+	return impact_probe(&pdev->dev, &impact_hq4, phys, false, DMA_BIT_MASK(44));
+}
+
+static void impact_xio_remove(struct platform_device *pdev)
+{
+	impact_remove(&pdev->dev);
+}
+
+static void impact_xio_shutdown(struct platform_device *pdev)
+{
+	struct impact_device *p = dev_get_drvdata(&pdev->dev);
+
+	drm_atomic_helper_shutdown(&p->drm);
+}
+
+static const struct platform_device_id impact_xio_ids[] = {
+	{ "impact" },
+	{ }
+};
+MODULE_DEVICE_TABLE(platform, impact_xio_ids);
+
+/* fbdev impact binds "impact" by driver name: register under another name */
+static struct platform_driver impact_xio_driver = {
+	.probe = impact_xio_probe,
+	.remove = impact_xio_remove,
+	.shutdown = impact_xio_shutdown,
+	.id_table = impact_xio_ids,
+	.driver = {
+		.name = "impact-drm",
+	},
+};
+
+#ifdef IMPACT_GIO
+static int impact_gio_probe(struct gio_device *gdev, const struct gio_device_id *id)
+{
+	int ret;
+
+	if (!gdev->resource.start)
+		return -EINVAL;
+	if (!devm_request_mem_region(&gdev->dev, gdev->resource.start, IMPACT_MMIO_SIZE,
+				     "impact"))
+		return -EBUSY;
+	gio_set_master(gdev);
+	ret = impact_probe(&gdev->dev, &impact_hq3, gdev->resource.start, true,
+			   DMA_BIT_MASK(32));
+	return ret;
+}
+
+static void impact_gio_remove(struct gio_device *gdev)
+{
+	impact_remove(&gdev->dev);
+}
+
+static const struct gio_device_id impact_gio_ids[] = {
+	{ .id = 0x10 },
+	{ .id = 0xff }
+};
+
+static struct gio_driver impact_gio_driver = {
+	.name = "impact-drm",
+	.id_table = impact_gio_ids,
+	.probe = impact_gio_probe,
+	.remove = impact_gio_remove,
+};
+#endif
+
+static int __init impact_init(void)
+{
+	int ret;
+
+	if (drm_firmware_drivers_only())
+		return -ENODEV;
+	ret = platform_driver_register(&impact_xio_driver);
+	if (ret)
+		return ret;
+#ifdef IMPACT_GIO
+	ret = gio_register_driver(&impact_gio_driver);
+	if (ret)
+		platform_driver_unregister(&impact_xio_driver);
+#endif
+	return ret;
+}
+
+static void __exit impact_exit(void)
+{
+#ifdef IMPACT_GIO
+	gio_unregister_driver(&impact_gio_driver);
+#endif
+	platform_driver_unregister(&impact_xio_driver);
+}
+
+module_init(impact_init);
+module_exit(impact_exit);
+
+MODULE_AUTHOR("René Rebe <rene@exactco.de>");
+MODULE_DESCRIPTION("SGI IMPACT (MGRAS) DRM/KMS driver");
+MODULE_LICENSE("GPL");

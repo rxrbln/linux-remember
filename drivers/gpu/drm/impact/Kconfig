@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 René Rebe <rene@exactco.de>
+config DRM_IMPACT
+	tristate "SGI IMPACT (MGRAS) graphics"
+	depends on DRM && MMU
+	depends on SGI_IP30 || SGI_IP28 || SGI_IP22 || COMPILE_TEST
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	select FW_LOADER
+	select I2C
+	select I2C_ALGOPCF
+	help
+	  DRM/KMS driver for the SGI IMPACT graphics boards: Octane
+	  IMPACTSR (HQ4 on XIO, platform device "impact") and Indigo2
+	  IMPACT (HQ3 on GIO).  Provides mode setting, fbdev emulation,
+	  buffer objects and a validated command submission interface for
+	  the X driver and Mesa.  3D needs the IRIX microcode
+	  sgi/mgras/{hq3.bin,ge11.bin,hq3.u} and the module parameter ge=1.
+
+	  If M is selected, the module will be called impact.

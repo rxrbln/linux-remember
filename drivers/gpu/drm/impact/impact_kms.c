@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT KMS: CRTC, primary plane (shmem upload or board scanout),
+ * VC3 cursor, DAC/13W3 connector with DDC.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/module.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
+
+#include "impact_drv.h"
+
+static bool cursor;
+module_param(cursor, bool, 0444);
+MODULE_PARM_DESC(cursor, "VC3 hardware cursor (image layout T, position offset I) (default off)");
+
+static bool cursor_colors;
+module_param(cursor_colors, bool, 0444);
+MODULE_PARM_DESC(cursor_colors, "Program cursor colours through the CMAP (address form I, ready bit M) (default off)");
+
+/* XRGB8888 converted on upload; RGBX8888 is the board word 0x00BBGGRR in memory order */
+static const u32 impact_primary_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_RGBX8888,
+};
+
+static const u32 impact_cursor_formats[] = {
+	DRM_FORMAT_ARGB8888,
+};
+
+static bool impact_fb_is_board(struct drm_framebuffer *fb)
+{
+	return fb && fb->obj[0] && impact_bo_is_board(fb->obj[0]);
+}
+
+/*
+ * Displayed buffer of a DID: MgrasRetraceHandler XMAP index 0 / buffer select
+ * then index 4 (3D §5.8) [T sequence, I: DID 0 is the whole screen].
+ */
+void impact_show_bank(struct impact_device *p, u32 did, u32 bank)
+{
+	const struct impact_chip *c = p->chip;
+
+	if (did)
+		return;
+	impact_dcb_wait(p, 8);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+	imp_wr8(p, c->xmap + IMP_XMAP_BUF_SELECT, bank);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
+	imp_wr8(p, c->xmap + IMP_XMAP_BUF_SELECT, 0);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
+	p->shown_bank = bank;
+}
+
+static int impact_plane_begin_fb_access(struct drm_plane *plane, struct drm_plane_state *state)
+{
+	if (impact_fb_is_board(state->fb))
+		return 0;
+	return drm_gem_begin_shadow_fb_access(plane, state);
+}
+
+static void impact_plane_end_fb_access(struct drm_plane *plane, struct drm_plane_state *state)
+{
+	if (impact_fb_is_board(state->fb))
+		return;
+	drm_gem_end_shadow_fb_access(plane, state);
+}
+
+static int impact_primary_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+	struct impact_bo *bo;
+	int ret;
+
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING, false, false);
+	if (ret || !ps->visible)
+		return ret;
+	if (!impact_fb_is_board(ps->fb))
+		return 0;
+
+	/* board scanout: a whole bank of DID 0 at the mode size */
+	bo = to_impact_bo(ps->fb->obj[0]);
+	if (bo->did || bo->x || bo->y || bo->width != cs->mode.hdisplay ||
+	    bo->height != cs->mode.vdisplay || ps->src_x || ps->src_y)
+		return -EINVAL;
+	return 0;
+}
+
+static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(plane->dev);
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(ps);
+	struct drm_framebuffer *fb = ps->fb;
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_crtc_state *cs;
+	struct drm_rect clip;
+	int sx, sy, idx;
+
+	if (!fb || !ps->visible || !drm_dev_enter(&p->drm, &idx))
+		return;
+
+	if (impact_fb_is_board(fb)) {
+		u32 bank = to_impact_bo(fb->obj[0])->bank;
+
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+		/* with an event the bank changes at the next (timer) retrace */
+		if (cs && cs->event)
+			atomic_set(&p->flip_bank, bank);
+		else
+			impact_show_bank(p, 0, bank);
+		goto out;
+	}
+
+	sx = ps->src.x1 >> 16;
+	sy = ps->src.y1 >> 16;
+	mutex_lock(&p->hw_lock);
+	if (p->shown_bank)
+		impact_show_bank(p, 0, 0);
+	drm_atomic_helper_damage_iter_init(&iter, old, ps);
+	drm_atomic_for_each_plane_damage(&iter, &clip) {
+		const u8 *src = shadow->data[0].vaddr;
+		int ret;
+
+		src += clip.y1 * fb->pitches[0] + clip.x1 * 4;
+		ret = impact_upload_rect(p, src, fb->pitches[0], fb->format->cpp[0],
+					 fb->format->format == DRM_FORMAT_XRGB8888,
+					 clip.x1 - sx, clip.y1 - sy,
+					 drm_rect_width(&clip), drm_rect_height(&clip));
+		if (ret) {
+			drm_err_ratelimited(&p->drm, "upload failed: %d\n", ret);
+			break;
+		}
+	}
+	mutex_unlock(&p->hw_lock);
+out:
+	drm_dev_exit(idx);
+}
+
+static const struct drm_plane_helper_funcs impact_primary_helper_funcs = {
+	.begin_fb_access = impact_plane_begin_fb_access,
+	.end_fb_access = impact_plane_end_fb_access,
+	.atomic_check = impact_primary_atomic_check,
+	.atomic_update = impact_primary_atomic_update,
+};
+
+static const struct drm_plane_funcs impact_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
+static int impact_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	if (ps->fb && (ps->fb->width != IMPACT_CURSOR_SIZE ||
+		       ps->fb->height != IMPACT_CURSOR_SIZE || impact_fb_is_board(ps->fb)))
+		return -EINVAL;
+	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING, true, true);
+}
+
+/* CMAP entries 0x1cfd fg / 0x1cfe bg (X §8) [I address form, M ready bit] */
+static void impact_cursor_color(struct impact_device *p, u16 entry, u32 rgb)
+{
+	const struct impact_chip *c = p->chip;
+
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
+	imp_wr32(p, c->xmap + IMP_XMAP_DIB, p->height - 1);
+	impact_dcb_wait(p, 8);
+	imp_wr16(p, 0x070c30, swab16(entry));
+	imp_wr32(p, 0x070d18, rgb << 8);
+}
+
+static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pitch)
+{
+	u16 img[128];
+	u32 r, x, fg = 0, bg = 0xffffff;
+	int i;
+
+	memset(img, 0, sizeof(img));
+	for (r = 0; r < IMPACT_CURSOR_SIZE; r++) {
+		const __le32 *row = argb + r * pitch;
+
+		for (x = 0; x < IMPACT_CURSOR_SIZE; x++) {
+			u32 v = le32_to_cpu(row[x]), lum;
+			u16 bit = 0x8000 >> (x & 15);
+
+			if ((v >> 24) < 0x80)
+				continue;
+			lum = ((v >> 16) & 0xff) * 3 + ((v >> 8) & 0xff) * 6 + (v & 0xff);
+			/* plane 0 = source & mask, plane 1 = ~source & mask (X §8 trace) */
+			if (lum >= 1280) {
+				img[r * 2 + x / 16] |= bit;
+				fg = v & 0xffffff;
+			} else {
+				img[64 + r * 2 + x / 16] |= bit;
+				bg = v & 0xffffff;
+			}
+		}
+	}
+
+	impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0000);
+	impact_vc3_write(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
+	for (i = 0; i < ARRAY_SIZE(img); i++) {
+		if (!(i % 8))
+			impact_dcb_wait(p, 7);
+		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, img[i]);
+	}
+	impact_vc3_write(p, 0x01, IMP_VC3_CURSOR_SRAM);
+	if (cursor_colors) {
+		impact_cursor_color(p, 0x1cfd, fg);
+		impact_cursor_color(p, 0x1cfe, bg);
+	}
+	impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0003);
+}
+
+static void impact_cursor_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(plane->dev);
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(ps);
+	int idx;
+
+	if (!drm_dev_enter(&p->drm, &idx))
+		return;
+	if (!ps->fb || !ps->visible) {
+		impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0001);
+		goto out;
+	}
+	if (ps->fb != old->fb || !old->visible)
+		impact_cursor_load(p, shadow->data[0].vaddr, ps->fb->pitches[0]);
+	/* MgrasPositionCursor writes a transformed coordinate [I: screen position as is] */
+	impact_vc3_write(p, IMP_VC3_CURSOR_X, clamp(ps->crtc_x, 0, 0xffff));
+	impact_vc3_write(p, IMP_VC3_CURSOR_Y, clamp(ps->crtc_y, 0, 0xffff));
+out:
+	drm_dev_exit(idx);
+}
+
+static void impact_cursor_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	impact_vc3_write(to_impact(plane->dev), IMP_VC3_CURSOR_CTL, 0x0001);
+}
+
+static const struct drm_plane_helper_funcs impact_cursor_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check = impact_cursor_atomic_check,
+	.atomic_update = impact_cursor_atomic_update,
+	.atomic_disable = impact_cursor_atomic_disable,
+};
+
+static int impact_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(crtc->dev);
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	int ret;
+
+	if (!cs->enable)
+		return 0;
+	ret = drm_atomic_helper_check_crtc_primary_plane(cs);
+	if (ret)
+		return ret;
+	if (drm_atomic_crtc_needs_modeset(cs) && impact_mode_valid_timing(p, &cs->mode))
+		return -EINVAL;
+	if (cs->gamma_lut && drm_color_lut_size(cs->gamma_lut) != 256)
+		return -EINVAL;
+	return 0;
+}
+
+static void impact_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(crtc->dev);
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (cs->color_mgmt_changed && cs->gamma_lut)
+		impact_set_gamma(p, cs->gamma_lut->data, 256);
+	drm_crtc_vblank_atomic_flush(crtc, state);
+}
+
+static void impact_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(crtc->dev);
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	int idx, ret;
+
+	if (drm_dev_enter(&p->drm, &idx)) {
+		mutex_lock(&p->hw_lock);
+		ret = impact_mode_set(p, &cs->adjusted_mode);
+		if (ret)
+			drm_err(&p->drm, "mode %s: %d, keeping %ux%u\n", cs->adjusted_mode.name,
+				ret, p->width, p->height);
+		impact_set_blank(p, false);
+		mutex_unlock(&p->hw_lock);
+		drm_dev_exit(idx);
+	}
+	drm_crtc_vblank_atomic_enable(crtc, state);
+}
+
+static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct impact_device *p = to_impact(crtc->dev);
+	int idx;
+
+	drm_crtc_vblank_atomic_disable(crtc, state);
+	if (drm_dev_enter(&p->drm, &idx)) {
+		mutex_lock(&p->hw_lock);
+		impact_set_blank(p, true);
+		mutex_unlock(&p->hw_lock);
+		drm_dev_exit(idx);
+	}
+}
+
+/* The vblank timer stands in for the VC3 retrace interrupt */
+static bool impact_crtc_vblank_timeout(struct drm_crtc *crtc)
+{
+	struct impact_device *p = to_impact(crtc->dev);
+	int bank = atomic_xchg(&p->flip_bank, -1);
+	bool ret;
+
+	if (bank >= 0)
+		impact_show_bank(p, 0, bank);
+	ret = drm_crtc_handle_vblank(crtc);
+	impact_swap_retrace(p, drm_crtc_vblank_count(crtc), ktime_get());
+	return ret;
+}
+
+static const struct drm_crtc_helper_funcs impact_crtc_helper_funcs = {
+	.atomic_check = impact_crtc_atomic_check,
+	.atomic_flush = impact_crtc_atomic_flush,
+	.atomic_enable = impact_crtc_atomic_enable,
+	.atomic_disable = impact_crtc_atomic_disable,
+	.handle_vblank_timeout = impact_crtc_vblank_timeout,
+};
+
+static const struct drm_crtc_funcs impact_crtc_funcs = {
+	IMPACT_CRTC_STATE_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_encoder_funcs impact_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
+static int impact_connector_get_modes(struct drm_connector *connector)
+{
+	struct impact_device *p = to_impact(connector->dev);
+	const struct drm_edid *edid = impact_ddc_read_edid(p);
+	struct drm_display_mode prom, *m;
+	int count;
+
+	drm_edid_connector_update(connector, edid);
+	count = drm_edid_connector_add_modes(connector);
+	drm_edid_free(edid);
+
+	impact_prom_mode(p, &prom);
+	m = drm_mode_duplicate(connector->dev, &prom);
+	if (m) {
+		drm_mode_probed_add(connector, m);
+		count++;
+	}
+	return count;
+}
+
+static enum drm_mode_status impact_connector_mode_valid(struct drm_connector *connector,
+							const struct drm_display_mode *mode)
+{
+	return impact_mode_valid_timing(to_impact(connector->dev), mode) ? MODE_BAD : MODE_OK;
+}
+
+static const struct drm_connector_helper_funcs impact_connector_helper_funcs = {
+	.get_modes = impact_connector_get_modes,
+	.mode_valid = impact_connector_mode_valid,
+};
+
+static const struct drm_connector_funcs impact_connector_funcs = {
+	.reset = drm_atomic_helper_connector_reset,
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static struct drm_framebuffer *impact_fb_create(struct drm_device *drm, struct drm_file *file,
+						const struct drm_format_info *info,
+						const struct drm_mode_fb_cmd2 *cmd)
+{
+	struct drm_gem_object *obj;
+	bool board;
+
+	obj = drm_gem_object_lookup(file, cmd->handles[0]);
+	if (!obj)
+		return ERR_PTR(-ENOENT);
+	board = impact_bo_is_board(obj);
+	if (board) {
+		struct impact_bo *bo = to_impact_bo(obj);
+
+		if (cmd->width != bo->width || cmd->height != bo->height ||
+		    cmd->offsets[0] || cmd->pitches[0] != bo->width * 4) {
+			drm_gem_object_put(obj);
+			return ERR_PTR(-EINVAL);
+		}
+	}
+	drm_gem_object_put(obj);
+	return drm_gem_fb_create_with_dirty(drm, file, info, cmd);
+}
+
+static const struct drm_mode_config_funcs impact_mode_config_funcs = {
+	.fb_create = impact_fb_create,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+int impact_kms_init(struct impact_device *p)
+{
+	struct drm_device *drm = &p->drm;
+	struct drm_plane *cursor_plane = NULL;
+	int ret;
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		return ret;
+	drm->mode_config.min_width = 640;
+	drm->mode_config.min_height = 480;
+	drm->mode_config.max_width = 2040;	/* VC3 scan length width << 5 in 16 bits */
+	drm->mode_config.max_height = 2048;
+	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.cursor_width = IMPACT_CURSOR_SIZE;
+	drm->mode_config.cursor_height = IMPACT_CURSOR_SIZE;
+	drm->mode_config.funcs = &impact_mode_config_funcs;
+	atomic_set(&p->flip_bank, -1);
+
+	ret = drm_universal_plane_init(drm, &p->primary, 0, &impact_plane_funcs,
+				       impact_primary_formats, ARRAY_SIZE(impact_primary_formats),
+				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&p->primary, &impact_primary_helper_funcs);
+	drm_plane_enable_fb_damage_clips(&p->primary);
+
+	if (cursor && p->chip->hq4) {
+		ret = drm_universal_plane_init(drm, &p->cursor, 0, &impact_plane_funcs,
+					       impact_cursor_formats,
+					       ARRAY_SIZE(impact_cursor_formats),
+					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+		if (ret)
+			return ret;
+		drm_plane_helper_add(&p->cursor, &impact_cursor_helper_funcs);
+		cursor_plane = &p->cursor;
+	}
+
+	ret = drm_crtc_init_with_planes(drm, &p->crtc, &p->primary, cursor_plane,
+					&impact_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&p->crtc, &impact_crtc_helper_funcs);
+	if (p->chip->hq4) {
+		drm_mode_crtc_set_gamma_size(&p->crtc, 256);
+		drm_crtc_enable_color_mgmt(&p->crtc, 0, false, 256);
+	}
+
+	ret = drm_encoder_init(drm, &p->encoder, &impact_encoder_funcs, DRM_MODE_ENCODER_DAC, NULL);
+	if (ret)
+		return ret;
+	p->encoder.possible_crtcs = drm_crtc_mask(&p->crtc);
+
+	ret = drm_connector_init_with_ddc(drm, &p->connector, &impact_connector_funcs,
+					  DRM_MODE_CONNECTOR_VGA,
+					  p->ddc_registered ? &p->ddc : NULL);
+	if (ret)
+		return ret;
+	drm_connector_helper_add(&p->connector, &impact_connector_helper_funcs);
+	ret = drm_connector_attach_encoder(&p->connector, &p->encoder);
+	if (ret)
+		return ret;
+
+	ret = drm_vblank_init(drm, 1);
+	if (ret)
+		return ret;
+	drm_mode_config_reset(drm);
+	return 0;
+}

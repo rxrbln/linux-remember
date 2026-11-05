@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT DMA translation tables, kernel bounce pool and uploads.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/dma-mapping.h>
+#include <linux/log2.h>
+#include <linux/module.h>
+#include <linux/scatterlist.h>
+
+#include <drm/drm_print.h>
+
+#include "impact_drv.h"
+
+static unsigned int kpool_kb = 256;
+module_param(kpool_kb, uint, 0444);
+MODULE_PARM_DESC(kpool_kb, "Kernel DMA bounce pool (selector 0) in KiB (default 256)");
+
+static bool dma_flag = true;
+module_param(dma_flag, bool, 0444);
+MODULE_PARM_DESC(dma_flag, "Wait for the host->board DMA done flag 0x20010 bit 16 [T emu] (default on)");
+
+static void *impact_dma_alloc(struct impact_device *p, size_t size, dma_addr_t *dma)
+{
+	if (p->noncoherent)
+		return dma_alloc_noncoherent(p->dev, size, dma, DMA_TO_DEVICE, GFP_KERNEL);
+	return dma_alloc_coherent(p->dev, size, dma, GFP_KERNEL);
+}
+
+static void impact_dma_free(struct impact_device *p, size_t size, void *vaddr, dma_addr_t dma)
+{
+	if (p->noncoherent)
+		dma_free_noncoherent(p->dev, size, vaddr, dma, DMA_TO_DEVICE);
+	else
+		dma_free_coherent(p->dev, size, vaddr, dma);
+}
+
+/* CPU writes to a kernel DMA buffer before the board reads it */
+static void impact_dma_flush(struct impact_device *p, dma_addr_t dma, size_t size)
+{
+	if (p->noncoherent)
+		dma_sync_single_for_device(p->dev, dma, size, DMA_TO_DEVICE);
+	else
+		dma_wmb();
+}
+
+/* fbdev impact_detachtxtbl: reset of one table at init */
+static int impact_detach_init(struct impact_device *p, u32 s)
+{
+	int ret = impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
+
+	if (ret)
+		return ret;
+	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+	impact_kport_cmd(p, 9);
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
+	if (p->chip->kp_484)
+		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00080000));
+	return impact_wait_fifo_empty(p) ?: impact_wait_dma_ready(p);
+}
+
+/* Teardown before a selector is re-registered (3D §5.1, NOTES) */
+static void impact_dma_teardown(struct impact_device *p, u32 s)
+{
+	int i;
+
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+	impact_kport_cmd(p, 1);
+	if (p->chip->kp_484)
+		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00180000));
+	for (i = 0; i < 5; i++)
+		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+	p->tbl[s].entries = 0;
+	p->tbl[s].owner_id = 0;
+}
+
+static int impact_table_reserve(struct impact_device *p, u32 s, u32 n)
+{
+	struct impact_dma_table *t = &p->tbl[s];
+	u32 cap = roundup_pow_of_two(max(n, 1u));
+	dma_addr_t dma;
+	u32 *v;
+
+	if (cap <= t->capacity)
+		return 0;
+	v = impact_dma_alloc(p, (size_t)cap * sizeof(u32), &dma);
+	if (!v)
+		return -ENOMEM;
+	if (t->vaddr)
+		impact_dma_free(p, (size_t)t->capacity * sizeof(u32), t->vaddr, t->dma);
+	t->vaddr = v;
+	t->dma = dma;
+	t->capacity = cap;
+	return 0;
+}
+
+/* Install n valid entries of table s: TXBASE, table | 1, TXMAX, PGBITS = log2 capacity */
+static int impact_table_load(struct impact_device *p, u32 s, u32 n)
+{
+	struct impact_dma_table *t = &p->tbl[s];
+	int ret;
+
+	impact_dma_flush(p, t->dma, (size_t)n * sizeof(u32));
+	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+	impact_kport_cmd(p, (u64)t->dma | 1);
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), n));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), ilog2(t->capacity)));
+	t->entries = n;
+	ret = impact_wait_fifo_empty(p) ?: impact_wait_dma_ready(p);
+	return ret;
+}
+
+/*
+ * Map the pages of an object into selector sel; one entry per 4 KiB.
+ * Called under hw_lock; waits for the board to be idle first.
+ */
+int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
+		       size_t size, u64 owner)
+{
+	struct impact_dma_table *t = &p->tbl[sel];
+	u32 n = DIV_ROUND_UP(size, IMP_DMA_PAGE_SIZE), k = 0;
+	struct scatterlist *sg;
+	unsigned int i;
+	int ret;
+
+	if (owner && t->owner_id == owner && t->entries == n)
+		return 0;
+
+	ret = impact_wait_idle(p);
+	if (ret)
+		return ret;
+	ret = impact_table_reserve(p, sel, n);
+	if (ret)
+		return ret;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		dma_addr_t a = sg_dma_address(sg);
+		u32 len = sg_dma_len(sg), off;
+
+		for (off = 0; off < len && k < n; off += IMP_DMA_PAGE_SIZE)
+			t->vaddr[k++] = (a + off) >> IMP_DMA_PAGE_SHIFT;
+	}
+	if (k != n)
+		return -EINVAL;
+
+	if (t->entries)
+		impact_dma_teardown(p, sel);
+	ret = impact_table_load(p, sel, n);
+	if (!ret)
+		t->owner_id = owner;
+	return ret;
+}
+
+static int impact_kpool_install(struct impact_device *p)
+{
+	u32 n = p->kpool_size >> IMP_DMA_PAGE_SHIFT, i;
+	int ret;
+
+	ret = impact_table_reserve(p, 0, n);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++)
+		p->tbl[0].vaddr[i] = (p->kpool_dma >> IMP_DMA_PAGE_SHIFT) + i;
+	return impact_table_load(p, 0, n);
+}
+
+/* fbdev impact_inithq/initvc3/initrss/initxmap: the PROM state the 2D paths rely on */
+void impact_rss_init(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+	int i;
+
+	for (i = 0; i < 6; i++)
+		imp_wr32(p, c->fifo_reg[i], c->fifo_val[i]);
+
+	imp_wr32(p, c->vc3 + IMP_VC3_INDEXDATA, 0x1d000100);
+
+	impact_wait_fifo(p, 16);
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_COLORMASKLSBSA, 0xffffff));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_COLORMASKLSBSB, 0xffffff));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_COLORMASKMSBS, 0));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_XFRMASKLO, 0xffffff));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_XFRMASKHI, 0xffffff));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_DRBPOINTERS, p->drb_draw));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_CONFIG, 0xcac));
+	impact_fifo_cmd(p, IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16));
+
+	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 0x01);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0x00);
+	imp_wr32(p, c->xmap + IMP_XMAP_MAIN_MODE, 0x07a4);
+}
+
+/* fbdev impact_initdma */
+static int impact_dma_reset(struct impact_device *p)
+{
+	u32 s;
+	int i, ret;
+
+	for (s = 0; s < IMP_MAX_POOLS; s++) {
+		ret = impact_detach_init(p, s);
+		if (ret)
+			return ret;
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+	}
+
+	ret = impact_wait_fifo_empty(p);
+	if (ret)
+		return ret;
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGSIZE, 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_STACKPTR, 0));
+	if (p->chip->kp_484)
+		impact_kport_cmd(p, imp_cmd(IMP_KP_484A, 0x00180000));
+	for (i = 0; i < 5; i++)
+		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+	if (p->chip->hq4) {
+		imp_wr32(p, IMP4_HEART_40918, 0x00680000);
+		imp_wr32(p, IMP4_HEART_40920, 0x80280000);
+		imp_wr32(p, IMP4_HEART_40928, 0x00000000);
+	}
+	return 0;
+}
+
+int impact_dma_init(struct impact_device *p)
+{
+	int ret;
+
+	p->dma_flag_ok = dma_flag && p->chip->flags;
+	p->kpool_size = clamp(kpool_kb, 16u, 4096u) * 1024;
+	p->kpool = impact_dma_alloc(p, p->kpool_size, &p->kpool_dma);
+	if (!p->kpool)
+		return -ENOMEM;
+
+	mutex_lock(&p->hw_lock);
+	ret = impact_dma_reset(p) ?: impact_kpool_install(p);
+	mutex_unlock(&p->hw_lock);
+	return ret;
+}
+
+void impact_dma_fini(struct impact_device *p)
+{
+	u32 s;
+
+	mutex_lock(&p->hw_lock);
+	if (!impact_wait_idle(p))
+		for (s = 0; s < IMP_MAX_POOLS; s++)
+			if (p->tbl[s].entries)
+				impact_dma_teardown(p, s);
+	impact_wait_fifo_empty(p);
+	mutex_unlock(&p->hw_lock);
+
+	for (s = 0; s < IMP_MAX_POOLS; s++)
+		if (p->tbl[s].vaddr)
+			impact_dma_free(p, (size_t)p->tbl[s].capacity * sizeof(u32),
+					p->tbl[s].vaddr, p->tbl[s].dma);
+	if (p->kpool)
+		impact_dma_free(p, p->kpool_size, p->kpool, p->kpool_dma);
+}
+
+/* Host->board DMA completion: clear the bit-16 flag before the start, poll after (NOTES) */
+void impact_dma_flag_clear(struct impact_device *p)
+{
+	if (p->dma_flag_ok)
+		imp_wr32(p, p->chip->flags_clr, 0x10000);
+}
+
+int impact_dma_flag_wait(struct impact_device *p)
+{
+	ktime_t end;
+
+	if (!p->dma_flag_ok)
+		return 0;
+	end = ktime_add_ms(ktime_get(), 100);
+	while (!(imp_rd32(p, p->chip->flags) & 0x10000)) {
+		if (ktime_after(ktime_get(), end)) {
+			drm_warn(&p->drm, "DMA done flag 0x%x bit 16 not set, using idle waits only\n",
+				 p->chip->flags);
+			p->dma_flag_ok = false;
+			break;
+		}
+		cpu_relax();
+	}
+	return 0;
+}
+
+static void impact_conv_row(u32 *dst, const void *src, u32 w, bool xrgb)
+{
+	const __le32 *s = src;
+	__be32 *d = (__be32 *)dst;
+	u32 i, v;
+
+	if (!xrgb) {
+		memcpy(dst, src, w * 4);
+		return;
+	}
+	/* XRGB8888 -> board word 0x00BBGGRR (red in the low byte, fbdev/X 0.3 layout) */
+	for (i = 0; i < w; i++) {
+		v = le32_to_cpu(s[i]);
+		d[i] = cpu_to_be32(((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff));
+	}
+}
+
+/* xf86-video-impact 0.3.0 ImpactRefreshBoxDMA (hardware proven) for one chunk */
+static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int h)
+{
+	u32 bpr = w * 4;
+	u64 cmd[48];
+	int n = 0, i, ret;
+
+	cmd[n++] = IMP_WRITERSS(RSS_CONFIG, 0xcac);
+	cmd[n++] = IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16);
+	cmd[n++] = IMP_WRITERSS(RSS_PP1FILLMODE, (p->chip->hq4 ? 0x6300 : 0x6200) |
+				IMP_LO_COPY << 26);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSA, 0xffffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSB, 0xffffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKMSBS, 0xffff);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRMASKLO, 0xffffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRMASKHI, 0xffffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_PACKEDCOLOR, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_RED, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_DRBPOINTERS, p->drb_draw);
+	cmd[n++] = IMP_WRITERSS(RSS_BLOCKXYSTARTI, IMP_XY(x, y));
+	cmd[n++] = IMP_WRITERSS(RSS_BLOCKXYENDI, IMP_XY(x + w - 1, y + h - 1));
+	cmd[n++] = IMP_WRITERSS(RSS_FILLMODE, 0x01400000);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRMODE, 0x00080);
+	cmd[n++] = imp_cmd(IMP_HQ_PIXELFORMAT, 0x600);
+	cmd[n++] = imp_cmd(IMP_HQ_SCANWIDTH, bpr);
+	cmd[n++] = imp_cmd(IMP_HQ_DMATYPE, 0x0c);
+	cmd[n++] = IMP_WRITERSS(RSS_PIXCMD, 3);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRSIZE, IMP_XY(h, w));
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, IMP_XY(h, w));
+	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 1);
+	cmd[n++] = IMP_EXECRSS(RSS_IR_ALIAS, 0x18);
+	ret = impact_fifo_write(p, cmd, n);
+	if (ret)
+		return ret;
+
+	/* 33 ALPHA writes before the first host->RSS transfer (X §5 [T]) */
+	if (p->chip->hq4) {
+		ret = impact_wait_fifo(p, 2 * 33);
+		if (ret)
+			return ret;
+		for (i = 0; i < 33; i++)
+			impact_fifo_cmd(p, IMP_WRITERSS(RSS_ALPHA, 0));
+	}
+
+	n = 0;
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCONTROL, 1);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_LIST_0, 0x80000000);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTH, bpr);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_OFFSET, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_STARTADDR, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_LINECNT, h);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTHA, bpr);
+	ret = impact_fifo_write(p, cmd, n);
+	if (ret)
+		return ret;
+
+	impact_dma_flag_clear(p);
+	impact_fifo_cmd(p, imp_cmd(IMP_HQ_DMACTRL, IMP_DMACTRL_TO_RSS(0)));
+	impact_fifo_w32(p, 4, IMP_HQ_DMA_START);
+	ret = impact_dma_flag_wait(p) ?: impact_wait_dma_done(p);
+	if (ret)
+		return ret;
+
+	n = 0;
+	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_RE_TOGGLECNTX, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_PIXCMD, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PIXELFORMAT, 0xe00);
+	return impact_fifo_write(p, cmd, n);
+}
+
+/*
+ * Copy a rectangle of 32-bit pixels from kernel memory to the displayed
+ * frame buffer through the selector-0 bounce pool.  Called under hw_lock.
+ */
+int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
+		       u32 cpp, bool xrgb, int x, int y, int w, int h)
+{
+	u32 rows, r;
+	int ret;
+
+	if (cpp != 4 || w <= 0 || h <= 0)
+		return 0;
+	rows = p->kpool_size / (w * 4);
+	if (!rows)
+		return -EINVAL;
+
+	while (h > 0) {
+		u32 n = min_t(u32, rows, h);
+
+		ret = impact_wait_dma_done(p);
+		if (ret)
+			return ret;
+		for (r = 0; r < n; r++)
+			impact_conv_row((u32 *)p->kpool + r * w, src + (size_t)r * pitch, w, xrgb);
+		impact_dma_flush(p, p->kpool_dma, (size_t)n * w * 4);
+
+		ret = impact_upload_chunk(p, x, y, w, n);
+		if (ret)
+			return ret;
+		src += (size_t)n * pitch;
+		y += n;
+		h -= n;
+	}
+	return 0;
+}

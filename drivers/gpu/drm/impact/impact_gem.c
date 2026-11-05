@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT buffer objects: shmem host objects and board regions.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/log2.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_vma_manager.h>
+
+#include "impact_drv.h"
+
+#define IMPACT_MAX_HOST_BO	(256u << 20)
+#define IMPACT_TEX_ALIGN	8192
+
+static unsigned int tex_mem_kb;
+module_param(tex_mem_kb, uint, 0444);
+MODULE_PARM_DESC(tex_mem_kb, "Texture memory (TRAM) size in KiB, the board size is not traced [I] (default 0: no textures)");
+
+struct impact_tex {
+	struct drm_mm_node node;
+	struct list_head link;
+	u64 tag;			/* deferred: retire seq before reuse */
+};
+
+struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t size)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_bo *bo = kzalloc_obj(*bo);
+
+	if (!bo)
+		return ERR_PTR(-ENOMEM);
+	bo->id = atomic64_inc_return(&p->bo_ids);
+	return &bo->base.base;
+}
+
+static void impact_board_bo_free(struct drm_gem_object *obj)
+{
+	struct impact_bo *bo = to_impact_bo(obj);
+
+	drm_gem_object_release(obj);
+	kfree(bo);
+}
+
+static const struct drm_gem_object_funcs impact_board_bo_funcs = {
+	.free = impact_board_bo_free,
+};
+
+bool impact_bo_is_board(struct drm_gem_object *obj)
+{
+	return obj->funcs == &impact_board_bo_funcs;
+}
+
+static int impact_board_bo_create(struct impact_device *p, struct drm_file *file,
+				  struct drm_impact_gem_create *args)
+{
+	struct impact_bo *bo;
+	size_t size;
+	int ret;
+
+	if (!args->width || !args->height || args->bank >= 2 ||
+	    args->did >= IMPACT_NUM_DIDS ||
+	    args->x + args->width > p->width || args->y + args->height > p->height)
+		return -EINVAL;
+
+	bo = kzalloc_obj(*bo);
+	if (!bo)
+		return -ENOMEM;
+	size = PAGE_ALIGN((size_t)args->width * args->height * 4);
+	bo->base.base.funcs = &impact_board_bo_funcs;
+	drm_gem_private_object_init(&p->drm, &bo->base.base, size);
+	bo->id = atomic64_inc_return(&p->bo_ids);
+	bo->board = true;
+	bo->x = args->x;
+	bo->y = args->y;
+	bo->width = args->width;
+	bo->height = args->height;
+	bo->bank = args->bank;
+	bo->did = args->did;
+
+	ret = drm_gem_handle_create(file, &bo->base.base, &args->handle);
+	drm_gem_object_put(&bo->base.base);
+	if (!ret)
+		args->size = size;
+	return ret;
+}
+
+int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_gem_create *args = data;
+	struct drm_gem_shmem_object *shmem;
+	int ret;
+
+	if (args->flags == IMPACT_BO_BOARD)
+		return impact_board_bo_create(p, file, args);
+	if (args->flags != IMPACT_BO_HOST || !args->size || args->size > IMPACT_MAX_HOST_BO)
+		return -EINVAL;
+
+	shmem = drm_gem_shmem_create(drm, PAGE_ALIGN(args->size));
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
+	drm_gem_object_put(&shmem->base);
+	if (!ret)
+		args->size = shmem->base.size;
+	return ret;
+}
+
+int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_impact_gem_mmap_offset *args = data;
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (args->pad)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	if (impact_bo_is_board(obj)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = drm_gem_create_mmap_offset(obj);
+	if (!ret)
+		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
+out:
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+/* Freed ranges return to the allocator once the submissions that read them retired */
+static void impact_tex_reclaim(struct impact_device *p, bool all)
+{
+	struct impact_tex *t, *tmp;
+
+	list_for_each_entry_safe(t, tmp, &p->tex_deferred, link) {
+		if (!all && !impact_seq_retired(p, t->tag))
+			continue;
+		list_del(&t->link);
+		drm_mm_remove_node(&t->node);
+		kfree(t);
+	}
+}
+
+void impact_tex_init(struct impact_device *p)
+{
+	mutex_init(&p->tex_lock);
+	INIT_LIST_HEAD(&p->tex_deferred);
+	p->tex_mem = (u32)min(tex_mem_kb, 1u << 21) * 1024;
+	drm_mm_init(&p->tex_mm, 0, p->tex_mem);
+}
+
+void impact_tex_fini(struct impact_device *p)
+{
+	mutex_lock(&p->tex_lock);
+	impact_tex_reclaim(p, true);
+	mutex_unlock(&p->tex_lock);
+	drm_mm_takedown(&p->tex_mm);
+}
+
+void impact_tex_file_close(struct impact_device *p, struct impact_file *f)
+{
+	u64 tag = atomic64_read(&f->last_seq);
+	struct impact_tex *t, *tmp;
+
+	mutex_lock(&p->tex_lock);
+	list_for_each_entry_safe(t, tmp, &f->tex, link) {
+		t->tag = tag;
+		list_move_tail(&t->link, &p->tex_deferred);
+	}
+	impact_tex_reclaim(p, false);
+	mutex_unlock(&p->tex_lock);
+}
+
+int impact_ioctl_tex_alloc(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_tex_alloc *args = data;
+	u32 align = args->align ? args->align : IMPACT_TEX_ALIGN;
+	struct impact_tex *t;
+	int ret;
+
+	if (!args->size || args->pad || !is_power_of_2(align))
+		return -EINVAL;
+	t = kzalloc_obj(*t);
+	if (!t)
+		return -ENOMEM;
+
+	mutex_lock(&p->tex_lock);
+	impact_tex_reclaim(p, false);
+	/* lowest fit first: client slot encodings reach low offsets only */
+	ret = drm_mm_insert_node_in_range(&p->tex_mm, &t->node, args->size, align, 0,
+					  0, p->tex_mem, DRM_MM_INSERT_LOW);
+	if (!ret)
+		list_add_tail(&t->link, &f->tex);
+	mutex_unlock(&p->tex_lock);
+	if (ret) {
+		kfree(t);
+		return ret;
+	}
+	args->offset = t->node.start;
+	return 0;
+}
+
+int impact_ioctl_tex_free(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct impact_file *f = file->driver_priv;
+	struct drm_impact_tex_free *args = data;
+	struct impact_tex *t;
+	int ret = -ENOENT;
+
+	if (args->pad)
+		return -EINVAL;
+	mutex_lock(&p->tex_lock);
+	list_for_each_entry(t, &f->tex, link) {
+		if (t->node.start != args->offset)
+			continue;
+		t->tag = atomic64_read(&f->last_seq);
+		list_move_tail(&t->link, &p->tex_deferred);
+		ret = 0;
+		break;
+	}
+	impact_tex_reclaim(p, false);
+	mutex_unlock(&p->tex_lock);
+	return ret;
+}
