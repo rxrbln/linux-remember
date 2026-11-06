@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -284,30 +285,39 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 }
 
 /*
- * GE11 microcode of GE n: HQ control 0x108c | GEs | 0x20 | n << 4 (0x10ad;
- * 0x10ae/0x10be [T DIR §6.7]), 0x58044 load mode, words to 0x58040, busy
- * 0x20200 bit 0 (3D §3.3).  The same file for every GE.
+ * GE11 microcode of GE n: HQ control (C | 8) with bits 5:4 = 2 + n (0x10ad;
+ * 0x10ae/0x10be [T DIR §6.7], HQ3 0x7ead/0x7eae/0x7ebe [T 3D §10.3]) and
+ * companion | 0x40, load mode and words through GE n's port pair (GE1 +8
+ * [S 3D §10.1]), busy bit 0 per word, both registers restored (3D §3.3).
  */
 static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw, u32 n)
 {
-	u32 i;
+	const struct impact_chip *c = p->chip;
+	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), i;
 	ktime_t end;
+	int ret = 0;
 
-	imp_wr32(p, p->chip->hq_cfg0, 0x108c | (p->num_ge & 3) | 0x20 | n << 4);
-	imp_wr32(p, p->chip->hq_cfg1, imp_rd32(p, p->chip->hq_cfg1) | 0x40);
-	imp_wr32(p, p->chip->ge_ucode_addr, 0x00200000);
-	for (i = 0; i < GE11_BIN_SIZE / 4; i++) {
+	imp_wr32(p, c->hq_cfg0, ((cfg0 | 8) & ~0x30) | (2 + n) << 4);
+	imp_rd32(p, c->hq_cfg0);
+	imp_wr32(p, c->hq_cfg1, cfg1 | 0x40);
+	udelay(25);
+	imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x00200000);
+	for (i = 0; i < GE11_BIN_SIZE / 4 && !ret; i++) {
 		end = ktime_add_ms(ktime_get(), 10);
-		while (imp_rd32(p, p->chip->dmabusy) & 1) {
+		while (imp_rd32(p, c->dmabusy) & 1) {
 			if (ktime_after(ktime_get(), end)) {
 				drm_err(&p->drm, "GE11 download stalled at word %u\n", i);
-				return -ETIMEDOUT;
+				ret = -ETIMEDOUT;
+				break;
 			}
 			cpu_relax();
 		}
-		imp_wr32(p, p->chip->ge_ucode_data, get_unaligned_be32(fw->data + 4 * i));
+		if (!ret)
+			imp_wr32(p, c->ge_ucode_data + 8 * n, get_unaligned_be32(fw->data + 4 * i));
 	}
-	return 0;
+	imp_wr32(p, c->hq_cfg1, cfg1);
+	imp_wr32(p, c->hq_cfg0, cfg0);
+	return ret;
 }
 
 int impact_ge_init(struct impact_device *p)
