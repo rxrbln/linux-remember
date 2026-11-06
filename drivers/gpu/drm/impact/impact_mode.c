@@ -430,8 +430,10 @@ void impact_mode_fini(struct impact_device *p)
 }
 
 /*
- * Blank: DAC register 4 read-modify-write (X §8, T sequence, value M); with
- * DPMS (EDID 0x18 bit 5, DDC §9) also stop the VC3 timing (reg 0x1e = 0).
+ * Blank with the fbdev driver's fixed values, no readback [fbdev, run on
+ * hardware]: DAC index 4 = 0 / 0xff, display enable 1 / 3.  IRIX's
+ * MgrasInitCMAP writes 1 to the enable byte at boot [T], so 1 alone is not
+ * known to blank.  With DPMS (EDID 0x18 bit 5, DDC §9) also the VC3 timing.
  */
 void impact_set_blank(struct impact_device *p, bool blank)
 {
@@ -439,21 +441,43 @@ void impact_set_blank(struct impact_device *p, bool blank)
 
 	if (blank == p->blanked)
 		return;
+	if (!blank && p->edid_dpms && c->ddc)
+		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 	impact_dcb_wait(p, 8);
 	imp_wr8(p, c->dac_index, 4);
-	if (blank) {
-		p->dac_mask = imp_rd8(p, c->dac_data);
-		imp_wr8(p, c->dac_data, 0);
-		if (p->edid_dpms && c->ddc)
-			impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, 0);
-	} else {
-		if (p->edid_dpms && c->ddc)
-			impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
-		impact_dcb_wait(p, 8);
-		imp_wr8(p, c->dac_index, 4);
-		imp_wr8(p, c->dac_data, p->dac_mask ? p->dac_mask : 0xff);
-	}
+	imp_wr8(p, c->dac_data, blank ? 0 : 0xff);
+	imp_wr8(p, c->dispen, blank ? 1 : 3);
+	if (blank && p->edid_dpms && c->ddc)
+		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, 0);
 	p->blanked = blank;
+}
+
+/* The PROM timing with no tables of ours: a mode set to m writes nothing */
+bool impact_mode_is_prom_state(struct impact_device *p, const struct drm_display_mode *m)
+{
+	return impact_is_prom_mode(p, m) && !p->mode_tables;
+}
+
+/* Back to the PROM timing in IRIX's built-in layout before unload; hw_lock held */
+void impact_mode_restore(struct impact_device *p)
+{
+	struct impact_mode_tables *t;
+	struct drm_display_mode prom;
+
+	if (!p->mode_tables)
+		return;
+	t = kzalloc_obj(*t);
+	impact_prom_mode(p, &prom);
+	if (t && !impact_mode_compile(p, &prom, &t->o, true, true)) {
+		t->pixclk = prom.clock * 1000;
+		t->width = prom.hdisplay;
+		t->height = prom.vdisplay;
+		p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
+		impact_set_timing(p, t);
+	}
+	kfree(t);
+	impact_mode_fini(p);
+	p->drb_draw = impact_mode_prom_drb(p);
 }
 
 /* MgrasSetGammaRamp: address 0, then r, g, b halfwords per entry (X §8, reverse notes) */
@@ -463,6 +487,7 @@ void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, 
 
 	if (!p->chip->gamma)
 		return;
+	p->gamma_set = true;
 	impact_dcb_wait(p, 8);
 	imp_wr16(p, p->chip->gamma_addr, 0);
 	for (i = 0; i < n; i++) {

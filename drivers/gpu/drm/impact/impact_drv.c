@@ -16,6 +16,7 @@
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
 #include <drm/drm_file.h>
@@ -66,6 +67,7 @@ static const struct impact_chip impact_hq4 = {
 	.rss = 0x02c000,
 	.dac_index = IMP4_DAC_INDEX,
 	.dac_data = IMP4_DAC_DATA,
+	.dispen = 0x070d88,
 	.monitor_id = IMP4_MONITOR_ID,
 	.hq_cfg0 = IMP4_HQ_CTL0,
 	.hq_cfg1 = IMP4_HQ_CTL1,
@@ -143,6 +145,7 @@ static const struct impact_chip impact_hq3 = {
 	.rss = 0x07c000,
 	.dac_index = 0x061811,
 	.dac_data = 0x061910,
+	.dispen = 0x060d88,
 	.monitor_id = 0x061308,
 	.hq_cfg0 = 0x050000,
 	.hq_cfg1 = 0x050114,
@@ -414,6 +417,45 @@ static void impact_chip_report(struct impact_device *p)
 		 c->irq != IMPACT_IRQ_NONE ? "" : " interrupts", c->ge ? "" : " GE");
 }
 
+/*
+ * The display state the next load or the firmware console finds, as at
+ * probe: PROM timing, the probe's RSS/XMAP set-up (DID 0 mode 0x7a4), every
+ * DID on buffer 0 and all DID table lines on DID 0, a linear gamma if it was
+ * changed [I: the PROM's ramp], unblanked.  Remove, shutdown, failed probe.
+ */
+void impact_fw_restore(struct impact_device *p)
+{
+	struct drm_color_lut *lut;
+	unsigned long flags;
+	u32 i;
+
+	mutex_lock(&p->hw_lock);
+	impact_wait_idle(p);
+	impact_mode_restore(p);
+	impact_rss_init(p);
+	if (p->did_tables) {
+		impact_did_layout(p, p->height);
+		impact_vc3_write(p, IMP_VC3_DIDFRAME0, p->did_frame[0]);
+		impact_vc3_write(p, IMP_VC3_DIDFRAME1, p->did_frame[1]);
+	}
+	spin_lock_irqsave(&p->swap_lock, flags);
+	for (i = 0; i < IMPACT_HW_DIDS; i++)
+		p->did[i].bank = 0;
+	__impact_did_show(p, 7);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	lut = p->gamma_set ? kmalloc_array(256, sizeof(*lut), GFP_KERNEL) : NULL;
+	if (lut) {
+		for (i = 0; i < 256; i++)
+			lut[i].red = lut[i].green = lut[i].blue = i * 0x101;
+		impact_set_gamma(p, lut, 256);
+		kfree(lut);
+		p->gamma_set = false;
+	}
+	p->blanked = true;
+	impact_set_blank(p, false);
+	mutex_unlock(&p->hw_lock);
+}
+
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
 			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot,
 			int gio_irq)
@@ -465,6 +507,8 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 
 	impact_rss_init(p);
+	p->blanked = true;
+	impact_set_blank(p, false);
 	impact_cmap_init(p);
 	ret = impact_ge_init(p);
 	if (ret)
@@ -492,6 +536,7 @@ err_ddc:
 	impact_irq_fini(p);
 	impact_ddc_fini(p);
 err_dma:
+	impact_fw_restore(p);
 	impact_dma_fini(p);
 	impact_ge_fini(p);
 err_fence:
@@ -507,6 +552,7 @@ static void impact_remove(struct device *dev)
 	drm_dev_unplug(&p->drm);
 	drm_atomic_helper_shutdown(&p->drm);
 	impact_irq_fini(p);
+	impact_fw_restore(p);
 	impact_did_fini(p);
 	impact_fence_fini(p);
 	impact_tex_fini(p);
@@ -545,6 +591,7 @@ static void impact_xio_shutdown(struct platform_device *pdev)
 	struct impact_device *p = dev_get_drvdata(&pdev->dev);
 
 	drm_atomic_helper_shutdown(&p->drm);
+	impact_fw_restore(p);
 }
 
 static const struct platform_device_id impact_xio_ids[] = {
@@ -585,6 +632,14 @@ static void impact_gio_remove(struct gio_device *gdev)
 	impact_remove(&gdev->dev);
 }
 
+static void impact_gio_shutdown(struct gio_device *gdev)
+{
+	struct impact_device *p = dev_get_drvdata(&gdev->dev);
+
+	drm_atomic_helper_shutdown(&p->drm);
+	impact_fw_restore(p);
+}
+
 static const struct gio_device_id impact_gio_ids[] = {
 	{ .id = 0x10 },
 	{ .id = 0xff }
@@ -595,6 +650,7 @@ static struct gio_driver impact_gio_driver = {
 	.id_table = impact_gio_ids,
 	.probe = impact_gio_probe,
 	.remove = impact_gio_remove,
+	.shutdown = impact_gio_shutdown,
 };
 #endif
 

@@ -74,6 +74,7 @@ struct impact_chip {
 	u32 fifo_reg[6], fifo_val[6];
 	u32 cnt_mask, cfifo_max;
 	u32 xmap, vc3, rss, dac_index, dac_data;
+	u32 dispen;		/* fbdev IMP_DAC_DISPEN: 3 display on, 1 off [fbdev] */
 	u32 monitor_id;		/* byte, monitor ID in bits 7:4 (MgrasGatherInfo +0x29) */
 	u32 hq_cfg0, hq_cfg1;	/* HQ config and its companion (MgrasReset writes) */
 	u8 pools;		/* tables the fbdev init resets */
@@ -227,8 +228,8 @@ struct impact_device {
 	struct drm_connector connector;
 	u16 width, height;	/* current scanout size */
 	u8 vc3_ctl;
-	u8 dac_mask;
 	bool blanked;
+	bool gamma_set;		/* DAC gamma changed from the PROM's */
 	bool edid_dpms;
 	atomic_t flip_bank;	/* board scanout bank for the next retrace, -1 none */
 	u32 drb_draw;		/* RSS DRBPOINTERS for 2D drawing */
@@ -437,6 +438,9 @@ u32 impact_mode_banks(struct impact_device *p);
 u32 impact_mode_prom_drb(struct impact_device *p);
 u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);
+bool impact_mode_is_prom_state(struct impact_device *p, const struct drm_display_mode *m);
+void impact_mode_restore(struct impact_device *p);
+void impact_fw_restore(struct impact_device *p);
 struct drm_color_lut;
 void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
 void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n);

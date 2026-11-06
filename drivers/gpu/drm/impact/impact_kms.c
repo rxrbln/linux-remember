@@ -356,9 +356,13 @@ static void impact_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_c
 static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct impact_device *p = to_impact(crtc->dev);
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 	int idx;
 
 	drm_crtc_vblank_atomic_disable(crtc, state);
+	/* X setting the PROM mode again: disable + enable without a timing change, no blank */
+	if (cs->active && impact_mode_is_prom_state(p, &cs->adjusted_mode))
+		return;
 	if (drm_dev_enter(&p->drm, &idx)) {
 		mutex_lock(&p->hw_lock);
 		impact_set_blank(p, true);
