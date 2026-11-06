@@ -112,17 +112,23 @@ bool impact_is_idle(struct impact_device *p)
 	       (imp_rd32(p, c->rss + RSS_RESTATUS) & 0x100);
 }
 
-/* DCB/VC3/DDC accesses: ((giostatus & 0x1f) + 1) >> 1 below a limit (MS §3, DDC §2) */
+/*
+ * DCB/VC3/DDC accesses: ((giostatus & 0x1f) + 1) >> 1 below the IP30 call
+ * site's limit (MS §3, DDC §2).  HQ3: giostatus & 0x1f below the GIO call
+ * site's limit, which is the IP30 one - 2 at every site the driver uses (IP28
+ * MgrasSetTiming 3/6/5 for 5/8/7, VC3 6, cursor 5, gamma 6/4, DID 4/3/5 [S]);
+ * limit 1 is FIFO level 0 on both.
+ */
 int impact_dcb_wait(struct impact_device *p, u32 limit)
 {
 	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	u32 gio = limit > 2 ? limit - 2 : limit;
 	unsigned int n = 0;
 
 	if (p->hung)
 		return -EIO;
-	/* HQ4: ((v & 0x1f) + 1) >> 1 below limit; HQ3: v & 0x1f < 5 (DIR §6.6 [S]) */
 	while (p->chip->dcb_halved ? (((imp_rd32(p, p->chip->giostatus) & 0x1f) + 1) >> 1) >= limit :
-	       (imp_rd32(p, p->chip->giostatus) & 0x1f) >= 5) {
+	       (imp_rd32(p, p->chip->giostatus) & 0x1f) >= gio) {
 		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
 			impact_hw_fault(p, "DCB FIFO");
 			return -ETIMEDOUT;

@@ -168,6 +168,20 @@ static int impact_kpool_install(struct impact_device *p)
 	return impact_table_load(p, 0, n);
 }
 
+/*
+ * Kernel RSS register set-up: a FIFO word, on IP22 a PIO store to the RSS
+ * window at 4 * (header bits 18:8) as the IRIX IP22 kernel does it (§7.2.5,
+ * 3D §10.4 [S]: 0x112 at 0x7c448, exec 0x445 at 0x7d114).  The caller waits
+ * for FIFO space or, for PIO, the level IRIX waits for.
+ */
+void impact_rss_set(struct impact_device *p, u32 hdr, u32 v)
+{
+	if (p->rss_pio)
+		imp_wr32(p, p->chip->rss + 4 * ((hdr >> 8) & 0x7ff), v);
+	else
+		impact_fifo_cmd(p, imp_cmd(hdr, v));
+}
+
 /* fbdev impact_inithq/initvc3/initrss/initxmap: the PROM state the 2D paths rely on */
 void impact_rss_init(struct impact_device *p)
 {
@@ -175,7 +189,7 @@ void impact_rss_init(struct impact_device *p)
 	int i;
 
 	for (i = 0; i < 6; i++)
-		imp_wr32(p, c->fifo_reg[i], c->fifo_val[i]);
+		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
 
 	imp_wr32(p, c->vc3 + IMP_VC3_INDEXDATA, 0x1d000100);
 

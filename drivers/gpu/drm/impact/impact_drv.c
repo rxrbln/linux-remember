@@ -23,12 +23,11 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_print.h>
 
-#if IS_ENABLED(CONFIG_SGI_IP22) || IS_ENABLED(CONFIG_SGI_IP28)
-#include <asm/gio_device.h>
-#define IMPACT_GIO 1
-#endif
-
 #include "impact_drv.h"
+
+#ifdef IMPACT_GIO
+#include <asm/gio_device.h>
+#endif
 
 static bool boardinfo = true;
 module_param(boardinfo, bool, 0444);
@@ -37,6 +36,10 @@ MODULE_PARM_DESC(boardinfo, "RSS count and TRAM size from the board configuratio
 static unsigned int ge_rev;
 module_param(ge_rev, uint, 0444);
 MODULE_PARM_DESC(ge_rev, "GE revision as IRIX gfxinfo prints it (GE11 rev A = 1, B = 2, GE12 >= 3): board name and, on Product ID 0/1 boards, the _revB microcode (default 0: unknown)");
+
+static int bufpio_adj;
+module_param(bufpio_adj, int, 0444);
+MODULE_PARM_DESC(bufpio_adj, "Indigo2 CFIFO high water 0x20 (IP28) / 0x24 (IP22) - 2 * n as IRIX ip22_bufpio_adjustment [T IP28, S IP22; IRIX's n = 3 condition on IP22 not decoded], 2 = the fbdev value 0x20 on IP22 (default 0)");
 
 static bool vendor_port;
 module_param(vendor_port, bool, 0444);
@@ -83,6 +86,8 @@ static const struct impact_chip impact_hq4 = {
 	.ge = true,
 	.pcd = IMP4_PCD,
 	.clockcfg = IMP4_CLOCKCFG,
+	.clk_pll = 0xc8000000,
+	.clk_run = 0xe8000000,
 	.gamma_addr = IMP4_GAMMA_ADDR,
 	.gamma_data = IMP4_GAMMA_DATA,
 	.cmap_addr = IMP4_CMAP_ADDR,
@@ -109,10 +114,12 @@ static const struct impact_chip impact_hq4 = {
 /*
  * Indigo2 HQ3 on GIO: the fbdev driver's register map [fbdev: status, FIFO,
  * kernel port, XMAP/VC3/RSS blocks, DAC index/data, DMA tables without the
- * 484 words, XMAP DID 0 mode, VC3 cursor control], MgrasGatherInfo's GIO
- * offsets [S DIR §6.6: monitor/CMAP revision 0x61308, HQ reset 0x50000/
- * 0x50114, DCB FIFO rule].  Mode setting, DDC, display IDs, gamma, CMAP,
- * interrupts and the GE wait for their GIO register data.
+ * 484 words, VC3 cursor control] and the GIO kernel's (display/IRQ reference
+ * §7): DCB devices 0x10000 below the Octane's, mode setting with clock
+ * register values 0x40000000/0x60000000 and no PCD, DIDs, gamma and CMAP at
+ * those offsets [T IP28 traces equal to IP30 access by access], water marks
+ * 0x50020.. [T], FIFO-credit rule [S].  No DDC code exists for Indigo2.
+ * Interrupts and the GE wait for their GIO sequences.
  */
 static const struct impact_chip impact_hq3 = {
 	.name = "IMPACT (HQ3)",
@@ -138,8 +145,20 @@ static const struct impact_chip impact_hq3 = {
 	.pools = 4,
 	.pp1_upload = 0x6200,
 	.irq = IMPACT_IRQ_NONE,
+	.timing = true,
+	.dids = true,
 	.xmap_mode = true,
+	.gamma = true,
+	.cmap = true,
 	.cursor = true,
+	.clockcfg = 0x062408,
+	.clk_pll = 0x40000000,
+	.clk_run = 0x60000000,
+	.gamma_addr = 0x061810,
+	.gamma_data = 0x061890,
+	.cmap_addr = 0x060c30,
+	.cmap_data = 0x060d18,
+	.cmap_status = 0x061208,
 };
 #endif
 
@@ -377,7 +396,7 @@ static void impact_chip_report(struct impact_device *p)
 }
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
-			phys_addr_t phys, bool noncoherent, u64 dma_mask)
+			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot)
 {
 	struct impact_device *p;
 	int ret;
@@ -392,6 +411,17 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->dev = dev;
 	p->chip = chip;
 	p->noncoherent = noncoherent;
+	p->gio_slot = gio_slot;
+	p->rss_pio = gio_slot >= 0 && IS_ENABLED(CONFIG_SGI_IP22);
+	/* MgrasInitHQ: IP28 0x20, IP22 0x24, - 2 * ip22_bufpio_adjustment when > 0 [T/S] */
+	p->cfifo_hw = chip->fifo_val[0];
+	if (gio_slot >= 0) {
+		int hw = IS_ENABLED(CONFIG_SGI_IP22) ? 0x24 : 0x20;
+
+		if (bufpio_adj > 0)
+			hw = max(hw - 2 * bufpio_adj, 1);
+		p->cfifo_hw = hw;
+	}
 	p->mmio_phys = phys;
 	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
 	if (!p->mmio)
@@ -480,7 +510,7 @@ static int impact_xio_probe(struct platform_device *pdev)
 	else
 		return -ENODEV;
 	/* page table entries are 32-bit 4 KiB frame numbers (3D §5.2) */
-	return impact_probe(&pdev->dev, &impact_hq4, phys, false, DMA_BIT_MASK(44));
+	return impact_probe(&pdev->dev, &impact_hq4, phys, false, DMA_BIT_MASK(44), -1);
 }
 
 static void impact_xio_remove(struct platform_device *pdev)
@@ -524,7 +554,7 @@ static int impact_gio_probe(struct gio_device *gdev, const struct gio_device_id 
 		return -EBUSY;
 	gio_set_master(gdev);
 	ret = impact_probe(&gdev->dev, &impact_hq3, gdev->resource.start, true,
-			   DMA_BIT_MASK(32));
+			   DMA_BIT_MASK(32), gdev->slotno);
 	return ret;
 }
 

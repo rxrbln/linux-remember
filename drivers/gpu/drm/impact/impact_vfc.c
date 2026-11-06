@@ -448,7 +448,7 @@ static int vfc_tables(struct vfc *g)
 	int ret = 0;
 
 	for (i = 0; i < g->nev; i++) {
-		s64 t = g->ev[i].t % frame;
+		s64 t = g->ev[i].t - div64_s64(g->ev[i].t, frame) * frame;
 
 		if (t < 0)
 			t += frame;

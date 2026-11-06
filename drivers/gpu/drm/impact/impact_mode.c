@@ -253,7 +253,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_xmap_dib(p, 0x20, 0);
 	impact_xmap_dib(p, 0x0c, 0);
 	impact_dcb_wait(p, 8);
-	imp_wr32(p, c->clockcfg, 0xc8000000);
+	imp_wr32(p, c->clockcfg, c->clk_pll);
 
 	impact_dcb_wait(p, 8);
 	impact_dac_write(p, 0x0c, o->pll[0]);
@@ -261,9 +261,11 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_dac_write(p, 0x09, o->pll[2]);
 	msleep(101);
 
-	impact_pcd_write(p, mhz);
+	/* Indigo2: no PCD clock chip (§7.2.2 [T]) */
+	if (c->pcd)
+		impact_pcd_write(p, mhz);
 	impact_dcb_wait(p, 8);
-	imp_wr32(p, c->clockcfg, 0xe8000000);
+	imp_wr32(p, c->clockcfg, c->clk_run);
 
 	impact_vc3_write(p, IMP_VC3_CONFIG, 1);
 	impact_vc3_write(p, IMP_VC3_CONFIG, mhz < 85 ? 3 : 1);
@@ -286,11 +288,12 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	if (!xpath) {
 		/* RDRAM geometry; drbsize from the rules, the kernel derives it from boardinfo [S] */
 		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, 0);
-		ret = impact_wait_fifo(p, 4);
+		/* IP22 MgrasSetRSSTiming: credit level 0, then PIO (§7.2.5 [S]) */
+		ret = p->rss_pio ? impact_dcb_wait(p, 1) : impact_wait_fifo(p, 4);
 		if (ret)
 			return ret;
-		impact_fifo_cmd(p, IMP_WRITERSS(RSS_DRBSIZE, o->drb_size));
-		impact_fifo_cmd(p, IMP_WRITERSS(RSS_DRBPOINTERS, o->drb_main));
+		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBSIZE), o->drb_size);
+		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBPOINTERS), o->drb_main);
 		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 	}
 

@@ -180,9 +180,12 @@ void __impact_did_show(struct impact_device *p, u32 slots)
 
 	for (i = 0; i < IMPACT_HW_DIDS; i++)
 		mask |= (p->did[i].bank & 1) << i;
-	/* status bit 19 while set, at most 10 us [S] */
-	for (i = 0; i < 10 && imp_rd32(p, c->status) & BIT(19); i++)
-		udelay(1);
+	/* status bit 19 while set, at most 10 us [S]; GIO: HPC3 EXT_IO (§7.3) */
+	if (c->xio)
+		for (i = 0; i < 10 && imp_rd32(p, c->status) & BIT(19); i++)
+			udelay(1);
+	else
+		impact_gio_vstate_wait(p);
 	impact_dcb_wait(p, slots);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 	imp_wr32(p, c->xmap + IMP_XMAP_BUF_SELECT, mask);

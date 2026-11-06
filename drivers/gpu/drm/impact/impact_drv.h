@@ -30,6 +30,10 @@
 
 #include "impact_regs.h"
 
+#if IS_ENABLED(CONFIG_SGI_IP22) || IS_ENABLED(CONFIG_SGI_IP28)
+#define IMPACT_GIO 1
+#endif
+
 #define DRIVER_NAME		"impact"
 #define DRIVER_DESC		"SGI IMPACT (MGRAS)"
 #define DRIVER_MAJOR		1
@@ -53,6 +57,7 @@
 enum impact_irq_flavour {
 	IMPACT_IRQ_NONE,	/* vblank timer and polling */
 	IMPACT_IRQ_XIO,		/* HQ4 vectors to HEART (MgrasSetHQ4IntrVectors) */
+	IMPACT_IRQ_GIO,		/* GIO slot lines 0..2 (MgrasSetGioVectors) */
 };
 
 /*
@@ -74,7 +79,7 @@ struct impact_chip {
 	u8 pools;
 	bool kp_484;		/* kernel-port 484A/484B words */
 	bool xio;		/* XIO widget: HEART flow-control words, IP30 board names */
-	bool dcb_halved;	/* DCB FIFO level ((v & 0x1f) + 1) >> 1, else v & 0x1f < 5 */
+	bool dcb_halved;	/* DCB credit ((v & 0x1f) + 1) >> 1 < N, else v & 0x1f < N - 2 */
 	u32 pp1_upload;		/* PP1 fill mode of the host->RSS upload (X 0.3.0) */
 	bool alpha_preload;	/* 33 ALPHA writes before a host->RSS transfer */
 	enum impact_irq_flavour irq;
@@ -89,6 +94,7 @@ struct impact_chip {
 	bool ge;		/* HQ/GE microcode, GE contexts */
 	/* register data of those features */
 	u32 pcd, clockcfg, gamma_addr, gamma_data;
+	u32 clk_pll, clk_run;	/* clockcfg around the DAC PLL change */
 	u32 cmap_addr, cmap_data, cmap_status;
 	u32 ddc_s0, ddc_s1;
 	u32 hq_ucode, ge_ucode_data, ge_ucode_addr, ctxsw_port;
@@ -182,6 +188,9 @@ struct impact_device {
 	u32 ge_rev;		/* GE revision (ge_rev=), 0: unknown */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
+	int gio_slot;		/* GIO slot (0 graphics, 1 expansion), -1: XIO */
+	bool rss_pio;		/* IP22: kernel RSS set-up by PIO at rss + 4 * reg */
+	u32 cfifo_hw;		/* CFIFO high water written by impact_rss_init */
 
 	struct mutex hw_lock;	/* command FIFO, DMA tables, kernel pool */
 	bool hung;
@@ -320,14 +329,10 @@ static inline void imp_wr8(struct impact_device *p, u32 off, u8 v)
 	__raw_writeb(v, p->mmio + off);
 }
 
+/* one 64-bit store also on 32-bit kernels (MIPS __raw_writeq: sd), as the IRIX IP22 kernel does */
 static inline void imp_wr64(struct impact_device *p, u32 off, u64 v)
 {
-#ifdef CONFIG_64BIT
 	__raw_writeq(v, p->mmio + off);
-#else
-	__raw_writel(v >> 32, p->mmio + off);
-	__raw_writel(v, p->mmio + off + 4);
-#endif
 }
 
 /* impact_fifo.c */
@@ -360,6 +365,7 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		       u32 cpp, bool xrgb, int x, int y, int w, int h);
 void impact_rss_init(struct impact_device *p);
+void impact_rss_set(struct impact_device *p, u32 hdr, u32 v);
 void impact_dma_flag_clear(struct impact_device *p);
 int impact_dma_flag_wait(struct impact_device *p);
 
@@ -396,6 +402,13 @@ void impact_did_screen_format(struct impact_device *p, u32 format);
 int impact_irq_init(struct impact_device *p);
 void impact_irq_fini(struct impact_device *p);
 void impact_irq_retrace_enable(struct impact_device *p, bool on);
+
+/* impact_gio.c: HPC3 and GIO interrupts of Indigo2 boards */
+#ifdef IMPACT_GIO
+void impact_gio_vstate_wait(struct impact_device *p);
+#else
+static inline void impact_gio_vstate_wait(struct impact_device *p) { }
+#endif
 
 /* impact_mode.c */
 int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_mode *m);
