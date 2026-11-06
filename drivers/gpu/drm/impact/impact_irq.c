@@ -120,31 +120,43 @@ static int impact_irq_alloc(struct impact_device *p)
 /*
  * MgrasSetHQ4IntrVectors [S mgras_init.o 0x86c..0x8c0]: 0x11070 = low water
  * 7:0 | general 15:8 | retrace 23:16 (board +0x7da/+0x7d8/+0x7dc as
- * mgras_attach stores them, 0x6e4..0x710), with the HEART vector numbers.
+ * mgras_attach stores them, 0x6e4..0x710), with the HEART vector numbers;
+ * the words for 0x11070, 0x11060, 0x11068, widget 0x30, 0x38.
  */
-static void impact_irq_route(struct impact_device *p, const u32 vec[4])
+static void impact_irq_words(const u32 vec[4], u32 w[5])
 {
 	u32 hi = 0, lo = HEART_INTR_ADDR;
 
-	imp_wr32(p, IMP4_HQ_IRQ_VECTORS, (vec[IMPACT_IRQ_LOWATER] & 0xff) |
-		 (vec[IMPACT_IRQ_GENERAL] & 0xff) << 8 | (vec[IMPACT_IRQ_RETRACE] & 0xff) << 16);
-	imp_wr32(p, IMP4_HQ_IRQ_DEST, 0x20000000 | (HEART_WIDGET & 0xf) << 24 | (hi & 0xffff));
-	imp_wr32(p, IMP4_HQ_IRQ_ADDR, lo);
-	imp_wr32(p, IMP4_WID_INTDEST_UPPER, (hi & 0xffff) | (HEART_WIDGET & 0xf) << 16 |
-		 0x100000 | (vec[IMPACT_IRQ_ERROR] & 0xff) << 24);
-	imp_wr32(p, IMP4_WID_INTDEST_LOWER, lo);
+	w[0] = (vec[IMPACT_IRQ_LOWATER] & 0xff) | (vec[IMPACT_IRQ_GENERAL] & 0xff) << 8 |
+	       (vec[IMPACT_IRQ_RETRACE] & 0xff) << 16;
+	w[1] = 0x20000000 | (HEART_WIDGET & 0xf) << 24 | (hi & 0xffff);
+	w[2] = lo;
+	w[3] = (hi & 0xffff) | (HEART_WIDGET & 0xf) << 16 | 0x100000 | (vec[IMPACT_IRQ_ERROR] & 0xff) << 24;
+	w[4] = lo;
+}
+
+static void impact_irq_route(struct impact_device *p, const u32 vec[4])
+{
+	u32 w[5];
+
+	impact_irq_words(vec, w);
+	imp_wr32(p, IMP4_HQ_IRQ_VECTORS, w[0]);
+	imp_wr32(p, IMP4_HQ_IRQ_DEST, w[1]);
+	imp_wr32(p, IMP4_HQ_IRQ_ADDR, w[2]);
+	imp_wr32(p, IMP4_WID_INTDEST_UPPER, w[3]);
+	imp_wr32(p, IMP4_WID_INTDEST_LOWER, w[4]);
 }
 
 /*
- * MgrasSetHQ4IntrVectors as GFX_INITIALIZE runs it unconditionally [T
- * sequence]: with irq=1 the HEART vectors, else vector 0 to HEART (IRIX's
- * real target; the emulator's 0 destination is a model value) [I].
+ * GFX_INITIALIZE's MgrasSetHQ4IntrVectors words [T sequence]: with irq=1
+ * the HEART vectors, else vector 0 to HEART (IRIX's real target; the
+ * emulator's 0 destination is a model value) [I].
  */
-void impact_irq_vectors(struct impact_device *p)
+void impact_irq_vector_words(struct impact_device *p, u32 w[5])
 {
 	static const u32 none[4];
 
-	impact_irq_route(p, p->irq_ok ? p->irq_vec : none);
+	impact_irq_words(p->irq_ok ? p->irq_vec : none, w);
 }
 
 int impact_irq_init(struct impact_device *p)
@@ -200,8 +212,9 @@ void impact_irq_fini(struct impact_device *p)
 	p->irq_ok = false;
 }
 #else
-void impact_irq_vectors(struct impact_device *p)
+void impact_irq_vector_words(struct impact_device *p, u32 w[5])
 {
+	memset(w, 0, 5 * sizeof(*w));
 }
 
 int impact_irq_init(struct impact_device *p)

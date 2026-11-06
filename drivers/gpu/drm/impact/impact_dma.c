@@ -318,6 +318,17 @@ static int impact_dma_reset(struct impact_device *p)
 	return 0;
 }
 
+/* MgrasInitDMA emptied every translation table */
+void impact_dma_forget(struct impact_device *p)
+{
+	u32 s;
+
+	for (s = 0; s < IMP_MAX_POOLS; s++) {
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+	}
+}
+
 /*
  * MgrasInitDMA on IP30 as traced after a reset (mgrasInitBoard [T]): tables
  * 4..0 each after CFIFO level 0: TXBASE (32-bit at the port's +0), 9, TXMAX
@@ -341,9 +352,8 @@ void impact_dma_reset_irix(struct impact_device *p)
 		impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
 		impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
 		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00080000));
-		p->tbl[s].entries = 0;
-		p->tbl[s].owner_id = 0;
 	}
+	impact_dma_forget(p);
 	impact_kport_cmd(p, imp_cmd(IMP_KP_PGSIZE, 0));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_STACKPTR, 0));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_484A, 0x00180000));

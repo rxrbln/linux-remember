@@ -25,7 +25,7 @@
 
 bool impact_ge_reset;
 module_param_named(ge_reset, impact_ge_reset, bool, 0444);
-MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe and before the GE download, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses] (default off)");
+MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses]; with ge=1 GFX_INITIALIZE resets it from the IRIX table regardless (default off)");
 
 static unsigned int train_stop;
 module_param(train_stop, uint, 0444);
@@ -41,6 +41,11 @@ MODULE_PARM_DESC(ccr, "With ge_reset=1: run the MgrasInitCCR clock-phase calibra
 #define XB_LINK_STATUS(x)	(0x114 + 0x40 * ((x) & 7))
 #define XB_LINK_RESET(x)	(0x134 + 0x40 * ((x) & 7))
 #define XB_LINK_ALIVE		BIT(31)
+
+/* HEART registers of CPU 0's flow control (gfx_flow.o [S]) */
+#define HEART_FC_MODE		0x40
+#define HEART_FC0_ADDR		0x50
+#define HEART_FC0_CREDIT	0x60
 
 #define IMP4_WIDGET_CTRL	0x000020
 #define IMP4_DAC_CTL		0x071988
@@ -72,40 +77,63 @@ void impact_widget_save(struct impact_device *p)
 }
 
 /*
- * MgrasReset (IP30 mgras_init.o 0x1248 [S], T accesses): Xbow link reset of
- * the board's port (XB_LINK_CTRL saved, XB_LINK_RESET = 1, 1 ms, control
- * back; then link alive polled as xbow_reset_link does), widget control =
- * the saved word, MgrasInitDCBctrl, credit poll, clock register
- * 0x40000000, HQ config 0x108d, companion 0x765b900f.  hw_lock held.
+ * xbow_reset_link, which MgrasReset's xwidget_reset reaches (IRIX 6.5.22
+ * IP30 xbow.o 0x1e3c [S]): link control saved, 0 to the link reset
+ * register, then every xbow_reset_delay (20 us) link status bit 31 for at
+ * most 1 ms (HEART count calibrated); alive: link control written back.
+ * IRIX goes on with a dead link; the caller here gives up instead [I].
+ */
+int impact_xbow_reset_link(struct impact_device *p)
+{
+	u32 port = (p->mmio_phys >> 24) & 0xf, ctrl, st;
+	void __iomem *xb;
+	ktime_t end;
+	int ret = -EIO;
+
+	xb = ioremap(XBOW_PHYS, 0x400);
+	if (!xb)
+		return -ENOMEM;
+	ctrl = __raw_readl(xb + XB_LINK_CTRL(port));
+	IMP_MT('Y', 4, XB_LINK_CTRL(port), ctrl);
+	IMP_MT('X', 4, XB_LINK_RESET(port), 0);
+	__raw_writel(0, xb + XB_LINK_RESET(port));
+	end = ktime_add_us(ktime_get(), 1000);
+	for (;;) {
+		udelay(20);
+		st = __raw_readl(xb + XB_LINK_STATUS(port));
+		IMP_MT('Y', 4, XB_LINK_STATUS(port), st);
+		if (st & XB_LINK_ALIVE) {
+			IMP_MT('X', 4, XB_LINK_CTRL(port), ctrl);
+			__raw_writel(ctrl, xb + XB_LINK_CTRL(port));
+			ret = 0;
+			break;
+		}
+		if (ktime_after(ktime_get(), end))
+			break;
+	}
+	iounmap(xb);
+	if (ret)
+		drm_err(&p->drm, "board reset: Xbow link %u not alive after 1 ms\n", port);
+	return ret;
+}
+
+/*
+ * MgrasReset (IP30 mgras_init.o 0x1248 [S], T accesses) at probe: the Xbow
+ * link reset, widget control = the saved word, MgrasInitDCBctrl, credit
+ * poll, clock register 0x40000000, HQ config 0x108d, companion 0x765b900f.
+ * GFX_INITIALIZE's runs from the IRIX table (impact_sq.c).  hw_lock held.
  */
 int impact_board_reset(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
-	u32 port = (p->mmio_phys >> 24) & 0xf, ctrl, i;
-	void __iomem *xb;
-	bool alive;
+	int ret;
 
 	if (!c->xio)
 		return -ENODEV;
-	xb = ioremap(XBOW_PHYS, 0x400);
-	if (!xb)
-		return -ENOMEM;
-	drm_info(&p->drm, "board reset: Xbow port %u (widget control 0x%08x)\n", port, p->widget_ctrl);
-	ctrl = __raw_readl(xb + XB_LINK_CTRL(port));
-	IMP_MT('Y', 4, XB_LINK_CTRL(port), ctrl);
-	IMP_MT('X', 4, XB_LINK_RESET(port), 1);
-	__raw_writel(1, xb + XB_LINK_RESET(port));
-	usleep_range(1000, 1100);
-	IMP_MT('X', 4, XB_LINK_CTRL(port), ctrl);
-	__raw_writel(ctrl, xb + XB_LINK_CTRL(port));
-	for (i = 0; i < 1000 && !(__raw_readl(xb + XB_LINK_STATUS(port)) & XB_LINK_ALIVE); i++)
-		udelay(100);
-	alive = __raw_readl(xb + XB_LINK_STATUS(port)) & XB_LINK_ALIVE;
-	iounmap(xb);
-	if (!alive) {
-		drm_err(&p->drm, "board reset: Xbow link %u not alive\n", port);
-		return -EIO;
-	}
+	drm_info(&p->drm, "board reset: widget control 0x%08x\n", p->widget_ctrl);
+	ret = impact_xbow_reset_link(p);
+	if (ret)
+		return ret;
 
 	imp_wr32(p, IMP4_WIDGET_CTRL, p->widget_ctrl);
 	impact_dcb_ctrl(p);
@@ -735,72 +763,60 @@ int impact_raster_init(struct impact_device *p, bool board)
 
 #ifdef CONFIG_SGI_IP30
 /*
- * HEART flow control of the board's user port, as IRIX's gfx_flow_init /
- * gfx_flow_alloc / gfx_flow_pipe_head_init (GFX_INITIALIZE) and
- * gfx_flow_attach_me / detach_me (MgrasStart, MgrasCtxsw) [T emu values]:
- * FC mode 0x45, clear ISR bits 1 and 2, timer limit 0x3e8, FC0 credits
- * 0x80, FC0 address 0x00880f00 << 32 | the widget's +0x020400, then mode |
- * 0x100 (CPU 0 attached); detach writes mode 0xc00.  The IMR bits of the
- * flow-control interrupts (HEART L0 1/2) stay Linux's: IRIX's IMR
- * read-modify-writes are not ported.  The FIFO writer must run on CPU 0
- * while attached.
+ * HEART flow control of the board's user port as IRIX's gfx_flow.o for
+ * CPU 0 [S]: GFX_INITIALIZE's set-up and MgrasStart's attach run from the
+ * IRIX table; attach / detach here for the later context switches:
+ * attach FC0 address, credits, mode & ~0xc00 | 0x100; detach mode | 0xc00
+ * & ~0x100.  The IMR bits of the flow-control interrupts stay Linux's.
  */
-static struct ip30_heart_regs __iomem *impact_heart(void)
+u64 impact_heart_rd(u32 off)
 {
-	return HEART_XKPHYS_BASE;
-}
+	u64 v = heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + off));
 
-static void impact_heart_wr(u64 __iomem *r, u64 v)
-{
-	IMP_MT('H', 8, (u32)((unsigned long)r - (unsigned long)HEART_XKPHYS_BASE), v);
-	heart_write(v, r);
-}
-
-static u64 impact_heart_rd(u64 __iomem *r)
-{
-	u64 v = heart_read(r);
-
-	IMP_MT('G', 8, (u32)((unsigned long)r - (unsigned long)HEART_XKPHYS_BASE), v);
+	IMP_MT('G', 8, off, v);
 	return v;
+}
+
+void impact_heart_wr(u32 off, u64 v)
+{
+	IMP_MT('H', 8, off, v);
+	heart_write(v, (u64 __iomem *)(HEART_XKPHYS_BASE + off));
+}
+
+/* FC0 address: gfx_flow_alloc's 0x00880f00 << 32 | the widget's user port +0x020400 */
+u64 impact_fc_addr(struct impact_device *p)
+{
+	return 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
 }
 
 void impact_fc_attach(struct impact_device *p)
 {
-	struct ip30_heart_regs __iomem *h = impact_heart();
-	u64 addr = 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
-
-	impact_heart_wr(&h->fc_addr[0], addr);
-	impact_heart_wr(&h->fc_credit_cnt[0], 0x80);
-	impact_heart_wr(&h->fc_mode, impact_heart_rd(&h->fc_mode) | 0x100);
-}
-
-void impact_fc_init(struct impact_device *p)
-{
-	struct ip30_heart_regs __iomem *h = impact_heart();
-	u64 addr = 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
-
-	impact_heart_wr(&h->fc_mode, 0x45);
-	impact_heart_wr(&h->clear_isr, 2);
-	impact_heart_wr(&h->clear_isr, 4);
-	impact_heart_wr(&h->fc_timer_limit, 0x3e8);
-	impact_heart_wr(&h->fc_credit_cnt[0], 0x80);
-	impact_heart_wr(&h->fc_addr[0], addr);
-	impact_heart_wr(&h->fc_mode, impact_heart_rd(&h->fc_mode) | 0x100);
+	impact_heart_wr(HEART_FC0_ADDR, impact_fc_addr(p));
+	impact_heart_wr(HEART_FC0_CREDIT, 0x80);
+	impact_heart_wr(HEART_FC_MODE, (impact_heart_rd(HEART_FC_MODE) & ~0xc00ull) | 0x100);
 	p->fc_on = true;
 }
 
 void impact_fc_detach(struct impact_device *p)
 {
-	struct ip30_heart_regs __iomem *h = impact_heart();
-
 	if (!p->fc_on)
 		return;
-	impact_heart_rd(&h->fc_mode);
-	impact_heart_wr(&h->fc_mode, 0xc00);
+	impact_heart_wr(HEART_FC_MODE, (impact_heart_rd(HEART_FC_MODE) | 0xc00) & ~0x100ull);
+	impact_heart_rd(HEART_FC0_CREDIT);
 }
 #else
-void impact_fc_init(struct impact_device *p)
+u64 impact_heart_rd(u32 off)
 {
+	return 0;
+}
+
+void impact_heart_wr(u32 off, u64 v)
+{
+}
+
+u64 impact_fc_addr(struct impact_device *p)
+{
+	return 0;
 }
 
 void impact_fc_attach(struct impact_device *p)

@@ -208,7 +208,7 @@ struct impact_device {
 	bool dma_wr_pending;
 	bool was_reset;		/* board reset by the driver: no RE sync (status bit 0) waits */
 	bool board_dead;	/* reset bring-up failed: leave the board alone */
-	bool fc_on;		/* HEART flow control set up for the user port */	/* host->board DMA started, its done flag not seen yet */
+	bool fc_on;		/* HEART flow control set up for the user port */
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -315,6 +315,7 @@ extern bool impact_mt_on;
 void impact_mtrace_rec(char op, u8 size, u32 off, u64 val);
 void impact_mtrace_mark(const char *s);
 void impact_mtrace_quiet(bool on);
+void impact_mtrace_sum(const char *kind, u8 size, u32 off, u64 n);
 void impact_mtrace_start(void);
 void impact_mtrace_stop(void);
 void impact_mtrace_init(void);
@@ -403,6 +404,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 int impact_dma_init(struct impact_device *p);
 int impact_dma_restart(struct impact_device *p);
 void impact_dma_reset_irix(struct impact_device *p);
+void impact_dma_forget(struct impact_device *p);
 int impact_kpool_install(struct impact_device *p);
 void impact_dma_fini(struct impact_device *p);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
@@ -450,7 +452,7 @@ void impact_did_screen_format(struct impact_device *p, u32 format);
 int impact_irq_init(struct impact_device *p);
 void impact_irq_fini(struct impact_device *p);
 void impact_irq_retrace_enable(struct impact_device *p, bool on);
-void impact_irq_vectors(struct impact_device *p);
+void impact_irq_vector_words(struct impact_device *p, u32 w[5]);
 
 /* impact_gio.c: HPC3 and GIO interrupts of Indigo2 boards */
 #ifdef IMPACT_GIO
@@ -503,9 +505,12 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now);
 extern bool impact_ge_reset;
 void impact_widget_save(struct impact_device *p);
 void impact_dcb_ctrl(struct impact_device *p);
+int impact_xbow_reset_link(struct impact_device *p);
 int impact_board_reset(struct impact_device *p);
 void impact_gather_info(struct impact_device *p);
-void impact_fc_init(struct impact_device *p);
+u64 impact_heart_rd(u32 off);
+void impact_heart_wr(u32 off, u64 v);
+u64 impact_fc_addr(struct impact_device *p);
 void impact_fc_attach(struct impact_device *p);
 void impact_fc_detach(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);

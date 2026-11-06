@@ -24,9 +24,10 @@ MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init 
 
 struct impact_mt_ent {
 	u64 val;		/* value, or the marker string */
+	const char *kind;	/* S: bulk loop kind */
 	u32 off;
 	u32 count;		/* equal consecutive accesses */
-	char op;		/* R, W, X (Xbow write), Y (Xbow read), M marker, Q skipped */
+	char op;		/* R, W, H/G HEART, X/Y Xbow write/read, M marker, Q skipped, S bulk summary */
 	u8 size;
 };
 
@@ -39,19 +40,19 @@ static bool impact_mt_wrapped;
 static DEFINE_RAW_SPINLOCK(impact_mt_lock);
 static struct dentry *impact_mt_dir;
 
-static void impact_mt_put(char op, u8 size, u32 off, u64 val)
+static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 {
 	struct impact_mt_ent *e;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&impact_mt_lock, flags);
-	if (impact_mt_quiet && op != 'M') {
+	if (impact_mt_quiet && op != 'M' && op != 'S') {
 		impact_mt_skipped++;
 		goto out;
 	}
 	e = &impact_mt[(impact_mt_head ? impact_mt_head : mmio_trace) - 1];
 	if ((impact_mt_head || impact_mt_wrapped) && e->op == op && e->size == size &&
-	    e->off == off && e->val == val && op != 'M' && e->count < U32_MAX) {
+	    e->off == off && e->val == val && op != 'M' && op != 'S' && e->count < U32_MAX) {
 		e->count++;
 		goto out;
 	}
@@ -60,6 +61,7 @@ static void impact_mt_put(char op, u8 size, u32 off, u64 val)
 	e->size = size;
 	e->off = off;
 	e->val = val;
+	e->kind = kind;
 	e->count = 1;
 	if (++impact_mt_head == mmio_trace) {
 		impact_mt_head = 0;
@@ -71,7 +73,14 @@ out:
 
 void impact_mtrace_rec(char op, u8 size, u32 off, u64 val)
 {
-	impact_mt_put(op, size, off, val);
+	impact_mt_put(op, size, off, val, NULL);
+}
+
+/* A bulk loop as one record, as tools/impact-irixref.py summarizes IRIX's: kind must be a literal */
+void impact_mtrace_sum(const char *kind, u8 size, u32 off, u64 n)
+{
+	if (READ_ONCE(impact_mt_on))
+		impact_mt_put('S', size, off, n, kind);
 }
 
 /*
@@ -117,7 +126,7 @@ void impact_mtrace_mark(const char *s)
 	if (!impact_mt_on)
 		return;
 	impact_mt_echo(s);
-	impact_mt_put('M', 0, 0, (unsigned long)s);
+	impact_mt_put('M', 0, 0, (unsigned long)s, NULL);
 }
 
 /* Bulk loops (microcode words, CCR) are not recorded, only their access count */
@@ -137,7 +146,7 @@ void impact_mtrace_quiet(bool on)
 	}
 	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
 	if (!on && n)
-		impact_mt_put('Q', 0, 0, n);
+		impact_mt_put('Q', 0, 0, n, NULL);
 }
 
 void impact_mtrace_start(void)
@@ -181,6 +190,8 @@ static int impact_mt_seq_show(struct seq_file *m, void *v)
 		seq_printf(m, "M %s\n", (const char *)(unsigned long)e->val);
 	else if (e->op == 'Q')
 		seq_printf(m, "Q %llu\n", e->val);
+	else if (e->op == 'S')
+		seq_printf(m, "S%u 0x%06x 0x%llx %s\n", 8 * e->size, e->off, e->val, e->kind);
 	else
 		seq_printf(m, "%c%u 0x%06x 0x%llx x%u\n", e->op, 8 * e->size, e->off, e->val, e->count);
 	return 0;
