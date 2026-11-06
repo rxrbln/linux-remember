@@ -124,15 +124,20 @@ static int impact_table_reserve(struct impact_device *p, u32 s, u32 n)
 	return 0;
 }
 
-/* Install n valid entries of table s: TXBASE, table | 1, TXMAX, PGBITS = log2 capacity */
-static int impact_table_load(struct impact_device *p, u32 s, u32 n)
+/*
+ * Install n valid entries of table s: TXBASE, table base, TXMAX, PGBITS =
+ * log2 capacity.  Base bit 0 set: the board reads host memory; clear: the
+ * board writes it (mgrasDmaUtil direction field, 3D §10.3 [T IP28, S IP30]).
+ */
+static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_writes)
 {
 	struct impact_dma_table *t = &p->tbl[s];
 	int ret;
 
 	impact_dma_flush(p, t->dma, (size_t)n * sizeof(u32));
 	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
-	impact_kport_cmd(p, (u64)t->dma | 1);
+	impact_kport_cmd(p, (u64)t->dma | !board_writes);
+	t->board_writes = board_writes;
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), n));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), ilog2(t->capacity)));
 	t->entries = n;
@@ -151,7 +156,7 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n)
  * Called under hw_lock; waits for the board to be idle first.
  */
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
-		       size_t size, u64 owner)
+		       size_t size, u64 owner, bool board_writes)
 {
 	struct impact_dma_table *t = &p->tbl[sel];
 	u32 n = DIV_ROUND_UP(size, IMP_DMA_PAGE_SIZE), k = 0;
@@ -159,7 +164,7 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	unsigned int i;
 	int ret;
 
-	if (owner && t->owner_id == owner && t->entries == n)
+	if (owner && t->owner_id == owner && t->entries == n && t->board_writes == board_writes)
 		return 0;
 
 	ret = impact_wait_idle(p);
@@ -181,7 +186,7 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 
 	if (t->entries)
 		impact_dma_teardown(p, sel);
-	ret = impact_table_load(p, sel, n);
+	ret = impact_table_load(p, sel, n, board_writes);
 	if (!ret)
 		t->owner_id = owner;
 	return ret;
@@ -197,7 +202,7 @@ static int impact_kpool_install(struct impact_device *p)
 		return ret;
 	for (i = 0; i < n; i++)
 		p->tbl[0].vaddr[i] = (p->kpool_dma >> IMP_DMA_PAGE_SHIFT) + i;
-	return impact_table_load(p, 0, n);
+	return impact_table_load(p, 0, n, false);
 }
 
 /*

@@ -114,6 +114,7 @@ struct impact_dma_table {
 	u32 capacity;		/* entries allocated, power of two */
 	u32 entries;		/* entries valid on the board */
 	u64 owner_id;		/* BO id installed, 0: kernel or none */
+	bool board_writes;	/* installed for board -> host transfers */
 };
 
 struct impact_bo {
@@ -372,7 +373,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 int impact_dma_init(struct impact_device *p);
 void impact_dma_fini(struct impact_device *p);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
-		       size_t size, u64 owner);
+		       size_t size, u64 owner, bool board_writes);
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		       u32 cpp, u32 format, int x, int y, int w, int h);
 void impact_rss_init(struct impact_device *p);

@@ -349,6 +349,18 @@ static int impact_run_sync(struct impact_device *p, u32 kind)
 }
 
 /* Write buf (stream words from bufg) up to the parser's hold, running the waits in order */
+/* A wait that timed out: the words before it, for reading against the traces */
+static void impact_stall_dump(struct impact_device *p, int kind, u32 pos, const u32 *buf,
+			      u32 bufg, int ret)
+{
+	u32 from = max(pos >= 48 ? pos - 48 : 0, bufg), i;
+
+	drm_err(&p->drm, "stream stalled at word %u (sync kind %d, %d), words %u..%u:\n",
+		pos, kind, ret, from, pos);
+	for (i = from; i < pos; i += 8)
+		drm_err(&p->drm, "  %5u: %*ph\n", i, (int)min(8u, pos - i) * 4, buf + (i - bufg));
+}
+
 static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 			       const u32 *buf, u32 bufg, u32 *written)
 {
@@ -358,6 +370,8 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
 		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written) ?:
 		      impact_run_sync(p, ps->sync[i].kind);
+		if (ret)
+			impact_stall_dump(p, ps->sync[i].kind, ps->sync[i].pos, buf, bufg, ret);
 		*written = ps->sync[i].pos;
 		if (ret)
 			return ret;
@@ -639,7 +653,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		if (!ps.sel[i].obj)
 			continue;
 		bo = to_impact_bo(ps.sel[i].obj);
-		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id);
+		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id,
+					 ps.sel[i].flags & IMPACT_SUBMIT_BO_WRITE);
 	}
 	if (!ret && ps.master)
 		ret = impact_ge_manager_texmode(p);
