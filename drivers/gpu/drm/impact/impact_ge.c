@@ -30,7 +30,7 @@ MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (s
 
 static unsigned int ge_verify = 1;
 module_param(ge_verify, uint, 0444);
-MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay) (default 1)");
+MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay); 3 no verify at all, start after the download (default 1)");
 
 static bool ge_start = true;
 module_param(ge_start, bool, 0444);
@@ -179,7 +179,9 @@ static int impact_ge_start(struct impact_device *p)
 		imp_wr32(p, c->hq_cfg0, (0x7e8c | (p->num_ge & 3)) & ~8);
 		imp_wr32(p, IMP3_FLAGS, 0x10000);
 	}
+	impact_trace(p, "ge start: tokens ff04/8c04 sent, switch flag", true);
 	ret = impact_ge_switch_flag(p, 0, 0);
+	impact_trace(p, "ge start: switched", true);
 	if (ret)
 		return ret;
 	ret = impact_wait_fifo(p, 4);
@@ -189,6 +191,7 @@ static int impact_ge_start(struct impact_device *p)
 		impact_fifo_w32(p, 0, 0xf400);
 	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
 	impact_fifo_tok(p, 0xf200);
+	impact_trace(p, "ge start: f400/ff04/f200 sent", true);
 
 	if (p->rss_pio) {
 		ret = impact_wait_fifo_empty(p);
@@ -505,7 +508,8 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 			drm_err(&p->drm, "GE%u: GE11 download stalled at word %u\n", g, i);
 			break;
 		}
-		bad = impact_ge11_verify(p, fw, a, d);
+		/* the Octane MXI read a constant 0x1644100e and then stalled: model readback [M] */
+		bad = ge_verify == 3 ? 0 : impact_ge11_verify(p, fw, a, d);
 		if (bad < 0) {
 			ret = bad;
 			drm_err(&p->drm, "GE%u: GE11 verify stalled (busy or readback valid bit)\n", g);
@@ -572,7 +576,9 @@ int impact_ge_init(struct impact_device *p)
 	mutex_lock(&p->hw_lock);
 	ret = impact_wait_idle(p);
 	if (!ret) {
+		impact_trace(p, "ge: initialize", true);
 		impact_ge_initialize(p);
+		impact_trace(p, "ge: load hq", true);
 		ret = impact_ge_load_hq(p, hq);
 	}
 	if (!ret)
@@ -580,13 +586,17 @@ int impact_ge_init(struct impact_device *p)
 	if (!ret) {
 		if (!p->ge_rev)
 			drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); E-series (GE12) boards need ge_rev=3\n");
+		impact_trace(p, "ge: load ge11", true);
 		ret = impact_ge_load_ge11(p, ge11);
+		impact_trace(p, "ge: ge11 loaded", true);
 		if (ret > 0)
 			ret = -EIO;
 	}
 	if (!ret) {
 		p->ge.ge_loaded = true;
+		impact_trace(p, "ge: start", true);
 		ret = impact_ge_start(p);
+		impact_trace(p, "ge: started", true);
 		if (ret)
 			p->ge.ge_loaded = false;
 	}
