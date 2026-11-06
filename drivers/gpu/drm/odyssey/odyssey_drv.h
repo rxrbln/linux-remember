@@ -151,6 +151,11 @@
 #define ODSY_MAX_RECTS		4096	/* clip rectangles per window / paint */
 
 #define ODSY_DESC_SIZE		0x80
+/*
+ * Descriptor split (bands of ODSY_DESC_PAGES, 64-pixel strips): traced on
+ * Buzz A minor 1 and identical on minor 2 (variants reference §4, T).  Buzz B
+ * sends half as many descriptors, but its words are not captured: same split.
+ */
 #define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
 #define ODSY_SPAN_MAX		0x4000	/* 16 KiB alenlist chunks (S) */
 #define ODSY_HWR_SIZE		0x10000	/* 64 KiB aligned region (3D §5) */
