@@ -28,7 +28,26 @@ static bool odsy_qstore = true;
 module_param_named(qstore, odsy_qstore, bool, 0444);
 MODULE_PARM_DESC(qstore, "Command words as 64-bit stores, two per store (default on)");
 
+static bool odsy_fc_sample;
+module_param_named(fc_sample, odsy_fc_sample, bool, 0644);
+MODULE_PARM_DESC(fc_sample, "Sample HEART FC0 credits before every user port chunk into odyssey_stats (default off)");
+
 #define CHUNK	32
+
+/* HEART FC0 credit counter (doublewords, 3D §12j) and status bit 12 */
+static void odsy_fc_sample_credits(struct odsy_device *odsy)
+{
+	u64 cr = __raw_readq(odsy->heart + HEART_FC0_CR_CNT);
+	u64 st = __raw_readq(odsy->heart + HEART_STATUS);
+
+	odsy_stat(odsy, ODSY_ST_FC_SAMPLES, 1);
+	odsy_stat(odsy, ODSY_ST_FC_CR_SUM, cr);
+	odsy_stat(odsy, cr < 0x45 ? ODSY_ST_FC_CR_LT69 : cr < 0x80 ? ODSY_ST_FC_CR_LT128 :
+			cr < 0x100 ? ODSY_ST_FC_CR_LT256 : cr == 0x100 ? ODSY_ST_FC_CR_FULL :
+			ODSY_ST_FC_CR_OVER, 1);
+	if (st & BIT(12))
+		odsy_stat(odsy, ODSY_ST_FC_CR_OUT, 1);
+}
 
 /* odsy_poll_dfifo_level: while level > n, 5 us, 10000 tries (S + T) */
 int odsy_poll_level(struct odsy_device *odsy, u32 n)
@@ -68,6 +87,8 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 	int ret;
 
 	for (i = 0; i < n; i += CHUNK) {
+		if (port == ODSY_USER_PORT && READ_ONCE(odsy_fc_sample))
+			odsy_fc_sample_credits(odsy);
 		ret = level ? odsy_poll_level(odsy, 0) : 0;
 		if (!ret && (port != ODSY_USER_PORT || READ_ONCE(odsy_uport_poll)))
 			ret = odsy_wait_cfifo(odsy);
@@ -339,7 +360,12 @@ static void odsy_fc_attach(struct odsy_device *odsy)
 	mode = __raw_readq(odsy->heart + HEART_FC_MODE);
 	__raw_writeq(mode | 0x100, odsy->heart + HEART_FC_MODE);
 	wmb();
-	odsy_wr(odsy, ODSY_FC_ATTACH, 0x8180c8);
+	/*
+	 * bit 23, HEART (widget 8) as the target of the credit returns in
+	 * bits 20..17, TNUM 24 + CPU in 16..12, 0xc8 (gf_OdsyInitialize, 3D
+	 * §12j, S); the traced 0x8180c8 lost the target to an emulator stub
+	 */
+	odsy_wr(odsy, ODSY_FC_ATTACH, (8u << 17) | 0x800000 | ((24u + odsy->fc_cpu) << 12) | 0xc8);
 	odsy_wr(odsy, ODSY_FC_DETACH, 0);
 }
 
