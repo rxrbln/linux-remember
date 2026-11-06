@@ -23,6 +23,10 @@ bool impact_ge_reset;
 module_param_named(ge_reset, impact_ge_reset, bool, 0444);
 MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe and before the GE download, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses] (default off)");
 
+static bool ccr = true;
+module_param(ccr, bool, 0444);
+MODULE_PARM_DESC(ccr, "With ge_reset=1: run the MgrasInitCCR clock-phase calibration (default on)");
+
 /* Xbow (widget 0) link registers of port x, IRIX sys/xtalk/xbow.h layout (ip30-xtalk.c uses 0x114) */
 #define XBOW_PHYS		0x10000000	/* IP30_SWIN_BASE(0) */
 #define XB_LINK_CTRL(x)		(0x10c + 0x40 * ((x) & 7))
@@ -417,11 +421,14 @@ int impact_raster_init(struct impact_device *p, bool board)
 	}
 	impact_init_dac(p);
 	ret = impact_mode_boot_timing(p);
-	if (ret)
-		drm_warn(&p->drm, "raster init: boot timing %d\n", ret);
+	if (ret) {
+		/* the raster back end did not come up: no CCR calibration on a dead RE */
+		drm_err(&p->drm, "raster init: boot timing %d, stopping before InitCCR\n", ret);
+		return ret;
+	}
 	impact_init_vc3(p);
 	impact_init_xmap(p, cfg);
-	ret = impact_init_ccr(p);
+	ret = ccr ? impact_init_ccr(p) : 0;
 	impact_init_rss_send(p);
 	impact_dcb_wait(p, 8);
 	imp_wr8(p, IMP4_DISPEN, 1);

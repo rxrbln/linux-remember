@@ -92,9 +92,10 @@ int impact_wait_dma_done(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
 
+	/* IRIX's bounds: RE sync 2 s, RSS idle 3 s (display ref §6.3 [S]) */
 	return imp_poll(p, c->dmabusy, 0x1f, 0, "DMA busy") ?:
-	       imp_poll(p, c->status, 1, 1, "status bit 0") ?:
-	       imp_poll(p, c->status, 2, 2, "RSS idle") ?:
+	       imp_poll_us(p, c->status, 1, 1, 2000000, "status bit 0") ?:
+	       imp_poll_us(p, c->status, 2, 2, 3000000, "RSS idle") ?:
 	       imp_poll(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "RE status");
 }
 
