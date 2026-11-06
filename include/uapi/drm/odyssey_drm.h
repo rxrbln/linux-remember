@@ -271,6 +271,9 @@ struct drm_odyssey_wait {
 /* GL pixel formats on WINDOW objects of the 8-byte layer (SCREEN depth 8):
  * the window's visual has depth in its pixel; ignored elsewhere */
 #define ODYSSEY_XFER_FLAG_DEPTH		0x10
+/* GL pixel formats on WINDOW objects of the 8-byte layer: the visual's colour
+ * is 4/4/4/4 (RGBA4 double with depth); refused on other objects and layers */
+#define ODYSSEY_XFER_FLAG_RGBA4		0x20
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */
