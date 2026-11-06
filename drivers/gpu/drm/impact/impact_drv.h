@@ -99,6 +99,10 @@ struct impact_chip {
 	u32 cmap_addr, cmap_data, cmap_status;
 	u32 ddc_s0, ddc_s1;
 	u32 hq_ucode, ge_ucode_data, ge_ucode_addr, ctxsw_port;
+	u32 hq_ucode_mask;	/* bits compared after the HQ microcode download */
+	u32 ge_readback;	/* GE verify readback, the second word 4 below */
+	bool ge_rb_wait;	/* status bit 18 before each readback pair (GIO) */
+	u32 cfifo_tok;		/* user port offset of 32-bit kernel command words */
 	u32 intr_status, intr_ack, intr_mask, intr_disable;
 	u32 r11030, r11038, r11058, r60008, r40088;	/* further HQ4 registers of GE bring-up */
 };
@@ -349,6 +353,7 @@ int impact_dcb_wait(struct impact_device *p, u32 limit);
 int impact_fifo_write(struct impact_device *p, const u64 *w, u32 n);
 void impact_fifo_cmd(struct impact_device *p, u64 w);
 void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v);
+void impact_fifo_tok(struct impact_device *p, u32 v);
 void impact_kport_cmd(struct impact_device *p, u64 w);
 void impact_kport_w32(struct impact_device *p, u32 lo, u32 v);
 void impact_hw_fault(struct impact_device *p, const char *what);

@@ -96,6 +96,8 @@ static const struct impact_chip impact_hq4 = {
 	.ddc_s0 = IMP4_DDC_S0,
 	.ddc_s1 = IMP4_DDC_S1,
 	.hq_ucode = IMP4_HQ_UCODE,
+	.hq_ucode_mask = 0xffffffff,
+	.ge_readback = 0x058230,
 	.ge_ucode_data = IMP4_GE_UCODE_DATA,
 	.ge_ucode_addr = IMP4_GE_UCODE_ADDR,
 	.ctxsw_port = IMP4_CTXSW_PORT,
@@ -120,8 +122,9 @@ static const struct impact_chip impact_hq4 = {
  * those offsets [T IP28 traces equal to IP30 access by access], water marks
  * 0x50020.. [T], FIFO-credit rule [S], interrupt status/acknowledge/enable
  * set/enable clear 0x50008/0x5000c/0x50018/0x5001c on GIO levels 1/2 [T],
- * DMA tables with the end word 0x50900 and none of the HQ4 words [T].
- * No DDC code exists for Indigo2.  The GE waits for its GIO sequences.
+ * DMA tables with the end word 0x50900 and none of the HQ4 words [T], GE
+ * bring-up, GFX_START and context switch of the GIO kernel (3D §10 [T IP28]).
+ * No DDC code exists for Indigo2.
  */
 static const struct impact_chip impact_hq3 = {
 	.name = "IMPACT (HQ3)",
@@ -166,6 +169,17 @@ static const struct impact_chip impact_hq3 = {
 	.intr_ack = 0x05000c,
 	.intr_mask = 0x050018,
 	.intr_disable = 0x05001c,
+	.ge = true,
+	.hq_ucode = 0x040000,
+	.hq_ucode_mask = 0x00ffffff,
+	.ge_ucode_data = 0x050040,
+	.ge_ucode_addr = 0x050044,
+	.ctxsw_port = IMP3_CTXSW,
+	.ge_readback = 0x050230,
+	.ge_rb_wait = true,
+	.cfifo_tok = 4,
+	.r11030 = IMP3_HQ_50010,
+	.r11038 = IMP3_HQ_50014,
 };
 #endif
 

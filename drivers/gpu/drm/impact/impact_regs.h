@@ -58,6 +58,17 @@
 #define IMP4_DDC_S0			0x073c08
 #define IMP4_DDC_S1			0x073c88
 
+/* HQ3 (Indigo2 GIO) registers of the GE paths, 3D reference §10.1 */
+#define IMP3_TOKEN			0x070084	/* 32-bit command words of the kernel [T] */
+#define IMP3_FLAGS			0x070008	/* bit 16 DMA write done [S] */
+#define IMP3_HQ_50010			0x050010	/* = IP30 0x11030 */
+#define IMP3_HQ_50014			0x050014	/* = IP30 0x11038 */
+#define IMP3_HQ_50108			0x050108
+#define IMP3_HQ_5010C			0x05010c
+#define IMP3_HQ_50110			0x050110
+#define IMP3_CTXSW			0x050050	/* MgrasCtxsw save request [T] */
+#define IMP3_TBL_END			0x050900	/* translation-table end word [T] */
+
 #define IMP4_FIFO_PARAMS		0x040000
 #define IMP4_HEART_40918		0x040918
 #define IMP4_HEART_40920		0x040920

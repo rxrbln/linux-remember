@@ -143,6 +143,12 @@ void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v)
 	imp_wr32(p, p->cfifo + lo, v);
 }
 
+/* 32-bit command word of the kernel: HQ3 0x70084, HQ4 the port itself (3D §10.5 [T]) */
+void impact_fifo_tok(struct impact_device *p, u32 v)
+{
+	imp_wr32(p, p->cfifo + p->chip->cfifo_tok, v);
+}
+
 void impact_fifo_cmd(struct impact_device *p, u64 w)
 {
 	imp_wr64(p, p->cfifo, w);
