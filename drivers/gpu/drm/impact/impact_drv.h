@@ -323,11 +323,18 @@ void impact_mtrace_fini(void);
 
 #define IMP_MT(op, size, off, v) \
 	do { if (unlikely(READ_ONCE(impact_mt_on))) impact_mtrace_rec(op, size, off, v); } while (0)
+extern bool impact_mt_live;
+void impact_mtrace_pre(u8 size, u32 off);
+#define IMP_MT_PRE(size, off) \
+	do { if (unlikely(READ_ONCE(impact_mt_live))) impact_mtrace_pre(size, off); } while (0)
 
 /* MMIO: the status registers only answer full-width reads (T2 fbdev fix) */
 static inline u32 imp_rd32(struct impact_device *p, u32 off)
 {
-	u32 v = __raw_readl(p->mmio + off);
+	u32 v;
+
+	IMP_MT_PRE(4, off);
+	v = __raw_readl(p->mmio + off);
 
 	barrier();
 	IMP_MT('R', 4, off, v);
@@ -336,7 +343,10 @@ static inline u32 imp_rd32(struct impact_device *p, u32 off)
 
 static inline u8 imp_rd8(struct impact_device *p, u32 off)
 {
-	u8 v = __raw_readb(p->mmio + off);
+	u8 v;
+
+	IMP_MT_PRE(1, off);
+	v = __raw_readb(p->mmio + off);
 
 	IMP_MT('R', 1, off, v);
 	return v;
@@ -344,7 +354,10 @@ static inline u8 imp_rd8(struct impact_device *p, u32 off)
 
 static inline u16 imp_rd16(struct impact_device *p, u32 off)
 {
-	u16 v = __raw_readw(p->mmio + off);
+	u16 v;
+
+	IMP_MT_PRE(2, off);
+	v = __raw_readw(p->mmio + off);
 
 	barrier();
 	IMP_MT('R', 2, off, v);

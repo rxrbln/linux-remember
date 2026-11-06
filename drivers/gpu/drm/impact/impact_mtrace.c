@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 
 #include "impact_drv.h"
@@ -21,6 +22,10 @@
 static unsigned int mmio_trace;
 module_param(mmio_trace, uint, 0444);
 MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init into debugfs impact/mmio_trace (bring-up diff against IRIX captures) (default 0: off)");
+
+static char *mmio_echo;
+module_param(mmio_echo, charp, 0444);
+MODULE_PARM_DESC(mmio_echo, "With mmio_trace: from the first marker containing this text on, echo every new trace entry and each read before it is issued at KERN_EMERG with a 20 ms pause (lock-up bisection over netconsole)");
 
 struct impact_mt_ent {
 	u64 val;		/* value, or the marker string */
@@ -39,6 +44,7 @@ static u32 impact_mt_head;
 static bool impact_mt_wrapped;
 static DEFINE_RAW_SPINLOCK(impact_mt_lock);
 static struct dentry *impact_mt_dir;
+bool impact_mt_live;
 
 static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 {
@@ -67,8 +73,26 @@ static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 		impact_mt_head = 0;
 		impact_mt_wrapped = true;
 	}
+	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+	if (impact_mt_live && op != 'M') {
+		pr_emerg("impact-drm: mt > %c%u 0x%06x 0x%llx\n", op, 8 * size, off, val);
+		mdelay(20);
+	}
+	return;
 out:
 	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+}
+
+/* live echo of a read before the bus access; a poll of one register only once */
+void impact_mtrace_pre(u8 size, u32 off)
+{
+	static u32 last = U32_MAX;
+
+	if (off == last)
+		return;
+	last = off;
+	pr_emerg("impact-drm: mt < R%u 0x%06x\n", 8 * size, off);
+	mdelay(20);
 }
 
 void impact_mtrace_rec(char op, u8 size, u32 off, u64 val)
@@ -125,6 +149,8 @@ void impact_mtrace_mark(const char *s)
 {
 	if (!impact_mt_on)
 		return;
+	if (mmio_echo && *mmio_echo && strstr(s, mmio_echo))
+		impact_mt_live = true;
 	impact_mt_echo(s);
 	impact_mt_put('M', 0, 0, (unsigned long)s, NULL);
 }
@@ -159,6 +185,7 @@ void impact_mtrace_stop(void)
 {
 	impact_mtrace_mark("phase: end");
 	WRITE_ONCE(impact_mt_on, false);
+	impact_mt_live = false;
 }
 
 static void *impact_mt_seq_start(struct seq_file *m, loff_t *pos)
