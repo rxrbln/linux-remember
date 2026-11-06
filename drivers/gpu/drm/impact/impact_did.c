@@ -546,10 +546,10 @@ out:
 }
 
 /*
- * mgrasCoalesceClip [S impact.so 0x55fac0, band details partly decoded]: a
- * top box T grown from the first hole downwards over holes starting at its
- * bottom and spanning its width, a bottom box B grown from the last one
- * upwards, X = H - T - B; X empty: {T, B}; X's extents inside H: {T, B,
+ * mgrasCoalesceClip [S impact.so 0x55fac0]: a top box T grown from the first
+ * hole downwards over holes starting at its bottom and spanning its width, a
+ * bottom box B grown likewise upwards from the last hole outside T's column,
+ * X = H - T - B; X empty: {T, B}; X one box or its extents inside H: {T, B,
  * extents}; else -1 (CID).  The three boxes are filled in either case.
  */
 static int impact_did_coalesce(const struct impact_box *h, u32 n, struct impact_box b[3])
@@ -562,8 +562,13 @@ static int impact_did_coalesce(const struct impact_box *h, u32 n, struct impact_
 	for (i = 1; i < n; i++)
 		if (h[i].y1 == b[0].y2 && h[i].x1 <= b[0].x1 && h[i].x2 >= b[0].x2)
 			b[0].y2 = h[i].y2;
-	b[1] = h[n - 1];
-	for (i = n - 1; i-- > 0;)
+	/* T down to the bottom: B starts at the last box outside T's column [S 0x55fb84, 0x55fecc] */
+	k = n - 1;
+	if (b[0].y2 >= h[n - 1].y2)
+		while (k && h[k].x1 == b[0].x1 && h[k].x2 == b[0].x2)
+			k--;
+	b[1] = h[k];
+	for (i = k; i-- > 0;)
 		if (h[i].y2 == b[1].y1 && h[i].x1 <= b[1].x1 && h[i].x2 >= b[1].x2)
 			b[1].y1 = h[i].y1;
 
