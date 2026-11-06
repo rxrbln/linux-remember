@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * SGI IMPACT (Octane): replay of IRIX's traced GE bring-up, GFX_INITIALIZE
- * to the end of MgrasStart's idle MgrasCtxsw, from the table that
+ * SGI IMPACT (Octane): replay of IRIX's traced board and GE bring-up,
+ * mgrasInitBoard's MgrasReset .. MgrasInitDMA and GFX_INITIALIZE to the end
+ * of MgrasStart's idle MgrasCtxsw, from the table that
  * tools/impact-gen-irixseq.py generates out of the IRIX reference: every
  * access in IRIX's order and width, writes IRIX derives from reads computed
  * from the reads made here, polls bounded on IRIX's register and mask.
@@ -24,6 +25,42 @@ u32 impact_sq_len(void)
 	return SQ_N;
 }
 
+/* index of the MARK entry named mark, or -1 */
+int impact_sq_find(const char *mark)
+{
+	u32 i, k;
+
+	for (i = 0; i < SQ_N; i++) {
+		const char *w = impact_irixseq[i].what;
+
+		if (impact_irixseq[i].op != SQ_MARK || !w)
+			continue;
+		for (k = 0; mark[k] && w[k] == mark[k]; k++)
+			;
+		if (!mark[k] && !w[k])
+			return i;
+	}
+	return -1;
+}
+
+static u32 sq_end(const struct impact_sq_run *r)
+{
+	return r->end ? r->end : SQ_N;
+}
+
+/* the value the last plain read of off in the replayed range returned */
+int impact_sq_read_of(const struct impact_sq_run *r, u32 off, u64 *v)
+{
+	u32 i;
+
+	for (i = sq_end(r); i-- > r->first;)
+		if (impact_irixseq[i].op == SQ_R && impact_irixseq[i].off == off) {
+			*v = r->val[i];
+			return 0;
+		}
+	return -ENOENT;
+}
+
 static u32 sq_be32(const u8 *b)
 {
 	return (u32)b[0] << 24 | (u32)b[1] << 16 | (u32)b[2] << 8 | b[3];
@@ -44,16 +81,19 @@ int impact_sq_check(const struct impact_sq_run *r)
 {
 	u32 i;
 
-	for (i = 0; i < SQ_N; i++) {
+	if (r->first >= sq_end(r) || sq_end(r) > SQ_N)
+		return -EINVAL;
+	for (i = r->first; i < sq_end(r); i++) {
 		const struct impact_sq *e = &impact_irixseq[i];
 
-		if (e->src >= (s16)i)
+		if (e->src >= (s16)i || (e->src >= 0 && e->src < (s16)r->first))
 			return -EINVAL;
-		if ((e->op == SQ_R || e->op == SQ_POLL_ZERO || e->op == SQ_POLL_CREDIT) && e->size > 4)
+		if ((e->op == SQ_R || e->op == SQ_POLL_ZERO || e->op == SQ_POLL_CREDIT || e->op == SQ_POLL_BELOW) &&
+		    e->size > 4)
 			return -EINVAL;
 		if ((e->op == SQ_HQ_IMAGE_W || e->op == SQ_HQ_IMAGE_R) && e->val != r->hq_words)
 			return -EINVAL;
-		if (e->op == SQ_GE_IMAGE && e->val != r->ge_words)
+		if (e->op == SQ_GE_IMAGE && e->val != (e->flags & SQF_PROBE ? r->probe_words : r->ge_words))
 			return -EINVAL;
 		if (e->op == SQ_GE_READBACK && e->val != sq_rb_pairs(r, e->arg))
 			return -EINVAL;
@@ -74,6 +114,8 @@ static bool sq_polled(const struct impact_sq *e, u64 v)
 {
 	if (e->op == SQ_POLL_CREDIT)
 		return ((((u32)v & 0x1f) + 1) >> 1) < e->val;
+	if (e->op == SQ_POLL_BELOW)
+		return (v & e->andm) < e->val;
 	return !(v & e->val);
 }
 
@@ -98,12 +140,13 @@ static int sq_poll(struct impact_sq_run *r, const struct impact_sq *e, u64 *v)
 static int sq_ge_image(struct impact_sq_run *r, const struct impact_sq *e, u64 *v)
 {
 	static const struct impact_sq busy = { .op = SQ_POLL_ZERO, .size = 4, .off = SQ_GE_BUSY, .val = 1 };
+	const u8 *img = e->flags & SQF_PROBE ? r->probe : r->ge;
 	u32 i;
 	int ret = 0;
 
 	r->ops->quiet(r->ctx, true);
 	for (i = 0; i < e->val && !ret; i++) {
-		r->ops->wr(r->ctx, e->off, 4, sq_be32(r->ge + 4 * i));
+		r->ops->wr(r->ctx, e->off, 4, sq_be32(img + 4 * i));
 		ret = sq_poll(r, &busy, v);
 	}
 	r->ops->quiet(r->ctx, false);
@@ -191,7 +234,7 @@ int impact_sq_replay(struct impact_sq_run *r)
 	u32 i;
 	int ret = 0;
 
-	for (i = 0; i < SQ_N && !ret; i++) {
+	for (i = r->first; i < sq_end(r) && !ret; i++) {
 		const struct impact_sq *e = &impact_irixseq[i];
 
 		r->at = i;
@@ -215,6 +258,7 @@ int impact_sq_replay(struct impact_sq_run *r)
 			break;
 		case SQ_POLL_ZERO:
 		case SQ_POLL_CREDIT:
+		case SQ_POLL_BELOW:
 			ret = sq_poll(r, e, &v);
 			break;
 		case SQ_HW:
@@ -235,6 +279,9 @@ int impact_sq_replay(struct impact_sq_run *r)
 			o->summary(r->ctx, "xwidget_reset", 0, 0, 0);
 			ret = o->xbow_reset(r->ctx);
 			break;
+		case SQ_XBOW_RESET_FB:
+			ret = o->xbow_reset_fb(r->ctx);
+			break;
 		case SQ_HQ_IMAGE_W:
 			sq_hq_image(r, e);
 			break;
@@ -245,7 +292,7 @@ int impact_sq_replay(struct impact_sq_run *r)
 			v = r->hq_bad;
 			break;
 		case SQ_GE_IMAGE:
-			ge_seen = true;
+			ge_seen |= !(e->flags & SQF_PROBE);
 			ret = sq_ge_image(r, e, &v);
 			break;
 		case SQ_GE_READBACK:

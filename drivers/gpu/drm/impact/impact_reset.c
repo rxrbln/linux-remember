@@ -118,6 +118,30 @@ int impact_xbow_reset_link(struct impact_device *p)
 }
 
 /*
+ * MgrasReset without switch info, as mgras_attach's mgrasInitBoard runs it
+ * (mgras_init.o 0x1354..0x1378 [S]): link control saved, link reset = 1,
+ * us_delay(1000), control back; no link status poll.
+ */
+int impact_xbow_reset_fallback(struct impact_device *p)
+{
+	u32 port = (p->mmio_phys >> 24) & 0xf, ctrl;
+	void __iomem *xb;
+
+	xb = ioremap(XBOW_PHYS, 0x400);
+	if (!xb)
+		return -ENOMEM;
+	ctrl = __raw_readl(xb + XB_LINK_CTRL(port));
+	IMP_MT('Y', 4, XB_LINK_CTRL(port), ctrl);
+	IMP_MT('X', 4, XB_LINK_RESET(port), 1);
+	__raw_writel(1, xb + XB_LINK_RESET(port));
+	udelay(1000);
+	IMP_MT('X', 4, XB_LINK_CTRL(port), ctrl);
+	__raw_writel(ctrl, xb + XB_LINK_CTRL(port));
+	iounmap(xb);
+	return 0;
+}
+
+/*
  * MgrasReset (IP30 mgras_init.o 0x1248 [S], T accesses) at probe: the Xbow
  * link reset, widget control = the saved word, MgrasInitDCBctrl, credit
  * poll, clock register 0x40000000, HQ config 0x108d, companion 0x765b900f.

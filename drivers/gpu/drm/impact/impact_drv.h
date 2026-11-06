@@ -194,6 +194,7 @@ struct impact_device {
 	u32 tram_mb;		/* MgrasGatherInfo info+0x2d: TRAM MiB per RSS [S] */
 	u32 board_class;	/* Product ID, info+0x28: 0/1 Indigo2 type, 2/3 Octane [I] */
 	u32 ge_rev;		/* GE revision (ge_rev=), 0: unknown */
+	u32 ge_probed;		/* GE revision the GE-alive program answered at probe, 0: not run */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
 	bool spec_unmap;	/* IP28: zap user mappings of objects the board writes */
@@ -520,6 +521,8 @@ void impact_widget_save(struct impact_device *p);
 void impact_dcb_ctrl(struct impact_device *p);
 int impact_xbow_reset_link(struct impact_device *p);
 int impact_board_reset(struct impact_device *p);
+int impact_xbow_reset_fallback(struct impact_device *p);
+int impact_board_init_irix(struct impact_device *p);
 void impact_gather_info(struct impact_device *p);
 u64 impact_heart_rd(u32 off);
 void impact_heart_wr(u32 off, u64 v);

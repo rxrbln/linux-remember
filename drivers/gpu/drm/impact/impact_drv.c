@@ -394,7 +394,7 @@ static void impact_board_info(struct impact_device *p)
 	p->num_ge = cfg & 3;
 	p->num_rss = max(p->num_ge, 1u);
 	p->board_class = cls;
-	p->ge_rev = ge_rev;
+	p->ge_rev = ge_rev ?: p->ge_probed;
 	if (cls == 1) {
 		rss = 1;
 	} else if (cls == 0) {
@@ -524,11 +524,18 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 		return -ENOMEM;
 	impact_widget_save(p);
 	mutex_init(&p->hw_lock);
-	/* ge_reset=1: MgrasReset first, so the board info below reads a reset board as IRIX's GatherInfo */
+	/*
+	 * ge_reset=1: mgrasInitBoard's MgrasReset .. MgrasInitDMA from the IRIX
+	 * table first, so the board info below reads a reset board as IRIX's
+	 * GatherInfo; the driver's MgrasReset when the table does not apply.
+	 */
 	if (impact_ge_reset && chip->xio) {
-		impact_mtrace_mark("phase: mgrasInitBoard");
 		PROBE_STEP("board reset");
-		ret = impact_board_reset(p);
+		ret = impact_board_init_irix(p);
+		if (ret == -ENODEV) {
+			impact_mtrace_mark("phase: mgrasInitBoard");
+			ret = impact_board_reset(p);
+		}
 		if (ret) {
 			drm_err(&p->drm, "board reset failed (%d), giving up\n", ret);
 			return ret;

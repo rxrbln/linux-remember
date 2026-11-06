@@ -18,6 +18,7 @@ struct impact_sq_ops {
 	void (*delay)(void *ctx, u32 us);
 	u64 (*now_us)(void *ctx);
 	int (*xbow_reset)(void *ctx);
+	int (*xbow_reset_fb)(void *ctx);
 	void (*wait_hq)(void *ctx, u32 bit, const char *what);
 	void (*mark)(void *ctx, const char *s);
 	void (*quiet)(void *ctx, bool on);
@@ -29,8 +30,9 @@ struct impact_sq_run {
 	const struct impact_sq_ops *ops;
 	void *ctx;
 	u64 sub[SQS_NR];
-	const u8 *hq, *ge;		/* big-endian microcode images */
-	u32 hq_words, ge_words;
+	const u8 *hq, *ge, *probe;	/* big-endian microcode images, probe: ge11_probe.bin */
+	u32 hq_words, ge_words, probe_words;
+	u32 first, end;			/* entries replayed: [first, end), end 0: to the last */
 	unsigned int verify;		/* ge_verify: 0 read only, 1 IRIX, 2 log, 3 noverify, 4 no readback */
 	bool start;			/* start the GEs and run GFX_START */
 	u32 poll_us;			/* bound of every poll */
@@ -40,6 +42,8 @@ struct impact_sq_run {
 };
 
 u32 impact_sq_len(void);
+int impact_sq_find(const char *mark);
+int impact_sq_read_of(const struct impact_sq_run *r, u32 off, u64 *v);
 int impact_sq_check(const struct impact_sq_run *r);
 int impact_sq_replay(struct impact_sq_run *r);
 
