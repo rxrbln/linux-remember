@@ -136,11 +136,6 @@ static const struct drm_display_mode odsy_fallback_mode_a2 = {
 		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
 };
 
-static bool odsy_buzz_a2(struct odsy_device *odsy)
-{
-	return odsy->buzz_major == 0 && odsy->buzz_minor == 2;
-}
-
 /*
  * What the X server refuses on widget revision 2 (VAR §5, T): the
  * 1280x1024_96s stereo format, and 1280x1024_60 with a 16-byte pixel set.
@@ -827,7 +822,8 @@ int odsy_kms_init(struct odsy_device *odsy)
 	struct drm_device *drm = &odsy->drm;
 	int ret;
 
-	odsy->keep_prom = odsy_prom_mode;
+	/* X's ConfigFb zeroes 0x2802/0x2803: the PROM's timing is gone, a mode load follows */
+	odsy->keep_prom = odsy_prom_mode && !odsy->configured;
 	if (!strcmp(odsy_monitor, "72hz")) {
 		if (odsy->buzz_major == 1) {
 			odsy->monitor72 = true;

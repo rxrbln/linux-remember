@@ -324,6 +324,7 @@ struct odsy_device {
 	bool keep_prom;			/* timing kept from the PROM until the first real mode set */
 	bool stereo;			/* the loaded video format has two eye fields */
 	bool monitor72;			/* monitor=72hz on Buzz B: built-in 1280x1024_72 console mode */
+	bool configured;		/* the driver issued X's ConfigFb (configfb=1) */
 	u32 prom_w, prom_h;
 	u32 scan_base, scan_pitch16, scan_depth;	/* DBE 0x2801, 0x2807, 0x2809 */
 	u32 cur_w, cur_h;
@@ -404,6 +405,12 @@ int odsy_poll_level(struct odsy_device *odsy, u32 n);
 int odsy_kport_write(struct odsy_device *odsy, const u32 *w, u32 n);
 int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n);
 int odsy_dbe_write(struct odsy_device *odsy, u32 reg, u32 val);
+
+/* widget revision 2: Buzz A minor 2 (variants reference §5) */
+static inline bool odsy_buzz_a2(const struct odsy_device *odsy)
+{
+	return odsy->buzz_major == 0 && odsy->buzz_minor == 2;
+}
 int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
 int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
 u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);

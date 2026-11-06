@@ -82,6 +82,54 @@ static u32 depth_bytes(u32 code)
 	return 0;
 }
 
+static bool odsy_configfb = true;
+module_param_named(configfb, odsy_configfb, bool, 0444);
+MODULE_PARM_DESC(configfb, "Configure the display set as IRIX's X server (16 bytes per pixel), else keep the PROM's (default on)");
+
+/*
+ * BRDMGRconfigFb as Xsgi requests it without a timing table (variants
+ * reference §3.1, §5; MEM §1.2): {1280, 1024, 16, 0}, {1280, 720, 16, 0} on
+ * widget revision 2, extra code 1 (hardware accumulation table) on 128 MiB.
+ * odsyConfigFb's stream (X start, x-scene, T): DFIFO level poll, then
+ * 0x2800 overlay, 0x2801 main, 0x2802 0, 0x2803 0, 0x2807 pitch, 0x2809 depth.
+ */
+static int odsy_config_fb(struct odsy_device *odsy)
+{
+	u32 w = 1280, h = odsy_buzz_a2(odsy) ? 720 : 1024, cols = tile_cols(w), code = 3;
+	u32 rows = DIV_ROUND_UP(h, TILE_PX), ovl, s[12];
+	int ret;
+
+	ovl = ALIGN(ODSY_FB_BASE_UNIT + cols * rows * TILE_PX * TILE_PX * depth_bytes(code) / ODSY_UNIT,
+		    0x800);
+	s[0] = DBE_HDR(3, DBE_OVL_BASE, 1);
+	s[1] = ovl;
+	s[2] = DBE_HDR(3, DBE_MAIN_BASE, 1);
+	s[3] = ODSY_FB_BASE_UNIT;
+	s[4] = DBE_HDR(3, DBE_WIDTH, 1);
+	s[5] = 0;
+	s[6] = DBE_HDR(3, DBE_HEIGHT, 1);
+	s[7] = 0;
+	s[8] = DBE_HDR(3, DBE_PITCH, 1);
+	s[9] = cols;
+	s[10] = DBE_HDR(3, DBE_DEPTH, 1);
+	s[11] = code;
+	mutex_lock(&odsy->hw_lock);
+	ret = odsy_dbe_stream(odsy, s, ARRAY_SIZE(s));
+	mutex_unlock(&odsy->hw_lock);
+	if (ret)
+		return ret;
+	odsy->configured = true;
+	odsy->scan_base = ODSY_FB_BASE_UNIT;
+	odsy->scan_pitch16 = cols;
+	odsy->scan_depth = code;
+	odsy->ovl_base = ovl;
+	odsy->prom_w = w;
+	odsy->prom_h = h;
+	drm_info(&odsy->drm, "display set configured as %ux%u/16/%u (X server's ConfigFb)\n",
+		 w, h, odsy->mem_bytes == SZ_128M ? 1 : 0);
+	return 0;
+}
+
 /*
  * The display set is the PROM's ConfigFb (DBE 0x2801 main base, 0x2807
  * pitch in tiles, 0x2809 depth code; not rewritten).  The extras have no
@@ -95,14 +143,23 @@ int odsy_mm_init(struct odsy_device *odsy)
 	u32 bpp, rows, cols, ovl_rd;
 	u64 units, main, ovl, ovl_end, ext0, ext_size, end;
 	struct odsy_bo *bo;
-	int i, code;
+	int i, code, ret;
 
-	odsy->scan_base = odsy_dbe_read(odsy, DBE_MAIN_BASE);
-	odsy->scan_pitch16 = odsy_dbe_read(odsy, DBE_PITCH);
-	odsy->scan_depth = odsy_dbe_read(odsy, DBE_DEPTH);
-	ovl_rd = odsy_dbe_read(odsy, DBE_OVL_BASE);
-	odsy->prom_w = odsy_dbe_read(odsy, DBE_WIDTH);
-	odsy->prom_h = odsy_dbe_read(odsy, DBE_HEIGHT);
+	if (odsy_configfb) {
+		ret = odsy_config_fb(odsy);
+		if (ret)
+			drm_warn(&odsy->drm, "ConfigFb stream failed (%d), PROM display set kept\n", ret);
+	}
+	if (odsy->configured) {
+		ovl_rd = odsy->ovl_base;
+	} else {
+		odsy->scan_base = odsy_dbe_read(odsy, DBE_MAIN_BASE);
+		odsy->scan_pitch16 = odsy_dbe_read(odsy, DBE_PITCH);
+		odsy->scan_depth = odsy_dbe_read(odsy, DBE_DEPTH);
+		ovl_rd = odsy_dbe_read(odsy, DBE_OVL_BASE);
+		odsy->prom_w = odsy_dbe_read(odsy, DBE_WIDTH);
+		odsy->prom_h = odsy_dbe_read(odsy, DBE_HEIGHT);
+	}
 	if (odsy->scan_base != ODSY_FB_BASE_UNIT || !odsy->scan_pitch16 || odsy->scan_pitch16 > 256) {
 		drm_warn(&odsy->drm, "display set reads base %x pitch %x, ConfigFb layout assumed\n",
 			 odsy->scan_base, odsy->scan_pitch16);
