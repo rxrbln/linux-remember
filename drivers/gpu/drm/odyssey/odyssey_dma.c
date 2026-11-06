@@ -489,21 +489,23 @@ static const struct odsy_tex_words odsy_tex_table[] = {
 
 /* X server TrueColor PutImage/GetImage on board memory (X ref) */
 /*
- * X TrueColor PutImage/GetImage DMA words per display set depth code (X ref:
- * 8223305a / 3201004c / 3301004c, traced on the 16-byte set only).  Other
- * sets: entries pending traces; the 16-byte words are used with a warning.
+ * X TrueColor PutImage/GetImage DMA words per display set depth code: w4
+ * bits 19..16 follow 0x2809, all other words are equal (X ref, 16 bytes;
+ * variants reference §5b, 8 bytes, T).  No X trace exists at 32 bytes: the
+ * 16-byte words are used there with a warning.
  */
 struct odsy_ximage {
 	u32 depth_code, fmt, to_board, to_host;
 };
 
 static const struct odsy_ximage odsy_ximage_words[] = {
+	{ 2, 0x8222305a, 0x3201004c, 0x3301004c },
 	{ 3, 0x8223305a, 0x3201004c, 0x3301004c },
 };
 
 void odsy_ximage(struct odsy_device *odsy, bool to_host, u32 *fmt, u32 *dir)
 {
-	const struct odsy_ximage *x = &odsy_ximage_words[0];
+	const struct odsy_ximage *x = &odsy_ximage_words[ARRAY_SIZE(odsy_ximage_words) - 1];
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(odsy_ximage_words); i++)
