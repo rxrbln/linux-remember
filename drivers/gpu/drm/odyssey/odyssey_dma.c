@@ -733,8 +733,13 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	dma_sync_sgtable_for_device(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
 	mutex_lock(&odsy->submit_lock);
 	odsy_dma_retire(odsy);
-	ret = 0;
-	if (gl_path)
+	/*
+	 * The ports run independently: the user batches using the object
+	 * first; windows and the screen objects alias the main layer: all.
+	 */
+	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, bo->win || bo->screen ?
+			      odsy->emitted[ODSY_PORT_USER] : bo->last_use[ODSY_PORT_USER], -1);
+	if (!ret && gl_path)
 		ret = odsy_select(odsy, bo->screen ? NULL : bo, bo->screen ? NULL : bo,
 				  sel, false);
 	if (ret) {
