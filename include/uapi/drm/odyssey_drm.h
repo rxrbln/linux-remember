@@ -50,6 +50,12 @@ extern "C" {
 #define ODYSSEY_PARAM_UCODE		0x04	/* 1: Buzz microcode loaded, 3D usable */
 #define ODYSSEY_PARAM_MAX_SUBMIT_DW	0x05	/* largest command stream per submission */
 #define ODYSSEY_PARAM_DUAL_CHANNEL	0x06	/* 1: DCD dual channel option board */
+/*
+ * Buzz revision from the widget ID bits 31..28 (variants reference §1):
+ * major << 8 | minor, major 0 = Buzz A (ID 1..3, minor = ID), 1 = Buzz B
+ * (ID 9..15, minor = ID - 8); other IDs report major 0, minor = ID.
+ */
+#define ODYSSEY_PARAM_BUZZ		0x07
 
 struct drm_odyssey_getparam {
 	__u32 param;
