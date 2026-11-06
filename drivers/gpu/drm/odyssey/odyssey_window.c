@@ -103,32 +103,42 @@ void odsy_window_fini(struct odsy_device *odsy)
 	flush_work(&odsy->swap_work);
 }
 
-/* highest free DID first, away from the low DIDs X loads display modes into; 1 is the pbuffer's */
+static u32 odsy_did_reserved(struct odsy_device *odsy);
+
+/* rrm's order: the lowest free DID above the reserved start table (variants §5f, T) */
 static int odsy_did_alloc(struct odsy_device *odsy)
 {
 	unsigned long flags;
 	int d;
 
 	spin_lock_irqsave(&odsy->flip_lock, flags);
-	for (d = ODSY_NDID - 1; d > 0; d--)
+	for (d = odsy_did_reserved(odsy); d < ODSY_NDID; d++)
 		if (!(odsy->did_map & BIT(d)))
 			break;
-	if (d > 0)
+	if (d < ODSY_NDID)
 		odsy->did_map |= BIT(d);
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
-	return d > 0 ? d : -ENOSPC;
+	return d < ODSY_NDID ? d : -ENOSPC;
+}
+
+/* the visual's full TrueColor word (variants §5f, T; the 32-byte set untraced: the 16-byte word) */
+static u32 odsy_window_mode(struct odsy_device *odsy, u32 flags)
+{
+	if (flags & ODYSSEY_WINDOW_RGBA4)
+		return ODSY_DPY_MODE_RGBA4;
+	return odsy->scan_depth == 2 ? ODSY_DPY_MODE_TC : ODSY_DPY_MODE_TC_DB16;
 }
 
 /*
- * gf_OdsySetDisplayMode (S, 0x2900 write T): DBE 0x2900 + d = the mode with
- * bit 30 (B shown) clear, and the state set to A at once with +0x10cc.
+ * gf_OdsySetDisplayMode: op 7 DBE 0x2900 + d = mode, A shown (T); the
+ * state is only reset (+0x10cc) when a former window left the DID on B (S).
  */
-static void odsy_did_setup(struct odsy_device *odsy, int d)
+static void odsy_did_setup(struct odsy_device *odsy, int d, u32 mode)
 {
 	mutex_lock(&odsy->hw_lock);
-	/* gf_OdsySetDisplayMode: opcode 7 (x-scene, x-gl-share: 0x7a400001 000001a0, T) */
-	odsy_dbe_op7(odsy, DBE_DPY_MODE(d), ODSY_DPY_MODE_GL & ~0x40000000);
-	odsy_wr(odsy, ODSY_SWAP_CLR, BIT(d));
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(d), mode);
+	if (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(d))
+		odsy_wr(odsy, ODSY_SWAP_CLR, BIT(d));
 	mutex_unlock(&odsy->hw_lock);
 }
 
@@ -141,10 +151,11 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 
 	if (!drm_is_current_master(file))
 		return -EACCES;
-	if (a->flags & ~(ODYSSEY_WINDOW_DOUBLE | ODYSSEY_WINDOW_STEREO) || a->size || a->pad ||
+	if (a->flags & ~(ODYSSEY_WINDOW_DOUBLE | ODYSSEY_WINDOW_STEREO | ODYSSEY_WINDOW_RGBA4) ||
+	    a->size || a->pad ||
 	    !a->width || !a->height || a->width > 4096 || a->height > 4096)
 		return -EINVAL;
-	/* stereo is the video format (coverage audit §9.4): DID mode 0x1a0 as mono */
+	/* stereo is the video format (coverage audit §9.4): the DID mode as mono */
 	if (a->flags & ODYSSEY_WINDOW_STEREO && !READ_ONCE(odsy->stereo))
 		return -EINVAL;
 	if (!odsy->screen[0])
@@ -165,7 +176,7 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 			kfree(bo);
 			return ret;
 		}
-		odsy_did_setup(odsy, win->did);
+		odsy_did_setup(odsy, win->did, odsy_window_mode(odsy, a->flags));
 	}
 	win->flags = a->flags;
 	win->x = a->x;
@@ -1012,39 +1023,57 @@ void odsy_black_cmap(struct odsy_device *odsy)
 	kvfree(b);
 }
 
-/* BRDMGRsetDpyMode at X start (MEM §2b.3, variants §5a: x-scene, V6 identical, T) */
+/* reserved DIDs of the start table: 0..0x13 on the 8-byte set, 0..0x17 else (variants §5f, T) */
+static u32 odsy_did_reserved(struct odsy_device *odsy)
+{
+	return odsy->scan_depth == 2 ? 0x14 : 0x18;
+}
+
+/*
+ * BRDMGRsetDpyMode at X start (MEM §2b.3, variants §5a/§5d, T): DIDs
+ * 0..0x0e are common, 0x0f.. hold the layer's double-buffered and stereo
+ * visuals (5 on the 8-byte set, 9 else).
+ */
 void odsy_dpy_mode_table(struct odsy_device *odsy)
 {
 	static const u32 main_did[] = {
 		0x4b5f00, 0x4b5f10, 0x4b5f20, 0x4b5f30, 0x4b5100, 0x4b5c00, 0x4b4600, 0x520e00,
-		0x4b59a6, 0x4b57a6, 0x5215a6, 0x5213a6, 0x600da6, 0x521590, 0x4b5f01, 0x965101,
-		0x965c01, 0x964601, 0x9659a7, 0x9657a7, 0x9655a6, 0x9653a6, 0xa40da6, 0x964e00,
+		0x4b59a6, 0x4b57a6, 0x5215a6, 0x5213a6, 0x600da6, 0x521590, 0x4b5f01,
+	};
+	static const u32 db8[] = { 0x521101, 0x521c01, 0x520601, 0x5219a7, 0x5217a7 };
+	static const u32 db16[] = {
+		0x965101, 0x965c01, 0x964601, 0x9659a7, 0x9657a7, 0x9655a6, 0x9653a6, 0xa40da6, 0x964e00,
 	};
 	static const u32 ovl_did[] = { 0xa1, 0xa9, 0xb1, 0xbb, 0xc3 };
-	u32 i;
+	bool b8 = odsy->scan_depth == 2;
+	const u32 *db = b8 ? db8 : db16;
+	u32 i, ndb = b8 ? ARRAY_SIZE(db8) : ARRAY_SIZE(db16);
 
 	mutex_lock(&odsy->hw_lock);
 	for (i = 0; i < ARRAY_SIZE(main_did); i++)
 		odsy_dbe_op7(odsy, DBE_DPY_MODE(i), main_did[i]);
+	for (i = 0; i < ndb; i++)
+		odsy_dbe_op7(odsy, DBE_DPY_MODE(ARRAY_SIZE(main_did) + i), db[i]);
 	for (i = 0; i < ARRAY_SIZE(ovl_did); i++)
 		odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_OVL_DID + i), ovl_did[i]);
 	mutex_unlock(&odsy->hw_lock);
-	odsy->did0_mode = false;
+	odsy->root_db_mode = false;
 }
 
 /*
- * Full-screen flips toggle DID 0: the first flip to B loads the display mode
- * the vendor uses for a flipped TrueColor 24 window (0x1a0, MEM §2b.3); the
- * PROM's word (odysseyfb 0x905215a6) may already show B (hardware question).
+ * Full-screen flips toggle the root's DID (I: the vendor never flips the
+ * root): before the first flip it gets the layer's double-buffered TrueColor
+ * word, which on the 8-byte set is the root word itself (variants §5f).
  */
 void odsy_root_flip_mode(struct odsy_device *odsy)
 {
-	if (odsy->did0_mode)
+	if (odsy->root_db_mode)
 		return;
 	mutex_lock(&odsy->hw_lock);
-	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_ROOT_DID), ODSY_DPY_MODE_GL);
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_ROOT_DID),
+		     odsy->scan_depth == 2 ? ODSY_DPY_MODE_TC : ODSY_DPY_MODE_TC_DB16);
 	mutex_unlock(&odsy->hw_lock);
-	odsy->did0_mode = true;
+	odsy->root_db_mode = true;
 }
 
 /* the vendor keeps a client unmapped until its swap completed */

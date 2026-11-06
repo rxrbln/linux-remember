@@ -293,9 +293,15 @@ static int odsy_probe(struct platform_device *pdev)
 	ret = odsy_mm_init(odsy);
 	if (ret)
 		goto err_i2c;
-	/* as X init's odsyClearPlanes: every pixel to the root DID; our ConfigFb set gets X's start sequence */
-	if (!odsy->configured)
+	/*
+	 * The PROM set keeps the boot DID modes (0x4b5e00): X start's mode table
+	 * for the root DID, then X init's odsyClearPlanes; our ConfigFb set gets
+	 * X's whole start sequence at the first mode set.
+	 */
+	if (!odsy->configured) {
+		odsy_dpy_mode_table(odsy);
 		odsy_did_clear_screen(odsy);
+	}
 	ret = odsy_kms_init(odsy);
 	if (ret)
 		goto err_mm;

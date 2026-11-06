@@ -145,10 +145,12 @@
 #define ODSY_HWCTX_MAX		0x7e	/* CreateDDRN ids 0..0x7e (S), 0x7f SaveHwShadow */
 
 #define DBE_DPY_MODE(d)		(0x2900 + (d))	/* per-DID display mode (MEM §2a.3) */
-#define ODSY_DPY_MODE_GL	0x1a0	/* double-buffered GL window, A shown (T) */
-#define ODSY_DPY_MODE_TC	0x5215a6	/* TrueColor root, gamma ramp LUT 0x1a00 (Xsgi DID 0x0a, T) */
+/* TrueColor display modes, LUT 0x1a00 = gamma ramp (variants §5f, T) */
+#define ODSY_DPY_MODE_TC	0x5215a6	/* 8888: root, single, 8-byte double */
+#define ODSY_DPY_MODE_TC_DB16	0x9655a6	/* 8888 double of the 16-byte layout */
+#define ODSY_DPY_MODE_RGBA4	0x4b59a6	/* 4444 double + depth, both layouts */
 #define ODSY_NDID		32	/* DIDs that are swap slots */
-#define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
+#define ODSY_ROOT_DID		0x0a	/* the TrueColor root and X's windows (T) */
 #define ODSY_OVL_DID		32	/* first overlay DID, X's overlay visual (T) */
 #define ODSY_PBUF_DID		1	/* SetReservedID (pbuffer, T); 32..39 overlay */
 #define ODSY_MAX_RECTS		4096	/* clip rectangles per window / paint */
@@ -170,7 +172,7 @@
 
 #define ODSY_UNIT		16	/* bytes per board address unit (MEM §1.1) */
 #define ODSY_FB_BASE_UNIT	0x2000	/* ConfigFb main base (MEM §1.2) */
-#define ODSY_SWAP_SLOT		0	/* first swap slot (T: gl-retrace, x-gl-share) */
+#define ODSY_SWAP_SLOT		ODSY_ROOT_DID	/* KMS flips toggle the root's DID (I) */
 #define ODSY_GAMMA_SIZE		4096	/* 12-bit channel values of the 0x1a00 ramp */
 #define ODSY_FLAGS_FATAL	0x39f02587	/* odsyFlagInterrupt teardown mask (T) */
 #define ODSY_FLAGS_ENABLE	0x79e4259e	/* +0x1034 at init (T) */
@@ -362,7 +364,7 @@ struct odsy_device {
 	u32 extra_code;			/* ConfigFb extra code of the reserved extras */
 	u32 extra_base[ODYSSEY_SCREEN_EXTRAS];	/* entries 3..6 (units), 0 absent */
 	bool clip_dirty;		/* a client batch wrote 0x10840/0x10841/0x1204b */
-	bool did0_mode;			/* 0x1a0 loaded into DID 0 for root flips */
+	bool root_db_mode;		/* the root DID holds the double-buffered mode for flips */
 
 	/* board memory pool after the frame buffer set */
 	struct drm_mm mm;

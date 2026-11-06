@@ -90,6 +90,7 @@ struct drm_odyssey_getparam {
 
 #define ODYSSEY_WINDOW_DOUBLE		0x1	/* double buffered */
 #define ODYSSEY_WINDOW_STEREO		0x2	/* left and right buffers */
+#define ODYSSEY_WINDOW_RGBA4		0x4	/* 4/4/4/4 colour (depth 12 visual) */
 
 #define ODYSSEY_GEM_TYPE_COLOR		0x0	/* colour buffer (render target) */
 #define ODYSSEY_GEM_TYPE_DEPTH		0x1	/* depth / stencil buffer */
