@@ -547,9 +547,13 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	if (impact_ge_reset && chip->xio) {
 		PROBE_STEP("board reset + raster back end");
 		mutex_lock(&p->hw_lock);
-		if (!impact_board_reset(p))
-			impact_raster_init(p, true);
+		ret = impact_board_reset(p) ?: impact_raster_init(p, true);
 		mutex_unlock(&p->hw_lock);
+		/* a dead raster back end hangs the bus on the first DMA: stop here */
+		if (ret) {
+			drm_err(&p->drm, "board reset failed (%d), giving up\n", ret);
+			return ret;
+		}
 	}
 	PROBE_STEP("vc3 cursor reset");
 	impact_vc3_cursor_reset(p);
