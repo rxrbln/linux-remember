@@ -352,7 +352,8 @@ struct odsy_device {
 	bool sel_valid;
 	u32 sel_s, sel_d, sel_r;
 	struct odsy_bo *sel_draw, *sel_read;	/* identity only, cleared when freed */
-	bool sel_win;			/* the selected draw drawable was a window */
+	bool sel_win;			/* a window clip and origin are loaded, also after
+					 * the select was invalidated (transfers) */
 	u32 sel_serial;
 	struct list_head windows;
 	struct list_head windows_dead;	/* under flip_lock */

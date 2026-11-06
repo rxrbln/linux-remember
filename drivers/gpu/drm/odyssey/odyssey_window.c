@@ -521,7 +521,7 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 	w[n++] = r;
 	if (win)
 		n += odsy_clip_push(odsy, draw, read, d, r, w + n);
-	else if (odsy->sel_valid && odsy->sel_win)
+	else if (odsy->sel_win)
 		n += odsy_clip_reset(odsy, draw, w + n);
 	ret = odsy_fence_room(odsy, ODSY_PORT_KERNEL);
 	if (!ret)
@@ -530,6 +530,7 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 		ret = odsy_fence_emit(odsy, ODSY_PORT_KERNEL, NULL);
 	if (ret) {
 		odsy->sel_valid = false;
+		odsy->sel_win |= win;
 		return ret;
 	}
 	odsy->sel_valid = true;
