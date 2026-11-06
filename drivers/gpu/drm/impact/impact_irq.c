@@ -20,7 +20,7 @@
 
 static bool irq;
 module_param(irq, bool, 0444);
-MODULE_PARM_DESC(irq, "HEART interrupts for retrace and HQ status [S MgrasSetHQ4IntrVectors] (default off: vblank timer)");
+MODULE_PARM_DESC(irq, "Interrupts for retrace and HQ status: Octane HEART vectors [S MgrasSetHQ4IntrVectors], Indigo2 GIO levels 1/2 [S MgrasSetGioVectors, T handlers] (default off: vblank timer)");
 
 #define IMPACT_IRQ_GENERAL	0
 #define IMPACT_IRQ_LOWATER	1
@@ -193,13 +193,17 @@ int impact_irq_init(struct impact_device *p)
 
 	for (i = 0; i < 4; i++)
 		p->irq[i] = -1;
-	if (irq)
-		drm_info(&p->drm, "irq=1 needs the Octane (HEART), using the vblank timer\n");
+	if (!irq)
+		return 0;
+	if (p->chip->irq == IMPACT_IRQ_GIO)
+		return impact_gio_irq_init(p);
+	drm_info(&p->drm, "irq=1: no interrupt connection for this board, using the vblank timer\n");
 	return 0;
 }
 
 void impact_irq_fini(struct impact_device *p)
 {
+	impact_gio_irq_fini(p);
 	p->irq_ok = false;
 }
 #endif

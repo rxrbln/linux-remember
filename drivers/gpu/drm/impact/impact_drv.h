@@ -189,6 +189,7 @@ struct impact_device {
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
 	int gio_slot;		/* GIO slot (0 graphics, 1 expansion), -1: XIO */
+	int gio_irq;		/* the slot's GIO level 1 line (gio_device irq) */
 	bool rss_pio;		/* IP22: kernel RSS set-up by PIO at rss + 4 * reg */
 	u32 cfifo_hw;		/* CFIFO high water written by impact_rss_init */
 
@@ -406,8 +407,12 @@ void impact_irq_retrace_enable(struct impact_device *p, bool on);
 /* impact_gio.c: HPC3 and GIO interrupts of Indigo2 boards */
 #ifdef IMPACT_GIO
 void impact_gio_vstate_wait(struct impact_device *p);
+int impact_gio_irq_init(struct impact_device *p);
+void impact_gio_irq_fini(struct impact_device *p);
 #else
 static inline void impact_gio_vstate_wait(struct impact_device *p) { }
+static inline int impact_gio_irq_init(struct impact_device *p) { return 0; }
+static inline void impact_gio_irq_fini(struct impact_device *p) { }
 #endif
 
 /* impact_mode.c */

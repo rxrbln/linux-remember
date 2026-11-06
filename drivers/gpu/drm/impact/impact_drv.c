@@ -118,8 +118,9 @@ static const struct impact_chip impact_hq4 = {
  * §7): DCB devices 0x10000 below the Octane's, mode setting with clock
  * register values 0x40000000/0x60000000 and no PCD, DIDs, gamma and CMAP at
  * those offsets [T IP28 traces equal to IP30 access by access], water marks
- * 0x50020.. [T], FIFO-credit rule [S].  No DDC code exists for Indigo2.
- * Interrupts and the GE wait for their GIO sequences.
+ * 0x50020.. [T], FIFO-credit rule [S], interrupt status/acknowledge/enable
+ * set/enable clear 0x50008/0x5000c/0x50018/0x5001c on GIO levels 1/2 [T].
+ * No DDC code exists for Indigo2.  The GE waits for its GIO sequences.
  */
 static const struct impact_chip impact_hq3 = {
 	.name = "IMPACT (HQ3)",
@@ -144,7 +145,7 @@ static const struct impact_chip impact_hq3 = {
 	.hq_cfg1 = 0x050114,
 	.pools = 4,
 	.pp1_upload = 0x6200,
-	.irq = IMPACT_IRQ_NONE,
+	.irq = IMPACT_IRQ_GIO,
 	.timing = true,
 	.dids = true,
 	.xmap_mode = true,
@@ -159,6 +160,10 @@ static const struct impact_chip impact_hq3 = {
 	.cmap_addr = 0x060c30,
 	.cmap_data = 0x060d18,
 	.cmap_status = 0x061208,
+	.intr_status = 0x050008,
+	.intr_ack = 0x05000c,
+	.intr_mask = 0x050018,
+	.intr_disable = 0x05001c,
 };
 #endif
 
@@ -396,7 +401,8 @@ static void impact_chip_report(struct impact_device *p)
 }
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
-			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot)
+			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot,
+			int gio_irq)
 {
 	struct impact_device *p;
 	int ret;
@@ -412,6 +418,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->chip = chip;
 	p->noncoherent = noncoherent;
 	p->gio_slot = gio_slot;
+	p->gio_irq = gio_irq;
 	p->rss_pio = gio_slot >= 0 && IS_ENABLED(CONFIG_SGI_IP22);
 	/* MgrasInitHQ: IP28 0x20, IP22 0x24, - 2 * ip22_bufpio_adjustment when > 0 [T/S] */
 	p->cfifo_hw = chip->fifo_val[0];
@@ -510,7 +517,7 @@ static int impact_xio_probe(struct platform_device *pdev)
 	else
 		return -ENODEV;
 	/* page table entries are 32-bit 4 KiB frame numbers (3D §5.2) */
-	return impact_probe(&pdev->dev, &impact_hq4, phys, false, DMA_BIT_MASK(44), -1);
+	return impact_probe(&pdev->dev, &impact_hq4, phys, false, DMA_BIT_MASK(44), -1, -1);
 }
 
 static void impact_xio_remove(struct platform_device *pdev)
@@ -554,7 +561,7 @@ static int impact_gio_probe(struct gio_device *gdev, const struct gio_device_id 
 		return -EBUSY;
 	gio_set_master(gdev);
 	ret = impact_probe(&gdev->dev, &impact_hq3, gdev->resource.start, true,
-			   DMA_BIT_MASK(32), gdev->slotno);
+			   DMA_BIT_MASK(32), gdev->slotno, gdev->irq);
 	return ret;
 }
 
