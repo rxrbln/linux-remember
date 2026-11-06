@@ -75,6 +75,8 @@ struct drm_odyssey_getparam {
  * a display ID (swap slot) and a swap parity in the kernel; front and back
  * are picked by the buffer select the kernel emits for SUBMIT, a swap is
  * DRM_ODYSSEY_SWAP.  x, y, width, height: the window on the screen.
+ * ODYSSEY_WINDOW_STEREO windows only while the CRTC runs a stereo video
+ * format (DRM_ODYSSEY_SCREEN flags), else -EINVAL.
  */
 #define ODYSSEY_GEM_DOMAIN_SYSTEM	0x1
 #define ODYSSEY_GEM_DOMAIN_BOARD	0x2
@@ -154,7 +156,8 @@ struct drm_odyssey_ctx_destroy {
 
 /*
  * Logical draw buffers (SetDrawBuffer request m); the kernel maps them to
- * the physical buffers with the draw window's parity.
+ * the physical buffers with the draw window's parity.  On a stereo video
+ * format the right buffers are the right eye (memory reference 2a.1).
  */
 #define ODYSSEY_BUF_FRONT_LEFT		0x1
 #define ODYSSEY_BUF_FRONT_RIGHT		0x2
@@ -257,6 +260,8 @@ struct drm_odyssey_wait {
 #define ODYSSEY_XFER_FLAG_FRONT		0x2
 /* GL UNPACK_SWAP_BYTES: the board swaps (host layout bit 10), to the board only */
 #define ODYSSEY_XFER_FLAG_SWAP_BYTES	0x4
+/* GL pixel formats: the right eye buffer; refused (-EINVAL) until its descriptor bit is traced */
+#define ODYSSEY_XFER_FLAG_RIGHT		0x8
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */
@@ -285,8 +290,12 @@ struct drm_odyssey_xfer {
  * and pitch (entries 3 and 4 are the 24-bit accumulation buffer, texture
  * reference §5).  extra_code 0 none, 1 entries 3 and 4, 2 entries 3..6;
  * extra_base[k] / extra_pitch16[k] belong to entry 3 + k, 0 if absent.
+ *
+ * flags at the time of the call: ODYSSEY_SCREEN_STEREO while the CRTC runs a
+ * stereo video format (two eye fields, coverage audit §9.4).
  */
 #define ODYSSEY_SCREEN_EXTRAS		4
+#define ODYSSEY_SCREEN_STEREO		0x1
 
 struct drm_odyssey_screen {
 	__u32 front_handle;	/* out */
@@ -298,7 +307,7 @@ struct drm_odyssey_screen {
 	__u32 extra_code;	/* out: ConfigFb extra code 0, 1, 2 */
 	__u32 extra_base[ODYSSEY_SCREEN_EXTRAS];	/* out: board address, 16-byte units */
 	__u32 extra_pitch16[ODYSSEY_SCREEN_EXTRAS];	/* out: 16-pixel tile columns */
-	__u32 pad;
+	__u32 flags;		/* out: ODYSSEY_SCREEN_* */
 };	/* 64 bytes */
 
 /*
