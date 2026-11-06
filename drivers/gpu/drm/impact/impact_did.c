@@ -161,16 +161,16 @@ static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode)
 	}
 	if (i == 1000)
 		dev_warn_once(p->dev, "XMAP index 8 never ready, writing the DID mode anyway\n");
-	p->xmap_index = (did & 0x1f) << 2;
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, p->xmap_index);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, (did & 0x1f) << 2);
 	imp_wr32(p, c->xmap + (did < 32 ? IMP_XMAP_MAIN_MODE : IMP_XMAP_OVL_MODE), mode & ~BIT(30));
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
 /*
  * MgrasRetraceHandler [S 0x368..0x37c, T values]: one 32-bit mask per 32
- * DIDs, bit set = second buffer shown, then the XMAP index byte of the
- * other users back [T disp-20261106/did-a-gl].  slots: free FIFO entries,
+ * DIDs, bit set = second buffer shown, then XMAP index 0: the Octane DDX
+ * never writes the shadow the handler restores (X reference §0.1 D5 [T]),
+ * and every kernel XMAP access holds swap_lock.  slots: free FIFO entries,
  * 5 at the retrace, 7 for an immediate change [S].  Caller holds swap_lock.
  */
 void __impact_did_show(struct impact_device *p, u32 slots)
@@ -191,7 +191,7 @@ void __impact_did_show(struct impact_device *p, u32 slots)
 	imp_wr32(p, c->xmap + IMP_XMAP_BUF_SELECT, mask);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
 	imp_wr32(p, c->xmap + IMP_XMAP_BUF_SELECT, 0);
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, p->xmap_index);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 }
 
 static int impact_did_cmp_y(const void *a, const void *b)

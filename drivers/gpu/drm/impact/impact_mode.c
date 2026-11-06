@@ -102,7 +102,6 @@ void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v)
 	unsigned long flags;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
-	p->xmap_index = idx;
 	imp_wr8(p, p->chip->xmap + IMP_XMAP_INDEX, idx);
 	imp_wr32(p, p->chip->xmap + reg, v);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
@@ -300,7 +299,6 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_dcb_wait(p, 8);
 	spin_lock_irqsave(&p->swap_lock, flags);
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
-	p->xmap_index = 1;
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
 	imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 0x48);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
@@ -476,13 +474,14 @@ void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, 
 }
 
 /*
- * CMAP load as mgrasStoreColors/mgrasBlackCmap do it (X reference §9c.2 [T
- * stream, S loop]): FIFO level 0, then per burst of 32 entries XMAP DIB
- * index 4 = DIBTopScan twice, FIFO 0, ready bit 3 of 0x71208 polled until set
- * [S loop, M value, meaning open], the burst's address twice, DIBTopScan |
- * 0x4000, FIFO 0; per entry swab16(bank << 8 | index) to 0x70c30 and
- * R << 24 | G << 16 | B << 8 to 0x70d18, FIFO 0 before every third entry of a
- * burst; DIBTopScan twice at the end.  Called with hw_lock held.
+ * CMAP load as the kernel's MgrasSetColors (private 0x6d670023, the Octane
+ * DDX's path; X reference §0.1 D3, §9c.2, DIR §7.5 [T IP30 and IP28 kernel]):
+ * FIFO level 0, then per burst of 32 entries XMAP DIB index 4 = DIBTopScan
+ * twice, FIFO 0, ready bit 3 of 0x71208 polled until set [M value, meaning
+ * open], swab16(bank << 8 | index) of the burst's first entry twice to
+ * 0x70c30, DIBTopScan | 0x4000, FIFO 0; per entry R << 24 | G << 16 | B << 8
+ * to 0x70d18 with the address incrementing [I], FIFO 0 before every third
+ * entry of a burst; DIBTopScan twice at the end.  Called with hw_lock held.
  */
 static void impact_cmap_topscan(struct impact_device *p, u32 v)
 {
@@ -511,7 +510,6 @@ void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n)
 		} else if (!(i % 32 % 3)) {
 			impact_dcb_wait(p, 1);
 		}
-		imp_wr16(p, p->chip->cmap_addr, swab16(addr + i));
 		imp_wr32(p, p->chip->cmap_data, rgb[i] & 0xffffff00);
 	}
 	impact_cmap_topscan(p, top);

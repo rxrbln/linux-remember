@@ -254,7 +254,6 @@ struct impact_device {
 	u32 dib_topscan;	/* XMAP DIB index 4 of the mode */
 	bool cmap;		/* CMAP writes enabled (cmap=1) */
 	u64 did_stack;		/* DID_SET count, stacking order of overlaps */
-	u8 xmap_index;		/* XMAP index byte outside the retrace, under swap_lock */
 	u16 did_frame[2];	/* DID frame tables (VC3 reg 4/5) */
 	u16 did_heap[3];	/* table-0 line list halves */
 	u16 did_lines;
