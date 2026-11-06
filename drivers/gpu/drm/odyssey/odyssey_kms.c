@@ -551,8 +551,16 @@ static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
 static void odsy_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct odsy_device *odsy = to_odsy(crtc->dev);
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 
 	drm_crtc_vblank_off(crtc);
+	/*
+	 * A mode set that stays on the PROM's timing needs no blank: unblanking
+	 * without a timing load writes DAC_Cntrl back from a DBE read whose
+	 * hardware value is unknown (X's start left the screen dark).
+	 */
+	if (odsy->keep_prom && cs->enable && odsy_is_prom_mode(odsy, &cs->mode))
+		return;
 	odsy_blank(odsy, true);
 }
 
