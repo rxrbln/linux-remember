@@ -459,11 +459,11 @@ static int odsy_dma_queue(struct odsy_device *odsy, struct odsy_dma_op *op)
 	return ret;
 }
 
-/* contiguous host buffer (the KMS staging buffer), waits for completion */
-int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
-			  dma_addr_t bus, u64 *seq)
+/* contiguous host buffer from bus (size bytes, transfer at off), waits for completion */
+static int odsy_dma_contig(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			   dma_addr_t bus, size_t size, u64 off, u64 *seq)
 {
-	struct odsy_host h = { .bus = bus, .size = odsy->stage_size };
+	struct odsy_host h = { .bus = bus, .size = size };
 	struct odsy_dma_op *op;
 	int ret;
 
@@ -473,7 +473,7 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 	op = kzalloc(sizeof(*op), GFP_KERNEL);
 	if (!op)
 		return -ENOMEM;
-	ret = odsy_dma_prepare(odsy, d, &h, bus - odsy->stage_bus, op);
+	ret = odsy_dma_prepare(odsy, d, &h, off, op);
 	if (ret) {
 		odsy_dma_op_free(odsy, op);
 		return ret;
@@ -493,6 +493,53 @@ int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc 
 		odsy->dma_stuck = true;
 		drm_err(&odsy->drm, "DMA completion token %llu not written (slot %04x), uploads stopped\n",
 			*seq, ((u16 *)odsy->hwr)[ODSY_SLOT_KERNEL]);
+	}
+	return ret;
+}
+
+/* the KMS staging buffer */
+int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
+			  dma_addr_t bus, u64 *seq)
+{
+	return odsy_dma_contig(odsy, d, odsy->stage_bus, odsy->stage_size, bus - odsy->stage_bus,
+			       seq);
+}
+
+/*
+ * A new pool object gets zeros: the PMM's eviction restore words (MEM 1.4,
+ * mm-2026-11-05 evict, T) from a zeroed host buffer, rows of 512 4-byte
+ * words at board pitch 0x20, format 00013002, direction 32010000, the
+ * start row counting from the object base.  Objects are 16 KiB aligned,
+ * so the last row may run past the object end, not into the next one.
+ */
+#define ODSY_ZERO_ROW		2048
+#define ODSY_ZERO_BYTES		(128 * ODSY_ZERO_ROW)
+
+int odsy_dma_zero(struct odsy_device *odsy, struct odsy_bo *bo)
+{
+	const u32 rows = DIV_ROUND_UP(bo->node.size * ODSY_UNIT, ODSY_ZERO_ROW);
+	struct odsy_xfer_desc d = {
+		.board_base = bo->node.start, .pitch16 = ODSY_ZERO_ROW / 4 / 16,
+		.width = ODSY_ZERO_ROW / 4, .fmt = 0x00013002, .dir = 0x32010000,
+		.host_pitch = ODSY_ZERO_ROW,
+	};
+	u32 r0;
+	u64 seq;
+	int ret = 0;
+
+	if (rows > 0xffff)
+		return -EINVAL;
+	mutex_lock(&odsy->mm_lock);
+	if (!odsy->zero)
+		odsy->zero = dmam_alloc_coherent(odsy->drm.dev, ODSY_ZERO_BYTES, &odsy->zero_bus,
+						 GFP_KERNEL);
+	mutex_unlock(&odsy->mm_lock);
+	if (!odsy->zero)
+		return -ENOMEM;
+	for (r0 = 0; r0 < rows && !ret; r0 += ODSY_ZERO_BYTES / ODSY_ZERO_ROW) {
+		d.y = r0;
+		d.height = min_t(u32, rows - r0, ODSY_ZERO_BYTES / ODSY_ZERO_ROW);
+		ret = odsy_dma_contig(odsy, &d, odsy->zero_bus, ODSY_ZERO_BYTES, 0, &seq);
 	}
 	return ret;
 }

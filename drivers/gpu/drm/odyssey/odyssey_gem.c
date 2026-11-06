@@ -323,7 +323,10 @@ int odsy_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *f
 	bo->cpp = a->cpp;
 	bo->board_base = bo->node.start;
 	bo->pitch16 = cols;
-	ret = drm_gem_handle_create(file, &bo->base, &a->handle);
+	/* no client sees board memory another one left */
+	ret = odsy_dma_zero(odsy, bo);
+	if (!ret)
+		ret = drm_gem_handle_create(file, &bo->base, &a->handle);
 	drm_gem_object_put(&bo->base);
 	return ret;
 }

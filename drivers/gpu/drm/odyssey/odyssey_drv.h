@@ -323,6 +323,8 @@ struct odsy_device {
 	void *stage;
 	dma_addr_t stage_bus;
 	size_t stage_size;
+	void *zero;			/* zeroed host buffer of new pool objects */
+	dma_addr_t zero_bus;
 
 	struct odsy_i2c i2c[2];
 	bool compositor;
@@ -486,6 +488,7 @@ struct odsy_xfer_desc {
 };
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
+int odsy_dma_zero(struct odsy_device *odsy, struct odsy_bo *bo);
 void odsy_dma_retire(struct odsy_device *odsy);
 void odsy_ximage(struct odsy_device *odsy, bool to_host, u32 *fmt, u32 *dir);
 void odsy_dma_kick(struct odsy_device *odsy);
