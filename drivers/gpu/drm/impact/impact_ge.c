@@ -392,6 +392,9 @@ static void impact_ge_initialize(struct impact_device *p)
 		p->board_dead = true;
 		return;
 	}
+	/* IRIX's GFX_INITIALIZE goes on with MgrasInitHQ; GatherInfo's board accesses (XMAP config, RE read) here too [I] */
+	if (impact_ge_reset && c->xio)
+		impact_gather_info(p);
 	impact_hq_init(p, p->num_ge);
 	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
 	impact_dma_restart(p);

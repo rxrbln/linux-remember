@@ -478,6 +478,7 @@ extern bool impact_ge_reset;
 void impact_widget_save(struct impact_device *p);
 void impact_dcb_ctrl(struct impact_device *p);
 int impact_board_reset(struct impact_device *p);
+void impact_gather_info(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */

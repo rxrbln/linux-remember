@@ -626,11 +626,11 @@ static int impact_sync_pprdrams(struct impact_device *p)
  * 0x15e = 0 and the RE4 revision read 0x2c578.  The MCO probe and the GE
  * diagnostic (ge_probe=1 on the GE path) are not run here.
  */
-static void impact_gather_info(struct impact_device *p, u32 cfg)
+void impact_gather_info(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
 	struct impact_ccr cc = { .p = p };
-	u32 re;
+	u32 cfg = 0x8073f | ((p->num_rss - 1) & 3) << 20, re;
 
 	impact_dcb_ctrl(p);
 	imp_rd32(p, 0);
@@ -675,7 +675,7 @@ int impact_raster_init(struct impact_device *p, bool board)
 	int ret;
 
 	if (board) {
-		impact_gather_info(p, cfg);
+		impact_gather_info(p);
 		impact_hq_init(p, 0);
 		impact_dma_reset_irix(p);
 		impact_dcb_ctrl(p);

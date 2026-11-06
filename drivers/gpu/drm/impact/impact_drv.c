@@ -522,9 +522,18 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	if (!p->mmio)
 		return -ENOMEM;
 	impact_widget_save(p);
+	mutex_init(&p->hw_lock);
+	/* ge_reset=1: MgrasReset first, so the board info below reads a reset board as IRIX's GatherInfo */
+	if (impact_ge_reset && chip->xio) {
+		PROBE_STEP("board reset");
+		ret = impact_board_reset(p);
+		if (ret) {
+			drm_err(&p->drm, "board reset failed (%d), giving up\n", ret);
+			return ret;
+		}
+	}
 	p->cfifo = chip->cfifo_vendor && vendor_port ? chip->cfifo_vendor : chip->cfifo;
 
-	mutex_init(&p->hw_lock);
 	spin_lock_init(&p->swap_lock);
 	init_waitqueue_head(&p->swap_wq);
 	PROBE_STEP("fence init");
@@ -546,11 +555,11 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->did0_probe = p->did0_mode;
 
 	/* ge_reset=1: mgrasInitBoard's MgrasReset and the raster back end before anything else */
-	/* with ge=1 the GE path resets and trains the board (GFX_INITIALIZE, GFX_START) */
-	if (impact_ge_reset && chip->xio && !impact_ge_wanted(p)) {
-		PROBE_STEP("board reset + raster back end");
+	/* ge_reset=1: mgrasInitBoard's bring-up after the reset at probe start, with ge=1 as well */
+	if (impact_ge_reset && chip->xio) {
+		PROBE_STEP("raster back end after the board reset");
 		mutex_lock(&p->hw_lock);
-		ret = impact_board_reset(p) ?: impact_raster_init(p, true);
+		ret = impact_raster_init(p, true);
 		mutex_unlock(&p->hw_lock);
 		/* a dead raster back end hangs the bus on the first DMA: stop here */
 		if (ret) {
