@@ -31,7 +31,7 @@ MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (s
 
 static unsigned int ge_verify = 1;
 module_param(ge_verify, uint, 0444);
-MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay); 3 no verify, 0xd0 then the start as IRIX's mgras_noverify (default 1)");
+MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay); 3 no verify, 0xd0 then the start as IRIX's mgras_noverify; 4 the verify's writes and clock holds without the readback (default 1)");
 
 static bool ge_peek;
 module_param(ge_peek, bool, 0444);
@@ -399,8 +399,12 @@ static void impact_ge_initialize(struct impact_device *p)
 		return;
 	}
 	impact_hq_init(p, p->num_ge);
-	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
-	impact_dma_restart(p);
+	/*
+	 * MgrasInitDMA's words only (IP30 [T]); the kernel pool table and its
+	 * 0x000e0100 ready wait, which IRIX's GFX_INITIALIZE does not send, come
+	 * after GFX_START.  Then MgrasInitDCBctrl, the enables and flow registers.
+	 */
+	impact_dma_reset_irix(p);
 	impact_dcb_ctrl(p);
 	/* MgrasSetHQ4IntrVectors, the enables, the HEART flow set-up (3D §3.3.2 [T order]) */
 	impact_irq_vectors(p);
@@ -503,6 +507,7 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
 
 	ret = impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd1);
 	for (pass = 0; pass < 2 && !ret; pass++) {
+		impact_mtrace_mark(pass ? "GE11 verify: pass 1" : "GE11 verify: pass 0");
 		ret = impact_ge11_w(p, a, 0x200000 + pass);
 		if (ret)
 			break;
@@ -515,6 +520,11 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
 		ret = impact_ge11_wait(p);
 		udelay(20);
 		impact_mtrace_quiet(true);
+		/* ge_verify=4: IRIX's verify writes and clock holds, no readback (it hangs XIO after a reset) */
+		if (ge_verify == 4) {
+			impact_mtrace_quiet(false);
+			continue;
+		}
 		for (k = 0; k < 2 * pass && !ret; k++)
 			ret = impact_ge11_pair(p, &v);
 		for (k = 0; k < n / 2 && !ret; k++) {
@@ -624,6 +634,7 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 		imp_rd32(p, c->hq_cfg0);
 		imp_wr32(p, c->hq_cfg1, c2 | 0x40);
 		udelay(25);
+		impact_mtrace_mark(g ? "GE11: GE1 image" : "GE11: GE0 image");
 		ret = impact_ge11_w(p, a, 0x00200000);
 		impact_mtrace_quiet(true);
 		for (i = 0; i < fw->size / 4 && !ret; i++)
@@ -658,6 +669,7 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 			failed++;
 			continue;
 		}
+		impact_mtrace_mark("GE11: start words");
 		if (ge_start)
 			ret = impact_ge11_run(p, fw, a, d, x);
 	}
@@ -746,6 +758,7 @@ static int impact_ge_init_hw(struct impact_device *p)
 	const char *set;
 	char name[3][40];
 	u32 i;
+	bool initialized = false;
 	int ret;
 
 	if (!ge || !p->chip->ge)
@@ -796,6 +809,7 @@ static int impact_ge_init_hw(struct impact_device *p)
 		impact_mtrace_mark("phase: GFX_INITIALIZE");
 		impact_trace(p, "ge: initialize", true);
 		impact_ge_initialize(p);
+		initialized = true;
 		if (p->board_dead)
 			ret = -EIO;
 		impact_mtrace_mark("phase: GFX_DOWNLOAD hq3");
@@ -824,6 +838,9 @@ static int impact_ge_init_hw(struct impact_device *p)
 		if (ret)
 			p->ge.ge_loaded = false;
 	}
+	/* the kernel bounce pool table back after GFX_INITIALIZE's MgrasInitDMA */
+	if (initialized && p->chip->xio && !p->board_dead && impact_kpool_install(p))
+		drm_warn(&p->drm, "kernel DMA pool table not reinstalled\n");
 	if (p->ge.ge_loaded && p->ge.eram_free) {
 		drm_mm_init(&p->ge.eram_mm, 0x10000 - p->ge.eram_free, p->ge.eram_free);
 		p->ge.eram_init = true;

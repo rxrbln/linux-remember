@@ -403,6 +403,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 int impact_dma_init(struct impact_device *p);
 int impact_dma_restart(struct impact_device *p);
 void impact_dma_reset_irix(struct impact_device *p);
+int impact_kpool_install(struct impact_device *p);
 void impact_dma_fini(struct impact_device *p);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		       size_t size, u64 owner, bool board_writes);

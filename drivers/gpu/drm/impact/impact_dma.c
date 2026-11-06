@@ -192,7 +192,7 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	return ret;
 }
 
-static int impact_kpool_install(struct impact_device *p)
+int impact_kpool_install(struct impact_device *p)
 {
 	u32 n = p->kpool_size >> IMP_DMA_PAGE_SHIFT, i;
 	int ret;

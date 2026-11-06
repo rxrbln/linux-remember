@@ -9,6 +9,8 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -72,11 +74,50 @@ void impact_mtrace_rec(char op, u8 size, u32 off, u64 val)
 	impact_mt_put(op, size, off, val);
 }
 
+/*
+ * A marker also goes out at KERN_EMERG with the last 16 accesses before it
+ * and a 5 ms pause, so netconsole holds the last phase before a lock-up; at
+ * most 50 markers per second are echoed.
+ */
+static void impact_mt_echo(const char *s)
+{
+	static unsigned long window;
+	static unsigned int count;
+	struct impact_mt_ent last[16];
+	unsigned long flags;
+	u32 i, n = 0, idx;
+
+	if (time_after(jiffies, window + HZ)) {
+		window = jiffies;
+		count = 0;
+	}
+	if (++count > 50)
+		return;
+	raw_spin_lock_irqsave(&impact_mt_lock, flags);
+	idx = impact_mt_head;
+	for (i = 0; i < ARRAY_SIZE(last); i++) {
+		if (!idx && !impact_mt_wrapped)
+			break;
+		idx = (idx ? idx : mmio_trace) - 1;
+		if (impact_mt[idx].op == 'M')
+			break;
+		last[n++] = impact_mt[idx];
+	}
+	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+	while (n--)
+		pr_emerg("impact-drm: mt   %c%u 0x%06x 0x%llx x%u\n", last[n].op, 8 * last[n].size,
+			 last[n].off, last[n].val, last[n].count);
+	pr_emerg("impact-drm: mt M %s\n", s);
+	mdelay(5);
+}
+
 /* s must be a string literal: the pointer is kept */
 void impact_mtrace_mark(const char *s)
 {
-	if (impact_mt_on)
-		impact_mt_put('M', 0, 0, (unsigned long)s);
+	if (!impact_mt_on)
+		return;
+	impact_mt_echo(s);
+	impact_mt_put('M', 0, 0, (unsigned long)s);
 }
 
 /* Bulk loops (microcode words, CCR) are not recorded, only their access count */
