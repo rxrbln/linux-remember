@@ -89,7 +89,7 @@
 #define IMP_VC3_RAM			0x190
 
 #define IMP_VC3_FRAMETAB		0x00
-#define IMP_VC3_CURSOR_X		0x02	/* [I] MgrasPositionCursor */
+#define IMP_VC3_CURSOR_X		0x02	/* MgrasPositionCursor: position - hotspot + 31 [S] */
 #define IMP_VC3_CURSOR_Y		0x03
 #define IMP_VC3_DIDFRAME0		0x04
 #define IMP_VC3_DIDFRAME1		0x05

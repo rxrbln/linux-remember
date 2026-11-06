@@ -27,11 +27,7 @@
 
 static bool cursor;
 module_param(cursor, bool, 0444);
-MODULE_PARM_DESC(cursor, "VC3 hardware cursor (image layout T, position offset I) (default off)");
-
-static bool cursor_colors;
-module_param(cursor_colors, bool, 0444);
-MODULE_PARM_DESC(cursor_colors, "Program cursor colours through the CMAP (address form I, ready bit M) (default off)");
+MODULE_PARM_DESC(cursor, "VC3 hardware cursor (sequence T, position transform S; colours with cmap=1, ARGB to two colours I) (default off)");
 
 /*
  * XRGB8888 converted on upload; RGBX8888 is the board word 0x00BBGGRR in
@@ -196,20 +192,41 @@ static int impact_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic
 						   DRM_PLANE_NO_SCALING, true, true);
 }
 
-/* CMAP entries 0x1cfd fg / 0x1cfe bg (X §8) through the mgrasStoreColors sequence */
-static void impact_cursor_color(struct impact_device *p, u16 entry, u32 rgb)
+/* MgrasWriteBfifo batch, the Octane DDX's cursor path: credit level 0, then the VC3 words (X §0.5, §8 [T]) */
+static void impact_cursor_vc3(struct impact_device *p, u8 reg, u16 data)
 {
-	u32 w = rgb << 8;
-
-	mutex_lock(&p->hw_lock);
-	impact_cmap_write(p, entry, &w, 1);
-	mutex_unlock(&p->hw_lock);
+	impact_dcb_wait(p, 1);
+	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)reg << 24 | (u32)data << 8);
 }
 
+/*
+ * MgrasPositionCursor [S mgras_retrace.o 0x14cc, T words]: VC3 reg 2/3 =
+ * (position - hotspot + 31) & 0xffff after one credit poll (IP30 limit 7,
+ * GIO 5).  crtc_x/y are already position - hotspot; the VC3 coordinate is
+ * the image's last pixel [I].  The field-stereo branch (board +0x750 ==
+ * 0x10) is not ported (no stereo modes).
+ */
+static void impact_cursor_move(struct impact_device *p, int x, int y)
+{
+	impact_dcb_wait(p, 7);
+	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
+		 (u32)IMP_VC3_CURSOR_X << 24 | (u32)(u16)(x + 31) << 8);
+	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
+		 (u32)IMP_VC3_CURSOR_Y << 24 | (u32)(u16)(y + 31) << 8);
+}
+
+/*
+ * mgrasDisplayCursor (X §8, Octane DDX through the kernel [T]): reg 0x1d =
+ * 0, SRAM address 0x400, 128 halfwords (plane 0 = source & mask, then plane
+ * 1 = ~source & mask, 2 halfwords per row, leftmost pixel in bit 15) with a
+ * level-0 credit poll per 8, reg 1 = 0x400, reg 0x1d = 3, then CMAP entries
+ * 0x1cfd..0x1cff = foreground, background, 0 in one load.  An ARGB image
+ * becomes two colours: alpha >= 0x80 shows, bright pixels foreground [I].
+ */
 static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pitch)
 {
 	u16 img[128];
-	u32 r, x, fg = 0, bg = 0xffffff;
+	u32 r, x, rgb[3] = { 0, 0xffffff00, 0 };
 	int i;
 
 	memset(img, 0, sizeof(img));
@@ -223,30 +240,30 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 			if ((v >> 24) < 0x80)
 				continue;
 			lum = ((v >> 16) & 0xff) * 3 + ((v >> 8) & 0xff) * 6 + (v & 0xff);
-			/* plane 0 = source & mask, plane 1 = ~source & mask (X §8 trace) */
 			if (lum >= 1280) {
 				img[r * 2 + x / 16] |= bit;
-				fg = v & 0xffffff;
+				rgb[0] = v << 8;
 			} else {
 				img[64 + r * 2 + x / 16] |= bit;
-				bg = v & 0xffffff;
+				rgb[1] = v << 8;
 			}
 		}
 	}
 
-	impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0000);
-	impact_vc3_write(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
+	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
+	impact_cursor_vc3(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
 	for (i = 0; i < ARRAY_SIZE(img); i++) {
 		if (!(i % 8))
-			impact_dcb_wait(p, 7);
+			impact_dcb_wait(p, 1);
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, img[i]);
 	}
-	impact_vc3_write(p, 0x01, IMP_VC3_CURSOR_SRAM);
-	if (cursor_colors && p->chip->cmap) {
-		impact_cursor_color(p, 0x1cfd, fg);
-		impact_cursor_color(p, 0x1cfe, bg);
+	impact_cursor_vc3(p, 0x01, IMP_VC3_CURSOR_SRAM);
+	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
+	if (p->cmap) {
+		mutex_lock(&p->hw_lock);
+		impact_cmap_write(p, IMPACT_CMAP_CURSOR << 8 | 0xfd, rgb, 3);
+		mutex_unlock(&p->hw_lock);
 	}
-	impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0003);
 }
 
 static void impact_cursor_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -260,21 +277,20 @@ static void impact_cursor_atomic_update(struct drm_plane *plane, struct drm_atom
 	if (!drm_dev_enter(&p->drm, &idx))
 		return;
 	if (!ps->fb || !ps->visible) {
-		impact_vc3_write(p, IMP_VC3_CURSOR_CTL, 0x0001);
+		impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 		goto out;
 	}
+	impact_cursor_move(p, ps->crtc_x, ps->crtc_y);
 	if (ps->fb != old->fb || !old->visible)
 		impact_cursor_load(p, shadow->data[0].vaddr, ps->fb->pitches[0]);
-	/* MgrasPositionCursor writes a transformed coordinate [I: screen position as is] */
-	impact_vc3_write(p, IMP_VC3_CURSOR_X, clamp(ps->crtc_x, 0, 0xffff));
-	impact_vc3_write(p, IMP_VC3_CURSOR_Y, clamp(ps->crtc_y, 0, 0xffff));
 out:
 	drm_dev_exit(idx);
 }
 
+/* mgrasCursorOn(off): reg 0x1d = 0 [T] */
 static void impact_cursor_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
-	impact_vc3_write(to_impact(plane->dev), IMP_VC3_CURSOR_CTL, 0x0001);
+	impact_cursor_vc3(to_impact(plane->dev), IMP_VC3_CURSOR_CTL, 0x0000);
 }
 
 static const struct drm_plane_helper_funcs impact_cursor_helper_funcs = {
