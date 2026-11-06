@@ -128,6 +128,9 @@ struct impact_ge {
 	u32 *symbols;		/* .u bytes 0x2c..0x82b, IMPACT_GE_SYMBOLS words */
 };
 
+/* SYMBOL_LOCATION index of the .u word at byte offset off */
+#define IMPACT_SYM(off)		(((off) - 0x2c) / 4)
+
 #define IMPACT_ERAM_RES		8	/* resource variables per context (MgrasPrivate 0x6304) [S] */
 
 struct impact_device {

@@ -24,7 +24,7 @@ MODULE_PARM_DESC(modeset, "Program generated timings (MgrasSetTiming) for modes 
 
 static bool cmap;
 module_param(cmap, bool, 0444);
-MODULE_PARM_DESC(cmap, "CMAP writes: TrueColor ramp in bank 0x1d at probe, C8 screen palette in bank 0x11, CMAP_LOAD [T X-server sequence, I kernel offsets, M ready bit] (default off)");
+MODULE_PARM_DESC(cmap, "CMAP writes (X reference §9c sequence [T], ready bit meaning open): TrueColor ramp in bank 0x1d at probe, C8 screen palette in bank 0x11, CMAP_LOAD (default off)");
 
 static bool sync_polarity;
 module_param(sync_polarity, bool, 0444);
@@ -472,36 +472,45 @@ void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, 
 }
 
 /*
- * CMAP writes as mgrasBlackCmap/mgrasStoreColors do them [T sequence of the
- * X server, did-a-x; kernel offsets = X + 0x10000 I, ready bit 3 of 0x71208
- * M]: XMAP DIB index 4 = topscan twice, ready read, the first address twice,
- * topscan | 0x4000, then per entry the byte-swapped address (bank << 8 |
- * index) and R << 24 | G << 16 | B << 8, a DCB wait every three entries,
- * topscan twice at the end.  Called with hw_lock held.
+ * CMAP load as mgrasStoreColors/mgrasBlackCmap do it (X reference §9c.2 [T
+ * stream, S loop]): FIFO level 0, then per burst of 32 entries XMAP DIB
+ * index 4 = DIBTopScan twice, FIFO 0, ready bit 3 of 0x71208 polled until set
+ * [S loop, M value, meaning open], the burst's address twice, DIBTopScan |
+ * 0x4000, FIFO 0; per entry swab16(bank << 8 | index) to 0x70c30 and
+ * R << 24 | G << 16 | B << 8 to 0x70d18, FIFO 0 before every third entry of a
+ * burst; DIBTopScan twice at the end.  Called with hw_lock held.
  */
+static void impact_cmap_topscan(struct impact_device *p, u32 v)
+{
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, v);
+	impact_xmap_write(p, 4, IMP_XMAP_DIB, v);
+}
+
 void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n)
 {
-	u32 top = p->dib_topscan, i;
+	u32 top = p->dib_topscan, i, k;
 
-	impact_dcb_wait(p, 8);
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
-	impact_dcb_wait(p, 8);
-	for (i = 0; i < 1000 && !(imp_rd8(p, IMP4_CMAP_STATUS) & 8); i++)
-		cpu_relax();
-	if (i == 1000)
-		dev_warn_once(p->dev, "CMAP ready bit never set, writing anyway\n");
-	imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr));
-	imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr));
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, top | 0x4000);
+	impact_dcb_wait(p, 1);
 	for (i = 0; i < n; i++) {
-		if (!(i % 3))
-			impact_dcb_wait(p, 6);
+		if (!(i % 32)) {
+			impact_dcb_wait(p, 1);
+			impact_cmap_topscan(p, top);
+			impact_dcb_wait(p, 1);
+			for (k = 0; k < 1000 && !(imp_rd8(p, IMP4_CMAP_STATUS) & 8); k++)
+				cpu_relax();
+			if (k == 1000)
+				dev_warn_once(p->dev, "CMAP ready bit never set, writing anyway\n");
+			imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
+			imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
+			impact_xmap_write(p, 4, IMP_XMAP_DIB, top | 0x4000);
+			impact_dcb_wait(p, 1);
+		} else if (!(i % 32 % 3)) {
+			impact_dcb_wait(p, 1);
+		}
 		imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
 		imp_wr32(p, IMP4_CMAP_DATA, rgb[i] & 0xffffff00);
 	}
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
-	impact_xmap_write(p, 4, IMP_XMAP_DIB, top);
+	impact_cmap_topscan(p, top);
 }
 
 /* mgrasBlackCmap's TrueColor bank: entry k = k << 24 | k << 16 | k << 8 [T] */
@@ -552,7 +561,7 @@ int impact_ioctl_cmap_load(struct drm_device *drm, void *data, struct drm_file *
 	if (args->pad || !args->count || args->bank > 31 || args->start > 32 * 256 ||
 	    args->count > 32 * 256)
 		return -EINVAL;
-	/* a 12-bit map: index bits 11:8 add to the bank [I] */
+	/* a 12-bit map: address = bank base + index, a plain sum (X §9c.2 [T]) */
 	first = args->bank + (args->start >> 8);
 	last = args->bank + ((args->start + args->count - 1) >> 8);
 	if (last > 31)

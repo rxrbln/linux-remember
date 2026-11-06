@@ -468,7 +468,8 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	struct impact_bo *rbo = ctx->bound_read ? to_impact_bo(ctx->bound_read) : bo;
 	bool pbuf = bo && bo->bank >= 2;
 	struct impact_pane_key k[2];
-	u32 back[2], s[44], n = 0, i, w, h, tag;
+	u32 back[2], s[44], n = 0, i, w, h;
+	const u32 *sym;
 	int ret;
 
 	back[0] = impact_pane(p, bo, &k[0]);
@@ -486,18 +487,19 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 
 	/*
 	 * 0x7c08 {4, 12}: (index, value, tag) triples, 3n rounded up to even words.
-	 * Tags are GE addresses: traced 0x318/0x28c/0x28e/0x288 with hq3.u, whose
-	 * blockxy start is 0x28e; they move with the .u (+0x8c for HQ4 [S]).
+	 * The tags are the vendor MakeCurrent list's (HQ4 client 0x318/0x28c/0x28e/
+	 * 0x288, hq3.u client 0x28c/0x200/0x202/0x1fc [T]): the .u words at 0x30,
+	 * 0x34, 0x38, 0x184 of either set [T values; that libGLcore reads them there I].
 	 */
-	tag = p->ge.cfg[4];
+	sym = p->ge.symbols;
 	s[n++] = 0x00007c08;
 	s[n++] = 4;
 	s[n++] = 12;
 	s[n++] = IMP_RAW_BLOCK | 12 * 4;
-	s[n++] = 0x112; s[n++] = 4; s[n++] = tag + 0x8a;
-	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = tag - 2;
-	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = tag;
-	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = tag - 6;
+	s[n++] = 0x112; s[n++] = 4; s[n++] = sym[IMPACT_SYM(0x30)];
+	s[n++] = 0x113; s[n++] = max(w, 1u) - 1; s[n++] = sym[IMPACT_SYM(0x34)];
+	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = sym[IMPACT_SYM(0x38)];
+	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = sym[IMPACT_SYM(0x184)];
 	s[n++] = 0x0000e43c;
 	if (pbuf)
 		impact_pbuf_window_words(p, bo, s + n);
