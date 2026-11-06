@@ -252,6 +252,8 @@ struct impact_device {
 	bool did_tables;	/* kernel layout of the VC3 DID tables */
 	u32 did_mode;		/* default XMAP mode word of client DIDs */
 	u32 did0_mode;		/* XMAP mode word written for DID 0, 0: the PROM's */
+	u32 did0_probe;		/* did0_mode at probe, restored on unload */
+	u8 cursor_ctl;		/* VC3 reg 0x1d as last written */
 	u32 dib_topscan;	/* XMAP DIB index 4 of the mode */
 	bool cmap;		/* CMAP writes enabled (cmap=1) */
 	u64 did_stack;		/* DID_SET count, stacking order of overlaps */
@@ -374,6 +376,7 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		       u32 cpp, bool xrgb, int x, int y, int w, int h);
 void impact_rss_init(struct impact_device *p);
+void impact_vc3_cursor_reset(struct impact_device *p);
 void impact_rss_set(struct impact_device *p, u32 hdr, u32 v);
 void impact_dma_flag_clear(struct impact_device *p);
 int impact_dma_flag_wait(struct impact_device *p);

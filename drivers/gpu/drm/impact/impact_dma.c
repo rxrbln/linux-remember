@@ -211,7 +211,18 @@ void impact_rss_set(struct impact_device *p, u32 hdr, u32 v)
 		impact_fifo_cmd(p, imp_cmd(hdr, v));
 }
 
-/* fbdev impact_inithq/initvc3/initrss/initxmap: the PROM state the 2D paths rely on */
+/* fbdev impact_initvc3: VC3 reg 0x1d = 1, at probe and unload only (a mode set keeps the cursor) */
+void impact_vc3_cursor_reset(struct impact_device *p)
+{
+	p->cursor_ctl = 1;
+	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, 0x1d000100);
+}
+
+/*
+ * fbdev impact_inithq/initrss/initxmap: the PROM state the 2D paths rely on;
+ * DID 0's mode is the one in use (fbdev 0x7a4 = screen_mode by default, C8
+ * and 12/15-bit scanout keep theirs through a mode set, 0 keeps the PROM's).
+ */
 void impact_rss_init(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
@@ -219,8 +230,6 @@ void impact_rss_init(struct impact_device *p)
 
 	for (i = 0; i < 6; i++)
 		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
-
-	imp_wr32(p, c->vc3 + IMP_VC3_INDEXDATA, 0x1d000100);
 
 	impact_wait_fifo(p, 16);
 	impact_fifo_cmd(p, IMP_WRITERSS(RSS_COLORMASKLSBSA, 0xffffff));
@@ -233,7 +242,8 @@ void impact_rss_init(struct impact_device *p)
 	impact_fifo_cmd(p, IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16));
 
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 0x01);
-	impact_xmap_write(p, 0x00, IMP_XMAP_MAIN_MODE, 0x07a4);
+	if (p->did0_mode)
+		impact_xmap_write(p, 0x00, IMP_XMAP_MAIN_MODE, p->did0_mode);
 }
 
 /*

@@ -432,6 +432,8 @@ void impact_fw_restore(struct impact_device *p)
 	mutex_lock(&p->hw_lock);
 	impact_wait_idle(p);
 	impact_mode_restore(p);
+	p->did0_mode = p->did0_probe;
+	impact_vc3_cursor_reset(p);
 	impact_rss_init(p);
 	if (p->did_tables) {
 		impact_did_layout(p, p->height);
@@ -505,7 +507,9 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->dib_topscan = 0x3ff;	/* PROM 1024 lines, mgrasBlackCmap's value [T] */
 	p->drb_draw = impact_mode_prom_drb(p);
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
+	p->did0_probe = p->did0_mode;
 
+	impact_vc3_cursor_reset(p);
 	impact_rss_init(p);
 	p->blanked = true;
 	impact_set_blank(p, false);

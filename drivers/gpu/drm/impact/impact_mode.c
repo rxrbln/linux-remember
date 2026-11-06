@@ -323,6 +323,20 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_xmap_write(p, 0, IMP_XMAP_CONFIG, 0x8073f | ((p->num_rss - 1) & 3) << 20);
 
 	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+
+	/*
+	 * What the DDX writes after a live load (MS §3a [T]): DIBTopScan of the
+	 * start format (the X path above skipped it), the cursor control (DDX
+	 * |= 3; here the cursor plane's state [I]), DAC index 4 = 0xff unless
+	 * blanked.  VC3 reg 4/5 (DID frame tables) were written above.
+	 */
+	if (xpath)
+		impact_xmap_dib(p, 0x04, p->dib_topscan);
+	impact_vc3_write(p, IMP_VC3_CURSOR_CTL, p->cursor_ctl);
+	if (!p->blanked) {
+		impact_dcb_wait(p, 8);
+		impact_dac_write(p, 4, 0xff);
+	}
 	if (!xpath)
 		p->drb_draw = o->drb_main;
 	p->width = t->width;

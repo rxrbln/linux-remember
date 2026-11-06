@@ -250,6 +250,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 		}
 	}
 
+	p->cursor_ctl = 0;
 	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 	impact_cursor_vc3(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
 	for (i = 0; i < ARRAY_SIZE(img); i++) {
@@ -258,6 +259,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, img[i]);
 	}
 	impact_cursor_vc3(p, 0x01, IMP_VC3_CURSOR_SRAM);
+	p->cursor_ctl = 3;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
 	if (p->cmap) {
 		mutex_lock(&p->hw_lock);
@@ -277,6 +279,7 @@ static void impact_cursor_atomic_update(struct drm_plane *plane, struct drm_atom
 	if (!drm_dev_enter(&p->drm, &idx))
 		return;
 	if (!ps->fb || !ps->visible) {
+		p->cursor_ctl = 0;
 		impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 		goto out;
 	}
@@ -290,7 +293,10 @@ out:
 /* mgrasCursorOn(off): reg 0x1d = 0 [T] */
 static void impact_cursor_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
-	impact_cursor_vc3(to_impact(plane->dev), IMP_VC3_CURSOR_CTL, 0x0000);
+	struct impact_device *p = to_impact(plane->dev);
+
+	p->cursor_ctl = 0;
+	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 }
 
 static const struct drm_plane_helper_funcs impact_cursor_helper_funcs = {
