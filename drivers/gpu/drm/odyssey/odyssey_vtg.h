@@ -53,6 +53,7 @@ struct odsy_timing {
 	enum odsy_vsync_style style;
 	u32 gen_scan;			/* GENScanFormat: 1, or 5 (stereo presets) */
 	bool stereo;			/* Enable_Stereo: DP_Cntrl 0x40 */
+	bool builtin;			/* kernel built-in record: DAC_Cntrl 6, no genlock words */
 	const struct odsy_field *field;	/* nfield > 1: the fields, else the members above */
 	u32 nfield;
 };

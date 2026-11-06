@@ -152,11 +152,13 @@
 
 #define ODSY_DESC_SIZE		0x80
 /*
- * Descriptor split (bands of ODSY_DESC_PAGES, 64-pixel strips): traced on
- * Buzz A minor 1 and identical on minor 2 (variants reference §4, T).  Buzz B
- * sends half as many descriptors, but its words are not captured: same split.
+ * Descriptor split (variants reference §4a, T): bands of whole rows,
+ * at most ODSY_BAND_BYTES / host pitch rows (144 at 1 KiB, 72 at 2 KiB),
+ * up to 10 page entries (unaligned buffers); column strips 64 pixels wide on
+ * Buzz A, 128 on Buzz B (odsyDMAOps, board+0x118).
  */
-#define ODSY_DESC_PAGES		9	/* page entries per band: IRIX's 9 (3D §6, T); room for 11 */
+#define ODSY_DESC_PAGES		10	/* page entries per band, traced maximum; room for 11 */
+#define ODSY_BAND_BYTES		(9 * 16384)
 #define ODSY_SPAN_MAX		0x4000	/* 16 KiB alenlist chunks (S) */
 #define ODSY_HWR_SIZE		0x10000	/* 64 KiB aligned region (3D §5) */
 #define ODSY_SLOT_KERNEL	2	/* DMA completion slot (T) */
@@ -321,6 +323,7 @@ struct odsy_device {
 	struct drm_connector connector;
 	bool keep_prom;			/* timing kept from the PROM until the first real mode set */
 	bool stereo;			/* the loaded video format has two eye fields */
+	bool monitor72;			/* monitor=72hz on Buzz B: built-in 1280x1024_72 console mode */
 	u32 prom_w, prom_h;
 	u32 scan_base, scan_pitch16, scan_depth;	/* DBE 0x2801, 0x2807, 0x2809 */
 	u32 cur_w, cur_h;

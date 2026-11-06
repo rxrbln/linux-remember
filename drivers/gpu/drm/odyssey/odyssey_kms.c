@@ -33,6 +33,22 @@ static bool odsy_prom_mode = true;
 module_param_named(prom_mode, odsy_prom_mode, bool, 0444);
 MODULE_PARM_DESC(prom_mode, "Keep the PROM's video timing, no timing load (default on, first bring-up)");
 
+static char *odsy_monitor = "";
+module_param_named(monitor, odsy_monitor, charp, 0444);
+MODULE_PARM_DESC(monitor, "72hz: IRIX's built-in 1280x1024_72 console timing (Buzz B only)");
+
+/*
+ * odsy_timings.o default_1280x1024_72_timing (MS §11, T): the shipped
+ * 1280x1024_72 geometry with the last vsync line's CSYNC rising at 1H - HSync
+ * (block_ser), DAC_Cntrl 6 and no genlock words; IRIX's odsyReset selects it
+ * for the textport with monitor=72hz on Buzz B only.
+ */
+static const struct drm_display_mode odsy_mode_72 = {
+	DRM_MODE("1280x1024", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED, 129250,
+		 1280, 1310, 1450, 1680, 0, 1024, 1027, 1030, 1065, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
+};
+
 /*
  * Plane formats: RGBX8888 (bytes X, B, G, R) is the board's 32-bit word
  * 0xXXBBGGRR of the IRIX TrueColor visuals and goes out as is; XRGB8888
@@ -146,10 +162,21 @@ struct odsy_crtc_state {
 
 #define to_odsy_crtc_state(s)	container_of(s, struct odsy_crtc_state, base)
 
-static int odsy_timing_from_mode(const struct drm_display_mode *m, struct odsy_timing *t)
+static int odsy_timing_from_mode(struct odsy_device *odsy, const struct drm_display_mode *m,
+				 struct odsy_timing *t)
 {
 	memset(t, 0, sizeof(*t));
 	t->gen_scan = 1;
+	if (odsy->monitor72 && drm_mode_match(m, &odsy_mode_72, DRM_MODE_MATCH_TIMINGS |
+					      DRM_MODE_MATCH_CLOCK | DRM_MODE_MATCH_FLAGS)) {
+		*t = (struct odsy_timing){
+			.hact = 1280, .hfp = 30, .hs = 140, .hbp = 230,
+			.vact = 1024, .vfp = 3, .vs = 3, .vbp = 35,
+			.clock_hz = 129250000,	/* 12 MHz * 517 / 48 */
+			.ttl_sync = 1, .style = ODSY_VSYNC_BLOCK_SER, .gen_scan = 1, .builtin = true,
+		};
+		return 0;
+	}
 	if (m->flags & DRM_MODE_FLAG_3D_MASK) {
 		const struct odsy_stereo_preset *p = odsy_stereo_preset_for(m);
 		const struct odsy_field *f;
@@ -469,7 +496,7 @@ static int odsy_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commi
 	if (!drm_atomic_crtc_needs_modeset(cs) || odsy_is_prom_mode(odsy, &cs->mode) || ocs->vtg)
 		return 0;
 	/* tables and PLL words now, so the commit cannot fail on them */
-	ret = odsy_timing_from_mode(&cs->mode, &t);
+	ret = odsy_timing_from_mode(odsy, &cs->mode, &t);
 	if (ret)
 		return ret;
 	ocs->vtg = kzalloc(sizeof(*ocs->vtg), GFP_KERNEL);
@@ -734,6 +761,12 @@ static int odsy_connector_get_modes(struct drm_connector *connector)
 					      &odsy_fallback_mode);
 		count += drm_add_modes_noedid(connector, 1280, 1024);
 	}
+	/* monitor=72hz: the built-in console timing is the only preferred mode */
+	if (odsy->monitor72) {
+		list_for_each_entry(m, &connector->probed_modes, head)
+			m->type &= ~DRM_MODE_TYPE_PREFERRED;
+		count += odsy_add_mode(connector, &odsy_mode_72);
+	}
 	/* listed to clients with DRM_CLIENT_CAP_STEREO_3D only (DRM core) */
 	for (i = 0; i < ARRAY_SIZE(odsy_stereo_presets); i++) {
 		struct drm_display_mode pm;
@@ -768,7 +801,7 @@ static enum drm_mode_status odsy_mode_valid(struct drm_device *drm, const struct
 		return odsy_is_prom_mode(odsy, m) ? MODE_OK : MODE_BAD;
 	if (!odsy_fits_fb(odsy, m->hdisplay, m->vdisplay))
 		return MODE_MEM;
-	if (odsy_timing_from_mode(m, &t))
+	if (odsy_timing_from_mode(odsy, m, &t))
 		return MODE_NO_STEREO;
 	if (odsy_a2_refused(odsy, m))
 		return MODE_BAD;
@@ -795,6 +828,17 @@ int odsy_kms_init(struct odsy_device *odsy)
 	int ret;
 
 	odsy->keep_prom = odsy_prom_mode;
+	if (!strcmp(odsy_monitor, "72hz")) {
+		if (odsy->buzz_major == 1) {
+			odsy->monitor72 = true;
+			odsy->keep_prom = false;
+			drm_info(drm, "monitor=72hz: built-in 1280x1024_72 console timing\n");
+		} else {
+			drm_info(drm, "monitor=72hz applies to Buzz B only (IRIX odsyReset), ignored\n");
+		}
+	} else if (*odsy_monitor && strcmp(odsy_monitor, "60hz")) {
+		drm_warn(drm, "monitor=%s unknown (72hz, 60hz)\n", odsy_monitor);
+	}
 	odsy->displayed = 1;
 	odsy->flip_expect = odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT);
 

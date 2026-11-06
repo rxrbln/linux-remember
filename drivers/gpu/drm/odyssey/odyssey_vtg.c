@@ -941,11 +941,16 @@ static int build(const struct odsy_timing *t, struct gen *gp, struct odsy_vtg *v
 	v->gen[9] = (hw & 0x7fff) << 7 | (hst & 0x7f00) >> 8;		/* hHMASK */
 	v->gen[10] = (hst & 0x7fff) << 1 | 1;				/* BP_CLAMP */
 	v->gen[11] = 0;							/* GENLOCK */
+	/* odsy_timings.o records carry no genlock words (MS §11.3, T) */
+	if (t->builtin) {
+		memset(v->gen, 0, sizeof(v->gen));
+		v->gen[1] = 1;
+	}
 
 	v->vtg_control = 0x1f0;
 	v->vtg_init = 0;
 	v->vtg_chanen = 0x3fffff;
-	v->dac = 0x4;
+	v->dac = t->builtin ? 0x6 : 0x4;	/* bit 1: RS343A_Levels term (MS §11.3) */
 	v->dp = 0x2 | 0x300;
 	if (t->ttl_sync & 4)
 		v->dp |= 0x8;

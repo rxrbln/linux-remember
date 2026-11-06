@@ -50,50 +50,85 @@ static void host_seek(struct odsy_host *h, u64 start)
 	}
 }
 
-static int host_span(dma_addr_t a, dma_addr_t e, __be32 *out, int n, int max)
-{
-	while (a < e) {
-		u64 len = min_t(u64, e - a, ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
+struct odsy_ent {
+	dma_addr_t a;
+	u32 len;
+};
 
+/* pieces of host bytes [start, start + len): split at sg entries and 16 KiB blocks */
+static int host_pieces(struct odsy_host *h, u64 start, u32 len, struct odsy_ent *out, int max)
+{
+	u64 end = start + len, pos = start;
+	int n = 0;
+
+	if (end > h->size || !len)
+		return -EINVAL;
+	if (h->sgt)
+		host_seek(h, start);
+	while (pos < end) {
+		dma_addr_t a;
+		u64 room;
+
+		if (h->sgt) {
+			while (h->cur_left && h->cur_pos + sg_dma_len(h->cur) <= pos) {
+				h->cur_pos += sg_dma_len(h->cur);
+				h->cur = sg_next(h->cur);
+				h->cur_left--;
+			}
+			if (!h->cur_left)
+				return -EINVAL;
+			a = sg_dma_address(h->cur) + (pos - h->cur_pos);
+			room = h->cur_pos + sg_dma_len(h->cur) - pos;
+		} else {
+			a = h->bus + pos;
+			room = end - pos;
+		}
+		room = min_t(u64, min_t(u64, room, end - pos), ODSY_SPAN_MAX - (a & (ODSY_SPAN_MAX - 1)));
 		if (n == max)
 			return -E2BIG;
-		if (out) {
-			out[2 * n] = cpu_to_be32(a >> 16);
-			out[2 * n + 1] = cpu_to_be32((a & 0xffff) << 16 | len);
-		}
-		n++;
-		a += len;
+		out[n++] = (struct odsy_ent){ a, room };
+		pos += room;
 	}
 	return n;
 }
 
 /*
- * Page entries for host bytes [start, end): phys >> 16, (phys & 0xffff) << 16
- * | length (generatePageTable, S + T), split at 16 KiB boundaries; returns
- * the count, or -E2BIG above max.  The sg walk starts at the cursor.
+ * Page entries of a band (generatePageTable, S + T; variants reference §4a
+ * dmasplit, T): one entry per 16 KiB host block from the first transferred
+ * byte in it, its length the transferred bytes only (the board skips +0x14
+ * after each row); a row crossing a block continues in the next entry (I).
  */
-static int host_entries(struct odsy_host *h, u64 start, u64 end, __be32 *out, int max)
+struct odsy_band {
+	struct odsy_ent e[ODSY_DESC_PAGES];
+	int n;
+	dma_addr_t next;	/* where the board reads next within the last entry */
+};
+
+static int band_add_row(struct odsy_host *h, struct odsy_band *b, u64 s, u32 rowbytes, u32 gap)
 {
-	struct scatterlist *sg;
-	unsigned int left;
-	u64 pos;
-	int n = 0;
+	struct odsy_ent pc[ODSY_DESC_PAGES];
+	struct odsy_band t = *b;
+	int np, i;
 
-	if (end > h->size || start >= end)
-		return -EINVAL;
-	if (!h->sgt)
-		return host_span(h->bus + start, h->bus + end, out, 0, max);
-	host_seek(h, start);
-	for (sg = h->cur, pos = h->cur_pos, left = h->cur_left; left && pos < end;
-	     pos += sg_dma_len(sg), sg = sg_next(sg), left--) {
-		u64 s0 = pos, s1 = pos + sg_dma_len(sg);
+	np = host_pieces(h, s, rowbytes, pc, ODSY_DESC_PAGES);
+	if (np < 0)
+		return np;
+	for (i = 0; i < np; i++) {
+		struct odsy_ent *l = t.n ? &t.e[t.n - 1] : NULL;
+		dma_addr_t want = t.next + (i == 0 ? gap : 0);
 
-		n = host_span(sg_dma_address(sg) + (max(start, s0) - s0),
-			      sg_dma_address(sg) + (min(end, s1) - s0), out, n, max);
-		if (n < 0)
-			return n;
+		if (l && pc[i].a == want &&
+		    (pc[i].a & ~(dma_addr_t)(ODSY_SPAN_MAX - 1)) == (l->a & ~(dma_addr_t)(ODSY_SPAN_MAX - 1))) {
+			l->len += pc[i].len;
+		} else {
+			if (t.n == ODSY_DESC_PAGES)
+				return -E2BIG;
+			t.e[t.n++] = pc[i];
+		}
+		t.next = pc[i].a + pc[i].len;
 	}
-	return pos < end ? -EINVAL : n;
+	*b = t;
+	return 0;
 }
 
 /* bytes per host pixel of a direction word: bits 23..16 class (3D §6a, I) */
@@ -121,24 +156,29 @@ static u32 dir_cpp(u32 dir)
 static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host *h,
 			       u64 off, u32 x, u32 width, __be32 *desc, u32 *ndesc)
 {
-	u32 rowbytes = width * dir_cpp(d->dir), r0 = 0, n = *ndesc;
+	u32 rowbytes = width * dir_cpp(d->dir), r0 = 0, n = *ndesc, gap, i;
 
 	if (!rowbytes || d->host_pitch < rowbytes)
 		return -EINVAL;
+	gap = d->host_pitch - rowbytes;
 	h->cur = NULL;
 	while (r0 < d->height) {
-		u64 s = off + (u64)r0 * d->host_pitch;
-		u32 rows = 1;
+		struct odsy_band b = { };
+		u32 rows = 0;
 		__be32 *p;
-		int ne;
+		int ret;
 
-		ne = host_entries(h, s, s + rowbytes, NULL, ODSY_DESC_PAGES);
-		if (ne < 0)
-			return ne;
-		while (r0 + rows < d->height &&
-		       host_entries(h, s, s + (u64)rows * d->host_pitch + rowbytes, NULL,
-				    ODSY_DESC_PAGES) > 0)
+		u32 cap = max_t(u32, 1, ODSY_BAND_BYTES / d->host_pitch);
+
+		/* whole rows while the entries fit, at most the vendor's band */
+		while (r0 + rows < d->height && rows < cap) {
+			ret = band_add_row(h, &b, off + (u64)(r0 + rows) * d->host_pitch, rowbytes, gap);
+			if (ret == -E2BIG && rows)
+				break;
+			if (ret)
+				return ret;
 			rows++;
+		}
 		if (n == ODSY_MAX_DESC)
 			return -E2BIG;
 		if (desc) {
@@ -150,11 +190,13 @@ static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host 
 			p[2] = cpu_to_be32(d->pitch16);
 			p[3] = cpu_to_be32(rows << 16 | width);
 			p[4] = cpu_to_be32(d->fmt);
-			p[5] = cpu_to_be32(d->host_pitch - rowbytes);
+			p[5] = cpu_to_be32(gap);
 			p[6] = cpu_to_be32(rowbytes);
 			p[7] = cpu_to_be32(d->dir);
-			host_entries(h, s, s + (u64)(rows - 1) * d->host_pitch + rowbytes, p + 8,
-				     ODSY_DESC_PAGES);
+			for (i = 0; i < b.n; i++) {
+				p[8 + 2 * i] = cpu_to_be32(b.e[i].a >> 16);
+				p[9 + 2 * i] = cpu_to_be32((b.e[i].a & 0xffff) << 16 | b.e[i].len);
+			}
 		}
 		n++;
 		r0 += rows;
@@ -164,7 +206,7 @@ static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host 
 	return 0;
 }
 
-/* the vendor sends some layouts as 64-pixel column strips (+0x14 the rest of the row) */
+/* the vendor sends some layouts as column strips (+0x14 the rest of the row) */
 static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
 			  u64 off, __be32 *desc, u32 *ndesc)
 {
@@ -423,6 +465,12 @@ struct odsy_tex_words {
 	u32 bpe;		/* board bytes per texel */
 };
 
+/* odsyDMAOps: column strip width by Buzz major (board+0x118: 0 64, 1 128; S + T) */
+static u32 odsy_strip_px(struct odsy_device *odsy)
+{
+	return odsy->buzz_major == 1 ? 128 : 64;
+}
+
 #define TB ODYSSEY_XFER_TO_BOARD
 static const struct odsy_tex_words odsy_tex_table[] = {
 	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3201004b, false, 4 },
@@ -570,7 +618,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		d.pitch16 = x->level_pitch16;
 		d.fmt = t->fmt;
 		d.dir = t->dir;
-		d.strip = t->strip ? 64 : 0;
+		d.strip = t->strip ? odsy_strip_px(odsy) : 0;
 	} else if (x->tex_format || x->level_offset || x->level_pitch16 || x->pad) {
 		goto out_board;
 	} else if (x->x + x->width > bo->width || x->y + x->height > bo->height) {
@@ -593,7 +641,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		if (ret)
 			goto out_board;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
-		d.strip = strip ? 64 : 0;
+		d.strip = strip ? odsy_strip_px(odsy) : 0;
 		d.bottom_up = true;
 		/* IRIX never reads with a host gap; +0x1c bit 27 would go with it (TEX §3.4, I) */
 		if (dirn == ODYSSEY_XFER_TO_HOST &&
