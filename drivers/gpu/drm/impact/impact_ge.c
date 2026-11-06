@@ -28,6 +28,10 @@ static bool ge;
 module_param(ge, bool, 0444);
 MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts [T downloads, S start word] (default off)");
 
+static unsigned int ge_verify = 1;
+module_param(ge_verify, uint, 0444);
+MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay) (default 1)");
+
 static bool ge_start = true;
 module_param(ge_start, bool, 0444);
 MODULE_PARM_DESC(ge_start, "Start each GE after its verified GE11 download as MgrasDownloadGE11Ucode does [T emu readback model]; 0 loads and verifies only, for bisecting (default on)");
@@ -389,6 +393,20 @@ static u32 impact_ge11_word(const struct firmware *fw, u32 inst, u32 w)
 	return get_unaligned_be32(fw->data + 12 * inst + 4 * w);
 }
 
+/* One compare of the verify; ge_verify=0 reads without comparing, 2 logs the first mismatches */
+static int impact_ge11_check(struct impact_device *p, u32 got, u32 want, u32 pass, u32 k, u32 w)
+{
+	static const char * const what[3] = { "word 0", "word 2 & 0xff", "next word 1" };
+	static unsigned int logged;
+
+	if (!ge_verify || got == want)
+		return 0;
+	if (ge_verify == 2 && logged++ < 8)
+		drm_info(&p->drm, "GE11 verify pass %u k %u %s: expected 0x%08x, read 0x%08x\n",
+			 pass, k, what[w], want, got);
+	return 1;
+}
+
 /*
  * Verify of the GE at address/data ports a/d (3D §3.3, §10.3 [S, T emu]):
  * 0xd1 to GE address 0x40038; pass p: address 0x200000 + p, 0x80000000 | N,
@@ -421,13 +439,17 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
 		for (k = 0; k < n / 2 && !ret; k++) {
 			i = 2 * k + pass;
 			ret = impact_ge11_pair(p, &v);
-			bad += !ret && v != impact_ge11_word(fw, i, 0);
+			if (!ret)
+				bad += impact_ge11_check(p, v, impact_ge11_word(fw, i, 0), pass, k, 0);
 			ret = ret ?: impact_ge11_pair(p, &v);
-			bad += !ret && (v & 0xff) != (impact_ge11_word(fw, i, 2) & 0xff);
+			if (!ret)
+				bad += impact_ge11_check(p, v & 0xff, impact_ge11_word(fw, i, 2) & 0xff,
+							 pass, k, 1);
 			if (ret || (pass && k == n / 2 - 1))
 				continue;
 			ret = impact_ge11_pair(p, &v);
-			bad += !ret && v != impact_ge11_word(fw, i + 1, 1);
+			if (!ret)
+				bad += impact_ge11_check(p, v, impact_ge11_word(fw, i + 1, 1), pass, k, 2);
 		}
 	}
 	ret = ret ?: impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd0);
@@ -489,7 +511,10 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 			drm_err(&p->drm, "GE%u: GE11 verify stalled (busy or readback valid bit)\n", g);
 			break;
 		}
-		if (bad) {
+		if (bad && ge_verify == 2) {
+			drm_warn(&p->drm, "GE%u: GE11 verify: %d mismatches, started anyway (ge_verify=2)\n",
+				 g, bad);
+		} else if (bad) {
 			drm_err(&p->drm, "GE%u: GE11 verify: %d mismatches, GE not started\n", g, bad);
 			failed++;
 			continue;
