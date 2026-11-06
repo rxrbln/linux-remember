@@ -277,7 +277,15 @@ struct drm_odyssey_xfer {
  * DRM_ODYSSEY_SCREEN: the screen buffers of the board's display set as
  * BOARD objects (front and back are switched by a KMS page flip at the
  * vertical retrace), for KMS frame buffers and as copy targets.
+ *
+ * The display set's extra buffers (ConfigFb entries 3..6, memory reference
+ * 1.2): full-screen buffers of 8 bytes per pixel the client binds by base
+ * and pitch (entries 3 and 4 are the 24-bit accumulation buffer, texture
+ * reference §5).  extra_code 0 none, 1 entries 3 and 4, 2 entries 3..6;
+ * extra_base[k] / extra_pitch16[k] belong to entry 3 + k, 0 if absent.
  */
+#define ODYSSEY_SCREEN_EXTRAS		4
+
 struct drm_odyssey_screen {
 	__u32 front_handle;	/* out */
 	__u32 back_handle;	/* out, 0 without a back buffer */
@@ -285,7 +293,11 @@ struct drm_odyssey_screen {
 	__u32 height;		/* out */
 	__u32 cpp;		/* out: 4, host bytes per pixel of the XBGR8888 transfers */
 	__u32 depth;		/* out: bytes per pixel of the main layer (ConfigFb depth 8/16/32, DBE 0x2809), 0 unknown */
-};
+	__u32 extra_code;	/* out: ConfigFb extra code 0, 1, 2 */
+	__u32 extra_base[ODYSSEY_SCREEN_EXTRAS];	/* out: board address, 16-byte units */
+	__u32 extra_pitch16[ODYSSEY_SCREEN_EXTRAS];	/* out: 16-pixel tile columns */
+	__u32 pad;
+};	/* 64 bytes */
 
 /*
  * DRM_ODYSSEY_WINDOW_UPDATE (DRM master): new origin and size of a WINDOW
