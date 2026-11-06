@@ -20,9 +20,9 @@ static bool odsy_cfifo_poll = true;
 module_param_named(cfifo_poll, odsy_cfifo_poll, bool, 0644);
 MODULE_PARM_DESC(cfifo_poll, "Wait for the command FIFO low water bit (+0x1064 bit 17, odysseyfb) every 32 words (default on)");
 
-static bool odsy_uport_poll;
+static bool odsy_uport_poll = true;
 module_param_named(uport_poll, odsy_uport_poll, bool, 0644);
-MODULE_PARM_DESC(uport_poll, "Low water poll also on the flow-controlled user port, which IRIX clients write without: HEART flow control throttles (default off)");
+MODULE_PARM_DESC(uport_poll, "Low water poll also on the flow-controlled user port (default on: without it Quake 1 overruns the FIFO and stops the board, although IRIX clients write without)");
 
 static bool odsy_qstore = true;
 module_param_named(qstore, odsy_qstore, bool, 0444);
