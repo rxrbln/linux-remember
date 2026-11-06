@@ -146,6 +146,7 @@
 
 #define DBE_DPY_MODE(d)		(0x2900 + (d))	/* per-DID display mode (MEM §2a.3) */
 #define ODSY_DPY_MODE_GL	0x1a0	/* double-buffered GL window, A shown (T) */
+#define ODSY_DPY_MODE_TC	0x5215a6	/* TrueColor root, gamma ramp LUT 0x1a00 (Xsgi DID 0x0a, T) */
 #define ODSY_NDID		32	/* DIDs that are swap slots */
 #define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
 #define ODSY_OVL_DID		32	/* first overlay DID, X's overlay visual (T) */

@@ -326,8 +326,11 @@ static void odsy_vtg_control(struct odsy_device *odsy, const struct odsy_vtg *v)
  * Xsgi's start after its ConfigFb and loadTimingTable, in its order
  * (variants §5a, V6 1280x720/16/0, T): setColors gamma ramp and black
  * colormaps, odsyInitDefaultHW (state and both plane clears), setDpyMode
- * table, cursor control 0x2581 = 0 (op 7), VTGcontrol, SetReservedID DID 1
- * = 0, the root window's DID clear.
+ * table, cursor control 0x2581 = 0 (op 7), VTGcontrol, SetReservedID with
+ * the TrueColor root mode, the root window's DID clear.  Xsgi's root sits on
+ * DID 0x0a = 0x5215a6 (gamma ramp LUT, variants §5d, T); ours is DID 0, whose
+ * table word 0x4b5f00 is PseudoColor 8 on the zeroed LUT 0x1000: it gets
+ * DID 0x0a's word.
  */
 static void odsy_x_start(struct odsy_device *odsy, struct drm_property_blob *gamma,
 			 const struct odsy_vtg *v)
@@ -341,7 +344,7 @@ static void odsy_x_start(struct odsy_device *odsy, struct drm_property_blob *gam
 	mutex_unlock(&odsy->hw_lock);
 	odsy_vtg_control(odsy, v);
 	mutex_lock(&odsy->hw_lock);
-	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_PBUF_DID), 0);
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_ROOT_DID), ODSY_DPY_MODE_TC);
 	mutex_unlock(&odsy->hw_lock);
 	odsy_root_did_clear(odsy);
 }
