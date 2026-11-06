@@ -76,7 +76,8 @@ struct impact_chip {
 	u32 xmap, vc3, rss, dac_index, dac_data;
 	u32 monitor_id;		/* byte, monitor ID in bits 7:4 (MgrasGatherInfo +0x29) */
 	u32 hq_cfg0, hq_cfg1;	/* HQ config and its companion (MgrasReset writes) */
-	u8 pools;
+	u8 pools;		/* tables the fbdev init resets */
+	u32 tbl_end;		/* GIO translation-table end word register, 0: none */
 	bool kp_484;		/* kernel-port 484A/484B words */
 	bool xio;		/* XIO widget: HEART flow-control words, IP30 board names */
 	bool dcb_halved;	/* DCB credit ((v & 0x1f) + 1) >> 1 < N, else v & 0x1f < N - 2 */

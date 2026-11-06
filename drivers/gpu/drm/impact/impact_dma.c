@@ -18,6 +18,10 @@ static unsigned int kpool_kb = 256;
 module_param(kpool_kb, uint, 0444);
 MODULE_PARM_DESC(kpool_kb, "Kernel DMA bounce pool (selector 0) in KiB (default 256)");
 
+static bool fbdev_dma;
+module_param(fbdev_dma, bool, 0444);
+MODULE_PARM_DESC(fbdev_dma, "Indigo2: DMA table words of the fbdev driver (0x000e0100 words, 4 tables, no 0x50900) instead of the IRIX GIO ones [T IP28] (default off)");
+
 static bool dma_flag = true;
 module_param(dma_flag, bool, 0444);
 MODULE_PARM_DESC(dma_flag, "Wait for the host->board DMA done flag 0x20010 bit 16 [T emu] (default on)");
@@ -46,6 +50,12 @@ static void impact_dma_flush(struct impact_device *p, dma_addr_t dma, size_t siz
 		dma_wmb();
 }
 
+/* IRIX GIO kernel table sequences: install/reset/InitDMA end with W32 0x50900 = 0 (3D §10.2, §10.5 [T]) */
+static bool impact_dma_gio(struct impact_device *p)
+{
+	return p->chip->tbl_end && !fbdev_dma;
+}
+
 /* fbdev impact_detachtxtbl: reset of one table at init */
 static int impact_detach_init(struct impact_device *p, u32 s)
 {
@@ -62,10 +72,24 @@ static int impact_detach_init(struct impact_device *p, u32 s)
 	return impact_wait_fifo_empty(p) ?: impact_wait_dma_ready(p);
 }
 
-/* Teardown before a selector is re-registered (3D §5.1, NOTES) */
+/*
+ * Teardown before a selector is re-registered (3D §5.1, NOTES); GIO:
+ * MgrasResetTxTbl_Kern, TXBASE, 9, TXMAX 0, PGBITS 0, 0x50900 [T].
+ */
 static void impact_dma_teardown(struct impact_device *p, u32 s)
 {
 	int i;
+
+	if (impact_dma_gio(p)) {
+		impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+		impact_kport_cmd(p, 9);
+		impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+		impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
+		imp_wr32(p, p->chip->tbl_end, 0);
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+		return;
+	}
 
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
 	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
@@ -110,6 +134,11 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n)
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), n));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), ilog2(t->capacity)));
 	t->entries = n;
+	/* GIO MgrasInstallTxTbl_Kern: the end word, no ready words or waits [T] */
+	if (impact_dma_gio(p)) {
+		imp_wr32(p, p->chip->tbl_end, 0);
+		return 0;
+	}
 	ret = impact_wait_fifo_empty(p) ?: impact_wait_dma_ready(p);
 	return ret;
 }
@@ -207,13 +236,43 @@ void impact_rss_init(struct impact_device *p)
 	impact_xmap_write(p, 0x00, IMP_XMAP_MAIN_MODE, 0x07a4);
 }
 
-/* fbdev impact_initdma */
+/*
+ * GIO MgrasInitDMA [T IP28, S IP22]: tables 4..0 each after CFIFO level 0:
+ * TXBASE, 9, TXMAX 0, PGBITS 0; then level 0, PGSIZE 0, STACKPTR 0, 0x50900.
+ */
+static int impact_dma_reset_gio(struct impact_device *p)
+{
+	int s, ret;
+
+	for (s = IMP_MAX_POOLS - 1; s >= 0; s--) {
+		ret = impact_wait_fifo_empty(p);
+		if (ret)
+			return ret;
+		impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+		impact_kport_cmd(p, 9);
+		impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+		impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+	}
+	ret = impact_wait_fifo_empty(p);
+	if (ret)
+		return ret;
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGSIZE, 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_STACKPTR, 0));
+	imp_wr32(p, p->chip->tbl_end, 0);
+	return 0;
+}
+
+/* fbdev impact_initdma (its table count: 5 on Octane, 4 on Indigo2) */
 static int impact_dma_reset(struct impact_device *p)
 {
 	u32 s;
 	int i, ret;
 
-	for (s = 0; s < IMP_MAX_POOLS; s++) {
+	if (impact_dma_gio(p))
+		return impact_dma_reset_gio(p);
+	for (s = 0; s < p->chip->pools; s++) {
 		ret = impact_detach_init(p, s);
 		if (ret)
 			return ret;

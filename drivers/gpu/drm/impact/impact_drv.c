@@ -119,7 +119,8 @@ static const struct impact_chip impact_hq4 = {
  * register values 0x40000000/0x60000000 and no PCD, DIDs, gamma and CMAP at
  * those offsets [T IP28 traces equal to IP30 access by access], water marks
  * 0x50020.. [T], FIFO-credit rule [S], interrupt status/acknowledge/enable
- * set/enable clear 0x50008/0x5000c/0x50018/0x5001c on GIO levels 1/2 [T].
+ * set/enable clear 0x50008/0x5000c/0x50018/0x5001c on GIO levels 1/2 [T],
+ * DMA tables with the end word 0x50900 and none of the HQ4 words [T].
  * No DDC code exists for Indigo2.  The GE waits for its GIO sequences.
  */
 static const struct impact_chip impact_hq3 = {
@@ -144,6 +145,7 @@ static const struct impact_chip impact_hq3 = {
 	.hq_cfg0 = 0x050000,
 	.hq_cfg1 = 0x050114,
 	.pools = 4,
+	.tbl_end = 0x050900,
 	.pp1_upload = 0x6200,
 	.irq = IMPACT_IRQ_GIO,
 	.timing = true,
