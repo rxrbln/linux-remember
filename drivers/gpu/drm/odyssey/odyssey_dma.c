@@ -206,19 +206,30 @@ static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host 
 	return 0;
 }
 
-/* the vendor sends some layouts as column strips (+0x14 the rest of the row) */
-static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
-			  u64 off, __be32 *desc, u32 *ndesc)
+static u32 odsy_strip_step(const struct odsy_xfer_desc *d)
 {
-	u32 step = d->strip ? d->strip : d->width, x0;
+	return d->strip ? d->strip : d->width;
+}
+
+/*
+ * The vendor sends some layouts as column strips (+0x14 the rest of the
+ * row); strip_end[i]: descriptors up to and including strip i (or NULL).
+ */
+static int odsy_dma_build(const struct odsy_xfer_desc *d, struct odsy_host *h,
+			  u64 off, __be32 *desc, u32 *ndesc, u32 *strip_end)
+{
+	u32 step = odsy_strip_step(d), x0, i = 0;
 	int ret = 0;
 
 	if ((u64)d->width * dir_cpp(d->dir) > d->host_pitch)
 		return -EINVAL;
 	*ndesc = 0;
-	for (x0 = 0; x0 < d->width && !ret; x0 += step)
+	for (x0 = 0; x0 < d->width && !ret; x0 += step) {
 		ret = odsy_dma_build_rect(d, h, off + (u64)x0 * dir_cpp(d->dir), d->x + x0,
 					  min(step, d->width - x0), desc, ndesc);
+		if (strip_end)
+			strip_end[i++] = *ndesc;
+	}
 	return ret;
 }
 
@@ -299,50 +310,117 @@ void odsy_dma_fini(struct odsy_device *odsy)
 		odsy_dma_op_free(odsy, op);
 }
 
+/* IEEE single of a small integer (rectangle corners) */
+static u32 odsy_f32(u32 v)
+{
+	u32 e;
+
+	if (!v)
+		return 0;
+	e = fls(v) - 1;
+	return (127 + e) << 23 | ((e <= 23 ? v << (23 - e) : v >> (e - 23)) & 0x7fffff);
+}
+
+/* odsy_flush of odyssey_window.c: after every strip primitive (T) */
+static const u32 odsy_strip_flush[] = {
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96,
+	0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
+	0x00010046, 0x00010046,
+};
+
+#define ODSY_STRIP_DW	(2 + 11 + 2 + 3 + 1 + ARRAY_SIZE(odsy_strip_flush))
+
 /*
  * Descriptors and the kernel port words of one transfer, built before
  * submit_lock is taken: odsyDMAOp's 0x10658 0x120000, per descriptor 0x0e01
- * pack(P >> 24) pack(P) 0.
+ * pack(P >> 24) pack(P) 0.  Read-modify-write transfers (+0x1c bit 27:
+ * column strips, host gaps) are pixel rectangle primitives on the kernel
+ * port, one per column strip (odsyDMAOps 0xc0c, S; gl-pix, texture
+ * uploads, T): 0x10658, rectangle 0xcf80a92f {RGBA, x0, y0, 0, x1, y1, 0}
+ * with y0 at host row 0, Begin 0xa, Vertex2i 0 0, the strip's descriptors,
+ * End, the flush preamble.  The vendor takes the rectangle colour from the
+ * context shadow; it is 0 in the 16-byte X-window traces (gl-pix
+ * 0x200023), and the data words carry these draws' fragments.
  */
 static int odsy_dma_prepare(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			    struct odsy_host *h, u64 off, struct odsy_dma_op *op)
 {
-	u32 ndesc, i, n = 0;
+	const bool rmw = d->dir & BIT(27);
+	const u32 step = odsy_strip_step(d), nstrip = rmw ? DIV_ROUND_UP(d->width, step) : 0;
+	u32 ndesc, i, s, n = 0, *strip_end = NULL;
 	int ret;
 
-	ret = odsy_dma_build(d, h, off, NULL, &ndesc);
+	if (rmw) {
+		strip_end = kvmalloc_array(nstrip, sizeof(u32), GFP_KERNEL);
+		if (!strip_end)
+			return -ENOMEM;
+	}
+	ret = odsy_dma_build(d, h, off, NULL, &ndesc, NULL);
 	if (ret)
-		return ret;
+		goto out;
+	ret = -ENOMEM;
 	op->desc_size = ndesc * ODSY_DESC_SIZE;
 	op->desc = dma_alloc_coherent(odsy->drm.dev, op->desc_size, &op->desc_bus, GFP_KERNEL);
-	op->w = kvmalloc_array(2 + 4 * ndesc, sizeof(u32), GFP_KERNEL);
+	op->w = kvmalloc_array(2 + 4 * ndesc + nstrip * ODSY_STRIP_DW, sizeof(u32), GFP_KERNEL);
 	if (!op->desc || !op->w)
-		return -ENOMEM;
-	odsy_dma_build(d, h, off, op->desc, &ndesc);
+		goto out;
+	odsy_dma_build(d, h, off, op->desc, &ndesc, strip_end);
 	wmb();
-	op->w[n++] = CMD_UNIT_SEL;
-	op->w[n++] = 0x00120000;
-	for (i = 0; i < ndesc; i++) {
-		u64 p = op->desc_bus + i * ODSY_DESC_SIZE;
+	for (s = 0, i = 0; s < (rmw ? nstrip : 1); s++) {
+		const u32 end = rmw ? strip_end[s] : ndesc;
 
-		op->w[n++] = CMD_DMA_ADDR;
-		op->w[n++] = odsy_pack(p >> 24);
-		op->w[n++] = odsy_pack(p);
-		op->w[n++] = 0;
+		op->w[n++] = CMD_UNIT_SEL;
+		op->w[n++] = 0x00120000;
+		if (rmw) {
+			const u32 x0 = d->x + s * step, x1 = x0 + min(step, d->width - s * step);
+			const u32 ya = d->bottom_up ? d->y + d->height : d->y;
+			const u32 yb = d->bottom_up ? d->y : d->y + d->height;
+
+			op->w[n++] = 0xcf80a92f;
+			memset(op->w + n, 0, 4 * sizeof(u32));
+			n += 4;
+			op->w[n++] = odsy_f32(x0);
+			op->w[n++] = odsy_f32(ya);
+			op->w[n++] = 0;
+			op->w[n++] = odsy_f32(x1);
+			op->w[n++] = odsy_f32(yb);
+			op->w[n++] = 0;
+			op->w[n++] = CMD_BEGIN;
+			op->w[n++] = 0xa;
+			op->w[n++] = 0x8080c800;
+			op->w[n++] = 0;
+			op->w[n++] = 0;
+		}
+		for (; i < end; i++) {
+			u64 p = op->desc_bus + i * ODSY_DESC_SIZE;
+
+			op->w[n++] = CMD_DMA_ADDR;
+			op->w[n++] = odsy_pack(p >> 24);
+			op->w[n++] = odsy_pack(p);
+			op->w[n++] = 0;
+		}
+		if (rmw) {
+			op->w[n++] = CMD_END;
+			memcpy(op->w + n, odsy_strip_flush, sizeof(odsy_strip_flush));
+			n += ARRAY_SIZE(odsy_strip_flush);
+		}
 	}
 	op->nw = n;
-	return 0;
+	ret = 0;
+out:
+	kvfree(strip_end);
+	return ret;
 }
 
 /*
  * The prepared words on the kernel port after the user port work before
- * (port order unknown), the +0x101c flags clear 0x800 after the unit
- * select, then the token.  A failure after the first word leaves the board
+ * (port order unknown), the +0x101c flags clear 0x800 before the first
+ * descriptor of every group, then the token.  A failure after the first word leaves the board
  * possibly fetching the descriptors: the board is stopped and the op kept.
  */
 static int odsy_dma_queue(struct odsy_device *odsy, struct odsy_dma_op *op)
 {
-	u32 i;
+	u32 i, start, prev = 0;
 	int ret;
 
 	lockdep_assert_held(&odsy->submit_lock);
@@ -356,11 +434,20 @@ static int odsy_dma_queue(struct odsy_device *odsy, struct odsy_dma_op *op)
 	for (i = 0; i < op->desc_size / ODSY_DESC_SIZE; i++)
 		odsy_trace_mem(odsy, op->desc_bus + i * ODSY_DESC_SIZE,
 			       op->desc + i * ODSY_DESC_SIZE, ODSY_DESC_SIZE);
-	ret = odsy_kport_write(odsy, op->w, 2);
-	if (!ret) {
-		odsy_wr(odsy, ODSY_FLAGS_CLR, 0x800);
-		ret = odsy_kport_write(odsy, op->w + 2, op->nw - 2);
+	for (i = 0, start = 0; !ret && i < op->nw; i += 1 + CMD_COUNT(op->w[i])) {
+		if (op->w[i] != CMD_DMA_ADDR || prev == CMD_DMA_ADDR) {
+			prev = op->w[i];
+			continue;
+		}
+		if (i > start)
+			ret = odsy_kport_write(odsy, op->w + start, i - start);
+		if (!ret)
+			odsy_wr(odsy, ODSY_FLAGS_CLR, 0x800);
+		start = i;
+		prev = op->w[i];
 	}
+	if (!ret)
+		ret = odsy_kport_write(odsy, op->w + start, op->nw - start);
 	if (!ret)
 		ret = odsy_fence_emit(odsy, ODSY_PORT_KERNEL, &op->seq);
 	if (ret) {
