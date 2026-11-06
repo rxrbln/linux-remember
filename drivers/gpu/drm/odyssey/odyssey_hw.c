@@ -59,7 +59,7 @@ static int odsy_wait_cfifo(struct odsy_device *odsy)
 
 static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32 n, bool level)
 {
-	void __iomem *p = odsy->mmio + port;
+	void __iomem *p = port == ODSY_USER_PORT ? odsy->uport : odsy->mmio + port;
 	u32 i, j;
 	int ret;
 

@@ -13,6 +13,8 @@
 #include <linux/delay.h>
 #include <linux/fb.h>
 #include <linux/module.h>
+
+#include <asm/addrspace.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -38,6 +40,10 @@ MODULE_PARM_DESC(takeover, "Take the widget over from odysseyfb at load (default
 static bool odsy_fc = true;
 module_param_named(fc, odsy_fc, bool, 0444);
 MODULE_PARM_DESC(fc, "Client streams through the user port with HEART flow control (default on); off: kernel port");
+
+static bool odsy_uca = true;
+module_param_named(uca, odsy_uca, bool, 0444);
+MODULE_PARM_DESC(uca, "User command port uncached accelerated, as IRIX maps it (cache 0x38; default on)");
 
 static bool odsy_irq = true;
 module_param_named(irq, odsy_irq, bool, 0444);
@@ -247,6 +253,10 @@ static int odsy_probe(struct platform_device *pdev)
 	odsy->mmio = devm_ioremap(&pdev->dev, IP30_SWIN_BASE(odsy->widget), ODSY_MAP_SIZE);
 	if (!odsy->mmio)
 		return -ENOMEM;
+	/* gf_OdsyAttach maps the user port page with cache attribute 0x38 (T) */
+	odsy->uport = odsy_uca ? (void __iomem *)PHYS_TO_XKPHYS(K_CALG_UNCACHED_ACCEL,
+				 IP30_SWIN_BASE(odsy->widget) + ODSY_USER_PORT) :
+		      odsy->mmio + ODSY_USER_PORT;
 	/* also without flow control: odsyInitCfifo reads HEART_STATUS */
 	odsy->heart = devm_ioremap(&pdev->dev, IP30_HEART_BASE, IP30_HEART_SIZE);
 	if (!odsy->heart)

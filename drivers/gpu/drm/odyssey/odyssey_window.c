@@ -80,6 +80,8 @@ static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
 static const struct drm_odyssey_rect *odsy_win_rects(struct odsy_window *win,
 						     struct drm_odyssey_rect *tmp, u32 *n);
 
+static enum hrtimer_restart odsy_swap_poll_fn(struct hrtimer *t);
+
 int odsy_window_init(struct odsy_device *odsy)
 {
 	/* the root's DID and the KMS flip slot are not handed out */
@@ -93,12 +95,14 @@ int odsy_window_init(struct odsy_device *odsy)
 	INIT_LIST_HEAD(&odsy->swaps_done);
 	INIT_WORK(&odsy->swap_work, odsy_swap_work);
 	init_waitqueue_head(&odsy->swap_wq);
+	hrtimer_setup(&odsy->swap_poll, odsy_swap_poll_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	return drmm_add_action(&odsy->drm, odsy_window_release, NULL);
 }
 
 /* at removal: the work queued so far runs with the board still there */
 void odsy_window_fini(struct odsy_device *odsy)
 {
+	hrtimer_cancel(&odsy->swap_poll);
 	flush_work(&odsy->window_work);
 	flush_work(&odsy->swap_work);
 }
@@ -1166,6 +1170,8 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	list_add_tail(&sw->node, &odsy->swaps);
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	if (!hrtimer_active(&odsy->swap_poll))
+		hrtimer_start(&odsy->swap_poll, ns_to_ktime(500 * NSEC_PER_USEC), HRTIMER_MODE_REL);
 	return 0;
 
 err_vblank:
@@ -1186,12 +1192,12 @@ err_obj:
  * after 301 (odsyRetraceHandler, S).  Then the parity toggles and the event
  * goes out.
  */
-void odsy_window_vblank(struct odsy_device *odsy)
+static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 {
 	struct drm_device *drm = &odsy->drm;
 	struct odsy_swap *sw, *tmp;
 	unsigned long flags;
-	bool done_any = false;
+	bool done_any = false, more;
 	ktime_t now;
 	u64 msc;
 
@@ -1212,7 +1218,10 @@ void odsy_window_vblank(struct odsy_device *odsy)
 		}
 		state = odsy_rd(odsy, ODSY_SWAP_STATE) & bit;
 		done = state == sw->expect;
-		sw->waited++;
+		/* between retraces only completions: the retry count is per retrace */
+		if (!done && !tick)
+			continue;
+		sw->waited += tick;
 		if (!done && sw->waited < 301) {
 			if (sw->waited % 2 == 0)
 				odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
@@ -1232,11 +1241,33 @@ void odsy_window_vblank(struct odsy_device *odsy)
 		list_move_tail(&sw->node, &odsy->swaps_done);
 		done_any = true;
 	}
+	more = !list_empty(&odsy->swaps);
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
 	if (done_any) {
 		wake_up_all(&odsy->swap_wq);
 		schedule_work(&odsy->swap_work);
 	}
+	return more;
+}
+
+void odsy_window_vblank(struct odsy_device *odsy)
+{
+	odsy_window_swaps(odsy, true);
+}
+
+/*
+ * Without the retrace interrupt the vblank timer alone made every swap take
+ * two or three frames (fence, toggle, completion on separate ticks): while
+ * swaps are pending, toggles and completions are polled every half ms.
+ */
+static enum hrtimer_restart odsy_swap_poll_fn(struct hrtimer *t)
+{
+	struct odsy_device *odsy = container_of(t, struct odsy_device, swap_poll);
+
+	if (!odsy_window_swaps(odsy, false))
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(500 * NSEC_PER_USEC));
+	return HRTIMER_RESTART;
 }
 
 static void odsy_swap_work(struct work_struct *work)

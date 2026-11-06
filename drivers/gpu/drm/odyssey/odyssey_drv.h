@@ -13,6 +13,7 @@
 #ifndef ODYSSEY_DRV_H
 #define ODYSSEY_DRV_H
 
+#include <linux/hrtimer.h>
 #include <linux/i2c.h>
 #include <linux/idr.h>
 #include <linux/io.h>
@@ -283,6 +284,7 @@ struct odsy_device {
 	struct platform_device *pdev;
 	int widget;
 	void __iomem *mmio;
+	void __iomem *uport;		/* user command port mapping */
 	void __iomem *heart;
 
 	u32 widget_id;
@@ -356,6 +358,7 @@ struct odsy_device {
 	struct ida hwctx_ida;
 	struct ida ctx_ida;		/* odsy_ctx.id, 1.. */
 	struct list_head swaps;		/* under flip_lock */
+	struct hrtimer swap_poll;	/* toggles/completions between retraces */
 	struct list_head swaps_done;
 	struct work_struct swap_work;
 	wait_queue_head_t swap_wq;
