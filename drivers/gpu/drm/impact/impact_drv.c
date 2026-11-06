@@ -358,12 +358,23 @@ static const char *impact_board_name(struct impact_device *p, int arch, char *bu
  * unless the code is 3.  Read at probe, without IRIX's HQ reset before it;
  * whether the PROM leaves the probe or an echo of its own write is open.
  */
+static bool probe_trace;
+module_param(probe_trace, bool, 0444);
+MODULE_PARM_DESC(probe_trace, "Log each probe step at emergency level (bring-up: with netconsole the last step before a lock-up reaches the host) (default off)");
+
+#define PROBE_STEP(s) do { if (probe_trace) pr_emerg("impact-drm: probe: %s\n", s); } while (0)
+
 static void impact_board_info(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg = imp_rd8(p, c->vc3 + 0x488), clk = imp_rd8(p, c->vc3 + 0x408);
-	u32 cls = (cfg >> 5) & 3, rss, t34 = 7, t0 = 0, t1 = 0;
+	u32 cfg, clk, cls, rss, t34 = 7, t0 = 0, t1 = 0;
 	char name[80], a[32], b[32];
+
+	PROBE_STEP("board config byte (fbdev BDVERS1)");
+	cfg = imp_rd8(p, c->vc3 + 0x488);
+	PROBE_STEP("clock config byte (BDVERS0)");
+	clk = imp_rd8(p, c->vc3 + 0x408);
+	cls = (cfg >> 5) & 3;
 
 	p->num_ge = cfg & 3;
 	p->num_rss = max(p->num_ge, 1u);
@@ -465,6 +476,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	struct impact_device *p;
 	int ret;
 
+	PROBE_STEP("dma mask");
 	ret = dma_set_mask_and_coherent(dev, dma_mask);
 	if (ret)
 		return ret;
@@ -489,6 +501,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 		p->cfifo_hw = hw;
 	}
 	p->mmio_phys = phys;
+	PROBE_STEP("ioremap");
 	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
 	if (!p->mmio)
 		return -ENOMEM;
@@ -497,42 +510,57 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	mutex_init(&p->hw_lock);
 	spin_lock_init(&p->swap_lock);
 	init_waitqueue_head(&p->swap_wq);
+	PROBE_STEP("fence init");
 	impact_fence_init(p);
+	PROBE_STEP("board info");
 	impact_board_info(p);
+	PROBE_STEP("chip report");
 	impact_chip_report(p);
+	PROBE_STEP("tex init");
 	impact_tex_init(p);
+	PROBE_STEP("did init");
 	impact_did_init(p);
 	p->width = 1280;
 	p->height = 1024;
 	p->dib_topscan = 0x3ff;	/* PROM 1024 lines, mgrasBlackCmap's value [T] */
+	PROBE_STEP("prom drb");
 	p->drb_draw = impact_mode_prom_drb(p);
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 	p->did0_probe = p->did0_mode;
 
+	PROBE_STEP("vc3 cursor reset");
 	impact_vc3_cursor_reset(p);
+	PROBE_STEP("rss init");
 	impact_rss_init(p);
 	p->blanked = true;
+	PROBE_STEP("unblank + cmap init");
 	impact_set_blank(p, false);
 	impact_cmap_init(p);
+	PROBE_STEP("ge init");
 	ret = impact_ge_init(p);
 	if (ret)
 		goto err_fence;
+	PROBE_STEP("dma init");
 	ret = impact_dma_init(p);
 	if (ret)
 		goto err_dma;
+	PROBE_STEP("ddc init");
 	ret = impact_ddc_init(p);
 	if (ret)
 		goto err_dma;
+	PROBE_STEP("irq + kms init");
 	impact_irq_init(p);
 	ret = impact_kms_init(p);
 	if (ret)
 		goto err_ddc;
+	PROBE_STEP("drm register");
 	ret = drm_dev_register(&p->drm, 0);
 	if (ret)
 		goto err_ddc;
 
 	drm_info(&p->drm, "%s at %pa, %u GE, monitor ID 0x%x%s\n", chip->name, &phys,
 		 p->num_ge, p->monitor_id, p->ddc_registered ? ", DDC" : "");
+	PROBE_STEP("client setup");
 	drm_client_setup(&p->drm, NULL);
 	return 0;
 
