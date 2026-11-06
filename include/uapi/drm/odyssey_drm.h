@@ -56,6 +56,12 @@ extern "C" {
  * (ID 9..15, minor = ID - 8); other IDs report major 0, minor = ID.
  */
 #define ODYSSEY_PARAM_BUZZ		0x07
+/*
+ * The CPU whose user port stores HEART flow control throttles: a submitter
+ * running there is written without a hand-off to that CPU; ~0 without flow
+ * control.
+ */
+#define ODYSSEY_PARAM_FC_CPU		0x08
 
 struct drm_odyssey_getparam {
 	__u32 param;

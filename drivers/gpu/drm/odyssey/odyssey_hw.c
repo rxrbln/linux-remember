@@ -129,8 +129,15 @@ int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n)
 
 	if (!odsy->fc)
 		return odsy_kport_write(odsy, w, n);
-	if (raw_smp_processor_id() == odsy->fc_cpu && !preemptible())
-		return uport_fn(&uw);
+	/* a writer on the flow control CPU stays there for the burst (no sleep in it) */
+	migrate_disable();
+	if (raw_smp_processor_id() == odsy->fc_cpu) {
+		long ret = uport_fn(&uw);
+
+		migrate_enable();
+		return ret;
+	}
+	migrate_enable();
 	odsy_stat(odsy, ODSY_ST_UPORT_XCPU, 1);
 	return work_on_cpu(odsy->fc_cpu, uport_fn, &uw);
 }

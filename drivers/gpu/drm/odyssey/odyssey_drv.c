@@ -79,6 +79,9 @@ static int odsy_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fi
 	case ODYSSEY_PARAM_BUZZ:
 		a->value = odsy->buzz_major << 8 | odsy->buzz_minor;
 		break;
+	case ODYSSEY_PARAM_FC_CPU:
+		a->value = odsy->fc ? odsy->fc_cpu : ~0ull;
+		break;
 	case ODYSSEY_PARAM_DUAL_CHANNEL:
 		/* the DCD option board is not supported */
 		a->value = 0;
