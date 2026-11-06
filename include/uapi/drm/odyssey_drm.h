@@ -268,6 +268,9 @@ struct drm_odyssey_wait {
 #define ODYSSEY_XFER_FLAG_SWAP_BYTES	0x4
 /* GL pixel formats on STEREO windows: the right eye (by the buffer select), else the left */
 #define ODYSSEY_XFER_FLAG_RIGHT		0x8
+/* GL pixel formats on WINDOW objects of the 8-byte layer (SCREEN depth 8):
+ * the window's visual has depth in its pixel; ignored elsewhere */
+#define ODYSSEY_XFER_FLAG_DEPTH		0x10
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */

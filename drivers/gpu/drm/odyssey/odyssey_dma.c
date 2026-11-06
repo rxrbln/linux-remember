@@ -521,21 +521,26 @@ void odsy_ximage(struct odsy_device *odsy, bool to_host, u32 *fmt, u32 *dir)
 #define GL_DRAW_BUFFER_CODE	0x30000010
 #define GL_READ_BUFFER_CODE	0x30000019
 
-/* w4 of a GL target: depth code, double/single, front (§3.3; bits T, combinations I) */
+/* w4 of a GL target: depth code, double/single, front (§3.3; bits T, combinations I);
+ * 8-byte windows (VAR §5c, T): no bit 22, colour bit 25 only with zpixel */
 static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const struct odsy_layout *l,
-			 u32 dirn, bool front, u32 *fmt, u32 *dir, bool *strip)
+			 u32 dirn, bool front, bool zpixel, u32 *fmt, u32 *dir, bool *strip)
 {
-	bool rd = dirn == ODYSSEY_XFER_TO_HOST, dbl;
-	u32 code, low = rd ? l->rd_low : l->dr_low;
+	bool rd = dirn == ODYSSEY_XFER_TO_HOST, dbl, colour = rd ? l->rd_colour : l->dr_colour;
+	u32 code, low = rd ? l->rd_low : l->dr_low, cbits = 0x02200000;
 
 	if (!low)
 		return -EINVAL;
 	if (bo->screen) {
 		code = odsy->scan_depth;
 		dbl = true;
+		if (code == 2)
+			return -EINVAL;
 	} else if (bo->win) {
 		code = odsy->scan_depth;
-		dbl = bo->win->flags & ODYSSEY_WINDOW_DOUBLE;
+		dbl = code != 2 && (bo->win->flags & ODYSSEY_WINDOW_DOUBLE);
+		if (code == 2 && !zpixel)
+			cbits = 0x00200000;
 	} else if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8) {
 		code = 2;	/* the 8-byte pbuffer (T) */
 		dbl = true;
@@ -544,9 +549,8 @@ static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const str
 	}
 	if (code < 2 || code > 4)
 		return -EINVAL;
-	*fmt = (rd ? 0x10000000 : 0) | (dbl ? BIT(22) : 0) |
-	       ((rd ? l->rd_colour : l->dr_colour) ? 0x02200000 : 0) | code << 16 | low |
-	       (front ? BIT(31) : 0);
+	*fmt = (rd ? 0x10000000 : 0) | (dbl ? BIT(22) : 0) | (colour ? cbits : 0) | code << 16 |
+	       low | (front ? BIT(31) : 0);
 	*dir = rd ? l->rd_dir : l->dr_dir;
 	*strip = !rd && l->dr_strip;
 	return 0;
@@ -590,7 +594,8 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
 	    (u64)x->x + x->width > 0x10000 || (u64)x->y + x->height > 0x10000 ||
 	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT |
-			 ODYSSEY_XFER_FLAG_SWAP_BYTES | ODYSSEY_XFER_FLAG_RIGHT))
+			 ODYSSEY_XFER_FLAG_SWAP_BYTES | ODYSSEY_XFER_FLAG_RIGHT |
+			 ODYSSEY_XFER_FLAG_DEPTH))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(odsy_layouts); i++)
 		if (odsy_layouts[i].format == x->format)
@@ -659,7 +664,8 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		bool strip;
 
 		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
-		ret = odsy_gl_words(odsy, bo, l, dirn, front, &d.fmt, &d.dir, &strip);
+		ret = odsy_gl_words(odsy, bo, l, dirn, front, x->flags & ODYSSEY_XFER_FLAG_DEPTH,
+				    &d.fmt, &d.dir, &strip);
 		sel = front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT;
 		if (!ret)
 			ret = odsy_xfer_right_eye(bo, x->flags & ODYSSEY_XFER_FLAG_RIGHT, &sel);
