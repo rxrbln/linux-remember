@@ -16,6 +16,12 @@
 
 #define EDID_LEN	128
 
+static bool ddc = true;
+module_param(ddc, bool, 0444);
+MODULE_PARM_DESC(ddc, "Monitor DDC/EDID through the board's PCF8584 (default on)");
+
+static unsigned int pcf_traced;
+
 static const u8 edid_header[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
 
 /* Every DDC byte access waits for ((giostatus & 0x1f) + 1) >> 1 < 8 (DDC §2) */
@@ -23,6 +29,8 @@ static void impact_pcf_set(void *data, int ctl, int val)
 {
 	struct impact_device *p = data;
 
+	if (impact_probe_trace && pcf_traced++ < 24)
+		pr_emerg("impact-drm: pcf write S%d = 0x%02x\n", ctl, val);
 	impact_dcb_wait(p, 8);
 	imp_wr8(p, ctl ? p->chip->ddc_s1 : p->chip->ddc_s0, val);
 	udelay(1);
@@ -33,8 +41,12 @@ static int impact_pcf_get(void *data, int ctl)
 	struct impact_device *p = data;
 	int v;
 
+	if (impact_probe_trace && pcf_traced++ < 24)
+		pr_emerg("impact-drm: pcf read S%d\n", ctl);
 	impact_dcb_wait(p, 8);
 	v = imp_rd8(p, ctl ? p->chip->ddc_s1 : p->chip->ddc_s0);
+	if (impact_probe_trace && pcf_traced < 24)
+		pr_emerg("impact-drm: pcf read S%d -> 0x%02x\n", ctl, v);
 	udelay(1);
 	return v;
 }
@@ -59,9 +71,11 @@ int impact_ddc_init(struct impact_device *p)
 	int ret;
 
 	p->monitor_id = 0;
+	impact_trace(p, "ddc: monitor ID read", false);
 	if (p->chip->monitor_id)
 		p->monitor_id = (imp_rd8(p, p->chip->monitor_id) >> 4) & 0xf;
-	if (!p->chip->ddc)
+	impact_trace(p, "ddc: monitor ID done", false);
+	if (!p->chip->ddc || !ddc)
 		return 0;
 
 	p->pcf.data = p;
@@ -78,7 +92,9 @@ int impact_ddc_init(struct impact_device *p)
 	p->ddc.retries = 1;
 	strscpy(p->ddc.name, "impact DDC", sizeof(p->ddc.name));
 
+	impact_trace(p, "ddc: i2c_pcf_add_bus", true);
 	ret = i2c_pcf_add_bus(&p->ddc);
+	impact_trace(p, "ddc: add_bus returned", false);
 	if (ret) {
 		/* i2c-algo-pcf checks S1 readbacks IRIX never does (DDC §11) */
 		drm_info(&p->drm, "DDC controller not usable (%d), no EDID\n", ret);

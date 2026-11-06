@@ -9,6 +9,7 @@
  * Dickgreber, Bogendoerfer, Kinard) and the IRIX 6.5.22 RE notes.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -358,11 +359,24 @@ static const char *impact_board_name(struct impact_device *p, int arch, char *bu
  * unless the code is 3.  Read at probe, without IRIX's HQ reset before it;
  * whether the PROM leaves the probe or an echo of its own write is open.
  */
-static bool probe_trace;
-module_param(probe_trace, bool, 0444);
-MODULE_PARM_DESC(probe_trace, "Log each probe step at emergency level (bring-up: with netconsole the last step before a lock-up reaches the host) (default off)");
+bool impact_probe_trace;
+module_param_named(probe_trace, impact_probe_trace, bool, 0444);
+MODULE_PARM_DESC(probe_trace, "Log each probe step at emergency level and pause 30 ms so netconsole flushes it (bring-up) (default off)");
 
-#define PROBE_STEP(s) do { if (probe_trace) pr_emerg("impact-drm: probe: %s\n", s); } while (0)
+void impact_trace(struct impact_device *p, const char *s, bool regs)
+{
+	if (!impact_probe_trace)
+		return;
+	if (regs)
+		pr_emerg("impact-drm: probe: %s (status 0x%x fifo 0x%x dma 0x%x)\n", s,
+			 imp_rd32(p, p->chip->status), imp_rd32(p, p->chip->fifostatus),
+			 imp_rd32(p, p->chip->dmabusy));
+	else
+		pr_emerg("impact-drm: probe: %s\n", s);
+	msleep(30);
+}
+
+#define PROBE_STEP(s) impact_trace(p, s, false)
 
 static void impact_board_info(struct impact_device *p)
 {
@@ -476,7 +490,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	struct impact_device *p;
 	int ret;
 
-	PROBE_STEP("dma mask");
+	impact_trace(NULL, "dma mask", false);
 	ret = dma_set_mask_and_coherent(dev, dma_mask);
 	if (ret)
 		return ret;

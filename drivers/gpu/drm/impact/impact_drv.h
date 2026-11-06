@@ -477,4 +477,7 @@ int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *
 
 extern bool impact_modeset;
 
+extern bool impact_probe_trace;
+void impact_trace(struct impact_device *p, const char *s, bool regs);
+
 #endif /* _IMPACT_DRV_H_ */

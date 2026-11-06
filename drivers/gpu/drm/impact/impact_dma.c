@@ -139,6 +139,7 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n)
 		imp_wr32(p, p->chip->tbl_end, 0);
 		return 0;
 	}
+	impact_trace(p, "table load: wait ready", true);
 	ret = impact_wait_fifo_empty(p) ?: impact_wait_dma_ready(p);
 	return ret;
 }
@@ -283,6 +284,7 @@ static int impact_dma_reset(struct impact_device *p)
 	if (impact_dma_gio(p))
 		return impact_dma_reset_gio(p);
 	for (s = 0; s < p->chip->pools; s++) {
+		impact_trace(p, "dma reset: detach", true);
 		ret = impact_detach_init(p, s);
 		if (ret)
 			return ret;
@@ -297,8 +299,10 @@ static int impact_dma_reset(struct impact_device *p)
 	impact_kport_cmd(p, imp_cmd(IMP_KP_STACKPTR, 0));
 	if (p->chip->kp_484)
 		impact_kport_cmd(p, imp_cmd(IMP_KP_484A, 0x00180000));
+	impact_trace(p, "dma reset: ready words", true);
 	for (i = 0; i < 5; i++)
 		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+	impact_trace(p, "dma reset: 0x409xx words", true);
 	if (p->chip->xio) {
 		imp_wr32(p, IMP4_HEART_40918, 0x00680000);
 		imp_wr32(p, IMP4_HEART_40920, 0x80280000);
@@ -313,12 +317,17 @@ int impact_dma_init(struct impact_device *p)
 
 	p->dma_flag_ok = dma_flag && p->chip->flags;
 	p->kpool_size = clamp(kpool_kb, 16u, 4096u) * 1024;
+	impact_trace(p, "dma: kpool alloc", false);
 	p->kpool = impact_dma_alloc(p, p->kpool_size, &p->kpool_dma);
 	if (!p->kpool)
 		return -ENOMEM;
 
 	mutex_lock(&p->hw_lock);
-	ret = impact_dma_reset(p) ?: impact_kpool_install(p);
+	impact_trace(p, "dma: reset", true);
+	ret = impact_dma_reset(p);
+	impact_trace(p, "dma: kpool install", true);
+	ret = ret ?: impact_kpool_install(p);
+	impact_trace(p, "dma: kpool installed", true);
 	mutex_unlock(&p->hw_lock);
 	return ret;
 }
