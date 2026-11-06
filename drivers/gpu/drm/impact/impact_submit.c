@@ -590,9 +590,9 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 			ret = -ENOENT;
 			goto out;
 		}
-		job->objs[job->nr_objs].obj = obj;
-		job->objs[job->nr_objs].flags = ubos[i].flags;
-		job->nr_objs++;
+		/* kzalloc_flex set nr_objs = nr_bos (__counted_by): fill by index */
+		job->objs[i].obj = obj;
+		job->objs[i].flags = ubos[i].flags;
 		board = impact_bo_is_board(obj);
 		if (board != !ubos[i].selector || ubos[i].selector > IMPACT_DATA_SELECTORS ||
 		    (!board && ps.sel[ubos[i].selector].obj)) {
@@ -677,7 +677,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 out:
 	if (job) {
 		for (i = 0; i < job->nr_objs; i++)
-			drm_gem_object_put(job->objs[i].obj);
+			if (job->objs[i].obj)
+				drm_gem_object_put(job->objs[i].obj);
 		kfree(job);
 	}
 	kvfree(ubos);
