@@ -364,8 +364,16 @@ static int impact_run_sync(struct impact_device *p, u32 kind)
 static void impact_stall_dump(struct impact_device *p, int kind, u32 pos, const u32 *buf,
 			      u32 bufg, int ret)
 {
+	static unsigned int dumps;
 	u32 from = max(pos >= 48 ? pos - 48 : 0, bufg), i;
 
+	/* a hung board fails every later submission: dump the first few only */
+	if (ret == -EIO || dumps >= 4) {
+		drm_err_ratelimited(&p->drm, "stream stalled at word %u (sync kind %d, %d)\n",
+				    pos, kind, ret);
+		return;
+	}
+	dumps++;
 	drm_err(&p->drm, "stream stalled at word %u (sync kind %d, %d), words %u..%u:\n",
 		pos, kind, ret, from, pos);
 	for (i = from; i < pos; i += 8)
