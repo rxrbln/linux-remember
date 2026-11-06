@@ -279,6 +279,7 @@ enum odsy_stat {
 	/* fc_sample: HEART FC0 credits before user port chunks (3D §12j) */
 	ODSY_ST_FC_SAMPLES, ODSY_ST_FC_CR_SUM, ODSY_ST_FC_CR_LT69, ODSY_ST_FC_CR_LT128,
 	ODSY_ST_FC_CR_LT256, ODSY_ST_FC_CR_FULL, ODSY_ST_FC_CR_OVER, ODSY_ST_FC_CR_OUT,
+	ODSY_ST_FC_HIWATER, ODSY_ST_FC_STALL,
 	ODSY_ST_N
 };
 
@@ -312,6 +313,8 @@ struct odsy_device {
 	struct mutex submit_lock;	/* user port, fences, contexts */
 	bool fc;			/* client streams through the flow controlled user port */
 	int fc_cpu;
+	int fc_virq;			/* HEART high-water interrupt of fc_cpu's channel, 0: none */
+	bool fc_stalled;		/* high water without credits back: poll low water */
 
 	void *hwr;			/* host write region */
 	dma_addr_t hwr_bus;

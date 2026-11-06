@@ -253,6 +253,7 @@ static const char * const odsy_stat_names[ODSY_ST_N] = {
 	"fence_waits", "fence_wait_ns", "xfers_to_board", "xfers_to_host", "xfer_bytes",
 	"uport_xcpu", "fc_samples", "fc_credit_sum", "fc_credits_lt69", "fc_credits_lt128",
 	"fc_credits_lt256", "fc_credits_full", "fc_credits_over", "fc_credits_out",
+	"fc_hiwater", "fc_stalls",
 };
 
 static int odsy_stats_show(struct seq_file *m, void *unused)

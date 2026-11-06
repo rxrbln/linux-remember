@@ -8,6 +8,8 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/workqueue.h>
@@ -20,9 +22,9 @@ static bool odsy_cfifo_poll = true;
 module_param_named(cfifo_poll, odsy_cfifo_poll, bool, 0644);
 MODULE_PARM_DESC(cfifo_poll, "Wait for the command FIFO low water bit (+0x1064 bit 17, odysseyfb) every 32 words (default on)");
 
-static bool odsy_uport_poll = true;
+static bool odsy_uport_poll;
 module_param_named(uport_poll, odsy_uport_poll, bool, 0644);
-MODULE_PARM_DESC(uport_poll, "Low water poll also on the flow-controlled user port (default on: without it Quake 1 overruns the FIFO and stops the board, although IRIX clients write without)");
+MODULE_PARM_DESC(uport_poll, "Low water poll on the user port also with the HEART high-water interrupt (default off; without the interrupt the user port is always polled)");
 
 static bool odsy_qstore = true;
 module_param_named(qstore, odsy_qstore, bool, 0444);
@@ -64,12 +66,10 @@ int odsy_poll_level(struct odsy_device *odsy, u32 n)
 	return -ETIMEDOUT;
 }
 
-static int odsy_wait_cfifo(struct odsy_device *odsy)
+static int odsy_wait_lowater(struct odsy_device *odsy)
 {
 	int i;
 
-	if (!READ_ONCE(odsy_cfifo_poll))
-		return 0;
 	for (i = 0; i < 10000; i++) {
 		if (odsy_rd(odsy, ODSY_STATUS0) & ODSY_STATUS0_CFIFO_LW)
 			return 0;
@@ -78,6 +78,24 @@ static int odsy_wait_cfifo(struct odsy_device *odsy)
 	drm_err_once(&odsy->drm, "command FIFO stays above low water (+0x1064 %08x)\n",
 		     odsy_rd(odsy, ODSY_STATUS0));
 	return -ETIMEDOUT;
+}
+
+static int odsy_wait_cfifo(struct odsy_device *odsy)
+{
+	return READ_ONCE(odsy_cfifo_poll) ? odsy_wait_lowater(odsy) : 0;
+}
+
+/* HEART flow control instead of the poll: a high water stall waits for low water once */
+static int odsy_fc_throttle(struct odsy_device *odsy)
+{
+	int ret;
+
+	if (!READ_ONCE(odsy->fc_stalled))
+		return 0;
+	ret = odsy_wait_lowater(odsy);
+	WRITE_ONCE(odsy->fc_stalled, false);
+	enable_irq(odsy->fc_virq);
+	return ret;
 }
 
 static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32 n, bool level)
@@ -90,8 +108,16 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 		if (port == ODSY_USER_PORT && READ_ONCE(odsy_fc_sample))
 			odsy_fc_sample_credits(odsy);
 		ret = level ? odsy_poll_level(odsy, 0) : 0;
-		if (!ret && (port != ODSY_USER_PORT || READ_ONCE(odsy_uport_poll)))
+		/* with the interrupt HEART throttles the user port, uport_poll=1 polls (the interrupt counts) */
+		if (!ret && port == ODSY_USER_PORT && odsy->fc_virq && !READ_ONCE(odsy_uport_poll)) {
+			ret = odsy_fc_throttle(odsy);
+		} else if (!ret) {
 			ret = odsy_wait_cfifo(odsy);
+			if (port == ODSY_USER_PORT && odsy->fc_virq && READ_ONCE(odsy->fc_stalled)) {
+				WRITE_ONCE(odsy->fc_stalled, false);
+				enable_irq(odsy->fc_virq);
+			}
+		}
 		if (ret)
 			return ret;
 		u32 end = min(n, i + CHUNK), kind = port == ODSY_USER_PORT ? ODSY_TR_USER : ODSY_TR_KERNEL;
@@ -344,6 +370,73 @@ int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 	return ret;
 }
 
+static bool odsy_fc_irq_on = true;
+module_param_named(fc_irq, odsy_fc_irq_on, bool, 0444);
+MODULE_PARM_DESC(fc_irq, "HEART flow control high-water interrupt instead of the user port low water poll (needs the IP30 ip30_heart_flow_ctrl_irq kernel, default on)");
+
+int ip30_heart_flow_ctrl_irq(unsigned int n);
+
+/* odsyHiwaterInterrupt's test: 0x228 bytes of credits back within 10 x 1 us (3D §12j, S) */
+#define ODSY_FC_CREDITS_MIN	(0x228 / 8)
+
+static irqreturn_t odsy_fc_hiwater(int irq, void *arg)
+{
+	struct odsy_device *odsy = arg;
+	int i;
+
+	odsy_stat(odsy, ODSY_ST_FC_HIWATER, 1);
+	for (i = 0; i < 10; i++) {
+		if (__raw_readq(odsy->heart + HEART_FC0_CR_CNT + 8 * odsy->fc_cpu) >=
+		    ODSY_FC_CREDITS_MIN)
+			return IRQ_HANDLED;
+		udelay(1);
+	}
+	/* masked until the writer saw low water (no storm while the credits are out) */
+	disable_irq_nosync(irq);
+	WRITE_ONCE(odsy->fc_stalled, true);
+	odsy_stat(odsy, ODSY_ST_FC_STALL, 1);
+	return IRQ_HANDLED;
+}
+
+/* HEART vector fc_cpu + 1 (gfx_flow_alloc, 3D §12j), from the IP30 kernel if it hands it out */
+static void odsy_fc_irq_init(struct odsy_device *odsy)
+{
+	int (*get)(unsigned int) = symbol_get(ip30_heart_flow_ctrl_irq);
+	int virq, ret;
+
+	if (!get) {
+		drm_warn(&odsy->drm, "kernel without ip30_heart_flow_ctrl_irq: user port low water poll\n");
+		return;
+	}
+	virq = get(odsy->fc_cpu);
+	symbol_put(ip30_heart_flow_ctrl_irq);
+	if (virq <= 0) {
+		drm_warn(&odsy->drm, "no HEART flow control interrupt (%d): low water poll\n", virq);
+		return;
+	}
+	irq_set_affinity(virq, cpumask_of(odsy->fc_cpu));
+	ret = request_irq(virq, odsy_fc_hiwater, 0, "odyssey-fc", odsy);
+	if (ret) {
+		irq_domain_free_irqs(virq, 1);
+		drm_warn(&odsy->drm, "HEART flow control interrupt %d: %d, low water poll\n", virq, ret);
+		return;
+	}
+	odsy->fc_virq = virq;
+	drm_info(&odsy->drm, "HEART flow control high-water interrupt %d on CPU %d\n", virq,
+		 odsy->fc_cpu);
+}
+
+static void odsy_fc_irq_fini(struct odsy_device *odsy)
+{
+	if (!odsy->fc_virq)
+		return;
+	if (odsy->fc_stalled)
+		enable_irq(odsy->fc_virq);
+	free_irq(odsy->fc_virq, odsy);
+	irq_domain_free_irqs(odsy->fc_virq, 1);
+	odsy->fc_virq = 0;
+}
+
 /* HEART flow control for the user port, as gfx_flow_init/alloc/attach_me (3D §4, T) */
 static void odsy_fc_attach(struct odsy_device *odsy)
 {
@@ -414,12 +507,15 @@ int odsy_hw_init(struct odsy_device *odsy)
 	if (odsy->fc) {
 		odsy->fc_cpu = 0;
 		odsy_fc_attach(odsy);
+		if (odsy_fc_irq_on)
+			odsy_fc_irq_init(odsy);
 	}
 	return 0;
 }
 
 void odsy_hw_fini(struct odsy_device *odsy)
 {
+	odsy_fc_irq_fini(odsy);
 	if (odsy->fc)
 		odsy_fc_detach(odsy);
 	odsy_wr(odsy, ODSY_HWR_LO, 0);
