@@ -94,6 +94,7 @@
 
 /* HEART flow control (3D §4; names from asm/sgi/heart.h, I; values T) */
 #define HEART_FC_MODE		0x40
+#define HEART_STATUS		0x80
 #define HEART_FC_TIMER_LIMIT	0x48
 #define HEART_FC0_ADDR		0x50
 #define HEART_FC0_CR_CNT	0x60
@@ -147,6 +148,7 @@
 #define ODSY_DPY_MODE_GL	0x1a0	/* double-buffered GL window, A shown (T) */
 #define ODSY_NDID		32	/* DIDs that are swap slots */
 #define ODSY_ROOT_DID		0	/* X's ordinary windows, the root (T) */
+#define ODSY_OVL_DID		32	/* first overlay DID, X's overlay visual (T) */
 #define ODSY_PBUF_DID		1	/* SetReservedID (pbuffer, T); 32..39 overlay */
 #define ODSY_MAX_RECTS		4096	/* clip rectangles per window / paint */
 
@@ -325,6 +327,7 @@ struct odsy_device {
 	bool stereo;			/* the loaded video format has two eye fields */
 	bool monitor72;			/* monitor=72hz on Buzz B: built-in 1280x1024_72 console mode */
 	bool configured;		/* the driver issued X's ConfigFb (configfb=1) */
+	bool dpy_table;			/* X start's display mode table loaded */
 	u32 prom_w, prom_h;
 	u32 scan_base, scan_pitch16, scan_depth;	/* DBE 0x2801, 0x2807, 0x2809 */
 	u32 cur_w, cur_h;
@@ -492,6 +495,7 @@ int odsy_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);
 void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of);
 int odsy_validate(const u32 *w, u32 n, bool *clip);
 void odsy_did_clear_screen(struct odsy_device *odsy);
+void odsy_dpy_mode_table(struct odsy_device *odsy);
 void odsy_root_flip_mode(struct odsy_device *odsy);
 
 #endif

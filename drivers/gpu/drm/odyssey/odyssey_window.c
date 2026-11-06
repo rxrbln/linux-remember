@@ -126,7 +126,8 @@ static int odsy_did_alloc(struct odsy_device *odsy)
 static void odsy_did_setup(struct odsy_device *odsy, int d)
 {
 	mutex_lock(&odsy->hw_lock);
-	odsy_dbe_write(odsy, DBE_DPY_MODE(d), ODSY_DPY_MODE_GL & ~0x40000000);
+	/* gf_OdsySetDisplayMode: opcode 7 (x-scene, x-gl-share: 0x7a400001 000001a0, T) */
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(d), ODSY_DPY_MODE_GL & ~0x40000000);
 	odsy_wr(odsy, ODSY_SWAP_CLR, BIT(d));
 	mutex_unlock(&odsy->hw_lock);
 }
@@ -604,10 +605,11 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 	w[n++] = 0;
 	w[n++] = 0;
 	w[n++] = 0;
+	/* main-layer DIDs in bits 7..3, overlay DIDs 32..39 in bits 2..0 (X ref, T) */
 	w[n++] = 0xc580c406;
-	w[n++] = did << 3;
+	w[n++] = did < 32 ? did << 3 : did & 7;
 	w[n++] = 0x00011023;
-	w[n++] = 0xf8 << 12;
+	w[n++] = (did < 32 ? 0xf8 : 0x07) << 12;
 	w[n++] = 1;
 	w[n++] = 0;
 	w[n++] = 0xff;
@@ -788,15 +790,43 @@ static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
 	return ret;
 }
 
-/* X init's odsyClearPlanes: the whole screen to DID 0 */
+/*
+ * X init's odsyClearPlanes: the whole screen to DID 0; after our ConfigFb
+ * the overlay layer is new memory, so its DID bits go to the overlay DID 32
+ * as well (the overlay visual's traced DID words, X ref).
+ */
 void odsy_did_clear_screen(struct odsy_device *odsy)
 {
 	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
 
 	mutex_lock(&odsy->submit_lock);
-	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID))
+	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID) ||
+	    (odsy->configured && odsy_did_paint(odsy, &all, 1, ODSY_OVL_DID)))
 		drm_warn(&odsy->drm, "DID plane clear failed\n");
 	mutex_unlock(&odsy->submit_lock);
+}
+
+/*
+ * X start's BRDMGRsetDpyMode for its ConfigFb set (MEM §2b.3; x-scene,
+ * -tc24, -overlay identical, T): DIDs 0..0x17 and 0x20..0x24, opcode 7.
+ */
+void odsy_dpy_mode_table(struct odsy_device *odsy)
+{
+	static const u32 main_did[] = {
+		0x4b5f00, 0x4b5f10, 0x4b5f20, 0x4b5f30, 0x4b5100, 0x4b5c00, 0x4b4600, 0x520e00,
+		0x4b59a6, 0x4b57a6, 0x5215a6, 0x5213a6, 0x600da6, 0x521590, 0x4b5f01, 0x965101,
+		0x965c01, 0x964601, 0x9659a7, 0x9657a7, 0x9655a6, 0x9653a6, 0xa40da6, 0x964e00,
+	};
+	static const u32 ovl_did[] = { 0xa1, 0xa9, 0xb1, 0xbb, 0xc3 };
+	u32 i;
+
+	mutex_lock(&odsy->hw_lock);
+	for (i = 0; i < ARRAY_SIZE(main_did); i++)
+		odsy_dbe_op7(odsy, DBE_DPY_MODE(i), main_did[i]);
+	for (i = 0; i < ARRAY_SIZE(ovl_did); i++)
+		odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_OVL_DID + i), ovl_did[i]);
+	mutex_unlock(&odsy->hw_lock);
+	odsy->did0_mode = false;
 }
 
 /*
@@ -809,7 +839,7 @@ void odsy_root_flip_mode(struct odsy_device *odsy)
 	if (odsy->did0_mode)
 		return;
 	mutex_lock(&odsy->hw_lock);
-	odsy_dbe_write(odsy, DBE_DPY_MODE(ODSY_ROOT_DID), ODSY_DPY_MODE_GL);
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_ROOT_DID), ODSY_DPY_MODE_GL);
 	mutex_unlock(&odsy->hw_lock);
 	odsy->did0_mode = true;
 }

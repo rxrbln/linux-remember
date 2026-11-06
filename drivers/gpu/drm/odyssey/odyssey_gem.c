@@ -82,9 +82,9 @@ static u32 depth_bytes(u32 code)
 	return 0;
 }
 
-static bool odsy_configfb = true;
+static bool odsy_configfb;
 module_param_named(configfb, odsy_configfb, bool, 0444);
-MODULE_PARM_DESC(configfb, "Configure the display set as IRIX's X server (16 bytes per pixel), else keep the PROM's (default on)");
+MODULE_PARM_DESC(configfb, "Configure the display set as IRIX's X server (16 bytes per pixel), else keep the PROM's (default off until tested)");
 
 /*
  * BRDMGRconfigFb as Xsgi requests it without a timing table (variants

@@ -430,6 +430,8 @@ static int odsy_wait_strap_idle(struct odsy_device *odsy)
 	return -ETIMEDOUT;
 }
 
+#define CFIFO_HEAD1	14	/* head words up to and including 0x10046 */
+
 static u32 ucode_word(u32 base, u32 v)
 {
 	return base | (v & 0x3ff) | (v >> 10) << 23;
@@ -482,11 +484,20 @@ int odsy_ucode_init(struct odsy_device *odsy)
 	if (odsy->fc)
 		odsy_fc_attach(odsy);
 
+	/*
+	 * odsyInitCfifo order (kernel boot, T): the stream up to 0x10046, a
+	 * HEART_STATUS read, then the +0x201594 check (0x003d0046 is the
+	 * emulator's value, M), then 0x2e008380 0x2600807f and the microcode.
+	 */
+	ret = odsy_kport_write(odsy, head, CFIFO_HEAD1);
+	if (ret)
+		goto out;
+	__raw_readq(odsy->heart + HEART_STATUS);
 	id = odsy_rd(odsy, ODSY_CFIFO_ID);
 	if (id != 0x003d0046)
 		drm_warn(&odsy->drm, "+0x201594 reads %08x, IRIX expects 003d0046\n", id);
-	memcpy(w, head, sizeof(head));
-	n = ARRAY_SIZE(head);
+	memcpy(w, head + CFIFO_HEAD1, sizeof(head) - CFIFO_HEAD1 * sizeof(u32));
+	n = ARRAY_SIZE(head) - CFIFO_HEAD1;
 	w[n++] = ucode_word(0x27008000, 0);
 	for (i = 0; i < ninst; i++) {
 		const u8 *r = fw->data + 12 * i;

@@ -529,6 +529,11 @@ static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
 		} else {
 			odsy->keep_prom = false;
 			WRITE_ONCE(odsy->stereo, ocs->vtg->stereo);
+			/* X start order: ConfigFb, loadTimingTable, setColors, setDpyMode */
+			if (odsy->configured && !odsy->dpy_table) {
+				odsy_dpy_mode_table(odsy);
+				odsy->dpy_table = true;
+			}
 			odsy->dac = ocs->vtg->dac;
 			odsy->dac_valid = true;
 			odsy->blanked = false;
