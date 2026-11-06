@@ -12,6 +12,7 @@
 #include <linux/fs.h>
 #include <linux/hardirq.h>
 #include <linux/module.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -247,9 +248,52 @@ int odsy_trace_init(struct odsy_device *odsy)
 	return 0;
 }
 
+static const char * const odsy_stat_names[ODSY_ST_N] = {
+	"submits", "submit_words", "selects", "select_waits", "select_wait_ns",
+	"fence_waits", "fence_wait_ns", "xfers_to_board", "xfers_to_host", "xfer_bytes",
+};
+
+static int odsy_stats_show(struct seq_file *m, void *unused)
+{
+	struct odsy_device *odsy = m->private;
+	int i;
+
+	for (i = 0; i < ODSY_ST_N; i++)
+		seq_printf(m, "%s %lld\n", odsy_stat_names[i], atomic64_read(&odsy->stats[i]));
+	return 0;
+}
+
+static int odsy_stats_open(struct inode *inode, struct file *f)
+{
+	return single_open(f, odsy_stats_show, inode->i_private);
+}
+
+/* any write resets the counters */
+static ssize_t odsy_stats_write(struct file *f, const char __user *buf, size_t len, loff_t *pos)
+{
+	struct odsy_device *odsy = ((struct seq_file *)f->private_data)->private;
+	int i;
+
+	for (i = 0; i < ODSY_ST_N; i++)
+		atomic64_set(&odsy->stats[i], 0);
+	return len;
+}
+
+static const struct file_operations odsy_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = odsy_stats_open,
+	.read = seq_read,
+	.write = odsy_stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 /* after drm_dev_register: dev->debugfs_root is dri/<unique>, dri/N links to it */
 void odsy_trace_debugfs(struct odsy_device *odsy)
 {
+	if (odsy->drm.debugfs_root)
+		debugfs_create_file("odyssey_stats", 0600, odsy->drm.debugfs_root, odsy,
+				    &odsy_stats_fops);
 	if (odsy->trace && odsy->drm.debugfs_root)
 		debugfs_create_file("odyssey_trace", 0400, odsy->drm.debugfs_root, odsy,
 				    &odsy_trace_fops);

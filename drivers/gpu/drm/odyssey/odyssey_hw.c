@@ -255,7 +255,16 @@ static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 
 
 int odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)
 {
-	return __odsy_fence_wait(odsy, port, seq, timeout_ns, true);
+	ktime_t t0;
+	int ret;
+
+	if (odsy_fence_passed(odsy, port, seq))
+		return 0;
+	t0 = ktime_get();
+	ret = __odsy_fence_wait(odsy, port, seq, timeout_ns, true);
+	odsy_stat(odsy, ODSY_ST_FENCE_WAIT, 1);
+	odsy_stat(odsy, ODSY_ST_FENCE_WAIT_NS, ktime_to_ns(ktime_sub(ktime_get(), t0)));
+	return ret;
 }
 
 int odsy_fence_wait_kernel(struct odsy_device *odsy, enum odsy_port port, u64 seq, s64 timeout_ns)

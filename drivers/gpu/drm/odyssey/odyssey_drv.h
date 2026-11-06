@@ -270,8 +270,16 @@ struct odsy_file {
 	struct mutex lock;
 };
 
+/* debugfs odyssey_stats counters */
+enum odsy_stat {
+	ODSY_ST_SUBMIT, ODSY_ST_SUBMIT_DW, ODSY_ST_SELECT, ODSY_ST_SELECT_WAIT,
+	ODSY_ST_SELECT_WAIT_NS, ODSY_ST_FENCE_WAIT, ODSY_ST_FENCE_WAIT_NS,
+	ODSY_ST_XFER_TO_BOARD, ODSY_ST_XFER_TO_HOST, ODSY_ST_XFER_BYTES, ODSY_ST_N
+};
+
 struct odsy_device {
 	struct drm_device drm;
+	atomic64_t stats[ODSY_ST_N];
 	struct platform_device *pdev;
 	int widget;
 	void __iomem *mmio;
@@ -390,6 +398,11 @@ void odsy_trace_fini(struct odsy_device *odsy);
 static inline u32 odsy_rd(struct odsy_device *odsy, u32 off)
 {
 	return __raw_readl(odsy->mmio + off);
+}
+
+static inline void odsy_stat(struct odsy_device *odsy, enum odsy_stat i, s64 v)
+{
+	atomic64_add(v, &odsy->stats[i]);
 }
 
 static inline void odsy_trace_store(struct odsy_device *odsy, int kind, u32 off, u32 size, u64 val)

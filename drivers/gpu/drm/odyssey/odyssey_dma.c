@@ -595,6 +595,8 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 
 	if (READ_ONCE(odsy->dead))
 		return -EIO;
+	odsy_stat(odsy, dirn == ODYSSEY_XFER_TO_HOST ? ODSY_ST_XFER_TO_HOST : ODSY_ST_XFER_TO_BOARD, 1);
+	odsy_stat(odsy, ODSY_ST_XFER_BYTES, (s64)x->width * x->height * 4);
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
 	    (u64)x->x + x->width > 0x10000 || (u64)x->y + x->height > 0x10000 ||
 	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT |

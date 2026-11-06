@@ -362,6 +362,8 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	if (read)
 		read->last_use[ODSY_PORT_USER] = seq;
 	a->fence = seq << 1 | ODSY_PORT_USER;
+	odsy_stat(odsy, ODSY_ST_SUBMIT, 1);
+	odsy_stat(odsy, ODSY_ST_SUBMIT_DW, a->ndw);
 out_unlock:
 	odsy->trace_ctx = 0;
 	odsy->trace_client = 0;

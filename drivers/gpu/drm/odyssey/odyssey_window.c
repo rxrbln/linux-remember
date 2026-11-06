@@ -517,9 +517,16 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 	    odsy->sel_serial == serial && !(win && odsy->clip_dirty))
 		return 0;
 	/* batches before still draw with the old select */
-	ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
-	if (ret)
-		return ret;
+	odsy_stat(odsy, ODSY_ST_SELECT, 1);
+	if (!odsy_fence_passed(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER])) {
+		ktime_t t0 = ktime_get();
+
+		ret = odsy_fence_wait(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1);
+		odsy_stat(odsy, ODSY_ST_SELECT_WAIT, 1);
+		odsy_stat(odsy, ODSY_ST_SELECT_WAIT_NS, ktime_to_ns(ktime_sub(ktime_get(), t0)));
+		if (ret)
+			return ret;
+	}
 	memcpy(w, odsy_flush, sizeof(odsy_flush));
 	n = ARRAY_SIZE(odsy_flush);
 	w[n++] = CMD_SELECT;
