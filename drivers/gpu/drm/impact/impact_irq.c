@@ -183,7 +183,8 @@ int impact_irq_init(struct impact_device *p)
 	}
 	impact_irq_route(p, vec);
 	imp_wr32(p, IMP4_HQ_INTR_ACK, HQ_ERR_BITS);
-	imp_wr32(p, IMP4_HQ_INTR_MASK, HQ_ERR_BITS);
+	/* keeps the enables GFX_INITIALIZE set (0x3008a200 incl. the ctxsw bits 19/28) */
+	imp_wr32(p, IMP4_HQ_INTR_MASK, imp_rd32(p, IMP4_HQ_INTR_MASK) | HQ_ERR_BITS);
 	p->irq_ok = true;
 	drm_info(&p->drm, "HEART vectors %u/%u/%u/%u (general, low water, retrace, error)\n",
 		 vec[0], vec[1], vec[2], vec[3]);
