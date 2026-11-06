@@ -50,17 +50,50 @@
 #define IMPACT_CMAP_RAMP	0x1d	/* TrueColor linear ramp of mgrasBlackCmap [T] */
 #define IMPACT_NUM_CIDS		3	/* rrmCIDInit: 4 records, CID 0 = the screen [S] */
 
+enum impact_irq_flavour {
+	IMPACT_IRQ_NONE,	/* vblank timer and polling */
+	IMPACT_IRQ_XIO,		/* HQ4 vectors to HEART (MgrasSetHQ4IntrVectors) */
+};
+
+/*
+ * Per-chip register data.  A feature runs on a chip only when its flag is
+ * set, i.e. when the chip's offsets and sequences for it are known; 0 marks
+ * an offset not known for the chip.
+ */
 struct impact_chip {
 	const char *name;
 	u8 hq;
 	u32 status, fifostatus, giostatus, dmabusy, flags, flags_clr;
 	u32 cfifo, cfifop;
+	u32 cfifo_vendor;	/* IRIX user command port, 0: none */
 	u32 fifo_reg[6], fifo_val[6];
 	u32 cnt_mask, cfifo_max;
 	u32 xmap, vc3, rss, dac_index, dac_data;
+	u32 monitor_id;		/* byte, monitor ID in bits 7:4 (MgrasGatherInfo +0x29) */
+	u32 hq_cfg0, hq_cfg1;	/* HQ config and its companion (MgrasReset writes) */
 	u8 pools;
-	bool kp_484;	/* HQ4 kernel-port 484A/484B words */
-	bool hq4;	/* modeset, DDC, GE paths traced on HQ4 only */
+	bool kp_484;		/* kernel-port 484A/484B words */
+	bool xio;		/* XIO widget: HEART flow-control words, IP30 board names */
+	bool dcb_halved;	/* DCB FIFO level ((v & 0x1f) + 1) >> 1, else v & 0x1f < 5 */
+	u32 pp1_upload;		/* PP1 fill mode of the host->RSS upload (X 0.3.0) */
+	bool alpha_preload;	/* 33 ALPHA writes before a host->RSS transfer */
+	enum impact_irq_flavour irq;
+	/* features */
+	bool timing;		/* VFC timing tables, MgrasSetTiming, PROM mode table */
+	bool ddc;		/* PCF8584 DDC and EDID DPMS */
+	bool dids;		/* client display IDs (VC3 DID tables, XMAP buffer select) */
+	bool xmap_mode;		/* XMAP DID mode writes (DID 0 screen mode) */
+	bool gamma;		/* DAC gamma ramp */
+	bool cmap;		/* CMAP loads */
+	bool cursor;		/* VC3 cursor */
+	bool ge;		/* HQ/GE microcode, GE contexts */
+	/* register data of those features */
+	u32 pcd, clockcfg, gamma_addr, gamma_data;
+	u32 cmap_addr, cmap_data, cmap_status;
+	u32 ddc_s0, ddc_s1;
+	u32 hq_ucode, ge_ucode_data, ge_ucode_addr, ctxsw_port;
+	u32 intr_status, intr_ack, intr_mask, intr_disable;
+	u32 r11030, r11038, r11058, r60008, r40088;	/* further HQ4 registers of GE bring-up */
 };
 
 /* One DMA translation table (selector) */

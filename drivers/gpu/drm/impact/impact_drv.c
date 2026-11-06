@@ -53,6 +53,7 @@ static const struct impact_chip impact_hq4 = {
 	.flags_clr = IMP4_FLAGS_CLR,
 	.cfifo = IMP4_CFIFO,
 	.cfifop = IMP4_CFIFOP,
+	.cfifo_vendor = IMP4_CFIFO_VENDOR,
 	.fifo_reg = { 0x040000, 0x040008, 0x040010, 0x040020, 0x040028, 0x040030 },
 	.fifo_val = { 0x47, 0x14, 0x64, 0x40, 0x10, 0 },
 	.cnt_mask = 0xff,
@@ -62,12 +63,57 @@ static const struct impact_chip impact_hq4 = {
 	.rss = 0x02c000,
 	.dac_index = IMP4_DAC_INDEX,
 	.dac_data = IMP4_DAC_DATA,
+	.monitor_id = IMP4_MONITOR_ID,
+	.hq_cfg0 = IMP4_HQ_CTL0,
+	.hq_cfg1 = IMP4_HQ_CTL1,
 	.pools = 5,
 	.kp_484 = true,
-	.hq4 = true,
+	.xio = true,
+	.dcb_halved = true,
+	.pp1_upload = 0x6300,
+	.alpha_preload = true,
+	.irq = IMPACT_IRQ_XIO,
+	.timing = true,
+	.ddc = true,
+	.dids = true,
+	.xmap_mode = true,
+	.gamma = true,
+	.cmap = true,
+	.cursor = true,
+	.ge = true,
+	.pcd = IMP4_PCD,
+	.clockcfg = IMP4_CLOCKCFG,
+	.gamma_addr = IMP4_GAMMA_ADDR,
+	.gamma_data = IMP4_GAMMA_DATA,
+	.cmap_addr = IMP4_CMAP_ADDR,
+	.cmap_data = IMP4_CMAP_DATA,
+	.cmap_status = IMP4_CMAP_STATUS,
+	.ddc_s0 = IMP4_DDC_S0,
+	.ddc_s1 = IMP4_DDC_S1,
+	.hq_ucode = IMP4_HQ_UCODE,
+	.ge_ucode_data = IMP4_GE_UCODE_DATA,
+	.ge_ucode_addr = IMP4_GE_UCODE_ADDR,
+	.ctxsw_port = IMP4_CTXSW_PORT,
+	.intr_status = IMP4_HQ_INTR_STATUS,
+	.intr_ack = IMP4_HQ_INTR_ACK,
+	.intr_mask = IMP4_HQ_INTR_MASK,
+	.intr_disable = IMP4_HQ_INTR_DISABLE,
+	.r11030 = 0x011030,
+	.r11038 = 0x011038,
+	.r11058 = 0x011058,
+	.r60008 = 0x060008,
+	.r40088 = 0x040088,
 };
 
 #ifdef IMPACT_GIO
+/*
+ * Indigo2 HQ3 on GIO: the fbdev driver's register map [fbdev: status, FIFO,
+ * kernel port, XMAP/VC3/RSS blocks, DAC index/data, DMA tables without the
+ * 484 words, XMAP DID 0 mode, VC3 cursor control], MgrasGatherInfo's GIO
+ * offsets [S DIR §6.6: monitor/CMAP revision 0x61308, HQ reset 0x50000/
+ * 0x50114, DCB FIFO rule].  Mode setting, DDC, display IDs, gamma, CMAP,
+ * interrupts and the GE wait for their GIO register data.
+ */
 static const struct impact_chip impact_hq3 = {
 	.name = "IMPACT (HQ3)",
 	.hq = 3,
@@ -86,7 +132,14 @@ static const struct impact_chip impact_hq3 = {
 	.rss = 0x07c000,
 	.dac_index = 0x061811,
 	.dac_data = 0x061910,
+	.monitor_id = 0x061308,
+	.hq_cfg0 = 0x050000,
+	.hq_cfg1 = 0x050114,
 	.pools = 4,
+	.pp1_upload = 0x6200,
+	.irq = IMPACT_IRQ_NONE,
+	.xmap_mode = true,
+	.cursor = true,
 };
 #endif
 
@@ -123,7 +176,7 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 	}
 	switch (args->param) {
 	case IMPACT_PARAM_CHIP:
-		args->value = p->chip->hq4 ? IMPACT_CHIP_HQ4 : IMPACT_CHIP_HQ3;
+		args->value = p->chip->hq == 4 ? IMPACT_CHIP_HQ4 : IMPACT_CHIP_HQ3;
 		break;
 	case IMPACT_PARAM_NUM_GE:
 		args->value = p->num_ge;
@@ -299,7 +352,7 @@ static void impact_board_info(struct impact_device *p)
 		p->tram_mb = t0;
 	}
 	/* IP30 inventory arch HQ4, or MOT for a GE12 (GE revision >= 3, ge_rev=) */
-	if (!c->hq4)
+	if (!c->xio)
 		impact_board_name(p, 0, name, sizeof(name));
 	else if (p->ge_rev)
 		impact_board_name(p, p->ge_rev >= 3 ? 2 : 1, name, sizeof(name));
@@ -308,6 +361,19 @@ static void impact_board_info(struct impact_device *p)
 			 impact_board_name(p, 1, a, sizeof(a)), impact_board_name(p, 2, b, sizeof(b)));
 	drm_info(&p->drm, "Graphics board: %s, GL_RENDERER IMPACT/%u/%u/%u\n", name,
 		 p->num_ge, p->num_rss, p->tram_mb);
+}
+
+/* Features without register data for this chip stay off */
+static void impact_chip_report(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+
+	if (c->timing && c->ddc && c->dids && c->gamma && c->cmap && c->ge && c->irq != IMPACT_IRQ_NONE)
+		return;
+	drm_info(&p->drm, "%s: no register data yet for%s%s%s%s%s%s%s; these stay off\n", c->name,
+		 c->timing ? "" : " mode setting", c->ddc ? "" : " DDC",
+		 c->dids ? "" : " display-IDs", c->gamma ? "" : " gamma", c->cmap ? "" : " CMAP",
+		 c->irq != IMPACT_IRQ_NONE ? "" : " interrupts", c->ge ? "" : " GE");
 }
 
 static int impact_probe(struct device *dev, const struct impact_chip *chip,
@@ -330,13 +396,14 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
 	if (!p->mmio)
 		return -ENOMEM;
-	p->cfifo = chip->hq4 && vendor_port ? IMP4_CFIFO_VENDOR : chip->cfifo;
+	p->cfifo = chip->cfifo_vendor && vendor_port ? chip->cfifo_vendor : chip->cfifo;
 
 	mutex_init(&p->hw_lock);
 	spin_lock_init(&p->swap_lock);
 	init_waitqueue_head(&p->swap_wq);
 	impact_fence_init(p);
 	impact_board_info(p);
+	impact_chip_report(p);
 	impact_tex_init(p);
 	impact_did_init(p);
 	p->width = 1280;

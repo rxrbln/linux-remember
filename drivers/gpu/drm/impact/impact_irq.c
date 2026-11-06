@@ -141,7 +141,7 @@ int impact_irq_init(struct impact_device *p)
 
 	for (i = 0; i < 4; i++)
 		p->irq[i] = -1;
-	if (!irq || !p->chip->hq4)
+	if (!irq || p->chip->irq != IMPACT_IRQ_XIO)
 		return 0;
 	for (i = 0; i < 4; i++) {
 		ret = impact_irq_alloc(p);

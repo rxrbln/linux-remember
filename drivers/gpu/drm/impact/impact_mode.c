@@ -134,7 +134,7 @@ static void impact_pcd_write(struct impact_device *p, u32 mhz)
 
 			if (i == 6 && j == 7)
 				v |= 2;
-			imp_wr8(p, IMP4_PCD, v);
+			imp_wr8(p, p->chip->pcd, v);
 		}
 	}
 }
@@ -190,7 +190,7 @@ static int impact_mode_compile(struct impact_device *p, const struct drm_display
 /* PROM timing from the monitor ID (DDC §6): IDs 1, 9, 0xb boot 1280x1024@72 [S table] */
 void impact_prom_mode(struct impact_device *p, struct drm_display_mode *m)
 {
-	bool r72 = p->chip->hq4 && (p->monitor_id == 1 || p->monitor_id == 9 ||
+	bool r72 = p->chip->timing && (p->monitor_id == 1 || p->monitor_id == 9 ||
 				     p->monitor_id == 0xb);
 
 	memset(m, 0, sizeof(*m));
@@ -224,7 +224,7 @@ int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_m
 
 	if (impact_is_prom_mode(p, m))
 		return 0;
-	if (!impact_modeset || !p->chip->hq4)
+	if (!impact_modeset || !p->chip->timing)
 		return -EINVAL;
 	o = kmalloc_obj(*o);
 	if (!o)
@@ -253,7 +253,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_xmap_dib(p, 0x20, 0);
 	impact_xmap_dib(p, 0x0c, 0);
 	impact_dcb_wait(p, 8);
-	imp_wr32(p, IMP4_CLOCKCFG, 0xc8000000);
+	imp_wr32(p, c->clockcfg, 0xc8000000);
 
 	impact_dcb_wait(p, 8);
 	impact_dac_write(p, 0x0c, o->pll[0]);
@@ -263,7 +263,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 
 	impact_pcd_write(p, mhz);
 	impact_dcb_wait(p, 8);
-	imp_wr32(p, IMP4_CLOCKCFG, 0xe8000000);
+	imp_wr32(p, c->clockcfg, 0xe8000000);
 
 	impact_vc3_write(p, IMP_VC3_CONFIG, 1);
 	impact_vc3_write(p, IMP_VC3_CONFIG, mhz < 85 ? 3 : 1);
@@ -337,7 +337,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 
 	if (impact_is_prom_mode(p, m) && !p->mode_tables)
 		return 0;
-	if (!impact_modeset || !p->chip->hq4)
+	if (!impact_modeset || !p->chip->timing)
 		return -EINVAL;
 
 	t = kzalloc_obj(*t);
@@ -382,7 +382,7 @@ u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6])
 		memcpy(banks, p->mode_tables->o.banks, sizeof(p->mode_tables->o.banks));
 		return p->mode_tables->o.total_banks;
 	}
-	if (!p->chip->hq4)
+	if (!p->chip->timing)
 		return n;
 	o = kmalloc_obj(*o);
 	if (!o)
@@ -403,7 +403,7 @@ u32 impact_mode_prom_drb(struct impact_device *p)
 	struct impact_vfc_out *o;
 	u32 drb = 0xc8240;
 
-	if (!p->chip->hq4)
+	if (!p->chip->timing)
 		return drb;
 	o = kmalloc_obj(*o);
 	if (!o)
@@ -443,10 +443,10 @@ void impact_set_blank(struct impact_device *p, bool blank)
 	if (blank) {
 		p->dac_mask = imp_rd8(p, c->dac_data);
 		imp_wr8(p, c->dac_data, 0);
-		if (p->edid_dpms && c->hq4)
+		if (p->edid_dpms && c->ddc)
 			impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, 0);
 	} else {
-		if (p->edid_dpms && c->hq4)
+		if (p->edid_dpms && c->ddc)
 			impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
 		impact_dcb_wait(p, 8);
 		imp_wr8(p, c->dac_index, 4);
@@ -460,15 +460,15 @@ void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, 
 {
 	u32 i;
 
-	if (!p->chip->hq4)
+	if (!p->chip->gamma)
 		return;
 	impact_dcb_wait(p, 8);
-	imp_wr16(p, IMP4_GAMMA_ADDR, 0);
+	imp_wr16(p, p->chip->gamma_addr, 0);
 	for (i = 0; i < n; i++) {
 		impact_dcb_wait(p, 6);
-		imp_wr16(p, IMP4_GAMMA_DATA, (lut[i].red & 0xff00) | ((lut[i].red >> 6) & 3));
-		imp_wr16(p, IMP4_GAMMA_DATA, (lut[i].green & 0xff00) | ((lut[i].green >> 6) & 3));
-		imp_wr16(p, IMP4_GAMMA_DATA, (lut[i].blue & 0xff00) | ((lut[i].blue >> 6) & 3));
+		imp_wr16(p, p->chip->gamma_data, (lut[i].red & 0xff00) | ((lut[i].red >> 6) & 3));
+		imp_wr16(p, p->chip->gamma_data, (lut[i].green & 0xff00) | ((lut[i].green >> 6) & 3));
+		imp_wr16(p, p->chip->gamma_data, (lut[i].blue & 0xff00) | ((lut[i].blue >> 6) & 3));
 	}
 }
 
@@ -497,19 +497,19 @@ void impact_cmap_write(struct impact_device *p, u32 addr, const u32 *rgb, u32 n)
 			impact_dcb_wait(p, 1);
 			impact_cmap_topscan(p, top);
 			impact_dcb_wait(p, 1);
-			for (k = 0; k < 1000 && !(imp_rd8(p, IMP4_CMAP_STATUS) & 8); k++)
+			for (k = 0; k < 1000 && !(imp_rd8(p, p->chip->cmap_status) & 8); k++)
 				cpu_relax();
 			if (k == 1000)
 				dev_warn_once(p->dev, "CMAP ready bit never set, writing anyway\n");
-			imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
-			imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
+			imp_wr16(p, p->chip->cmap_addr, swab16(addr + i));
+			imp_wr16(p, p->chip->cmap_addr, swab16(addr + i));
 			impact_xmap_write(p, 4, IMP_XMAP_DIB, top | 0x4000);
 			impact_dcb_wait(p, 1);
 		} else if (!(i % 32 % 3)) {
 			impact_dcb_wait(p, 1);
 		}
-		imp_wr16(p, IMP4_CMAP_ADDR, swab16(addr + i));
-		imp_wr32(p, IMP4_CMAP_DATA, rgb[i] & 0xffffff00);
+		imp_wr16(p, p->chip->cmap_addr, swab16(addr + i));
+		imp_wr32(p, p->chip->cmap_data, rgb[i] & 0xffffff00);
 	}
 	impact_cmap_topscan(p, top);
 }
@@ -519,7 +519,7 @@ void impact_cmap_init(struct impact_device *p)
 {
 	u32 *ramp, k;
 
-	p->cmap = cmap && p->chip->hq4;
+	p->cmap = cmap && p->chip->cmap;
 	if (!p->cmap)
 		return;
 	ramp = kmalloc_array(256, sizeof(*ramp), GFP_KERNEL);

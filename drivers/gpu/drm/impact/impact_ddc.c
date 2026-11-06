@@ -24,7 +24,7 @@ static void impact_pcf_set(void *data, int ctl, int val)
 	struct impact_device *p = data;
 
 	impact_dcb_wait(p, 8);
-	imp_wr8(p, ctl ? IMP4_DDC_S1 : IMP4_DDC_S0, val);
+	imp_wr8(p, ctl ? p->chip->ddc_s1 : p->chip->ddc_s0, val);
 	udelay(1);
 }
 
@@ -34,7 +34,7 @@ static int impact_pcf_get(void *data, int ctl)
 	int v;
 
 	impact_dcb_wait(p, 8);
-	v = imp_rd8(p, ctl ? IMP4_DDC_S1 : IMP4_DDC_S0);
+	v = imp_rd8(p, ctl ? p->chip->ddc_s1 : p->chip->ddc_s0);
 	udelay(1);
 	return v;
 }
@@ -59,9 +59,10 @@ int impact_ddc_init(struct impact_device *p)
 	int ret;
 
 	p->monitor_id = 0;
-	if (!p->chip->hq4)
+	if (p->chip->monitor_id)
+		p->monitor_id = (imp_rd8(p, p->chip->monitor_id) >> 4) & 0xf;
+	if (!p->chip->ddc)
 		return 0;
-	p->monitor_id = (imp_rd8(p, IMP4_MONITOR_ID) >> 4) & 0xf;
 
 	p->pcf.data = p;
 	p->pcf.setpcf = impact_pcf_set;

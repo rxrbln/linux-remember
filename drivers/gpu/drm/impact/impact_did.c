@@ -53,10 +53,10 @@ static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode);
 void impact_did_init(struct impact_device *p)
 {
 	/* traced on HQ4 only; the Indigo2 keeps the screen DID */
-	p->num_dids = p->chip->hq4 ? min(client_dids, IMPACT_HW_DIDS - 1) : 0;
+	p->num_dids = p->chip->dids ? min(client_dids, IMPACT_HW_DIDS - 1) : 0;
 	p->did_frame[0] = 0x500;
 	p->did_frame[1] = 0x93e;
-	if (p->chip->hq4 && screen_mode) {
+	if (p->chip->xmap_mode && screen_mode) {
 		impact_did_set_mode(p, 0, screen_mode);
 		p->did0_mode = screen_mode;
 	}
@@ -87,7 +87,7 @@ void impact_did_screen_format(struct impact_device *p, u32 format)
 {
 	u32 mode;
 
-	if (!p->chip->hq4)
+	if (!p->chip->xmap_mode)
 		return;
 	switch (format) {
 	case DRM_FORMAT_C8:

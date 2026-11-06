@@ -159,7 +159,7 @@ static int impact_ge_start(struct impact_device *p)
 		return ret;
 	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
 	impact_fifo_cmd(p, imp_cmd(0x00008c04, p->num_rss >> 1));
-	imp_wr32(p, IMP4_HQ_CTL0, 0x41084 | (p->num_ge & 3));
+	imp_wr32(p, p->chip->hq_cfg0, 0x41084 | (p->num_ge & 3));
 	ret = impact_ge_switch_flag(p, 0, 0);
 	if (ret)
 		return ret;
@@ -254,14 +254,14 @@ int impact_ge_manager_texmode(struct impact_device *p)
 /* MgrasInitialize/MgrasInitHQ: HQ control 0x108c | GEs (0x108d/0x108e [T]), interrupt masks (3D §3.1) */
 static void impact_ge_initialize(struct impact_device *p)
 {
-	imp_wr32(p, IMP4_HQ_CTL0, 0x108c | (p->num_ge & 3));
-	imp_wr32(p, IMP4_HQ_CTL1, 0x765b900f);
-	imp_wr32(p, 0x060008, 2);
-	imp_wr32(p, IMP4_HQ_INTR_ACK, 0xffffffff);
-	imp_wr32(p, 0x011038, 0xffffffff);
-	imp_wr32(p, IMP4_HQ_INTR_DISABLE, 0xffffffff);
-	imp_wr32(p, 0x011058, 0xffffffff);
-	imp_wr32(p, 0x011030, 0x0011000f);
+	imp_wr32(p, p->chip->hq_cfg0, 0x108c | (p->num_ge & 3));
+	imp_wr32(p, p->chip->hq_cfg1, 0x765b900f);
+	imp_wr32(p, p->chip->r60008, 2);
+	imp_wr32(p, p->chip->intr_ack, 0xffffffff);
+	imp_wr32(p, p->chip->r11038, 0xffffffff);
+	imp_wr32(p, p->chip->intr_disable, 0xffffffff);
+	imp_wr32(p, p->chip->r11058, 0xffffffff);
+	imp_wr32(p, p->chip->r11030, 0x0011000f);
 }
 
 /* HQ3 microcode: 5120 words to 0x50000, 64-bit readback compare (3D §3.2) */
@@ -270,10 +270,10 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 	u32 i, bad = 0;
 
 	for (i = 0; i < HQ3_BIN_SIZE / 4; i++)
-		imp_wr32(p, IMP4_HQ_UCODE + 4 * i, get_unaligned_be32(fw->data + 4 * i));
+		imp_wr32(p, p->chip->hq_ucode + 4 * i, get_unaligned_be32(fw->data + 4 * i));
 	for (i = 0; i < HQ3_BIN_SIZE / 4; i += 2) {
-		u32 hi = imp_rd32(p, IMP4_HQ_UCODE + 4 * i);
-		u32 lo = imp_rd32(p, IMP4_HQ_UCODE + 4 * i + 4);
+		u32 hi = imp_rd32(p, p->chip->hq_ucode + 4 * i);
+		u32 lo = imp_rd32(p, p->chip->hq_ucode + 4 * i + 4);
 
 		bad += hi != get_unaligned_be32(fw->data + 4 * i);
 		bad += lo != get_unaligned_be32(fw->data + 4 * i + 4);
@@ -293,19 +293,19 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 	u32 i;
 	ktime_t end;
 
-	imp_wr32(p, IMP4_HQ_CTL0, 0x108c | (p->num_ge & 3) | 0x20 | n << 4);
-	imp_wr32(p, IMP4_HQ_CTL1, imp_rd32(p, IMP4_HQ_CTL1) | 0x40);
-	imp_wr32(p, IMP4_GE_UCODE_ADDR, 0x00200000);
+	imp_wr32(p, p->chip->hq_cfg0, 0x108c | (p->num_ge & 3) | 0x20 | n << 4);
+	imp_wr32(p, p->chip->hq_cfg1, imp_rd32(p, p->chip->hq_cfg1) | 0x40);
+	imp_wr32(p, p->chip->ge_ucode_addr, 0x00200000);
 	for (i = 0; i < GE11_BIN_SIZE / 4; i++) {
 		end = ktime_add_ms(ktime_get(), 10);
-		while (imp_rd32(p, IMP4_DMABUSY) & 1) {
+		while (imp_rd32(p, p->chip->dmabusy) & 1) {
 			if (ktime_after(ktime_get(), end)) {
 				drm_err(&p->drm, "GE11 download stalled at word %u\n", i);
 				return -ETIMEDOUT;
 			}
 			cpu_relax();
 		}
-		imp_wr32(p, IMP4_GE_UCODE_DATA, get_unaligned_be32(fw->data + 4 * i));
+		imp_wr32(p, p->chip->ge_ucode_data, get_unaligned_be32(fw->data + 4 * i));
 	}
 	return 0;
 }
@@ -319,7 +319,7 @@ int impact_ge_init(struct impact_device *p)
 	u32 n;
 	int ret;
 
-	if (!ge || !p->chip->hq4)
+	if (!ge || !p->chip->ge)
 		return 0;
 	if (!p->num_ge) {
 		drm_info(&p->drm, "no GE on the board, 3D disabled\n");
@@ -409,11 +409,11 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 
 	if (!g->ge_loaded)
 		return 0;
-	ctl0 = imp_rd32(p, IMP4_HQ_CTL0);
-	imp_wr32(p, IMP4_HQ_INTR_ACK, 0x80);
-	imp_wr32(p, IMP4_HQ_CTL0, ctl0 & ~0x80);
-	imp_wr32(p, 0x011058, 0xffffffef);
-	imp_wr32(p, IMP4_CTXSW_PORT, 0x4fc);
+	ctl0 = imp_rd32(p, p->chip->hq_cfg0);
+	imp_wr32(p, p->chip->intr_ack, 0x80);
+	imp_wr32(p, p->chip->hq_cfg0, ctl0 & ~0x80);
+	imp_wr32(p, p->chip->r11058, 0xffffffef);
+	imp_wr32(p, p->chip->ctxsw_port, 0x4fc);
 
 	w[0] = g->ctx_base + slot * g->ctx_size;
 	w[1] = flag;
@@ -427,16 +427,16 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
 
 	end = ktime_add_ms(ktime_get(), 10);
-	while (!(imp_rd32(p, IMP4_HQ_INTR_STATUS) & (BIT(19) | BIT(28)))) {
+	while (!(imp_rd32(p, p->chip->intr_status) & (BIT(19) | BIT(28)))) {
 		if (ktime_after(ktime_get(), end)) {
 			drm_warn_once(&p->drm, "context switch: no HQ status bit 19/28\n");
 			break;
 		}
 		cpu_relax();
 	}
-	imp_wr32(p, IMP4_HQ_INTR_DISABLE, 0xffffffff);
-	imp_wr32(p, 0x040088, 1);
-	imp_wr32(p, IMP4_HQ_CTL0, ctl0);
+	imp_wr32(p, p->chip->intr_disable, 0xffffffff);
+	imp_wr32(p, p->chip->r40088, 1);
+	imp_wr32(p, p->chip->hq_cfg0, ctl0);
 
 	set_bit(slot, &g->started);
 	g->current_slot = slot;

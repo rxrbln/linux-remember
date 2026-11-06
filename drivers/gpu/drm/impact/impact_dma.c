@@ -216,7 +216,7 @@ static int impact_dma_reset(struct impact_device *p)
 		impact_kport_cmd(p, imp_cmd(IMP_KP_484A, 0x00180000));
 	for (i = 0; i < 5; i++)
 		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
-	if (p->chip->hq4) {
+	if (p->chip->xio) {
 		imp_wr32(p, IMP4_HEART_40918, 0x00680000);
 		imp_wr32(p, IMP4_HEART_40920, 0x80280000);
 		imp_wr32(p, IMP4_HEART_40928, 0x00000000);
@@ -312,7 +312,7 @@ static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int
 
 	cmd[n++] = IMP_WRITERSS(RSS_CONFIG, 0xcac);
 	cmd[n++] = IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16);
-	cmd[n++] = IMP_WRITERSS(RSS_PP1FILLMODE, (p->chip->hq4 ? 0x6300 : 0x6200) |
+	cmd[n++] = IMP_WRITERSS(RSS_PP1FILLMODE, p->chip->pp1_upload |
 				IMP_LO_COPY << 26);
 	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSA, 0xffffffff);
 	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSB, 0xffffffff);
@@ -339,7 +339,7 @@ static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int
 		return ret;
 
 	/* 33 ALPHA writes before the first host->RSS transfer (X §5 [T]) */
-	if (p->chip->hq4) {
+	if (p->chip->alpha_preload) {
 		ret = impact_wait_fifo(p, 2 * 33);
 		if (ret)
 			return ret;

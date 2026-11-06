@@ -121,7 +121,7 @@ int impact_dcb_wait(struct impact_device *p, u32 limit)
 	if (p->hung)
 		return -EIO;
 	/* HQ4: ((v & 0x1f) + 1) >> 1 below limit; HQ3: v & 0x1f < 5 (DIR §6.6 [S]) */
-	while (p->chip->hq4 ? (((imp_rd32(p, p->chip->giostatus) & 0x1f) + 1) >> 1) >= limit :
+	while (p->chip->dcb_halved ? (((imp_rd32(p, p->chip->giostatus) & 0x1f) + 1) >> 1) >= limit :
 	       (imp_rd32(p, p->chip->giostatus) & 0x1f) >= 5) {
 		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
 			impact_hw_fault(p, "DCB FIFO");

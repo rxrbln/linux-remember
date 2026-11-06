@@ -242,7 +242,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, img[i]);
 	}
 	impact_vc3_write(p, 0x01, IMP_VC3_CURSOR_SRAM);
-	if (cursor_colors) {
+	if (cursor_colors && p->chip->cmap) {
 		impact_cursor_color(p, 0x1cfd, fg);
 		impact_cursor_color(p, 0x1cfe, bg);
 	}
@@ -516,7 +516,7 @@ int impact_kms_init(struct impact_device *p)
 	drm_plane_helper_add(&p->primary, &impact_primary_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&p->primary);
 
-	if (cursor && p->chip->hq4) {
+	if (cursor && p->chip->cursor) {
 		ret = drm_universal_plane_init(drm, &p->cursor, 0, &impact_plane_funcs,
 					       impact_cursor_formats,
 					       ARRAY_SIZE(impact_cursor_formats),
@@ -532,7 +532,7 @@ int impact_kms_init(struct impact_device *p)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&p->crtc, &impact_crtc_helper_funcs);
-	if (p->chip->hq4) {
+	if (p->chip->gamma) {
 		drm_mode_crtc_set_gamma_size(&p->crtc, 256);
 		drm_crtc_enable_color_mgmt(&p->crtc, 0, false, 256);
 	}
