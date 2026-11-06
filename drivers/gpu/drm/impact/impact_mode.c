@@ -363,6 +363,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	kfree(p->mode_tables);
 	p->mode_tables = t;
 	impact_rss_init(p);
+	impact_ge_screenres(p);
 	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words\n",
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
 		 t->o.nline, t->o.nframe);

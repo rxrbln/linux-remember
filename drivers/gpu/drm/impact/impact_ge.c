@@ -191,7 +191,64 @@ static int impact_ge_start(struct impact_device *p)
 	ret = impact_wait_fifo(p, 2);
 	if (!ret)
 		impact_fifo_cmd(p, imp_cmd(0x000a0704, 0));
-	return ret;
+	/* MgrasStart clears the manager flag (board+0x658 = 0) [S] */
+	p->ge.manager_texmode = false;
+	return ret ?: impact_ge_screenres(p);
+}
+
+/*
+ * MgrasSetTiming's GE write of the screen height, once per GE (xgl-rrm
+ * mgrasInit [T]: 0xfd04 {2}, raw {0x3ff, 0}, 0xfb08 {em_screenres, 1}, 0xfa00
+ * with em_screenres 0xa9a / 0xb26 from the .u): value = timing height - 1
+ * [S lhu, T 0x3ff at 1024 lines].  IRIX sends it on the X server's mode set,
+ * not at boot; here after GFX_START and on every mode set [I].  hw_lock held.
+ */
+int impact_ge_screenres(struct impact_device *p)
+{
+	u32 i;
+	int ret;
+
+	if (!p->ge.ge_loaded)
+		return 0;
+	for (i = 0; i < p->num_ge; i++) {
+		ret = impact_wait_fifo(p, 8);
+		if (ret)
+			return ret;
+		impact_fifo_cmd(p, imp_cmd(0x0000fd04, 2));
+		impact_fifo_w32(p, 0, 0x80000008);
+		impact_fifo_w32(p, 0, p->height - 1);
+		impact_fifo_w32(p, 0, 0);
+		impact_fifo_cmd(p, imp_cmd(0x0000fb08, p->ge.cfg[11]));
+		impact_fifo_cmd(p, imp_cmd(1, 0x0000fa00));
+	}
+	return 0;
+}
+
+/*
+ * MgrasPcxSwap +0x1060 [S, T xgl-rrm mgrasInit]: on the first switch to the
+ * manager after MgrasStart, RE register list 0x7c08 {1, 4} {0x111, 0x40000,
+ * texmode1 tag, 0} and 0xf200, then board+0x658 = 1.  Here before the DRM
+ * master's first submission after GFX_START [I: the master is IRIX's manager].
+ * hw_lock held.
+ */
+int impact_ge_manager_texmode(struct impact_device *p)
+{
+	int ret;
+
+	if (!p->ge.ge_loaded || p->ge.manager_texmode)
+		return 0;
+	ret = impact_wait_fifo(p, 8);
+	if (ret)
+		return ret;
+	impact_fifo_cmd(p, imp_cmd(0x00007c08, 1));
+	impact_fifo_cmd(p, imp_cmd(4, IMP_RAW_BLOCK | 4 * 4));
+	impact_fifo_w32(p, 0, 0x111);
+	impact_fifo_w32(p, 0, 0x40000);
+	impact_fifo_w32(p, 0, p->ge.cfg[9]);
+	impact_fifo_w32(p, 0, 0);
+	impact_fifo_w32(p, 0, 0xf200);
+	p->ge.manager_texmode = true;
+	return 0;
 }
 
 /* MgrasInitialize/MgrasInitHQ: HQ control 0x108c | GEs (0x108d/0x108e [T]), interrupt masks (3D §3.1) */

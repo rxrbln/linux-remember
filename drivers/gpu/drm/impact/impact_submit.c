@@ -638,6 +638,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		bo = to_impact_bo(ps.sel[i].obj);
 		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id);
 	}
+	if (!ret && ps.master)
+		ret = impact_ge_manager_texmode(p);
 	if (!ret && ctx && ps.ge) {
 		bool switched = ctx->slot != p->ge.current_slot;
 

@@ -125,6 +125,7 @@ struct impact_ge {
 	struct drm_mm eram_mm;
 	bool eram_init;
 	u32 set;		/* IMPACT_UCODE_* loaded */
+	bool manager_texmode;	/* MgrasPcxSwap's texmode1 list sent (board+0x658) */
 	u32 *symbols;		/* .u bytes 0x2c..0x82b, IMPACT_GE_SYMBOLS words */
 };
 
@@ -399,6 +400,8 @@ void impact_ge_fini(struct impact_device *p);
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ge_switch(struct impact_device *p, u32 slot);
+int impact_ge_screenres(struct impact_device *p);
+int impact_ge_manager_texmode(struct impact_device *p);
 void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
 int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *file);
