@@ -260,7 +260,7 @@ struct drm_odyssey_wait {
 #define ODYSSEY_XFER_FLAG_FRONT		0x2
 /* GL UNPACK_SWAP_BYTES: the board swaps (host layout bit 10), to the board only */
 #define ODYSSEY_XFER_FLAG_SWAP_BYTES	0x4
-/* GL pixel formats: the right eye buffer; refused (-EINVAL) until its descriptor bit is traced */
+/* GL pixel formats on STEREO windows: the right eye (by the buffer select), else the left */
 #define ODYSSEY_XFER_FLAG_RIGHT		0x8
 
 struct drm_odyssey_xfer {

@@ -478,13 +478,21 @@ static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const str
 }
 
 /*
- * Right eye buffer of a GL pixel transfer on a stereo window: the descriptor
- * bit is not traced yet (right-eye MMxfr/0x2031 captures pending).
+ * Eye of a GL pixel transfer on a stereo window (3D reference §12, MEM
+ * 2a.2, coverage §9.8): descriptors are the same for both eyes, the 0x10424
+ * select picks the eye of draws (T); that reads follow it too is I
+ * (coverage §9.7 item 11).  *m: the logical buffer, left eye in, the eye
+ * asked for out.
  */
-static int odsy_xfer_right_eye(struct odsy_device *odsy, struct odsy_bo *bo,
-			       struct odsy_xfer_desc *d)
+static int odsy_xfer_right_eye(struct odsy_bo *bo, bool right, u32 *m)
 {
-	return -EINVAL;
+	bool stereo = bo->win && bo->win->flags & ODYSSEY_WINDOW_STEREO;
+
+	if (right && !stereo)
+		return -EINVAL;
+	if (right)
+		*m <<= 1;	/* FL 1 -> FR 2, BL 4 -> BR 8 */
+	return 0;
 }
 
 int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
@@ -499,6 +507,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	struct odsy_bo *bo;
 	u32 dirn = x->direction, i;
 	bool gl_path = false, front = false;
+	u32 sel = 0;
 	int ret;
 
 	if (READ_ONCE(odsy->dead))
@@ -577,8 +586,9 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 
 		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
 		ret = odsy_gl_words(odsy, bo, l, dirn, front, &d.fmt, &d.dir, &strip);
-		if (!ret && x->flags & ODYSSEY_XFER_FLAG_RIGHT)
-			ret = odsy_xfer_right_eye(odsy, bo, &d);
+		sel = front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT;
+		if (!ret)
+			ret = odsy_xfer_right_eye(bo, x->flags & ODYSSEY_XFER_FLAG_RIGHT, &sel);
 		if (ret)
 			goto out_board;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
@@ -633,13 +643,16 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = 0;
 	if (gl_path)
 		ret = odsy_select(odsy, bo->screen ? NULL : bo, bo->screen ? NULL : bo,
-				  front ? ODYSSEY_BUF_FRONT_LEFT : ODYSSEY_BUF_BACK_LEFT, false);
+				  sel, false);
 	if (ret) {
 		mutex_unlock(&odsy->submit_lock);
 		odsy_dma_op_free(odsy, op);
 		return ret;
 	}
 	ret = odsy_dma_queue(odsy, op);
+	/* the transfer's eye select is not the client's: the next SUBMIT selects again */
+	if (gl_path)
+		odsy_select_invalidate(odsy);
 	if (!ret) {
 		x->fence = op->seq << 1 | ODSY_PORT_KERNEL;
 		bo->last_use[ODSY_PORT_KERNEL] = op->seq;
