@@ -318,6 +318,12 @@ static int impact_dma_reset(struct impact_device *p)
 	return 0;
 }
 
+/* MgrasInitDMA again inside GFX_INITIALIZE (3D §3.3.2), the kernel pool table back after it; hw_lock held */
+int impact_dma_restart(struct impact_device *p)
+{
+	return impact_dma_reset(p) ?: impact_kpool_install(p);
+}
+
 int impact_dma_init(struct impact_device *p)
 {
 	int ret;

@@ -30,7 +30,15 @@ MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (s
 
 static unsigned int ge_verify = 1;
 module_param(ge_verify, uint, 0444);
-MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay); 3 no verify at all, start after the download (default 1)");
+MODULE_PARM_DESC(ge_verify, "GE11 readback compare (readback order [M]): 1 as IRIX, a GE with mismatches is not started; 2 log the count and the first mismatches, start anyway; 0 no compare (the readback reads stay); 3 no verify, 0xd0 then the start as IRIX's mgras_noverify (default 1)");
+
+static bool ge_peek;
+module_param(ge_peek, bool, 0444);
+MODULE_PARM_DESC(ge_peek, "After each GE11 download, before verify and start: read instruction 0 back once as ge11dump.HQ4 does and log the six readback words (bring-up) (default off)");
+
+static bool ge_probe;
+module_param(ge_probe, bool, 0444);
+MODULE_PARM_DESC(ge_probe, "Run MgrasGatherInfo's GE-alive program sgi/mgras/ge11_probe.bin (0x300 bytes of IRIX mgras_init.o .data) first and log the GE revision it answers; used for the start operand when ge_rev= is unset [T sequence] (default off)");
 
 static bool ge_start = true;
 module_param(ge_start, bool, 0444);
@@ -168,6 +176,11 @@ static int impact_ge_start(struct impact_device *p)
 	u32 w1 = p->width - 1, h1 = p->height - 1, i;
 	int ret;
 
+	/* IP30: HEART flow attach writes the credit token, 0x40068 = 0 (3D §3.3.2 [T value 0x10c0]) */
+	if (c->xio) {
+		imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | 0x10c0);
+		imp_wr32(p, IMP4_FLOW_40068, 0);
+	}
 	ret = impact_wait_fifo(p, 4);
 	if (ret)
 		return ret;
@@ -187,8 +200,6 @@ static int impact_ge_start(struct impact_device *p)
 	ret = impact_wait_fifo(p, 4);
 	if (ret)
 		return ret;
-	if (c->xio)
-		impact_fifo_w32(p, 0, 0xf400);
 	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
 	impact_fifo_tok(p, 0xf200);
 	impact_trace(p, "ge start: f400/ff04/f200 sent", true);
@@ -309,6 +320,12 @@ int impact_ge_manager_texmode(struct impact_device *p)
  */
 static void impact_ge_initialize(struct impact_device *p)
 {
+	/* MgrasInitDCBctrl on IP30 (3D §3.3.2 [T]) */
+	static const u32 dcb[][2] = {
+		{ 0x061048, 0x1090 }, { 0x061008, 0x1088 }, { 0x061040, 0x210a }, { 0x061028, 0x108c },
+		{ 0x061020, 0x108c }, { 0x061018, 0x108c }, { 0x061030, 0x1084 }, { 0x061038, 0x318c },
+		{ 0x011088, 0x068f }, { 0x060008, 2 }, { 0x061078, 0x14a58 },
+	};
 	const struct impact_chip *c = p->chip;
 	int i;
 
@@ -327,14 +344,28 @@ static void impact_ge_initialize(struct impact_device *p)
 		imp_wr32(p, c->intr_disable, 0xffffffff);
 		return;
 	}
+	/* MgrasInitHQ (3D §3.3.2 [T]) */
 	imp_wr32(p, c->hq_cfg0, 0x108c | (p->num_ge & 3));
 	imp_wr32(p, c->hq_cfg1, 0x765b900f);
+	for (i = 0; i < 6; i++)
+		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
 	imp_wr32(p, c->r60008, 2);
+	if (!impact_wait_fifo(p, 2))
+		impact_fifo_cmd(p, imp_cmd(0x000c0004, 0xe00));
 	imp_wr32(p, c->intr_ack, 0xffffffff);
 	imp_wr32(p, c->r11038, 0xffffffff);
+	imp_wr32(p, c->r11030, 0x0011000f);
 	imp_wr32(p, c->intr_disable, 0xffffffff);
 	imp_wr32(p, c->r11058, 0xffffffff);
-	imp_wr32(p, c->r11030, 0x0011000f);
+	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
+	impact_dma_restart(p);
+	for (i = 0; i < ARRAY_SIZE(dcb); i++)
+		imp_wr32(p, dcb[i][0], dcb[i][1]);
+	imp_wr32(p, IMP4_HQ_FC_ENABLE, 0);
+	imp_wr32(p, c->intr_mask, 0x3008a200);
+	imp_wr32(p, IMP4_FLOW_40068, 0);
+	imp_wr32(p, IMP4_FLOW_40078, 0x64);
+	imp_wr32(p, IMP4_FLOW_40070, 0x10c0);
 }
 
 /* HQ3 microcode: 5120 words, 32-bit readback compared under 0xffffff on both chips (3D §3.2, §10.3 [T]) */
@@ -421,7 +452,7 @@ static int impact_ge11_check(struct impact_device *p, u32 got, u32 want, u32 pas
 static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw, u32 a, u32 d)
 {
 	const struct impact_chip *c = p->chip;
-	u32 n = GE11_BIN_SIZE / 12, pass, k, i, v;
+	u32 n = fw->size / 12, pass, k, i, v;
 	int bad = 0, ret;
 
 	ret = impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd1);
@@ -465,11 +496,9 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
  * 0x40000 = 1.  X = 0x493 for GE revision >= 3 (GE12), else 0x9b61
  * (MgrasDownload passes 2 < revision).
  */
-static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u32 a, u32 d)
+static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u32 a, u32 d, u32 x)
 {
-	const u32 ctl[3][2] = {
-		{ 0x40010, 0x100 }, { 0x40018, p->ge_rev >= 3 ? 0x493 : 0x9b61 }, { 0x40000, 1 },
-	};
+	const u32 ctl[3][2] = { { 0x40010, 0x100 }, { 0x40018, x }, { 0x40000, 1 } };
 	u32 i;
 	int ret;
 
@@ -488,7 +517,38 @@ static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u
  * through GE g's ports (GE1 +8); verify; start when it matched.  Then C2
  * and C restored.  Returns the number of GEs that failed verify, or < 0.
  */
-static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw)
+/*
+ * ge11dump.HQ4-style peek (coordinator recipe from the IRIX utility [S]):
+ * 0xd1 to 0x40038; busy bits 1:0 clear (at most 5000 polls), address
+ * 0x200000, 0x80000001, busy, three readback pairs; 0xd0 to 0x40038.
+ * Which word each pair returns is open [I]; logged for the hardware run.
+ */
+static void impact_ge11_peek(struct impact_device *p, const struct firmware *fw, u32 g, u32 a, u32 d)
+{
+	const struct impact_chip *c = p->chip;
+	u32 v[6], i;
+
+	if (impact_ge11_w(p, a, 0x40038) || impact_ge11_w(p, d, 0xd1))
+		goto stalled;
+	for (i = 0; i < 5000 && (imp_rd32(p, c->dmabusy) & 3); i++)
+		cpu_relax();
+	imp_wr32(p, a, 0x200000);
+	if (impact_ge11_w(p, a, 0x80000001))
+		goto stalled;
+	for (i = 0; i < 3; i++) {
+		v[2 * i] = imp_rd32(p, c->ge_readback);
+		v[2 * i + 1] = imp_rd32(p, c->ge_readback - 4);
+	}
+	drm_info(&p->drm, "ge_peek GE%u: %08x %08x / %08x %08x / %08x %08x (image %08x %08x %08x)\n",
+		 g, v[0], v[1], v[2], v[3], v[4], v[5], impact_ge11_word(fw, 0, 0),
+		 impact_ge11_word(fw, 0, 1), impact_ge11_word(fw, 0, 2));
+	if (!impact_ge11_w(p, a, 0x40038) && !impact_ge11_w(p, d, 0xd0))
+		return;
+stalled:
+	drm_warn(&p->drm, "ge_peek GE%u: busy bit stuck\n", g);
+}
+
+static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw, u32 x)
 {
 	const struct impact_chip *c = p->chip;
 	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), g, i, a, d;
@@ -502,14 +562,24 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 		imp_wr32(p, c->hq_cfg1, cfg1 | 0x40);
 		udelay(25);
 		ret = impact_ge11_w(p, a, 0x00200000);
-		for (i = 0; i < GE11_BIN_SIZE / 4 && !ret; i++)
+		for (i = 0; i < fw->size / 4 && !ret; i++)
 			ret = impact_ge11_w(p, d, get_unaligned_be32(fw->data + 4 * i));
 		if (ret) {
 			drm_err(&p->drm, "GE%u: GE11 download stalled at word %u\n", g, i);
 			break;
 		}
+		if (ge_peek)
+			impact_ge11_peek(p, fw, g, a, d);
 		/* the Octane MXI read a constant 0x1644100e and then stalled: model readback [M] */
-		bad = ge_verify == 3 ? 0 : impact_ge11_verify(p, fw, a, d);
+		if (ge_verify == 3) {
+			/* mgras_noverify: 0x40038 = 0xd0 before the start all the same (3D §3.3.2 [T]) */
+			bad = 0;
+			ret = impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd0);
+			if (ret)
+				break;
+		} else {
+			bad = impact_ge11_verify(p, fw, a, d);
+		}
 		if (bad < 0) {
 			ret = bad;
 			drm_err(&p->drm, "GE%u: GE11 verify stalled (busy or readback valid bit)\n", g);
@@ -524,11 +594,54 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 			continue;
 		}
 		if (ge_start)
-			ret = impact_ge11_run(p, fw, a, d);
+			ret = impact_ge11_run(p, fw, a, d, x);
 	}
 	imp_wr32(p, c->hq_cfg1, cfg1);
 	imp_wr32(p, c->hq_cfg0, cfg0);
 	return ret ?: failed;
+}
+
+/*
+ * MgrasGatherInfo's GE-alive test (3D §3.3.2, §10.3.1 [T emu, S]): flag
+ * bit 17 cleared (IP30 0x20018, GIO 0x7000c = 0x20000), the 64-instruction
+ * program downloaded and started with operand 0x9b61, then IP30 13 us, GIO
+ * flags bit 17; the GE revision is the low byte of the second answer word
+ * (IP30 0x28004, GIO 0x70014).  Returns it, or < 0.  hw_lock held.
+ */
+static int impact_ge_probe(struct impact_device *p)
+{
+	const struct firmware *fw = NULL;
+	ktime_t end;
+	u32 v;
+	int ret;
+
+	if (firmware_request_nowarn(&fw, "sgi/mgras/ge11_probe.bin", p->dev)) {
+		drm_info(&p->drm, "ge_probe: no sgi/mgras/ge11_probe.bin\n");
+		return -ENOENT;
+	}
+	ret = fw->size == 0x300 ? 0 : -EINVAL;
+	if (!ret) {
+		imp_wr32(p, p->chip->xio ? IMP4_FLAGS_CLR : IMP3_FLAGS_CLR, 0x20000);
+		ret = impact_ge_load_ge11(p, fw, 0x9b61);
+	}
+	if (!ret && p->chip->xio) {
+		udelay(13);
+		imp_rd32(p, IMP4_GE_DIAG0);
+		v = imp_rd32(p, IMP4_GE_DIAG1);
+	} else if (!ret) {
+		end = ktime_add_ms(ktime_get(), 10);
+		while (!(imp_rd32(p, IMP3_FLAGS) & BIT(17)) && !ktime_after(ktime_get(), end))
+			cpu_relax();
+		imp_rd32(p, IMP3_GE_DIAG0);
+		v = imp_rd32(p, IMP3_GE_DIAG1);
+	}
+	release_firmware(fw);
+	if (ret) {
+		drm_warn(&p->drm, "ge_probe: GE-alive program not run (%d)\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	drm_info(&p->drm, "ge_probe: GE answers 0x%08x, revision %u\n", v, v & 0xff);
+	return v & 0xff;
 }
 
 int impact_ge_init(struct impact_device *p)
@@ -544,6 +657,13 @@ int impact_ge_init(struct impact_device *p)
 	if (!p->num_ge) {
 		drm_info(&p->drm, "no GE on the board, 3D disabled\n");
 		return 0;
+	}
+	if (ge_probe) {
+		mutex_lock(&p->hw_lock);
+		ret = impact_wait_idle(p) ?: impact_ge_probe(p);
+		mutex_unlock(&p->hw_lock);
+		if (ret >= 0 && !p->ge_rev)
+			p->ge_rev = ret;
 	}
 	p->ge.set = impact_ge_set(p);
 	set = impact_ge_set_name[p->ge.set];
@@ -585,9 +705,10 @@ int impact_ge_init(struct impact_device *p)
 		p->ge.hq_loaded = true;
 	if (!ret) {
 		if (!p->ge_rev)
-			drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); E-series (GE12) boards need ge_rev=3\n");
+			drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); E-series (GE12) boards need ge_rev=3 or ge_probe=1\n");
 		impact_trace(p, "ge: load ge11", true);
-		ret = impact_ge_load_ge11(p, ge11);
+		/* MgrasDownload: 0x493 for GE revision >= 3, else 0x9b61 (3D §3.3.1 [S, T]) */
+		ret = impact_ge_load_ge11(p, ge11, p->ge_rev >= 3 ? 0x493 : 0x9b61);
 		impact_trace(p, "ge: ge11 loaded", true);
 		if (ret > 0)
 			ret = -EIO;
@@ -740,11 +861,82 @@ static int impact_ge_switch_gio(struct impact_device *p, u32 slot, const u32 w[6
 	return ret;
 }
 
+/* HQ status bit of an IRIX semaphore sleep: polled, or taken by the irq=1 handler; bounded */
+static int impact_ge_hq4_wait(struct impact_device *p, u32 bit, const char *what)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), 10);
+
+	while (!(imp_rd32(p, p->chip->intr_status) & bit) && !(atomic_read(&p->hq_seen) & bit)) {
+		if (ktime_after(ktime_get(), end)) {
+			drm_warn_once(&p->drm, "context switch: no HQ status 0x%x (%s)\n", bit, what);
+			return -ETIMEDOUT;
+		}
+		cpu_relax();
+	}
+	return 0;
+}
+
+/*
+ * MgrasCtxsw on IP30, idle switch traced (3D §3.3.2 [T], waits S): 0x11028 =
+ * 0x80; save HQ config, companion, enables 0x11040, 0x11030, 0x11050; HQ
+ * config & ~0x88; 0x20200 bit 9 clear; 0x11058 = 0xffffffef, save request
+ * 0x130500 = 0x4fc; wait bit 19; companion back; the 63 words as 32-bit
+ * stores to the user port; wait bit 28; flow registers (0x40068 = 1, 0x40080
+ * = 0, 0x40070 credit, 0x40068 = 0; the HEART side is not ported); restore
+ * 0x11048 = -1, 0x40088 = 1, 0x11020 = 0x80, 0x11028 = 0x70, HQ config,
+ * enables, 0x11050, 0x11038 = -1, 0x11030; idle incoming: 0xf400.  hw_lock.
+ */
+static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[63], u32 flag)
+{
+	const struct impact_chip *c = p->chip;
+	u32 cfg0, cfg1, en, r30, r50, i;
+	int ret;
+
+	imp_wr32(p, c->intr_ack, 0x80);
+	cfg0 = imp_rd32(p, c->hq_cfg0);
+	cfg1 = imp_rd32(p, c->hq_cfg1);
+	en = imp_rd32(p, c->intr_mask);
+	r30 = imp_rd32(p, c->r11030);
+	r50 = imp_rd32(p, IMP4_HQ_FC_ENABLE);
+	imp_wr32(p, c->hq_cfg0, cfg0 & ~0x88);
+	ret = impact_wait_reg(p, c->dmabusy, BIT(9), 0, "DMA bit 9");
+	if (ret)
+		return ret;
+	atomic_andnot(BIT(19) | BIT(28), &p->hq_seen);
+	imp_wr32(p, c->r11058, 0xffffffef);
+	imp_wr32(p, c->ctxsw_port, 0x4fc);
+	impact_ge_hq4_wait(p, BIT(19), "save");
+	imp_wr32(p, c->hq_cfg1, cfg1);
+	ret = impact_wait_fifo(p, 63);
+	for (i = 0; i < 63 && !ret; i++)
+		impact_fifo_w32(p, 0, w[i]);
+	if (!ret)
+		impact_ge_hq4_wait(p, BIT(28), "restore");
+
+	imp_wr32(p, IMP4_FLOW_40068, 1);
+	imp_rd32(p, c->fifostatus);
+	imp_wr32(p, IMP4_FLOW_40080, 0);
+	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | 0x10c0);
+	imp_wr32(p, IMP4_FLOW_40068, 0);
+	imp_wr32(p, c->intr_disable, 0xffffffff);
+	imp_wr32(p, c->r40088, 1);
+	imp_wr32(p, c->intr_status, 0x80);
+	imp_rd32(p, c->intr_status);
+	imp_wr32(p, c->intr_ack, 0x70);
+	imp_wr32(p, c->hq_cfg0, cfg0);
+	imp_wr32(p, c->intr_mask, en);
+	imp_wr32(p, IMP4_HQ_FC_ENABLE, r50);
+	imp_wr32(p, c->r11038, 0xffffffff);
+	imp_wr32(p, c->r11030, r30);
+	if (!slot && !ret)
+		impact_fifo_w32(p, 0, 0xf400);
+	return ret;
+}
+
 static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 {
 	struct impact_ge *g = &p->ge;
-	u32 w[63] = { 0 }, ctl0, i;
-	ktime_t end;
+	u32 w[63] = { 0 };
 	int ret;
 
 	if (!g->ge_loaded)
@@ -765,34 +957,12 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 		g->current_slot = slot;
 		return 0;
 	}
-	ctl0 = imp_rd32(p, p->chip->hq_cfg0);
-	imp_wr32(p, p->chip->intr_ack, 0x80);
-	imp_wr32(p, p->chip->hq_cfg0, ctl0 & ~0x80);
-	imp_wr32(p, p->chip->r11058, 0xffffffef);
-	imp_wr32(p, p->chip->ctxsw_port, 0x4fc);
-
-	w[0] = g->ctx_base + slot * g->ctx_size;
-	w[1] = flag;
-	if (impact_wait_fifo(p, 64))
-		return -EIO;
-	for (i = 0; i + 1 < ARRAY_SIZE(w); i += 2)
-		impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
-	impact_fifo_w32(p, 0, w[ARRAY_SIZE(w) - 1]);
+	ret = impact_ge_switch_xio(p, slot, w, flag);
+	if (ret)
+		return ret;
 	/* MgrasAddTexSpace: texture base slot 0 for a new context (3D §5.3 step 1) */
-	if (slot && !test_bit(slot, &g->started))
+	if (slot && !test_bit(slot, &g->started) && !impact_wait_fifo(p, 2))
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
-
-	end = ktime_add_ms(ktime_get(), 10);
-	while (!(imp_rd32(p, p->chip->intr_status) & (BIT(19) | BIT(28)))) {
-		if (ktime_after(ktime_get(), end)) {
-			drm_warn_once(&p->drm, "context switch: no HQ status bit 19/28\n");
-			break;
-		}
-		cpu_relax();
-	}
-	imp_wr32(p, p->chip->intr_disable, 0xffffffff);
-	imp_wr32(p, p->chip->r40088, 1);
-	imp_wr32(p, p->chip->hq_cfg0, ctl0);
 
 	set_bit(slot, &g->started);
 	g->current_slot = slot;

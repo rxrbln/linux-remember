@@ -29,10 +29,10 @@ void impact_hw_fault(struct impact_device *p, const char *what)
 	p->hung = true;
 }
 
-static int imp_poll(struct impact_device *p, u32 off, u32 mask, u32 want,
-		    const char *what)
+static int imp_poll_us(struct impact_device *p, u32 off, u32 mask, u32 want, u32 us,
+		       const char *what)
 {
-	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	ktime_t end = ktime_add_us(ktime_get(), us);
 	unsigned int n = 0;
 
 	if (p->hung)
@@ -46,6 +46,17 @@ static int imp_poll(struct impact_device *p, u32 off, u32 mask, u32 want,
 	}
 	impact_hw_fault(p, what);
 	return -ETIMEDOUT;
+}
+
+static int imp_poll(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what)
+{
+	return imp_poll_us(p, off, mask, want, IMPACT_POLL_TIMEOUT_US, what);
+}
+
+/* IRIX WAIT_FOR_READDMA: 0x20200 & 0x1eff == 0, here bounded at 3 s (X §0, 3D §10.5) */
+int impact_wait_read_dma(struct impact_device *p)
+{
+	return imp_poll_us(p, p->chip->dmabusy, 0x1eff, 0, 3 * USEC_PER_SEC, "read DMA idle");
 }
 
 int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what)

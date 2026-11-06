@@ -205,6 +205,7 @@ struct impact_device {
 	struct mutex hw_lock;	/* command FIFO, DMA tables, kernel pool */
 	bool hung;
 	bool dma_flag_ok;
+	bool dma_wr_pending;	/* host->board DMA started, its done flag not seen yet */
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -265,6 +266,7 @@ struct impact_device {
 	u32 did_moded;		/* DIDs with the GL window mode word */
 
 	int irq[4];		/* HEART vectors: general, low water, retrace, error */
+	atomic_t hq_seen;	/* HQ status bits the irq=1 handler took (context switch waits) */
 	bool irq_ok;
 };
 
@@ -352,6 +354,7 @@ int impact_wait_fifo(struct impact_device *p, u32 slots);
 int impact_wait_fifo_empty(struct impact_device *p);
 int impact_wait_dma_done(struct impact_device *p);
 int impact_wait_dma_ready(struct impact_device *p);
+int impact_wait_read_dma(struct impact_device *p);
 int impact_wait_idle(struct impact_device *p);
 bool impact_is_idle(struct impact_device *p);
 int impact_dcb_wait(struct impact_device *p, u32 limit);
@@ -371,6 +374,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 
 /* impact_dma.c */
 int impact_dma_init(struct impact_device *p);
+int impact_dma_restart(struct impact_device *p);
 void impact_dma_fini(struct impact_device *p);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		       size_t size, u64 owner, bool board_writes);

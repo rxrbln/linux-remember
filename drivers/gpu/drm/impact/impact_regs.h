@@ -69,6 +69,18 @@
 #define IMP3_CTXSW			0x050050	/* MgrasCtxsw save request [T] */
 #define IMP3_TBL_END			0x050900	/* translation-table end word [T] */
 
+/* HQ4 registers of GFX_INITIALIZE/GFX_START/MgrasCtxsw (3D §3.3.2 [T]) */
+#define IMP4_HQ_FC_ENABLE		0x011050	/* flow-control interrupt enable set */
+#define IMP4_FLOW_40068			0x040068
+#define IMP4_FLOW_40070			0x040070	/* (v & ~0xf8) | HEART credit token << 3 */
+#define IMP4_FLOW_40078			0x040078
+#define IMP4_FLOW_40080			0x040080
+#define IMP4_GE_DIAG0			0x028000	/* GE answer of the GatherInfo program */
+#define IMP4_GE_DIAG1			0x028004	/* bits 7:0 GE revision */
+#define IMP3_FLAGS_CLR			0x07000c
+#define IMP3_GE_DIAG0			0x070010
+#define IMP3_GE_DIAG1			0x070014
+
 #define IMP4_FIFO_PARAMS		0x040000
 #define IMP4_HEART_40918		0x040918
 #define IMP4_HEART_40920		0x040920

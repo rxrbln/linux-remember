@@ -550,12 +550,13 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	PROBE_STEP("unblank + cmap init");
 	impact_set_blank(p, false);
 	impact_cmap_init(p);
-	PROBE_STEP("ge init");
-	ret = impact_ge_init(p);
-	if (ret)
-		goto err_fence;
+	/* DMA first: GFX_INITIALIZE runs MgrasInitDMA after MgrasInitHQ (3D §3.3.2) */
 	PROBE_STEP("dma init");
 	ret = impact_dma_init(p);
+	if (ret)
+		goto err_dma;
+	PROBE_STEP("ge init");
+	ret = impact_ge_init(p);
 	if (ret)
 		goto err_dma;
 	PROBE_STEP("ddc init");
@@ -585,7 +586,6 @@ err_dma:
 	impact_fw_restore(p);
 	impact_dma_fini(p);
 	impact_ge_fini(p);
-err_fence:
 	impact_fence_fini(p);
 	impact_tex_fini(p);
 	return ret;

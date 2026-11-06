@@ -53,6 +53,7 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 
 	if (!st)
 		return IRQ_NONE;
+	atomic_or(st, &p->hq_seen);
 	if (st & BIT(16)) {
 		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(16));
 	} else if (st & BIT(28)) {

@@ -31,6 +31,7 @@ enum impact_sync_kind {
 	SYNC_WAIT_READ,		/* after a board->host trigger: FIFO empty, DMA done */
 	SYNC_WAIT_STATUS0,	/* after 0xf200: status bit 0 (3D §5.4) */
 	SYNC_WAIT_READ_IDLE,	/* after 0x000e0100: read DMA idle */
+	SYNC_BEFORE_READ,	/* board->host trigger follows: outstanding host->board DMA done */
 };
 
 enum impact_parse_state {
@@ -105,8 +106,7 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	    ps->start + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
 		return -EINVAL;
 
-	if (!rd)
-		impact_parse_sync(ps, pos, SYNC_FLAG_CLEAR);
+	impact_parse_sync(ps, pos, rd ? SYNC_BEFORE_READ : SYNC_FLAG_CLEAR);
 	ps->pending = rd ? SYNC_WAIT_READ : SYNC_WAIT_WRITE;
 	return 0;
 }
@@ -333,18 +333,29 @@ static int impact_run_sync(struct impact_device *p, u32 kind)
 {
 	const struct impact_chip *c = p->chip;
 
+	int ret = 0;
+
 	switch (kind) {
 	case SYNC_FLAG_CLEAR:
 		impact_dma_flag_clear(p);
+		p->dma_wr_pending = true;
 		return 0;
 	case SYNC_WAIT_WRITE:
+		p->dma_wr_pending = false;
 		return impact_dma_flag_wait(p) ?: impact_wait_dma_done(p);
+	case SYNC_BEFORE_READ:
+		/* the copy stall on the MXI (0x20200 bits 3/9/11) [I: a host->board DMA still active] */
+		if (p->dma_wr_pending) {
+			p->dma_wr_pending = false;
+			ret = impact_dma_flag_wait(p);
+		}
+		return ret ?: impact_wait_read_dma(p);
 	case SYNC_WAIT_READ:
 		return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
 	default:
-		return impact_wait_reg(p, c->dmabusy, 0x1eff, 0, "read DMA idle");
+		return impact_wait_read_dma(p);
 	}
 }
 
