@@ -411,28 +411,32 @@ static const struct odsy_layout odsy_layouts[] = {
 };
 
 /*
- * Texture DMA (texture reference §1.4, §1.6, T): +0x10 and +0x1c per
- * storage class and host layout, 64-texel column strips where traced.
+ * Texture DMA (texture reference §1.4, §1.6; GetTexImage coverage audit
+ * 5.2; T): +0x10 and +0x1c per direction, storage class and host layout,
+ * 64-texel column strips where traced.
  */
 struct odsy_tex_words {
-	u32 tex, format;
+	u32 dirn, tex, format;
 	u32 fmt, dir;
 	bool strip;
 	u32 bpe;		/* board bytes per texel */
 };
 
+#define TB ODYSSEY_XFER_TO_BOARD
 static const struct odsy_tex_words odsy_tex_table[] = {
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3201004b, false, 4 },
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGB888, 0x80013000, 0x32070049, false, 4 },
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_ABGR8888, 0x80013000, 0x3201004c, false, 4 },
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_BGRA8888, 0x80013000, 0x32010051, false, 4 },
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA16, 0x80015000, 0x3a02006b, true, 4 },
-	{ ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA1010102, 0x80013000, 0x3a01010b, true, 4 },
-	{ ODYSSEY_TEX_RGB10_A2, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
-	{ ODYSSEY_TEX_RGBA12, ODYSSEY_FMT_RGBA8888, 0x80025000, 0x3201016b, false, 8 },
-	{ ODYSSEY_TEX_16BIT, ODYSSEY_FMT_RGBA8888, 0x80003000, 0x3a01004b, true, 2 },
-	{ ODYSSEY_TEX_LA16, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3201004b, false, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGB888, 0x80013000, 0x32070049, false, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_ABGR8888, 0x80013000, 0x3201004c, false, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_BGRA8888, 0x80013000, 0x32010051, false, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA16, 0x80015000, 0x3a02006b, true, 4 },
+	{ TB, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA1010102, 0x80013000, 0x3a01010b, true, 4 },
+	{ TB, ODYSSEY_TEX_RGB10_A2, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
+	{ TB, ODYSSEY_TEX_RGBA12, ODYSSEY_FMT_RGBA8888, 0x80025000, 0x3201016b, false, 8 },
+	{ TB, ODYSSEY_TEX_16BIT, ODYSSEY_FMT_RGBA8888, 0x80003000, 0x3a01004b, true, 2 },
+	{ TB, ODYSSEY_TEX_LA16, ODYSSEY_FMT_RGBA8888, 0x80013000, 0x3a01004b, true, 4 },
+	{ ODYSSEY_XFER_TO_HOST, ODYSSEY_TEX_RGBA8, ODYSSEY_FMT_RGBA8888, 0x80013042, 0x33010000, false, 4 },
 };
+#undef TB
 
 /* X server TrueColor PutImage/GetImage on board memory (X ref) */
 #define XBGR_FMT		0x8223305a
@@ -531,9 +535,10 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		u64 end;
 
 		for (i = 0; i < ARRAY_SIZE(odsy_tex_table); i++)
-			if (odsy_tex_table[i].tex == x->tex_format && odsy_tex_table[i].format == x->format)
+			if (odsy_tex_table[i].dirn == dirn && odsy_tex_table[i].tex == x->tex_format &&
+			    odsy_tex_table[i].format == x->format)
 				t = &odsy_tex_table[i];
-		if (!t || dirn != ODYSSEY_XFER_TO_BOARD || !x->level_pitch16 ||
+		if (!t || !x->level_pitch16 ||
 		    x->x + x->width > x->level_pitch16 * 16)
 			goto out_board;
 		/* the level must lie in the object: tile rows of the touched rectangle */

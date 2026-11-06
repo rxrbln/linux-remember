@@ -194,7 +194,9 @@ struct drm_odyssey_wait {
  * and the target (texture reference §3: window, screen or pbuffer, its
  * depth, double/single, front/back) or, for TEXTURE objects, for the
  * texture storage tex_format at level_offset (16-byte units within the
- * object) with level_pitch16 tile columns (texture reference §1.4, §1.6).
+ * object) with level_pitch16 tile columns (texture reference §1.4, §1.6);
+ * TEXTURE reads (TO_HOST, GetTexImage) only from ODYSSEY_TEX_RGBA8 storage
+ * as ODYSSEY_FMT_RGBA8888 (coverage audit 5.2).
  * Conversions between GL types and these layouts are the client's (as
  * libGLcore does); rows go as the client orders them.
  *
