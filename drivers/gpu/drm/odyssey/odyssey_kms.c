@@ -63,8 +63,6 @@ static const u32 odsy_formats[] = {
 	DRM_FORMAT_XBGR8888,
 };
 
-#define XBGR_FMT	0x8223305a
-#define XBGR_TO_BOARD	0x3201004c
 
 /* IRIX fallback format 1280x1024_60 (modesetting reference §1, MS §5 example) */
 static const struct drm_display_mode odsy_fallback_mode = {
@@ -157,6 +155,26 @@ struct odsy_crtc_state {
 
 #define to_odsy_crtc_state(s)	container_of(s, struct odsy_crtc_state, base)
 
+/*
+ * The fallback modes are shipped presets: their PLL search runs with the
+ * VOF DesiredFrequency, not the kHz mode clock (1280x720_72 on V6: AMI
+ * b2 04 01 8d 23, lPSD 30069f59 only with 90.858570 MHz; variants §5a, T).
+ */
+static u32 odsy_preset_hz(const struct drm_display_mode *m)
+{
+	static const struct { const struct drm_display_mode *m; u32 hz; } p[] = {
+		{ &odsy_fallback_mode, 107964480 },	/* 1280x1024_60 */
+		{ &odsy_fallback_mode_a2, 90858570 },	/* 1280x720_72 */
+	};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(p); i++)
+		if (drm_mode_match(m, p[i].m, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK |
+				   DRM_MODE_MATCH_FLAGS))
+			return p[i].hz;
+	return m->clock * 1000;
+}
+
 static int odsy_timing_from_mode(struct odsy_device *odsy, const struct drm_display_mode *m,
 				 struct odsy_timing *t)
 {
@@ -196,7 +214,7 @@ static int odsy_timing_from_mode(struct odsy_device *odsy, const struct drm_disp
 	t->vfp = m->vsync_start - m->vdisplay;
 	t->vs = m->vsync_end - m->vsync_start;
 	t->vbp = m->vtotal - m->vsync_end;
-	t->clock_hz = m->clock * 1000;
+	t->clock_hz = odsy_preset_hz(m);
 	/* TTL_Sync 3 in the presets with negative VESA syncs (MS §9, I) */
 	t->ttl_sync = (m->flags & DRM_MODE_FLAG_NHSYNC) && (m->flags & DRM_MODE_FLAG_NVSYNC) ? 3 : 1;
 	t->style = ODSY_VSYNC_BLOCK;
@@ -287,11 +305,45 @@ static int odsy_load_timing(struct odsy_device *odsy, const struct odsy_vtg *v)
 	odsy_dbe_write(odsy, DBE_VTG_CONTROL, v->vtg_control);
 	odsy_dbe_write(odsy, DBE_VTG_INIT, v->vtg_init);
 	odsy_dbe_write(odsy, DBE_VTG_CHANEN, v->vtg_chanen);
+	mutex_unlock(&odsy->hw_lock);
+	/* odsyLoadTimingTable ends with the flag interrupt enable (variants §5a, T) */
+	if (odsy->irq)
+		odsy_wr(odsy, ODSY_FLAGS_MASK, ODSY_FLAGS_ENABLE);
+	kvfree(w);
+	return ret;
+}
+
+/* BRDMGRVTGcontrol {1} (MS §4, variants §5a: 0x2481 = 0x1f0, 0x2483 = 0x3fffff) */
+static void odsy_vtg_control(struct odsy_device *odsy, const struct odsy_vtg *v)
+{
+	mutex_lock(&odsy->hw_lock);
 	odsy_dbe_write(odsy, DBE_VTG_CONTROL, v->vtg_control & ~1);
 	odsy_dbe_write(odsy, DBE_VTG_CHANEN, v->vtg_chanen | 0x20000);
 	mutex_unlock(&odsy->hw_lock);
-	kvfree(w);
-	return ret;
+}
+
+/*
+ * Xsgi's start after its ConfigFb and loadTimingTable, in its order
+ * (variants §5a, V6 1280x720/16/0, T): setColors gamma ramp and black
+ * colormaps, odsyInitDefaultHW (state and both plane clears), setDpyMode
+ * table, cursor control 0x2581 = 0 (op 7), VTGcontrol, SetReservedID DID 1
+ * = 0, the root window's DID clear.
+ */
+static void odsy_x_start(struct odsy_device *odsy, struct drm_property_blob *gamma,
+			 const struct odsy_vtg *v)
+{
+	odsy_load_gamma(odsy, gamma);
+	odsy_black_cmap(odsy);
+	odsy_init_default_hw(odsy);
+	odsy_dpy_mode_table(odsy);
+	mutex_lock(&odsy->hw_lock);
+	odsy_dbe_op7(odsy, DBE_CURSOR_ENABLE, 0);
+	mutex_unlock(&odsy->hw_lock);
+	odsy_vtg_control(odsy, v);
+	mutex_lock(&odsy->hw_lock);
+	odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_PBUF_DID), 0);
+	mutex_unlock(&odsy->hw_lock);
+	odsy_root_did_clear(odsy);
 }
 
 /* BRDMGRsetBlanking (X ref SaveScreen, T) */
@@ -386,9 +438,11 @@ static int odsy_upload_rect(struct odsy_device *odsy, struct drm_framebuffer *fb
 		struct odsy_xfer_desc d = {
 			.board_base = front->board_base, .x = r->x1 + dx, .y = r->y1 + y + dy,
 			.pitch16 = front->pitch16, .width = w, .height = rows,
-			.fmt = XBGR_FMT, .dir = XBGR_TO_BOARD, .host_pitch = w * 4,
+			.host_pitch = w * 4,
 		};
 		u64 seq;
+
+		odsy_ximage(odsy, false, &d.fmt, &d.dir);
 
 		for (i = 0; i < rows; i++)
 			odsy_convert_row(fb->format->format,
@@ -529,10 +583,12 @@ static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
 		} else {
 			odsy->keep_prom = false;
 			WRITE_ONCE(odsy->stereo, ocs->vtg->stereo);
-			/* X start order: ConfigFb, loadTimingTable, setColors, setDpyMode */
+			/* after our ConfigFb: the rest of Xsgi's start (variants §5a) */
 			if (odsy->configured && !odsy->dpy_table) {
-				odsy_dpy_mode_table(odsy);
+				odsy_x_start(odsy, cs->gamma_lut, ocs->vtg);
 				odsy->dpy_table = true;
+			} else {
+				odsy_vtg_control(odsy, ocs->vtg);
 			}
 			odsy->dac = ocs->vtg->dac;
 			odsy->dac_valid = true;

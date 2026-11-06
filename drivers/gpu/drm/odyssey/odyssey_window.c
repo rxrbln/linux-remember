@@ -73,7 +73,7 @@ static void odsy_window_release(struct drm_device *drm, void *arg)
 }
 static void odsy_window_work(struct work_struct *work);
 static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
-			  int did);
+			  int did, bool clip);
 static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
 			   const struct drm_odyssey_rect *old, u32 nold,
 			   const struct drm_odyssey_rect *new, u32 nnew);
@@ -190,7 +190,7 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 		u32 nr;
 
 		rc = odsy_win_rects(win, &tmp, &nr);
-		if (odsy_did_paint(odsy, rc, nr, win->did))
+		if (odsy_did_paint(odsy, rc, nr, win->did, true))
 			drm_err_ratelimited(&odsy->drm, "DID %d plane paint failed\n", win->did);
 	}
 	mutex_unlock(&odsy->submit_lock);
@@ -314,7 +314,7 @@ int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file
 			if (old_copy)
 				ret = odsy_did_vacate(odsy, win, old_copy, nold, clips, a->nclips);
 			if (!ret)
-				ret = odsy_did_paint(odsy, clips, a->nclips, win->did);
+				ret = odsy_did_paint(odsy, clips, a->nclips, win->did, true);
 		}
 		kvfree(old_copy);
 	}
@@ -579,7 +579,7 @@ static u32 odsy_put_drawable(struct odsy_device *odsy, u32 *w, u32 n, u32 w2)
 }
 
 static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rect *rc, u32 nr,
-			  int did)
+			  int did, bool clip)
 {
 	static const u32 short_pre[] = { 0x00010443, 0xfa, 0x00010046, 0x00010046 };
 	u32 *w, n = 0, i, seq;
@@ -593,7 +593,7 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 	w = kvmalloc_array(200 + 15 * (size_t)nr + 3, sizeof(u32), GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
-	n = odsy_clip_reset(odsy, NULL, w);
+	n = clip ? odsy_clip_reset(odsy, NULL, w) : 0;
 	n = odsy_put(w, n, short_pre, ARRAY_SIZE(short_pre));
 	w[n++] = 0x00010404;
 	w[n++] = 0x00080000;
@@ -773,7 +773,7 @@ static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
 
 	ret = odsy_region_sub(old, nold, new, nnew, &vac, &nvac);
 	if (!ret && nvac)
-		ret = odsy_did_paint(odsy, vac, nvac, ODSY_ROOT_DID);
+		ret = odsy_did_paint(odsy, vac, nvac, ODSY_ROOT_DID, true);
 	list_for_each_entry(w, &odsy->windows, node) {
 		if (ret || !nvac)
 			break;
@@ -783,7 +783,7 @@ static int odsy_did_vacate(struct odsy_device *odsy, struct odsy_window *self,
 		ret = odsy_region_and(vac, nvac, rc, nr, &own, &nown);
 		if (ret)
 			break;
-		ret = odsy_did_paint(odsy, own, nown, w->did);
+		ret = odsy_did_paint(odsy, own, nown, w->did, true);
 		kvfree(own);
 	}
 	kvfree(vac);
@@ -827,26 +827,97 @@ static u32 odsy_put_bracket(u32 *w, u32 n, u32 base, u32 pitch, u32 w2)
 }
 
 /*
- * odsyInitDefaultHW's two odsyClearPlanes at X start on its 16-byte set
- * (x-scene, T): the main layer (colour 0, plane mask 0x00ff0ff0 twice,
- * select 3, drawable w2 0x20406d50), then the whole overlay byte (colour 0,
- * plane mask 0xff << 12, select 0xf, w2 0x20080080), each one full-screen
- * quad.  For the set our ConfigFb made (depth code 3).
+ * odsyInitDefaultHW at Xsgi's start (variants §5a step 6; x-scene for
+ * 1280x1024, T): GE and raster state, the drawable bracket and screen clip,
+ * then odsyClearPlanes of the main layer (colour 0, plane mask 0x00ff0ff0,
+ * select 3, w2 0x20406d50) and of the whole overlay byte (mask 0xff << 12,
+ * select 0xf, w2 0x20080080), each one full-screen quad.  The 503 words
+ * equal both traces with the set's bases and size; for the set our
+ * ConfigFb made (depth code 3).
  */
-static int odsy_init_clear_planes(struct odsy_device *odsy)
+static const u32 odsy_idhw_state[] = {
+	0x20008003, 0x21008010, 0x22008000, 0x23008002, 0x2400800c, 0x2500800e, 0x27008000, 0x28008000,
+	0x290080d6, 0x2a0080e0, 0x2c0080ea, 0x2e008380, 0x2f008000, 0x30008000, 0x31008000, 0x32008000,
+	0x33008000, 0x34008000, 0x35008000, 0x310081e0,
+	0x9080bda2, 0x3f800000, 0x3f000000, 0xbf800000, 0x00000000, 0x4e000000, 0x40400000, 0x4e000000,
+	0x4d000000, 0, 0, 0, 0, 0, 0, 0, 0,
+	0x34008000,
+	0x9080bdc8, 0x3f800000, 0, 0, 0x3f000000, 0, 0x3f800000, 0, 0x3f000000, 0, 0, 0x3f800000,
+	0, 0, 0, 0, 0x3f800000,
+	0x34008010,
+	0x908091df, 0, 0, 0, 0x3f800000,
+	0x34008000,
+	0x00010845, 0, 0x000076ff,
+	0x00010452, 0x01ffffff,
+	0x00010841, 0, 0,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+	0x00010840, 0, 0,
+	0x00011c16, 0, 0, 0, 0, 0x03000000, 0, 0,
+	0x0001141b, 1, 0, 0, 0, 0,
+	0x00010405, 0x2000,
+	0x00013c38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0x0001203b, 0x1000, 0, 0x1000, 0, 0x1000, 0, 0x1000, 0,
+	0x00010415, 0xa,
+	0x0001084a, 0x80, 0x80,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+	0x00010424, 3,
+	0x00010443, 0x96, 0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
+	0x00010046, 0x00010046,
+	0x00010451, 1,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+};
+
+/* a kernel batch on the user port with its token; the next client batch restores and selects */
+static int odsy_kernel_uport_batch(struct odsy_device *odsy, u32 *w, u32 n)
 {
-	static const u32 short_pre[] = { 0x00010443, 0xfa, 0x00010046, 0x00010046 };
-	u32 *w, n, seq;
+	u32 seq;
 	int ret;
 
-	lockdep_assert_held(&odsy->submit_lock);
+	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
+	if (!ret)
+		ret = odsy_fence_room(odsy, ODSY_PORT_USER);
+	if (!ret) {
+		seq = odsy->emitted[ODSY_PORT_USER] + 1;
+		w[n++] = CMD_TOKEN;
+		w[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
+		w[n++] = seq & 0xffff;
+		WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+		ret = odsy_uport_write(odsy, w, n);
+	}
+	odsy->cur_ctx = 0;
+	odsy->sel_valid = false;
+	odsy->clip_dirty = true;
+	return ret;
+}
+
+/* state, bracket 55, clip 11, two clears 258, token 3 */
+#define IDHW_WORDS	(ARRAY_SIZE(odsy_idhw_state) + 55 + 11 + 258 + 3)
+
+void odsy_init_default_hw(struct odsy_device *odsy)
+{
+	static const u32 short_pre[] = { 0x00010443, 0xfa, 0x00010046, 0x00010046 };
+	u32 *w, n, i, wd = odsy->prom_w, ht = odsy->prom_h;
+	int ret = -ENOMEM;
+
 	if (!odsy->ovl_base || READ_ONCE(odsy->dead) || READ_ONCE(odsy->gone))
-		return 0;
-	/* clip 20, two clears of 160 each, token 3 */
-	w = kvmalloc_array(400, sizeof(u32), GFP_KERNEL);
+		return;
+	w = kvmalloc_array(IDHW_WORDS, sizeof(u32), GFP_KERNEL);
 	if (!w)
-		return -ENOMEM;
-	n = odsy_clip_reset(odsy, NULL, w);
+		goto out;
+	n = odsy_put(w, 0, odsy_idhw_state, ARRAY_SIZE(odsy_idhw_state));
+	n = odsy_put_bracket(w, n, odsy->scan_base, odsy->scan_pitch16, 0);
+	w[n++] = 0x0001204b;
+	w[n++] = 0;
+	w[n++] = (wd - 1) << 12 | (ht - 1);
+	for (i = 0; i < 3; i++) {
+		w[n++] = 0xffffff;
+		w[n++] = 0;
+	}
+	w[n++] = 0x0001044c;
+	w[n++] = 0;
 	w[n++] = 0x00010404;
 	w[n++] = 0x00100000;
 	w[n++] = 0xc580cc08;
@@ -866,7 +937,7 @@ static int odsy_init_clear_planes(struct odsy_device *odsy)
 	n = odsy_put(w, n, odsy_pre, ARRAY_SIZE(odsy_pre));
 	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
 	n = odsy_put_bracket(w, n, odsy->scan_base, odsy->scan_pitch16, 0x20406d50);
-	n = odsy_put_quad(w, n, odsy->prom_w, odsy->prom_h);
+	n = odsy_put_quad(w, n, wd, ht);
 	n = odsy_put(w, n, short_pre, ARRAY_SIZE(short_pre));
 	w[n++] = 0x00010404;
 	w[n++] = 0x00080000;
@@ -891,52 +962,56 @@ static int odsy_init_clear_planes(struct odsy_device *odsy)
 	n = odsy_put(w, n, odsy_pre, ARRAY_SIZE(odsy_pre));
 	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
 	n = odsy_put_bracket(w, n, odsy->ovl_base, odsy->scan_pitch16, 0x20080080);
-	n = odsy_put_quad(w, n, odsy->prom_w, odsy->prom_h);
-	if (n + 3 > 400) {
-		kvfree(w);
-		return -E2BIG;
-	}
-	ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1);
-	if (!ret)
-		ret = odsy_fence_room(odsy, ODSY_PORT_USER);
-	if (!ret) {
-		seq = odsy->emitted[ODSY_PORT_USER] + 1;
-		w[n++] = CMD_TOKEN;
-		w[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
-		w[n++] = seq & 0xffff;
-		WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
-		ret = odsy_uport_write(odsy, w, n);
-	}
+	n = odsy_put_quad(w, n, wd, ht);
+	mutex_lock(&odsy->submit_lock);
+	ret = n + 3 <= IDHW_WORDS ? odsy_kernel_uport_batch(odsy, w, n) : -E2BIG;
+	mutex_unlock(&odsy->submit_lock);
 	kvfree(w);
-	odsy->cur_ctx = 0;
-	odsy->sel_valid = false;
-	odsy->clip_dirty = true;
-	return ret;
+out:
+	if (ret)
+		drm_warn(&odsy->drm, "plane clears failed (%d)\n", ret);
 }
 
-/*
- * X init's odsyClearPlanes: the whole screen to DID 0.  On the set our
- * ConfigFb made, X's full init clears (main layer and overlay byte).
- */
+/* X init's odsyClearPlanes: the whole screen to DID 0 (the PROM's set) */
 void odsy_did_clear_screen(struct odsy_device *odsy)
 {
 	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
-	int ret;
 
 	mutex_lock(&odsy->submit_lock);
-	ret = odsy->configured ? odsy_init_clear_planes(odsy) :
-				 odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID);
-	if (ret)
-		drm_warn(&odsy->drm, "plane clear failed\n");
+	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID, true))
+		drm_warn(&odsy->drm, "DID plane clear failed\n");
 	mutex_unlock(&odsy->submit_lock);
 }
 
-/*
- * X start after its ConfigFb and timing load (x-scene, T): odsyBlackCmap
- * (op 7 at LUT 0, 0x1a00 zero words, the empty header 0x70000000 for the
- * odd count; CMAP §2b), then BRDMGRsetDpyMode (MEM §2b.3; x-scene, -tc24,
- * -overlay identical): DIDs 0..0x17 and 0x20..0x24, opcode 7.
- */
+/* the root window's realize: DID path, the clip InitDefaultHW loaded (variants §5a step 11) */
+void odsy_root_did_clear(struct odsy_device *odsy)
+{
+	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
+
+	mutex_lock(&odsy->submit_lock);
+	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID, false))
+		drm_warn(&odsy->drm, "root DID clear failed\n");
+	mutex_unlock(&odsy->submit_lock);
+}
+
+/* X start's odsyBlackCmap: op 7 at LUT 0, 0x1a00 zero words, the 0x70000000 pad (CMAP §2b, T) */
+void odsy_black_cmap(struct odsy_device *odsy)
+{
+	u32 nb = 1 + 0x1a00 + 1, *b;
+
+	b = kvcalloc(nb, sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return;
+	b[0] = DBE_HDR(7, 0, 0x1a00);
+	b[nb - 1] = DBE_HDR(7, 0, 0);
+	mutex_lock(&odsy->hw_lock);
+	if (odsy_dbe_stream(odsy, b, nb))
+		drm_warn(&odsy->drm, "colormap clear failed\n");
+	mutex_unlock(&odsy->hw_lock);
+	kvfree(b);
+}
+
+/* BRDMGRsetDpyMode at X start (MEM §2b.3, variants §5a: x-scene, V6 identical, T) */
 void odsy_dpy_mode_table(struct odsy_device *odsy)
 {
 	static const u32 main_did[] = {
@@ -945,22 +1020,14 @@ void odsy_dpy_mode_table(struct odsy_device *odsy)
 		0x965c01, 0x964601, 0x9659a7, 0x9657a7, 0x9655a6, 0x9653a6, 0xa40da6, 0x964e00,
 	};
 	static const u32 ovl_did[] = { 0xa1, 0xa9, 0xb1, 0xbb, 0xc3 };
-	u32 i, nb = 1 + 0x1a00 + 1, *b;
+	u32 i;
 
-	b = kvcalloc(nb, sizeof(*b), GFP_KERNEL);
 	mutex_lock(&odsy->hw_lock);
-	if (b) {
-		b[0] = DBE_HDR(7, 0, 0x1a00);
-		b[nb - 1] = DBE_HDR(7, 0, 0);
-		if (odsy_dbe_stream(odsy, b, nb))
-			drm_warn(&odsy->drm, "colormap clear failed\n");
-	}
 	for (i = 0; i < ARRAY_SIZE(main_did); i++)
 		odsy_dbe_op7(odsy, DBE_DPY_MODE(i), main_did[i]);
 	for (i = 0; i < ARRAY_SIZE(ovl_did); i++)
 		odsy_dbe_op7(odsy, DBE_DPY_MODE(ODSY_OVL_DID + i), ovl_did[i]);
 	mutex_unlock(&odsy->hw_lock);
-	kvfree(b);
 	odsy->did0_mode = false;
 }
 

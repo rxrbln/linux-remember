@@ -488,9 +488,33 @@ static const struct odsy_tex_words odsy_tex_table[] = {
 #undef TB
 
 /* X server TrueColor PutImage/GetImage on board memory (X ref) */
-#define XBGR_FMT		0x8223305a
-#define XBGR_TO_BOARD		0x3201004c
-#define XBGR_TO_HOST		0x3301004c
+/*
+ * X TrueColor PutImage/GetImage DMA words per display set depth code (X ref:
+ * 8223305a / 3201004c / 3301004c, traced on the 16-byte set only).  Other
+ * sets: entries pending traces; the 16-byte words are used with a warning.
+ */
+struct odsy_ximage {
+	u32 depth_code, fmt, to_board, to_host;
+};
+
+static const struct odsy_ximage odsy_ximage_words[] = {
+	{ 3, 0x8223305a, 0x3201004c, 0x3301004c },
+};
+
+void odsy_ximage(struct odsy_device *odsy, bool to_host, u32 *fmt, u32 *dir)
+{
+	const struct odsy_ximage *x = &odsy_ximage_words[0];
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(odsy_ximage_words); i++)
+		if (odsy_ximage_words[i].depth_code == odsy->scan_depth)
+			x = &odsy_ximage_words[i];
+	if (x->depth_code != odsy->scan_depth)
+		drm_warn_once(&odsy->drm, "no traced X image words for depth code %u, 16-byte set's used\n",
+			      odsy->scan_depth);
+	*fmt = x->fmt;
+	*dir = to_host ? x->to_host : x->to_board;
+}
 /* GL buffer codes of the traced DrawPixels / ReadPixels descriptors */
 #define GL_DRAW_BUFFER_CODE	0x30000010
 #define GL_READ_BUFFER_CODE	0x30000019
@@ -628,8 +652,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		if (bo->screen == 2 || bo->win)
 			goto out_board;
 		d.board_base = bo->board_base;
-		d.fmt = XBGR_FMT;
-		d.dir = dirn == ODYSSEY_XFER_TO_BOARD ? XBGR_TO_BOARD : XBGR_TO_HOST;
+		odsy_ximage(odsy, dirn == ODYSSEY_XFER_TO_HOST, &d.fmt, &d.dir);
 	} else {
 		bool strip;
 

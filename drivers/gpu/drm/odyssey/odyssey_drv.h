@@ -467,6 +467,7 @@ struct odsy_xfer_desc {
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
 void odsy_dma_retire(struct odsy_device *odsy);
+void odsy_ximage(struct odsy_device *odsy, bool to_host, u32 *fmt, u32 *dir);
 void odsy_dma_kick(struct odsy_device *odsy);
 void odsy_dma_init(struct odsy_device *odsy);
 void odsy_dma_fini(struct odsy_device *odsy);
@@ -495,7 +496,10 @@ int odsy_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);
 void odsy_file_ctx_fini(struct odsy_device *odsy, struct odsy_file *of);
 int odsy_validate(const u32 *w, u32 n, bool *clip);
 void odsy_did_clear_screen(struct odsy_device *odsy);
+void odsy_black_cmap(struct odsy_device *odsy);
 void odsy_dpy_mode_table(struct odsy_device *odsy);
+void odsy_init_default_hw(struct odsy_device *odsy);
+void odsy_root_did_clear(struct odsy_device *odsy);
 void odsy_root_flip_mode(struct odsy_device *odsy);
 
 #endif
