@@ -10,6 +10,7 @@
 #define ODYSSEY_VTG_H
 
 #ifdef ODSY_VTG_HOST
+#include <stdbool.h>
 #include <stdint.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -23,18 +24,37 @@ typedef int64_t s64;
 #define ODSY_VTG_FRAME_HW	256	/* frame table halfwords (kernel clear size) */
 #define ODSY_VTG_LINE_HW	2048	/* line table halfwords */
 
-/* vertical sync shapes of a single field format (MS section 7) */
+#define ODSY_VTG_MAX_FIELDS	16	/* VPro_Chip.def */
+
+/* vertical sync shapes (MS section 7) */
 enum odsy_vsync_style {
 	ODSY_VSYNC_BLOCK,	/* CSYNC low through the vertical sync */
 	ODSY_VSYNC_BLOCK_SER,	/* last vsync line rises at 1H - HSync */
+	ODSY_VSYNC_SERRATED,	/* every vsync line rises at 1H - HSync (stereo presets) */
+};
+
+/* FieldEye record: 1 left (STEREO low), 2 right (high), 3 both */
+#define ODSY_EYE_LEFT		1
+#define ODSY_EYE_RIGHT		2
+#define ODSY_EYE_BOTH		3
+
+/* one field of a multi-field format: FieldColor 7, no line offset/skip */
+struct odsy_field {
+	u32 vs, vbp, vact, vfp;		/* lines */
+	enum odsy_vsync_style style;
+	u32 eye;			/* ODSY_EYE_* */
 };
 
 struct odsy_timing {
 	u32 hact, hfp, hs, hbp;		/* pixel clocks */
-	u32 vact, vfp, vs, vbp;		/* lines */
+	u32 vact, vfp, vs, vbp;		/* lines; single field formats */
 	u32 clock_hz;			/* desired pixel clock */
 	u32 ttl_sync;			/* TTL_Sync record: 1, or 3 for negative syncs (I) */
 	enum odsy_vsync_style style;
+	u32 gen_scan;			/* GENScanFormat: 1, or 5 (stereo presets) */
+	bool stereo;			/* Enable_Stereo: DP_Cntrl 0x40 */
+	const struct odsy_field *field;	/* nfield > 1: the fields, else the members above */
+	u32 nfield;
 };
 
 struct odsy_vtg {
@@ -49,6 +69,7 @@ struct odsy_vtg {
 	u32 dac, dp, sm;		/* 0xa0, 0xa4, 0xa8 */
 	u32 vtg_control, vtg_init, vtg_chanen;	/* 0x1c, 0x20, 0x24 */
 	u32 width, height;		/* 0xb0, 0xb4 */
+	bool stereo;			/* a stereo format (DP_Cntrl 0x40) */
 	u32 ami_khz;			/* AchievedFrequency (AMI result) */
 	u32 ics_khz;			/* ICS result */
 };

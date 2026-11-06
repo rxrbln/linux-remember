@@ -143,9 +143,9 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 	if (a->flags & ~(ODYSSEY_WINDOW_DOUBLE | ODYSSEY_WINDOW_STEREO) || a->size || a->pad ||
 	    !a->width || !a->height || a->width > 4096 || a->height > 4096)
 		return -EINVAL;
-	/* no traced display mode word for stereo windows */
-	if (a->flags & ODYSSEY_WINDOW_STEREO)
-		return -EOPNOTSUPP;
+	/* stereo is the video format (coverage audit §9.4): DID mode 0x1a0 as mono */
+	if (a->flags & ODYSSEY_WINDOW_STEREO && !READ_ONCE(odsy->stereo))
+		return -EINVAL;
 	if (!odsy->screen[0])
 		return -ENODEV;
 	win = kzalloc(sizeof(*win), GFP_KERNEL);

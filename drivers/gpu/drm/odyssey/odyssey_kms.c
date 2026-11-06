@@ -57,6 +57,62 @@ static const struct drm_display_mode odsy_fallback_mode = {
 		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
 };
 
+/*
+ * Stereo video formats: the shipped ODSY presets without option board
+ * (VOF records, coverage audit §9.4: DP_Cntrl 0x40, two eye fields, T).
+ * The generator reproduces their tables and words byte-exact; the field
+ * geometry is the preset's.  KMS mode: field 0 timing, flagged
+ * DRM_MODE_FLAG_3D_FIELD_ALTERNATIVE, the closest DRM layout to the two eye
+ * fields per frame (DRM has no frame-sequential value).
+ */
+struct odsy_stereo_preset {
+	u32 hact, hfp, hs, hbp, clock_hz;
+	struct odsy_field field[2];
+};
+
+#define ODSY_EYES(vs0, vbp0, vs1, vbp1, vact, vfp)					\
+	{ { vs0, vbp0, vact, vfp, ODSY_VSYNC_SERRATED, ODSY_EYE_LEFT },		\
+	  { vs1, vbp1, vact, vfp, ODSY_VSYNC_SERRATED, ODSY_EYE_RIGHT } }
+
+static const struct odsy_stereo_preset odsy_stereo_presets[] = {
+	{ 1024, 26, 104, 182, 103502592, ODSY_EYES(6, 30, 3, 33, 768, 3) },	/* 1024x768_96s */
+	{ 1280, 40, 148, 104, 162079488, ODSY_EYES(6, 42, 3, 45, 1024, 2) },	/* 1280x1024_96s */
+	{ 1280, 62, 200, 268, 194394000, ODSY_EYES(6, 42, 3, 45, 1024, 2) },	/* 1280x1024_100s */
+};
+
+static void odsy_stereo_mode(const struct odsy_stereo_preset *p, struct drm_display_mode *m)
+{
+	const struct odsy_field *f = &p->field[0];
+
+	memset(m, 0, sizeof(*m));
+	m->type = DRM_MODE_TYPE_DRIVER;
+	m->clock = p->clock_hz / 1000;
+	m->hdisplay = p->hact;
+	m->hsync_start = p->hact + p->hfp;
+	m->hsync_end = m->hsync_start + p->hs;
+	m->htotal = m->hsync_end + p->hbp;
+	m->vdisplay = f->vact;
+	m->vsync_start = f->vact + f->vfp;
+	m->vsync_end = m->vsync_start + f->vs;
+	m->vtotal = m->vsync_end + f->vbp;
+	m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_3D_FIELD_ALTERNATIVE;
+	drm_mode_set_name(m);
+}
+
+static const struct odsy_stereo_preset *odsy_stereo_preset_for(const struct drm_display_mode *m)
+{
+	struct drm_display_mode pm;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(odsy_stereo_presets); i++) {
+		odsy_stereo_mode(&odsy_stereo_presets[i], &pm);
+		if (drm_mode_match(&pm, m, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK |
+				   DRM_MODE_MATCH_FLAGS | DRM_MODE_MATCH_3D_FLAGS))
+			return &odsy_stereo_presets[i];
+	}
+	return NULL;
+}
+
 struct odsy_crtc_state {
 	struct drm_crtc_state base;
 	struct odsy_vtg *vtg;		/* tables and records of a new mode */
@@ -64,8 +120,26 @@ struct odsy_crtc_state {
 
 #define to_odsy_crtc_state(s)	container_of(s, struct odsy_crtc_state, base)
 
-static void odsy_timing_from_mode(const struct drm_display_mode *m, struct odsy_timing *t)
+static int odsy_timing_from_mode(const struct drm_display_mode *m, struct odsy_timing *t)
 {
+	memset(t, 0, sizeof(*t));
+	t->gen_scan = 1;
+	if (m->flags & DRM_MODE_FLAG_3D_MASK) {
+		const struct odsy_stereo_preset *p = odsy_stereo_preset_for(m);
+		const struct odsy_field *f;
+
+		if (!p)
+			return -EINVAL;
+		f = &p->field[0];
+		*t = (struct odsy_timing){
+			.hact = p->hact, .hfp = p->hfp, .hs = p->hs, .hbp = p->hbp,
+			.vact = f->vact, .vfp = f->vfp, .vs = f->vs, .vbp = f->vbp,
+			.clock_hz = p->clock_hz, .ttl_sync = 1, .style = f->style,
+			.gen_scan = 5, .stereo = true,
+			.field = p->field, .nfield = ARRAY_SIZE(p->field),
+		};
+		return 0;
+	}
 	t->hact = m->hdisplay;
 	t->hfp = m->hsync_start - m->hdisplay;
 	t->hs = m->hsync_end - m->hsync_start;
@@ -78,6 +152,7 @@ static void odsy_timing_from_mode(const struct drm_display_mode *m, struct odsy_
 	/* TTL_Sync 3 in the presets with negative VESA syncs (MS §9, I) */
 	t->ttl_sync = (m->flags & DRM_MODE_FLAG_NHSYNC) && (m->flags & DRM_MODE_FLAG_NVSYNC) ? 3 : 1;
 	t->style = ODSY_VSYNC_BLOCK;
+	return 0;
 }
 
 static bool odsy_is_prom_mode(struct odsy_device *odsy, const struct drm_display_mode *m)
@@ -368,7 +443,9 @@ static int odsy_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commi
 	if (!drm_atomic_crtc_needs_modeset(cs) || odsy_is_prom_mode(odsy, &cs->mode) || ocs->vtg)
 		return 0;
 	/* tables and PLL words now, so the commit cannot fail on them */
-	odsy_timing_from_mode(&cs->mode, &t);
+	ret = odsy_timing_from_mode(&cs->mode, &t);
+	if (ret)
+		return ret;
 	ocs->vtg = kzalloc(sizeof(*ocs->vtg), GFP_KERNEL);
 	if (!ocs->vtg)
 		return -ENOMEM;
@@ -378,8 +455,18 @@ static int odsy_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commi
 		ocs->vtg = NULL;
 		drm_dbg_kms(&odsy->drm, "no VTG program for " DRM_MODE_FMT ": %d\n",
 			    DRM_MODE_ARG(&cs->mode), ret);
+		return ret;
 	}
-	return ret;
+	ocs->vtg->stereo = t.stereo;
+	/* the retrace interrupt comes once per frame, i.e. per pair of eye fields */
+	if (t.nfield > 1) {
+		u32 i, tl = 0;
+
+		for (i = 0; i < t.nfield; i++)
+			tl += t.field[i].vs + t.field[i].vbp + t.field[i].vact + t.field[i].vfp;
+		cs->adjusted_mode.crtc_vtotal = tl;
+	}
+	return 0;
 }
 
 static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -393,6 +480,7 @@ static void odsy_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
 			drm_err(&odsy->drm, "timing load failed\n");
 		} else {
 			odsy->keep_prom = false;
+			WRITE_ONCE(odsy->stereo, ocs->vtg->stereo);
 			odsy->dac = ocs->vtg->dac;
 			odsy->dac_valid = true;
 			odsy->blanked = false;
@@ -596,6 +684,7 @@ static int odsy_connector_get_modes(struct drm_connector *connector)
 	const struct drm_edid *edid = NULL;
 	struct drm_display_mode *m;
 	int count = 0;
+	u32 i;
 
 	if (odsy->keep_prom) {
 		if (odsy->prom_w == 1280 && odsy->prom_h == 1024)
@@ -617,6 +706,13 @@ static int odsy_connector_get_modes(struct drm_connector *connector)
 	if (!count) {
 		count = odsy_add_mode(connector, &odsy_fallback_mode);
 		count += drm_add_modes_noedid(connector, 1280, 1024);
+	}
+	/* listed to clients with DRM_CLIENT_CAP_STEREO_3D only (DRM core) */
+	for (i = 0; i < ARRAY_SIZE(odsy_stereo_presets); i++) {
+		struct drm_display_mode pm;
+
+		odsy_stereo_mode(&odsy_stereo_presets[i], &pm);
+		count += odsy_add_mode(connector, &pm);
 	}
 	return count;
 }
@@ -645,7 +741,8 @@ static enum drm_mode_status odsy_mode_valid(struct drm_device *drm, const struct
 		return odsy_is_prom_mode(odsy, m) ? MODE_OK : MODE_BAD;
 	if (!odsy_fits_fb(odsy, m->hdisplay, m->vdisplay))
 		return MODE_MEM;
-	odsy_timing_from_mode(m, &t);
+	if (odsy_timing_from_mode(m, &t))
+		return MODE_NO_STEREO;
 	switch (odsy_vtg_check(&t)) {
 	case 0:
 		return MODE_OK;
@@ -714,6 +811,7 @@ int odsy_kms_init(struct odsy_device *odsy)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&odsy->connector, &odsy_connector_helper_funcs);
+	odsy->connector.stereo_allowed = true;
 	if (odsy->rev > 0)
 		odsy->connector.polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
 	drm_connector_attach_encoder(&odsy->connector, &odsy->encoder);

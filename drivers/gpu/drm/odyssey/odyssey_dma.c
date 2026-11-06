@@ -477,6 +477,16 @@ static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const str
 	return 0;
 }
 
+/*
+ * Right eye buffer of a GL pixel transfer on a stereo window: the descriptor
+ * bit is not traced yet (right-eye MMxfr/0x2031 captures pending).
+ */
+static int odsy_xfer_right_eye(struct odsy_device *odsy, struct odsy_bo *bo,
+			       struct odsy_xfer_desc *d)
+{
+	return -EINVAL;
+}
+
 int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
@@ -496,7 +506,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (dirn > ODYSSEY_XFER_TO_HOST || !x->width || !x->height ||
 	    (u64)x->x + x->width > 0x10000 || (u64)x->y + x->height > 0x10000 ||
 	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT |
-			 ODYSSEY_XFER_FLAG_SWAP_BYTES))
+			 ODYSSEY_XFER_FLAG_SWAP_BYTES | ODYSSEY_XFER_FLAG_RIGHT))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(odsy_layouts); i++)
 		if (odsy_layouts[i].format == x->format)
@@ -567,6 +577,8 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 
 		front = bo->screen ? bo->screen == 1 : !!(x->flags & ODYSSEY_XFER_FLAG_FRONT);
 		ret = odsy_gl_words(odsy, bo, l, dirn, front, &d.fmt, &d.dir, &strip);
+		if (!ret && x->flags & ODYSSEY_XFER_FLAG_RIGHT)
+			ret = odsy_xfer_right_eye(odsy, bo, &d);
 		if (ret)
 			goto out_board;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;

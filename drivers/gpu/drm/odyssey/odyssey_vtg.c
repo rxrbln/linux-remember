@@ -49,8 +49,16 @@ enum {
 			 1u << HIF_H_UPDATE_EN | 1u << HIF_V_UPDATE_EN | 1u << END_OF_FIELD)
 #define MAX_DUR		127
 
+struct gfield {
+	u32 l0, vs, vbp, vact, vfp;	/* first line of the field, its sections */
+	enum odsy_vsync_style style;
+	u32 eye;
+};
+
 struct gen {
 	const struct odsy_timing *t;
+	struct gfield *f;
+	u32 nf, vs0;		/* fields, VSyncLines (field 0) */
 	u32 tp, tl, F;
 	u64 *ev;		/* time << 33 | channel << 28 | seq << 1 | level */
 	u32 n, max, seq;
@@ -93,23 +101,23 @@ struct pulse {
 	u32 p0, p1;
 };
 
-/* odsy_vfc.pulses() for the two GEN_PDEN events (init level 0) */
-static int gen_pden_pulses(struct gen *g, u32 r0, u32 r1, struct pulse *out)
+/* odsy_vfc.pulses() of the resolved GEN_PDEN events (init level 0, insertion order kept) */
+static int pden_pulses(struct gen *g, u64 *pe, u32 ne, struct pulse *out)
 {
-	u32 tt[2] = { r0, r1 }, vv[2] = { 0, 1 }, i, k, n = 0;
+	u32 i, n = 0, rise = 0;
 	int lvl = 0, have = 0;
-	u32 rise = 0;
 
-	for (k = 0; k < 2; k++) {
-		/* order by time, then insertion (r0 was set first) */
-		i = (tt[0] <= tt[1]) ? k : 1 - k;
-		if (vv[i] && !lvl) {
-			rise = tt[i];
+	sort(pe, ne, sizeof(*pe), cmp_u64, NULL);
+	for (i = 0; i < ne; i++) {
+		u32 t = pe[i] >> 33, v = pe[i] & 1;
+
+		if (v && !lvl) {
+			rise = t;
 			have = 1;
 		}
-		if (!vv[i] && lvl && have)
-			out[n++] = (struct pulse){ rise, tt[i] };
-		lvl = vv[i];
+		if (!v && lvl && have)
+			out[n++] = (struct pulse){ rise, t };
+		lvl = v;
 	}
 	if (lvl && have)
 		out[n++] = (struct pulse){ rise, g->F };
@@ -133,7 +141,7 @@ static int loc_hsync(struct gen *g, const struct pulse *p)
 			keys[n++] = (u64)frame_mod(g, (s64)b - p->p0) << 24 | l;
 	}
 	sort(keys, n, sizeof(*keys), cmp_u64, NULL);
-	end = tl > g->t->vs ? tl - g->t->vs : 0;
+	end = tl > g->vs0 ? tl - g->vs0 : 0;
 	for (i = 1; i < n && i < end && !ret; i++) {
 		s64 t0 = (s64)(keys[i] & 0xffffff) * tp;
 
@@ -145,127 +153,214 @@ static int loc_hsync(struct gen *g, const struct pulse *p)
 	return ret;
 }
 
-/* VPro_Board.def board_hardware rules, single field, option None */
+/* resolved time of an event, as ev_add stores it */
+static u64 ev_key(struct gen *g, s64 t4, int level)
+{
+	return (u64)frame_mod(g, floor_div(t4 + 2, 4)) << 33 | (u64)g->seq++ << 1 | level;
+}
+
+/*
+ * VPro_Board.def board_hardware rules for option None (odsy_vfc.waveforms):
+ * single field formats, and multi-field formats with FieldColor 7 and no
+ * line offset/skip (the stereo presets); times in quarter pixel clocks.
+ */
 static int waveforms(struct gen *g)
 {
 	const struct odsy_timing *t = g->t;
-	u32 tp = g->tp, tl = g->tl, vs = t->vs, act = t->hact;
-	u32 a = t->hs + t->hbp, l, i;
-	u32 l_act0 = vs + t->vbp, l_act1 = l_act0 + t->vact;	/* active lines [l_act0, l_act1) */
+	u32 tp = g->tp, tl = g->tl, act = t->hact, nf = g->nf;
+	u32 a = t->hs + t->hbp, l, i, fi, ne = 0;
 	u32 non64 = (64 - act % 64) % 64, npk = (act + 127) / 128;
 	u32 dmaoff = tp > 800 ? tp / 2 : 400;
-	s64 fa0 = (s64)l_act0 * tp, fa1 = (s64)l_act1 * tp;	/* active section of the field */
-	struct pulse p[2];
+	struct pulse *p;
+	u64 *pe;
 	int np, ret = 0;
 
-#define E(ch, t4, v) do { ret = ev_add(g, ch, t4, v); if (ret) return ret; } while (0)
+	pe = kvcalloc(2 * nf, sizeof(*pe), GFP_KERNEL);
+	p = kvcalloc(2 * nf + 1, sizeof(*p), GFP_KERNEL);
+	if (!pe || !p) {
+		ret = -ENOMEM;
+		goto out;
+	}
+#define E(ch, t4, v) do { ret = ev_add(g, ch, t4, v); if (ret) goto out; } while (0)
+/* field fi: lines [l0, l0 + n), active lines [act0, act1) */
+#define FL0(f)		((s64)(f)->l0)
+#define FACT0(f)	((f)->l0 + (f)->vs + (f)->vbp)
+#define FACT1(f)	(FACT0(f) + (f)->vact)
+#define FEND(f)		(FACT1(f) + (f)->vfp)
 	for (l = 0; l < tl; l++) {
 		s64 t0 = (s64)l * tp;
 
 		E(MON_HCSYNC, 4 * t0, 1);
 		E(MON_HCSYNC, 4 * (t0 + t->hs), 0);
 	}
-	E(MON_VSYNC, 0, 1);
-	E(MON_VSYNC, 4 * (s64)vs * tp, 0);
-	for (l = 0; l < tl; l++) {
-		s64 t0 = (s64)l * tp;
-
-		E(XTK_KSYNC, 4 * t0, 1);
-		/* 0.25 line before the end on the second to last line, else 0.5 */
-		E(XTK_KSYNC, 4 * (t0 + tp) - (l + 1 == tl - 1 ? tp : 2 * tp), 0);
+	for (fi = 0; fi < nf; fi++) {
+		E(MON_VSYNC, 4 * FL0(&g->f[fi]) * tp, 1);
+		E(MON_VSYNC, 4 * (FL0(&g->f[fi]) + g->f[fi].vs) * tp, 0);
 	}
-	for (l = 0; l < tl; l++) {
-		s64 t0 = (s64)l * tp;
+	if (nf == 2) {
+		/* per field, 0.25 line before the end of its last line (FieldLineOffset 0) */
+		for (fi = 0; fi < nf; fi++)
+			for (l = g->f[fi].l0; l < FEND(&g->f[fi]); l++) {
+				s64 t0 = (s64)l * tp;
 
-		if (l < vs) {
-			if (l == 0)
-				E(DAC_CSYNC_N, 4 * t0, 0);
-			if (t->style == ODSY_VSYNC_BLOCK_SER && l == vs - 1)
-				E(DAC_CSYNC_N, 4 * (t0 + tp - t->hs), 1);
-		} else {
-			E(DAC_CSYNC_N, 4 * t0, 0);
-			E(DAC_CSYNC_N, 4 * (t0 + t->hs), 1);
+				E(XTK_KSYNC, 4 * t0, 1);
+				E(XTK_KSYNC, 4 * (t0 + tp) - (l + 1 == FEND(&g->f[fi]) ? tp : 2 * tp), 0);
+			}
+	} else {
+		for (l = 0; l < tl; l++) {
+			s64 t0 = (s64)l * tp;
+
+			E(XTK_KSYNC, 4 * t0, 1);
+			/* 0.25 line before the end on the second to last line, else 0.5 */
+			E(XTK_KSYNC, 4 * (t0 + tp) - (l + 1 == tl - 1 ? tp : 2 * tp), 0);
 		}
 	}
-	for (l = l_act0; l < l_act1; l++) {
-		s64 b = (s64)l * tp + a;
-
-		E(DAC_CBLANK_N, 4 * b, 1);
-		E(DAC_CBLANK_N, 4 * (b + act), 0);
+	for (fi = 0; fi < nf; fi++) {
+		if (g->f[fi].eye == ODSY_EYE_LEFT)
+			E(STEREO, 4 * FL0(&g->f[fi]) * tp, 0);
+		if (g->f[fi].eye == ODSY_EYE_RIGHT)
+			E(STEREO, 4 * FL0(&g->f[fi]) * tp, 1);
 	}
+	for (fi = 0; fi < nf; fi++) {
+		const struct gfield *f = &g->f[fi];
+
+		for (l = f->l0; l < FEND(f); l++) {
+			s64 t0 = (s64)l * tp;
+			u32 j = l - f->l0;
+
+			if (j >= f->vs) {
+				E(DAC_CSYNC_N, 4 * t0, 0);
+				E(DAC_CSYNC_N, 4 * (t0 + t->hs), 1);
+			} else if (f->style == ODSY_VSYNC_SERRATED) {
+				E(DAC_CSYNC_N, 4 * t0, 0);
+				E(DAC_CSYNC_N, 4 * (t0 + tp - t->hs), 1);
+			} else {
+				if (j == 0)
+					E(DAC_CSYNC_N, 4 * t0, 0);
+				if (f->style == ODSY_VSYNC_BLOCK_SER && j == f->vs - 1)
+					E(DAC_CSYNC_N, 4 * (t0 + tp - t->hs), 1);
+			}
+		}
+	}
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 b = (s64)l * tp + a;
+
+			E(DAC_CBLANK_N, 4 * b, 1);
+			E(DAC_CBLANK_N, 4 * (b + act), 0);
+		}
 	for (l = 0; l < tl; l++) {
 		s64 t0 = (s64)l * tp;
 
 		E(OPT_HDRIVE, 4 * t0, 1);
 		E(OPT_HDRIVE, 4 * (t0 + t->hs), 0);
 	}
-	E(OPT_VDRIVE, 0, 1);
-	E(OPT_VDRIVE, 4 * (s64)vs * tp, 0);
-	/* end of user blank: dropped past the end of the active section */
-	for (l = l_act0; l < l_act1; l++) {
-		s64 e = (s64)l * tp + a + act;
-
-		if (e + 4 + non64 < fa1)
-			E(END_OF_LINE, 4 * (e + 4 + non64), 1);
-		if (e + 8 + non64 < fa1)
-			E(END_OF_LINE, 4 * (e + 8 + non64), 0);
+	for (fi = 0; fi < nf; fi++) {
+		E(OPT_VDRIVE, 4 * FL0(&g->f[fi]) * tp, 1);
+		E(OPT_VDRIVE, 4 * (FL0(&g->f[fi]) + g->f[fi].vs) * tp, 0);
 	}
-	E(END_OF_LINE, 4 * ((s64)tp + 4) + 2 * tp, 1);
-	E(END_OF_LINE, 4 * ((s64)tp + 8) + 2 * tp, 0);
-	/* GEN_PDEN low from vsync start - 1.5 lines to vsync end + 1.5 lines */
-	E(GEN_PDEN, -6 * (s64)tp, 0);
-	E(GEN_PDEN, 4 * (s64)vs * tp + 6 * tp, 1);
-	np = gen_pden_pulses(g, frame_mod(g, floor_div(-6 * (s64)tp + 2, 4)),
-			     frame_mod(g, floor_div(4 * (s64)vs * tp + 6 * tp + 2, 4)), p);
+	/* end of user blank: dropped past the end of the field's active section */
+	for (fi = 0; fi < nf; fi++) {
+		s64 fa1 = (s64)FACT1(&g->f[fi]) * tp;
+
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 e = (s64)l * tp + a + act;
+
+			if (e + 4 + non64 < fa1)
+				E(END_OF_LINE, 4 * (e + 4 + non64), 1);
+			if (e + 8 + non64 < fa1)
+				E(END_OF_LINE, 4 * (e + 8 + non64), 0);
+		}
+	}
+	for (fi = 0; fi < nf; fi++) {
+		s64 t1 = (FL0(&g->f[fi]) + 1) * tp;
+
+		E(END_OF_LINE, 4 * (t1 + 4) + 2 * tp, 1);
+		E(END_OF_LINE, 4 * (t1 + 8) + 2 * tp, 0);
+	}
+	/* GEN_PDEN low from vsync start - 1.5 lines to vsync end + 1.5 lines, per field */
+	for (fi = 0; fi < nf; fi++) {
+		s64 b = 4 * FL0(&g->f[fi]) * tp - 6 * (s64)tp;
+		s64 e = 4 * (FL0(&g->f[fi]) + g->f[fi].vs) * tp + 6 * (s64)tp;
+
+		pe[ne++] = ev_key(g, b, 0);
+		E(GEN_PDEN, b, 0);
+		pe[ne++] = ev_key(g, e, 1);
+		E(GEN_PDEN, e, 1);
+	}
+	np = pden_pulses(g, pe, ne, p);
 	for (i = 0; i < np; i++) {
 		ret = loc_hsync(g, &p[i]);
 		if (ret)
-			return ret;
+			goto out;
 	}
-	for (l = l_act0; l < l_act1; l++) {
-		s64 b = (s64)l * tp + a;
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 b = (s64)l * tp + a;
 
-		E(CURS_HPOS, 4 * (b - 3), 1);
-		E(CURS_HPOS, 4 * (b + act - 3), 0);
-	}
+			E(CURS_HPOS, 4 * (b - 3), 1);
+			E(CURS_HPOS, 4 * (b + act - 3), 0);
+		}
 	/* every line starting within [first active, end of active], the next one included */
-	for (l = l_act0; l <= l_act1 && l < tl; l++) {
-		s64 b = (s64)l * tp + a;
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l <= FACT1(&g->f[fi]) && l < tl; l++) {
+			s64 b = (s64)l * tp + a;
 
-		E(CURS_VPOS, 4 * (b - 8), 1);
-		E(CURS_VPOS, 4 * (b - 4), 0);
+			E(CURS_VPOS, 4 * (b - 8), 1);
+			E(CURS_VPOS, 4 * (b - 4), 0);
+		}
+	/* multi-field formats reset per field, from the field start */
+	for (fi = 0; fi < nf; fi++) {
+		if (nf > 1)
+			E(DMA_RESET_N, 4 * FL0(&g->f[fi]) * tp, 0);
+		E(DMA_RESET_N, 4 * ((s64)FACT0(&g->f[fi]) * tp - dmaoff), 1);
+		if (nf == 1)
+			break;
 	}
-	E(DMA_RESET_N, 4 * (fa0 - dmaoff), 1);
-	for (l = l_act0; l < l_act1; l++) {
-		s64 b = (s64)l * tp + a;
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 b = (s64)l * tp + a;
 
-		E(HIF_H_UPDATE_EN, 4 * (b - 46), 0);
-		E(HIF_H_UPDATE_EN, 4 * (b + act - 16), 1);
-	}
+			E(HIF_H_UPDATE_EN, 4 * (b - 46), 0);
+			E(HIF_H_UPDATE_EN, 4 * (b + act - 16), 1);
+		}
 	E(VINT, 4 * (s64)tp, 1);
 	E(VINT, 8 * (s64)tp, 0);
 	E(SWP_RDY_LCK, 0, 1);
 	E(SWP_RDY_LCK, 12 * (s64)tp, 0);
-	E(HIF_V_UPDATE_EN, 4 * fa0, 0);
-	E(HIF_V_UPDATE_EN, 4 * fa1, 1);
-	for (l = l_act0; l < l_act1; l++) {
-		s64 b = (s64)l * tp + a;
-
-		E(XMP_CBLANK_N, 4 * (b - 26), 1);
-		E(XMP_CBLANK_N, 4 * (b + act - 26 + non64), 0);
+	for (fi = 0; fi < nf; fi++) {
+		E(HIF_V_UPDATE_EN, 4 * (s64)FACT0(&g->f[fi]) * tp, 0);
+		E(HIF_V_UPDATE_EN, 4 * (s64)FACT1(&g->f[fi]) * tp, 1);
 	}
-	E(END_OF_FIELD, 0, 0);
-	E(END_OF_FIELD, 7 * (s64)tp, 1);
-	for (l = l_act0; l < l_act1; l++) {
-		s64 b = (s64)l * tp + a;
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 b = (s64)l * tp + a;
 
-		for (i = 0; i < npk; i++) {
-			E(REQUEST_SRC, 4 * (b + 128 * i - 98), 1);
-			E(REQUEST_SRC, 4 * (b + 128 * i + 64 - 98), 0);
+			E(XMP_CBLANK_N, 4 * (b - 26), 1);
+			E(XMP_CBLANK_N, 4 * (b + act - 26 + non64), 0);
 		}
+	for (fi = 0; fi < nf; fi++) {
+		E(END_OF_FIELD, 4 * FL0(&g->f[fi]) * tp, 0);
+		E(END_OF_FIELD, 4 * FL0(&g->f[fi]) * tp + 7 * (s64)tp, 1);
 	}
+	for (fi = 0; fi < nf; fi++)
+		for (l = FACT0(&g->f[fi]); l < FACT1(&g->f[fi]); l++) {
+			s64 b = (s64)l * tp + a;
+
+			for (i = 0; i < npk; i++) {
+				E(REQUEST_SRC, 4 * (b + 128 * i - 98), 1);
+				E(REQUEST_SRC, 4 * (b + 128 * i + 64 - 98), 0);
+			}
+		}
+#undef FEND
+#undef FACT1
+#undef FACT0
+#undef FL0
 #undef E
-	return 0;
+out:
+	kvfree(p);
+	kvfree(pe);
+	return ret;
 }
 
 struct chg {
@@ -710,30 +805,68 @@ int odsy_vtg_check(const struct odsy_timing *t)
 		return -EINVAL;
 	if (hblank < min_hblank || t->vs < 2 || !t->hs)
 		return -EINVAL;
+	if (t->gen_scan != 1 && t->gen_scan != 5)
+		return -EINVAL;
+	if (t->nfield > 1) {
+		u32 i;
+
+		if (t->nfield > ODSY_VTG_MAX_FIELDS || !t->field)
+			return -EINVAL;
+		/* field 0 is the format's ActiveLinesPerFrame and VSyncLines */
+		if (t->field[0].vact != t->vact || t->field[0].vs != t->vs)
+			return -EINVAL;
+		for (i = 0; i < t->nfield; i++)
+			if (t->field[i].vs < 2 || !t->field[i].vact ||
+			    t->field[i].eye < ODSY_EYE_LEFT || t->field[i].eye > ODSY_EYE_BOTH)
+				return -EINVAL;
+	}
 	return 0;
 }
 
-int odsy_vtg_build(const struct odsy_timing *t, struct odsy_vtg *v)
+/* GENScanFormat rows used here (VPro_Board.def genlock postprocess) */
+struct gen_scan {
+	u32 el, lhi, llo;	/* EnableLow (EnableHigh, FirstPulseLevel 0), PFD_HI/LO */
+	struct sd gain;		/* LinesToGain / 100.0 */
+};
+
+static int gen_fields(const struct odsy_timing *t, struct gen *g)
 {
-	struct gen g = { .t = t };
+	u32 i, l0 = 0;
+
+	g->nf = t->nfield > 1 ? t->nfield : 1;
+	g->f = kvcalloc(g->nf, sizeof(*g->f), GFP_KERNEL);
+	if (!g->f)
+		return -ENOMEM;
+	if (t->nfield > 1) {
+		for (i = 0; i < g->nf; i++) {
+			const struct odsy_field *f = &t->field[i];
+
+			g->f[i] = (struct gfield){ l0, f->vs, f->vbp, f->vact, f->vfp, f->style, f->eye };
+			l0 += f->vs + f->vbp + f->vact + f->vfp;
+		}
+	} else {
+		g->f[0] = (struct gfield){ 0, t->vs, t->vbp, t->vact, t->vfp, t->style, ODSY_EYE_BOTH };
+		l0 = t->vs + t->vbp + t->vact + t->vfp;
+	}
+	g->tl = l0;
+	g->vs0 = g->f[0].vs;
+	return 0;
+}
+
+static int build(const struct odsy_timing *t, struct gen *gp, struct odsy_vtg *v)
+{
+	static const struct gen_scan gs1 = { 1, 0x355558, 0x355552, { 0x1999999999999aull, -54 } };
+	static const struct gen_scan gs5 = { 1, 0xd56554, 0xd54556, { 0x1999999999999aull, -55 } };
+	const struct gen_scan *gs = t->gen_scan == 5 ? &gs5 : &gs1;
+	struct gen g = *gp;
 	struct pll_best a;
 	struct sd af, df, fps, pmhz, my_dcb, cr;
 	u64 af_num, af_den, tt, hsp;
-	u32 hz = t->clock_hz, i, dcb, npk;
+	u32 hz = t->clock_hz, i, dcb, npk, vact_all;
 	u32 hblank = t->hfp + t->hs + t->hbp, min_hblank;
 	u32 lines, dur, eps, hl, hst, hw, skip;
 	bool case_a;
 	int ret;
-
-	memset(v, 0, sizeof(*v));
-	ret = odsy_vtg_check(t);
-	if (ret)
-		return ret;
-	g.tp = t->hact + hblank;
-	g.tl = t->vs + t->vbp + t->vact + t->vfp;
-	g.F = g.tp * g.tl;
-	if (g.tp > 32768)
-		return -EINVAL;
 
 	ret = ics_pll(hz, v);
 	if (!ret)
@@ -785,20 +918,20 @@ int odsy_vtg_build(const struct odsy_timing *t, struct odsy_vtg *v)
 	}
 	v->dcb = dcb;
 
-	/* genlock postprocess, GENScanFormat 1 (VPro_Board.def), the vendor's operation order */
+	/* genlock postprocess (VPro_Board.def), the vendor's operation order */
 	my_dcb = sd_div(sd_int(250), sd_int(8u << dcb));
 	cr = sd_div(my_dcb, af);
 	hsp = sd_trunc(sd_add(sd_mul(sd_div(sd_int(t->hs), pmhz), df), SD_0_5));
 	eps = sd_trunc(sd_mul(sd_mul(sd_int(hsp), SD_0_2), cr));
 	skip = t->vact / 2 > 0xff ? 0xff : t->vact / 2;
-	v->gen[0] = skip << 24 | 1 << 21 | 1 << 19 | (eps & 0x3ffff) << 1;	/* lPFD */
+	v->gen[0] = skip << 24 | gs->el << 21 | 1 << 19 | (eps & 0x3ffff) << 1;	/* lPFD */
 	v->gen[1] = 1;						/* hPFD */
-	v->gen[2] = 0x355558;					/* lPFD_HI */
+	v->gen[2] = gs->lhi;					/* lPFD_HI */
 	v->gen[3] = 0;
-	v->gen[4] = 0x355552;					/* lPFD_LO */
+	v->gen[4] = gs->llo;					/* lPFD_LO */
 	v->gen[5] = 0;
 	dur = sd_trunc(sd_mul(sd_mul(sd_div(sd_int(1), fps), my_dcb), sd_int(1000000)));
-	lines = sd_trunc(sd_mul(sd_int(g.tl), SD_0_4));
+	lines = sd_trunc(sd_mul(sd_int(g.tl), gs->gain));
 	v->gen[6] = (lines & 0xff) << 24 | (dur & 0xffffff);			/* lPSD */
 	v->gen[7] = 1 << 10 | 6 << 7 | 3 << 4 | (lines & 0xf00) >> 8;	/* hPSD */
 	hl = sd_trunc(sd_mul(sd_int(g.tp), cr));
@@ -820,13 +953,17 @@ int odsy_vtg_build(const struct odsy_timing *t, struct odsy_vtg *v)
 		v->dp |= 0x30;
 	if (t->ttl_sync)
 		v->dp |= 0x4;
+	if (t->stereo)
+		v->dp |= 0x40;
 	v->sm = 0x10120000;
 	v->width = t->hact;
 	v->height = t->vact;
 
-	/* waveform events: per line 10, per active line 12 + 2 per fetch request */
+	/* waveform events: per line 12, per active line 12 + 2 per fetch request, per field 32 */
 	npk = (t->hact + 127) / 128;
-	g.max = g.tl * 10 + t->vact * (12 + 2 * npk) + 64;
+	for (i = 0, vact_all = 0; i < g.nf; i++)
+		vact_all += g.f[i].vact;
+	g.max = g.tl * 12 + vact_all * (12 + 2 * npk) + 32 * g.nf + 32;
 	g.ev = kvcalloc(g.max, sizeof(*g.ev), GFP_KERNEL);
 	if (!g.ev)
 		return -ENOMEM;
@@ -834,6 +971,27 @@ int odsy_vtg_build(const struct odsy_timing *t, struct odsy_vtg *v)
 	if (!ret)
 		ret = tables(&g, v);
 	kvfree(g.ev);
+	return ret;
+}
+
+int odsy_vtg_build(const struct odsy_timing *t, struct odsy_vtg *v)
+{
+	struct gen g = { .t = t };
+	int ret;
+
+	memset(v, 0, sizeof(*v));
+	ret = odsy_vtg_check(t);
+	if (ret)
+		return ret;
+	g.tp = t->hact + t->hfp + t->hs + t->hbp;
+	if (g.tp > 32768)
+		return -EINVAL;
+	ret = gen_fields(t, &g);
+	if (ret)
+		return ret;
+	g.F = g.tp * g.tl;
+	ret = build(t, &g, v);
+	kvfree(g.f);
 	if (ret)
 		odsy_vtg_free(v);
 	return ret;

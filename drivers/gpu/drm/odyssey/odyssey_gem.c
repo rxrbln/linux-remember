@@ -339,6 +339,6 @@ int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file)
 		a->extra_base[i] = odsy->extra_base[i];
 		a->extra_pitch16[i] = odsy->extra_base[i] ? odsy->scan_pitch16 : 0;
 	}
-	a->flags = 0;
+	a->flags = READ_ONCE(odsy->stereo) ? ODYSSEY_SCREEN_STEREO : 0;
 	return 0;
 }

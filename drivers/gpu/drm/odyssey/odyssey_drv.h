@@ -312,6 +312,7 @@ struct odsy_device {
 	struct drm_encoder encoder;
 	struct drm_connector connector;
 	bool keep_prom;			/* timing kept from the PROM until the first real mode set */
+	bool stereo;			/* the loaded video format has two eye fields */
 	u32 prom_w, prom_h;
 	u32 scan_base, scan_pitch16, scan_depth;	/* DBE 0x2801, 0x2807, 0x2809 */
 	u32 cur_w, cur_h;
