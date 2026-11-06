@@ -374,7 +374,7 @@ void impact_dma_fini(struct impact_device *p);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		       size_t size, u64 owner);
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
-		       u32 cpp, bool xrgb, int x, int y, int w, int h);
+		       u32 cpp, u32 format, int x, int y, int w, int h);
 void impact_rss_init(struct impact_device *p);
 void impact_vc3_cursor_reset(struct impact_device *p);
 void impact_rss_set(struct impact_device *p, u32 hdr, u32 v);

@@ -30,12 +30,14 @@ module_param(cursor, bool, 0444);
 MODULE_PARM_DESC(cursor, "VC3 hardware cursor (sequence T, position transform S; colours with cmap=1, ARGB to two colours I) (default off)");
 
 /*
- * XRGB8888 converted on upload; RGBX8888 is the board word 0x00BBGGRR in
- * memory order.  The others only as board objects (no upload path): they
- * select DID 0's XMAP mode; C8 last, offered with cmap=1 only.
+ * XRGB8888 and BGRX8888 (big-endian host order) converted on upload; RGBX8888
+ * is the board word 0x00BBGGRR in memory order.  The others only as board
+ * objects (no upload path): they select DID 0's XMAP mode; C8 last, offered
+ * with cmap=1 only.
  */
 static const u32 impact_primary_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_BGRX8888,
 	DRM_FORMAT_RGBX8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_XRGB4444,
@@ -45,7 +47,8 @@ static const u32 impact_primary_formats[] = {
 
 static bool impact_format_uploads(u32 format)
 {
-	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_RGBX8888;
+	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_BGRX8888 ||
+	       format == DRM_FORMAT_RGBX8888;
 }
 
 static const u32 impact_cursor_formats[] = {
@@ -151,7 +154,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 
 		src += clip.y1 * fb->pitches[0] + clip.x1 * 4;
 		ret = impact_upload_rect(p, src, fb->pitches[0], fb->format->cpp[0],
-					 fb->format->format == DRM_FORMAT_XRGB8888,
+					 fb->format->format,
 					 clip.x1 - sx, clip.y1 - sy,
 					 drm_rect_width(&clip), drm_rect_height(&clip));
 		if (ret) {
@@ -528,6 +531,8 @@ int impact_kms_init(struct impact_device *p)
 	drm->mode_config.max_width = 2040;	/* VC3 scan length width << 5 in 16 bits */
 	drm->mode_config.max_height = 2048;
 	drm->mode_config.preferred_depth = 24;
+	/* legacy ADDFB, fbdev and ADDFB2 on big-endian hosts use host byte order */
+	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
 	drm->mode_config.cursor_width = IMPACT_CURSOR_SIZE;
 	drm->mode_config.cursor_height = IMPACT_CURSOR_SIZE;
 	drm->mode_config.funcs = &impact_mode_config_funcs;

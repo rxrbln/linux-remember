@@ -12,6 +12,8 @@
 
 #include <drm/drm_print.h>
 
+#include <drm/drm_fourcc.h>
+
 #include "impact_drv.h"
 
 static unsigned int kpool_kb = 256;
@@ -378,19 +380,20 @@ int impact_dma_flag_wait(struct impact_device *p)
 	return 0;
 }
 
-static void impact_conv_row(u32 *dst, const void *src, u32 w, bool xrgb)
+static void impact_conv_row(u32 *dst, const void *src, u32 w, u32 format)
 {
-	const __le32 *s = src;
+	const __le32 *sl = src;
+	const __be32 *sb = src;
 	__be32 *d = (__be32 *)dst;
 	u32 i, v;
 
-	if (!xrgb) {
+	if (format == DRM_FORMAT_RGBX8888) {
 		memcpy(dst, src, w * 4);
 		return;
 	}
-	/* XRGB8888 -> board word 0x00BBGGRR (red in the low byte, fbdev/X 0.3 layout) */
+	/* 0x00RRGGBB -> board word 0x00BBGGRR (red in the low byte, fbdev/X 0.3 layout) */
 	for (i = 0; i < w; i++) {
-		v = le32_to_cpu(s[i]);
+		v = format == DRM_FORMAT_BGRX8888 ? be32_to_cpu(sb[i]) : le32_to_cpu(sl[i]);
 		d[i] = cpu_to_be32(((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff));
 	}
 }
@@ -472,7 +475,7 @@ static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int
  * frame buffer through the selector-0 bounce pool.  Called under hw_lock.
  */
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
-		       u32 cpp, bool xrgb, int x, int y, int w, int h)
+		       u32 cpp, u32 format, int x, int y, int w, int h)
 {
 	u32 rows, r;
 	int ret;
@@ -490,7 +493,7 @@ int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		if (ret)
 			return ret;
 		for (r = 0; r < n; r++)
-			impact_conv_row((u32 *)p->kpool + r * w, src + (size_t)r * pitch, w, xrgb);
+			impact_conv_row((u32 *)p->kpool + r * w, src + (size_t)r * pitch, w, format);
 		impact_dma_flush(p, p->kpool_dma, (size_t)n * w * 4);
 
 		ret = impact_upload_chunk(p, x, y, w, n);
