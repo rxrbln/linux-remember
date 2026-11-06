@@ -92,9 +92,13 @@ int impact_wait_dma_done(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
 
-	/* IRIX's bounds: RE sync 2 s, RSS idle 3 s (display ref §6.3 [S]) */
+	/*
+	 * IRIX's bounds: RE sync 2 s, RSS idle 3 s (display ref §6.3 [S]).  The RE sync
+	 * (bit 0) poll is the fbdev one; IRIX has it only in its GL read-DMA set-up and
+	 * nothing sets it after a board reset: skipped then (3D §3.3.2.1 [S]).
+	 */
 	return imp_poll(p, c->dmabusy, 0x1f, 0, "DMA busy") ?:
-	       imp_poll_us(p, c->status, 1, 1, 2000000, "status bit 0") ?:
+	       (p->was_reset ? 0 : imp_poll_us(p, c->status, 1, 1, 2000000, "status bit 0")) ?:
 	       imp_poll_us(p, c->status, 2, 2, 3000000, "RSS idle") ?:
 	       imp_poll(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "RE status");
 }
@@ -365,7 +369,8 @@ void impact_fence_fini(struct impact_device *p)
 
 	hrtimer_cancel(&p->idle_timer);
 	mutex_lock(&p->hw_lock);
-	impact_wait_idle(p);
+	if (!p->board_dead)
+		impact_wait_idle(p);
 	mutex_unlock(&p->hw_lock);
 
 	spin_lock_irqsave(&p->fence_lock, flags);

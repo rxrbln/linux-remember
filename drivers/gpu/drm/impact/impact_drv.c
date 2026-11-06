@@ -454,6 +454,8 @@ void impact_fw_restore(struct impact_device *p)
 	unsigned long flags;
 	u32 i;
 
+	if (p->board_dead)
+		return;
 	mutex_lock(&p->hw_lock);
 	impact_wait_idle(p);
 	impact_mode_restore(p);
@@ -544,7 +546,8 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->did0_probe = p->did0_mode;
 
 	/* ge_reset=1: mgrasInitBoard's MgrasReset and the raster back end before anything else */
-	if (impact_ge_reset && chip->xio) {
+	/* with ge=1 the GE path resets and trains the board (GFX_INITIALIZE, GFX_START) */
+	if (impact_ge_reset && chip->xio && !impact_ge_wanted(p)) {
 		PROBE_STEP("board reset + raster back end");
 		mutex_lock(&p->hw_lock);
 		ret = impact_board_reset(p) ?: impact_raster_init(p, true);

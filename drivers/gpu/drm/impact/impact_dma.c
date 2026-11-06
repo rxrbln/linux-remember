@@ -318,9 +318,50 @@ static int impact_dma_reset(struct impact_device *p)
 	return 0;
 }
 
+/*
+ * MgrasInitDMA on IP30 as traced after a reset (mgrasInitBoard [T]): tables
+ * 4..0 each after CFIFO level 0: TXBASE (32-bit at the port's +0), 9, TXMAX
+ * 0, PGBITS 0, 0x84b + s 0x80000; then PGSIZE, STACKPTR, 0x484a 0x180000,
+ * five 0x000e0100, 0x40918/0x40920/0x40928.  No ready or idle waits.
+ */
+void impact_dma_reset_irix(struct impact_device *p)
+{
+	ktime_t end;
+	int s;
+
+	for (s = IMP_MAX_POOLS - 1; s >= -1; s--) {
+		end = ktime_add_ms(ktime_get(), 100);
+		while ((imp_rd32(p, p->chip->fifostatus) & p->chip->cnt_mask) &&
+		       !ktime_after(ktime_get(), end))
+			cpu_relax();
+		if (s < 0)
+			break;
+		impact_kport_w32(p, 0, IMP_KP_TXBASE(s));
+		impact_kport_cmd(p, 9);
+		impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+		impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
+		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00080000));
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+	}
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGSIZE, 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_STACKPTR, 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_484A, 0x00180000));
+	for (s = 0; s < 5; s++)
+		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+	imp_wr32(p, IMP4_HEART_40918, 0x00680000);
+	imp_wr32(p, IMP4_HEART_40920, 0x80280000);
+	imp_wr32(p, IMP4_HEART_40928, 0x00000000);
+}
+
 /* MgrasInitDMA again inside GFX_INITIALIZE (3D §3.3.2), the kernel pool table back after it; hw_lock held */
 int impact_dma_restart(struct impact_device *p)
 {
+	/* after a board reset IRIX's words, without the fbdev waits (they read RE status) */
+	if (p->was_reset && p->chip->xio) {
+		impact_dma_reset_irix(p);
+		return impact_kpool_install(p);
+	}
 	return impact_dma_reset(p) ?: impact_kpool_install(p);
 }
 
@@ -337,9 +378,7 @@ int impact_dma_init(struct impact_device *p)
 
 	mutex_lock(&p->hw_lock);
 	impact_trace(p, "dma: reset", true);
-	ret = impact_dma_reset(p);
-	impact_trace(p, "dma: kpool install", true);
-	ret = ret ?: impact_kpool_install(p);
+	ret = impact_dma_restart(p);
 	impact_trace(p, "dma: kpool installed", true);
 	mutex_unlock(&p->hw_lock);
 	return ret;
@@ -350,7 +389,7 @@ void impact_dma_fini(struct impact_device *p)
 	u32 s;
 
 	mutex_lock(&p->hw_lock);
-	if (!impact_wait_idle(p))
+	if (!p->board_dead && !impact_wait_idle(p))
 		for (s = 0; s < IMP_MAX_POOLS; s++)
 			if (p->tbl[s].entries)
 				impact_dma_teardown(p, s);

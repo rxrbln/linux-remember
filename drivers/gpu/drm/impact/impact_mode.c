@@ -249,7 +249,8 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	u32 bad;
 	int ret;
 
-	ret = impact_wait_idle(p);
+	/* MgrasSetTiming waits for nothing; the boot path after a reset runs as IRIX does */
+	ret = full ? 0 : impact_wait_idle(p);
 	if (ret)
 		return ret;
 

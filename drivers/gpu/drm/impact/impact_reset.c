@@ -23,6 +23,10 @@ bool impact_ge_reset;
 module_param_named(ge_reset, impact_ge_reset, bool, 0444);
 MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe and before the GE download, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses] (default off)");
 
+static unsigned int train_stop;
+module_param(train_stop, uint, 0444);
+MODULE_PARM_DESC(train_stop, "With ge_reset=1: stop the bring-up right before step N (1 SyncREPPs, 2 SyncPPRDRAMs, 3 SetTiming, 4 CCR) and give up the probe, for bisecting (default 0: off)");
+
 static bool ccr = true;
 module_param(ccr, bool, 0444);
 MODULE_PARM_DESC(ccr, "With ge_reset=1: run the MgrasInitCCR clock-phase calibration (default on)");
@@ -99,6 +103,7 @@ int impact_board_reset(struct impact_device *p)
 	imp_wr32(p, IMP4_WIDGET_CTRL, p->widget_ctrl);
 	impact_dcb_ctrl(p);
 	p->hung = false;
+	p->was_reset = true;
 	impact_dcb_wait(p, 8);
 	imp_wr32(p, c->clockcfg, 0x40000000);
 	imp_wr32(p, c->hq_cfg0, 0x108d);
@@ -159,7 +164,7 @@ static void impact_init_dac(struct impact_device *p)
  * MgrasInitVC3 and MgrasClearCursor [T]: frame table 0 at 0x500 = 1024 x
  * 0xd7c, frame table 1 at 0x93e = 1024 x 0x46be, each ended by 0xffff, one
  * credit poll per SRAM word; cursor regs 1/2/3 = 0x400/0x280/0x200, reg
- * 0x1d = 0xfffc, display enable byte 1.  IRIX writes no run list here.
+ * 0x1d = 0xfffc, display enable byte 1.  MgrasVerifyVC3SRAM's readback is skipped.
  */
 static void impact_init_vc3(struct impact_device *p)
 {
@@ -174,6 +179,10 @@ static void impact_init_vc3(struct impact_device *p)
 			imp_wr16(p, c->vc3 + IMP_VC3_RAM, i < 1024 ? frame[t][1] : 0xffff);
 		}
 	}
+	/* MgrasLoadVC3SRAM: run lists {0, 0xffe0} at 0xd7c and 0x46be, the cursor image cleared [T] */
+	impact_vc3_fill(p, 0xd7c, 0, 1, 0xffe0);
+	impact_vc3_fill(p, 0x46be, 0, 1, 0xffe0);
+	impact_vc3_fill(p, IMP_VC3_CURSOR_SRAM, 0, 127, 0);
 	impact_vc3_write(p, 0x01, 0x400);
 	impact_vc3_write(p, IMP_VC3_CURSOR_X, 0x280);
 	impact_vc3_write(p, IMP_VC3_CURSOR_Y, 0x200);
@@ -236,14 +245,34 @@ static void impact_ccr_put(struct impact_ccr *cc, u32 reg, u32 v)
 	struct impact_device *p = cc->p;
 	ktime_t end = ktime_add_ms(ktime_get(), 100);
 
+	if (cc->err)
+		return;
 	while ((imp_rd32(p, p->chip->fifostatus) & 0xff) >= 0x70) {
 		if (ktime_after(ktime_get(), end)) {
+			drm_err(&p->drm, "bring-up: CFIFO full (0x%x)\n", imp_rd32(p, p->chip->fifostatus));
 			cc->err = -ETIMEDOUT;
 			return;
 		}
 		cpu_relax();
 	}
 	impact_fifo_cmd(p, IMP_WRITERSS(reg, v));
+}
+
+/* CFIFO level 0 (0x20008 & 0xff), bounded at 100 ms */
+static int impact_ccr_level0(struct impact_ccr *cc)
+{
+	struct impact_device *p = cc->p;
+	ktime_t end = ktime_add_ms(ktime_get(), 100);
+
+	while (imp_rd32(p, p->chip->fifostatus) & 0xff) {
+		if (ktime_after(ktime_get(), end)) {
+			drm_err(&p->drm, "bring-up: CFIFO not empty (0x%x)\n",
+				imp_rd32(p, p->chip->fifostatus));
+			return -ETIMEDOUT;
+		}
+		cpu_relax();
+	}
+	return 0;
 }
 
 /* writeCC (mgras_ccv.o 0x0 [S, T words]): select, then the 6-bit phase ^ 0x3f spread over bits 30/22/14/31/23/15 */
@@ -380,8 +409,11 @@ static int impact_init_ccr(struct impact_device *p)
 		impact_ccr_put(&cc, RSS_CONFIG, re);
 		for (half = 0; half < 2; half++) {
 			for (k = 0; k < 3 && !cc.err; k++) {
-				impact_dcb_wait(p, 1);
-				impact_wait_fifo_empty(p);
+				cc.err = impact_dcb_wait(p, 1) ?: impact_ccr_level0(&cc);
+				if (cc.err)
+					break;
+				if (!re && !half && !k)
+					impact_trace(p, "CCR: first 0x2c574 read", false);
 				cc.cc_select = half << 28 | k << 24 | 0xc;
 				cc.data_select = half << 28 | (4 + k) << 24 | 2;
 				saved = impact_ccr_read_data(&cc);
@@ -400,13 +432,241 @@ static int impact_init_ccr(struct impact_device *p)
 	return cc.err;
 }
 
+/* 0x15c/0x15d pair through the FIFO */
+static void impact_cc_pair(struct impact_ccr *cc, u32 sel, u32 v)
+{
+	impact_ccr_put(cc, RSS_CC_SELECT, sel);
+	impact_ccr_put(cc, RSS_CC_DATA, v);
+}
+
 /*
- * After a reset (mgrasInitBoard order [T]): mgrasConfigureXMAP, MgrasInitHQ,
- * MgrasInitDCBctrl, then MgrasInitRasterBackend: MgrasInitDac, the boot
- * MgrasSetTiming (PROM mode, full path), MgrasInitVC3, MgrasInitXMAP,
- * MgrasInitCCR, MgrasInitRSS, MgrasInitCMAP, MgrasBlankScreen(0).  Not
- * ported: MgrasSyncREPPs / MgrasSyncPPRDRAMs (never traced, the model skips
- * them), the DDC probe.  hw_lock held.
+ * MgrasSyncREPP(B, numRSS, r, pp) (IP30 mgras_init.o 0x3598, 3D §3.3.2.1
+ * [S code]): PP1 select ((r << 1) | pp) << 1, XMAP config, 0x?f80 = 0x50214,
+ * idx 0x1c = 0x653, RSS 0x112 = 4, 0x15c = 0x40000000 / 0x50000000, 0x15d =
+ * 0x74140; then until the 2-of-3 vote of the XMAP index-7 readback (DCB 0x61038
+ * = 0x1010 around it) is 1: 0x?f80 = 0x70214, 5 ms, 0x50214.  IRIX loops
+ * without bound; here 400 pulses.  Then 0x15d = 0x54140, 0x?f80 = 0x10214,
+ * PP1 select 1.
+ */
+static int impact_sync_repp(struct impact_ccr *cc, u32 cfg, u32 r, u32 pp)
+{
+	struct impact_device *p = cc->p;
+	const struct impact_chip *c = p->chip;
+	u32 sel = pp ? 0x50000000 : 0x40000000, v, a, b, n;
+
+	impact_dcb_wait(p, 5);
+	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, ((r << 1) | pp) << 1);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
+	imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 8);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+	imp_wr32(p, c->xmap + IMP_XMAP_CONFIG, cfg);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+	imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x50214);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0x1c);
+	imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x653);
+	impact_ccr_put(cc, RSS_CONFIG, 4);
+	impact_cc_pair(cc, sel, 0x74140);
+	if (cc->err)
+		return cc->err;
+	for (n = 0; n < 400; n++) {
+		impact_dcb_wait(p, 7);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
+		imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 0);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 7);
+		imp_wr32(p, 0x061038, 0x1010);
+		if (!n)
+			impact_trace(p, "SyncREPP: first XMAP index-7 read", false);
+		v = imp_rd32(p, c->xmap + IMP_XMAP_DIB + 0x80);
+		imp_wr32(p, 0x061038, 0x318c);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
+		imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 8);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+		imp_wr32(p, c->xmap + IMP_XMAP_CONFIG, cfg);
+		a = v & 0xf;
+		b = (v >> 8) & 0xf;
+		if ((a == b ? a : (v >> 16) & 0xf) == 1)
+			break;
+		impact_dcb_wait(p, 8);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+		imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x70214);
+		usleep_range(5000, 5100);
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+		imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x50214);
+	}
+	if (n == 400) {
+		drm_err(&p->drm, "SyncREPP RSS %u PP %u: no sync after 400 pulses (index 7 = 0x%x)\n",
+			r, pp, v);
+		return -ETIMEDOUT;
+	}
+	impact_cc_pair(cc, sel, 0x54140);
+	impact_dcb_wait(p, 8);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
+	imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x10214);
+	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
+	drm_dbg_driver(&p->drm, "SyncREPP RSS %u PP %u: %u pulses\n", r, pp, n);
+	return cc->err;
+}
+
+static int impact_sync_repps(struct impact_device *p, u32 cfg)
+{
+	struct impact_ccr cc = { .p = p };
+	u32 r, pp;
+	int ret = 0;
+
+	for (r = 0; r < p->num_rss && !ret; r++)
+		for (pp = 0; pp < 2 && !ret; pp++)
+			ret = impact_sync_repp(&cc, cfg, r, pp);
+	return ret;
+}
+
+/*
+ * MgrasSyncPPRDRAMs (IP30 mgras_init.o 0x3d58 [S entry], the emulator pass
+ * with readback 0 [T, M loop counts]; the readback-dependent repeats are not
+ * decoded): CFIFO level 0, status bit 1 (IRIX unbounded, here 3 s), the RSS
+ * set-up words, XMAP DIB 0x1c = 0x653, the 0x28000000 / 0x23000008 /
+ * 0x23000004 select pairs with IRIX's delays, 64 x {0x2300000c, 0x4000c0c2}
+ * with 1 ms, then per RSS and half the per-PP 0x2c574 reads and 0x04120c08,
+ * and the eight 0x27000000 + n * 0x800 reads.
+ */
+static int impact_sync_pprdrams(struct impact_device *p)
+{
+	static const u32 setup[][2] = {
+		{ RSS_CONFIG, 4 }, { RSS_CC_SELECT, 0x28000000 }, { RSS_CC_DATA, 0x244 },
+		{ 0x160, 0 }, { RSS_PP1FILLMODE, 0x6300 }, { 0x17b, 0 }, { 0x16f, 0 },
+		{ RSS_DRBPOINTERS, 0 }, { RSS_DRBSIZE, 0x31e },
+	};
+	struct impact_ccr cc = { .p = p };
+	const struct impact_chip *c = p->chip;
+	u32 i, r, half, k, n;
+	ktime_t end;
+
+	cc.err = impact_ccr_level0(&cc);
+	end = ktime_add_ms(ktime_get(), 3000);
+	while (!cc.err && !(imp_rd32(p, c->status) & 2)) {
+		if (ktime_after(ktime_get(), end)) {
+			drm_err(&p->drm, "SyncPPRDRAMs: RSS idle (status bit 1) not set, status 0x%x\n",
+				imp_rd32(p, c->status));
+			return -ETIMEDOUT;
+		}
+		cpu_relax();
+	}
+	for (i = 0; i < ARRAY_SIZE(setup); i++)
+		impact_ccr_put(&cc, setup[i][0], setup[i][1]);
+	impact_dcb_wait(p, 8);
+	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0x1c);
+	imp_wr32(p, c->xmap + IMP_XMAP_DIB, 0x653);
+	cc.err = cc.err ?: impact_ccr_level0(&cc);
+	udelay(200);
+	udelay(3);
+	impact_cc_pair(&cc, 0x28000000, 0x344);
+	impact_cc_pair(&cc, 0x28000000, 0x244);
+	impact_cc_pair(&cc, 0x28000000, 0x80244);
+	cc.err = cc.err ?: impact_ccr_level0(&cc);
+	udelay(288);
+	impact_cc_pair(&cc, 0x28000000, 0x244);
+	impact_cc_pair(&cc, 0x28000000, 0x40244);
+	cc.err = cc.err ?: impact_ccr_level0(&cc);
+	udelay(66);
+	udelay(3);
+	impact_cc_pair(&cc, 0x28000000, 0x40344);
+	impact_cc_pair(&cc, 0x28000000, 0x40244);
+	impact_cc_pair(&cc, 0x23000008, 0x800);
+	impact_cc_pair(&cc, 0x28000000, 0x344);
+	impact_cc_pair(&cc, 0x28000000, 0x244);
+	impact_cc_pair(&cc, 0x23000008, 0x08183828);
+	impact_cc_pair(&cc, 0x28000000, 0x344);
+	impact_cc_pair(&cc, 0x28000000, 0x244);
+	impact_cc_pair(&cc, 0x23000004, 0);
+	impact_cc_pair(&cc, 0x28000000, 0x344);
+	impact_cc_pair(&cc, 0x28000000, 0x244);
+	cc.err = cc.err ?: impact_ccr_level0(&cc);
+	for (n = 0; n < 64 && !cc.err; n++) {
+		impact_cc_pair(&cc, 0x2300000c, 0x4000c0c2);
+		udelay(1000);
+	}
+	cc.err = cc.err ?: impact_ccr_level0(&cc);
+	for (r = 0; r < p->num_rss && !cc.err; r++) {
+		impact_ccr_put(&cc, RSS_CONFIG, r);
+		for (half = 0; half < 2 && !cc.err; half++) {
+			impact_dcb_wait(p, 8);
+			imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
+			imp_rd32(p, c->xmap + IMP_XMAP_CONFIG);
+			for (k = 0; k < 3 && !cc.err; k++) {
+				impact_cc_pair(&cc, half << 28 | 0x08000000, 0x344);
+				impact_cc_pair(&cc, half << 28 | 0x08000000, 0x244);
+				impact_ccr_put(&cc, RSS_CC_SELECT, half << 28 | k << 24 | 0x24);
+				if (cc.err)
+					break;
+				if (!r && !half && !k)
+					impact_trace(p, "SyncPPRDRAMs: first 0x2c574 read", false);
+				imp_rd32(p, IMP4_RSS_15D);
+				impact_ccr_put(&cc, RSS_CC_SELECT, half << 28 | k << 24);
+				if (cc.err)
+					break;
+				imp_rd32(p, IMP4_RSS_15D);
+				impact_cc_pair(&cc, half << 28 | k << 24 | 0x18, 0x04120c08);
+			}
+		}
+	}
+	impact_ccr_put(&cc, RSS_CONFIG, 4);
+	impact_cc_pair(&cc, 0x28000000, 0x30244);
+	for (n = 0; n < 8 && !cc.err; n++) {
+		impact_ccr_put(&cc, RSS_CC_SELECT, 0x27000000 + n * 0x800);
+		if (!cc.err)
+			imp_rd32(p, IMP4_RSS_15D);
+	}
+	return cc.err;
+}
+
+/*
+ * MgrasGatherInfo after the reset, the parts that touch the board before the
+ * training [T accesses]: DCBctrl, widget ID, HQ config 0x108d / companion,
+ * credit poll, the probe bytes, mgrasConfigureXMAP, XMAP config read, RSS
+ * 0x15e = 0 and the RE4 revision read 0x2c578.  The MCO probe and the GE
+ * diagnostic (ge_probe=1 on the GE path) are not run here.
+ */
+static void impact_gather_info(struct impact_device *p, u32 cfg)
+{
+	const struct impact_chip *c = p->chip;
+	struct impact_ccr cc = { .p = p };
+	u32 re;
+
+	impact_dcb_ctrl(p);
+	imp_rd32(p, 0);
+	imp_wr32(p, c->hq_cfg0, 0x108d);
+	imp_wr32(p, c->hq_cfg1, IMP_HQ_CFG1_RUN);
+	impact_dcb_wait(p, 8);
+	imp_rd32(p, c->vc3 + 0x488);
+	imp_rd32(p, c->vc3 + 0x408);
+	imp_rd8(p, c->monitor_id);
+	imp_rd8(p, c->monitor_id + 0x400);
+	impact_xmap_configure(p, cfg);
+	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
+	imp_rd32(p, c->xmap + IMP_XMAP_CONFIG);
+	impact_ccr_put(&cc, 0x15e, 0);
+	impact_trace(p, "GatherInfo: RE revision read 0x2c578", false);
+	re = imp_rd32(p, c->rss + RSS_RESTATUS);
+	drm_info(&p->drm, "bring-up: RE status/revision word 0x%08x\n", re);
+}
+
+/* train_stop=N: give up right before step N */
+static int impact_train_stop(struct impact_device *p, u32 step, const char *what)
+{
+	if (train_stop != step)
+		return 0;
+	drm_info(&p->drm, "train_stop=%u: stopping before %s\n", step, what);
+	return -ECANCELED;
+}
+
+/*
+ * After a reset, IRIX's order (3D §3.3.2.1 [S order, T accesses]): with
+ * board (mgrasInitBoard, ge=0) MgrasGatherInfo, MgrasInitHQ(0) with InitDMA
+ * and DCBctrl first; then MgrasInitRasterBackend: MgrasInitDac,
+ * MgrasSyncREPPs, MgrasSyncPPRDRAMs, the boot MgrasSetTiming, MgrasInitVC3,
+ * MgrasInitXMAP, MgrasInitCCR, MgrasInitRSS, MgrasInitCMAP,
+ * MgrasBlankScreen(0).  No status bit 0 wait anywhere (IRIX has none in
+ * board init).  A failed step returns its error.  hw_lock held.
  */
 int impact_raster_init(struct impact_device *p, bool board)
 {
@@ -415,21 +675,44 @@ int impact_raster_init(struct impact_device *p, bool board)
 	int ret;
 
 	if (board) {
-		impact_xmap_configure(p, cfg);
-		impact_hq_init(p);
+		impact_gather_info(p, cfg);
+		impact_hq_init(p, 0);
+		impact_dma_reset_irix(p);
 		impact_dcb_ctrl(p);
 	}
+	impact_trace(p, "bring-up: InitDac", false);
 	impact_init_dac(p);
+	ret = impact_train_stop(p, 1, "SyncREPPs");
+	if (ret)
+		return ret;
+	impact_trace(p, "bring-up: SyncREPPs", false);
+	ret = impact_sync_repps(p, cfg) ?: impact_train_stop(p, 2, "SyncPPRDRAMs");
+	if (ret)
+		return ret;
+	impact_trace(p, "bring-up: SyncPPRDRAMs", false);
+	ret = impact_sync_pprdrams(p) ?: impact_train_stop(p, 3, "SetTiming");
+	if (ret)
+		return ret;
+	impact_trace(p, "bring-up: SetTiming", false);
 	ret = impact_mode_boot_timing(p);
 	if (ret) {
-		/* the raster back end did not come up: no CCR calibration on a dead RE */
 		drm_err(&p->drm, "raster init: boot timing %d, stopping before InitCCR\n", ret);
 		return ret;
 	}
+	impact_trace(p, "bring-up: InitVC3, InitXMAP", false);
 	impact_init_vc3(p);
 	impact_init_xmap(p, cfg);
-	ret = ccr ? impact_init_ccr(p) : 0;
-	impact_init_rss_send(p);
+	ret = impact_train_stop(p, 4, "InitCCR");
+	if (ret)
+		return ret;
+	if (ccr) {
+		impact_trace(p, "bring-up: InitCCR", false);
+		ret = impact_init_ccr(p);
+		if (ret)
+			return ret;
+	}
+	impact_trace(p, "bring-up: InitRSS, CMAP, unblank", false);
+	ret = impact_init_rss_send(p);
 	impact_dcb_wait(p, 8);
 	imp_wr8(p, IMP4_DISPEN, 1);
 	impact_dcb_wait(p, 8);
@@ -437,6 +720,6 @@ int impact_raster_init(struct impact_device *p, bool board)
 	imp_wr8(p, c->dac_data, 0xff);
 	imp_wr8(p, IMP4_DISPEN, 3);
 	p->blanked = false;
-	p->cursor_ctl = 0xfc;
+	p->cursor_ctl = 0xfffc;
 	return ret;
 }
