@@ -28,9 +28,9 @@ static bool ge;
 module_param(ge, bool, 0444);
 MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts [T downloads, S start word] (default off)");
 
-static unsigned int ge_boot;
-module_param(ge_boot, uint, 0444);
-MODULE_PARM_DESC(ge_boot, "After the GE11 download: 0 nothing (the traced IRIX path ends here), 1 MgrasDownloadGE11Ucode's start words [S], 2 first its readback verify, logged as a diagnostic [T accesses, I compare] (default 0)");
+static bool ge_start = true;
+module_param(ge_start, bool, 0444);
+MODULE_PARM_DESC(ge_start, "Start each GE after its verified GE11 download as MgrasDownloadGE11Ucode does [T emu readback model]; 0 loads and verifies only, for bisecting (default on)");
 
 MODULE_FIRMWARE("sgi/mgras/hq3.bin");
 MODULE_FIRMWARE("sgi/mgras/ge11.bin");
@@ -154,7 +154,8 @@ static const struct {
  * RDRAM current calibration (MgrasInitCCR) are the PROM's [I], then
  * 0x000a0704 {0}.  GIO (3D §10.4 [T IP28]): HQ control (0x7e8c | GEs) & ~8,
  * flags 0x70008 = 0x10000, 0xf400 inside the switch, MgrasInitRSS by PIO on
- * IP22 after CFIFO level 0 [S], 2 GEs 0x000a0704, 0xf200, 0x000a0704.
+ * IP22 after CFIFO level 0 [S].  2 GEs end with 0x000a0704, 0xf200,
+ * 0x000a0704 on both chips (ge-start-20261106 [T]).
  * Called with hw_lock held.
  */
 static int impact_ge_start(struct impact_device *p)
@@ -211,7 +212,7 @@ static int impact_ge_start(struct impact_device *p)
 	ret = impact_wait_fifo(p, 2);
 	if (!ret)
 		impact_fifo_cmd(p, imp_cmd(0x000a0704, 0));
-	if (!ret && !c->xio && p->num_ge == 2) {
+	if (!ret && p->num_ge == 2) {
 		ret = impact_wait_fifo(p, 4);
 		if (!ret) {
 			impact_fifo_tok(p, 0xf200);
@@ -329,10 +330,10 @@ static void impact_ge_initialize(struct impact_device *p)
 	imp_wr32(p, c->r11030, 0x0011000f);
 }
 
-/* HQ3 microcode: 5120 words, readback compare, GIO under mask 0xffffff (3D §3.2, §10.3) */
+/* HQ3 microcode: 5120 words, 32-bit readback compared under 0xffffff on both chips (3D §3.2, §10.3 [T]) */
 static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 {
-	u32 m = p->chip->hq_ucode_mask, i, bad = 0;
+	u32 m = 0x00ffffff, i, bad = 0;
 
 	for (i = 0; i < HQ3_BIN_SIZE / 4; i++)
 		imp_wr32(p, p->chip->hq_ucode + 4 * i, get_unaligned_be32(fw->data + 4 * i));
@@ -348,8 +349,8 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 	return bad ? -EIO : 0;
 }
 
-/* GE load port data word after busy bit 0 clears (MgrasDownloadGE11Ucode) */
-static int impact_ge11_put(struct impact_device *p, u32 port, u32 v)
+/* MgrasDownloadGE11Ucode: busy bit 0 polled after every store */
+static int impact_ge11_wait(struct impact_device *p)
 {
 	ktime_t end = ktime_add_ms(ktime_get(), 10);
 
@@ -358,112 +359,147 @@ static int impact_ge11_put(struct impact_device *p, u32 port, u32 v)
 			return -ETIMEDOUT;
 		cpu_relax();
 	}
-	imp_wr32(p, port, v);
 	return 0;
 }
 
-/*
- * Readback verify of GE n (ge_boot=2), a diagnostic: 0xd1 to 0x40038, two
- * passes with load mode 0x200000 + pass and 0x80000000 | instructions, the
- * clock register's bit 25 pulsed (HQ3 0x62000000 -> 0x60000000, IP30
- * 0xea000000 -> 0xe8000000), per instruction (GIO: after status bit 18) a
- * readback pair [T accesses IP28]; compared with word 0 and word 2 & 0xff
- * (3D §10.3 [S], which pass checks which word [I]), then 0xd0 to 0x40038.
- */
-static void impact_ge11_verify(struct impact_device *p, const struct firmware *fw, u32 n)
+static int impact_ge11_w(struct impact_device *p, u32 off, u32 v)
+{
+	imp_wr32(p, off, v);
+	return impact_ge11_wait(p);
+}
+
+/* GE11 readback pair: first then second register, only the second is compared; GIO after status bit 18 */
+static int impact_ge11_pair(struct impact_device *p, u32 *v)
 {
 	const struct impact_chip *c = p->chip;
-	u32 ninst = GE11_BIN_SIZE / 12, pass, k, a, b, bad[2] = { 0, 0 };
-	ktime_t end;
+	ktime_t end = ktime_add_ms(ktime_get(), 10);
 
-	imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x40038);
-	if (impact_ge11_put(p, c->ge_ucode_data + 8 * n, 0xd1))
-		goto stalled;
-	for (pass = 0; pass < 2; pass++) {
-		imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x200000 + pass);
-		imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x80000000 | ninst);
+	while (c->ge_rb_wait && !(imp_rd32(p, c->intr_status) & BIT(18))) {
+		if (ktime_after(ktime_get(), end))
+			return -ETIMEDOUT;
+		cpu_relax();
+	}
+	imp_rd32(p, c->ge_readback);
+	*v = imp_rd32(p, c->ge_readback - 4);
+	return 0;
+}
+
+static u32 impact_ge11_word(const struct firmware *fw, u32 inst, u32 w)
+{
+	return get_unaligned_be32(fw->data + 12 * inst + 4 * w);
+}
+
+/*
+ * Verify of the GE at address/data ports a/d (3D §3.3, §10.3 [S, T emu]):
+ * 0xd1 to GE address 0x40038; pass p: address 0x200000 + p, 0x80000000 | N,
+ * 50 ms, clock register bit 25 pulsed (0xea/0xe8, GIO 0x62/0x60), 50 ms, busy,
+ * 20 us; pass 1 reads two pairs uncompared; per k < N/2 word 0 and word 2
+ * (& 0xff) of instruction 2k + p, word 1 of instruction 2k + p + 1 (not for
+ * the last k of pass 1); then 0xd0 to 0x40038.  Mismatch count or < 0.
+ */
+static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw, u32 a, u32 d)
+{
+	const struct impact_chip *c = p->chip;
+	u32 n = GE11_BIN_SIZE / 12, pass, k, i, v;
+	int bad = 0, ret;
+
+	ret = impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd1);
+	for (pass = 0; pass < 2 && !ret; pass++) {
+		ret = impact_ge11_w(p, a, 0x200000 + pass);
+		if (ret)
+			break;
+		imp_wr32(p, a, 0x80000000 | n);
 		msleep(50);
 		imp_wr32(p, c->clockcfg, c->clk_run | 0x02000000);
 		msleep(50);
 		imp_wr32(p, c->clockcfg, c->clk_run);
 		msleep(50);
-		for (k = 0; k < ninst; k++) {
-			end = ktime_add_ms(ktime_get(), 10);
-			while (c->ge_rb_wait && !(imp_rd32(p, c->intr_status) & BIT(18))) {
-				if (ktime_after(ktime_get(), end))
-					goto stalled;
-				cpu_relax();
-			}
-			a = imp_rd32(p, c->ge_readback);
-			b = imp_rd32(p, c->ge_readback - 4);
-			if (a == get_unaligned_be32(fw->data + 12 * k) &&
-			    (b & 0xff) == (get_unaligned_be32(fw->data + 12 * k + 8) & 0xff))
+		ret = impact_ge11_wait(p);
+		udelay(20);
+		for (k = 0; k < 2 * pass && !ret; k++)
+			ret = impact_ge11_pair(p, &v);
+		for (k = 0; k < n / 2 && !ret; k++) {
+			i = 2 * k + pass;
+			ret = impact_ge11_pair(p, &v);
+			bad += !ret && v != impact_ge11_word(fw, i, 0);
+			ret = ret ?: impact_ge11_pair(p, &v);
+			bad += !ret && (v & 0xff) != (impact_ge11_word(fw, i, 2) & 0xff);
+			if (ret || (pass && k == n / 2 - 1))
 				continue;
-			if (bad[pass]++ < 4)
-				drm_info(&p->drm, "GE%u verify pass %u instruction %u: %08x %08x\n",
-					 n, pass, k, a, b);
+			ret = impact_ge11_pair(p, &v);
+			bad += !ret && v != impact_ge11_word(fw, i + 1, 1);
 		}
 	}
-	drm_info(&p->drm, "GE%u verify: %u/%u mismatches (compare [I])\n", n, bad[0], bad[1]);
-	imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x40038);
-	if (!impact_ge11_put(p, c->ge_ucode_data + 8 * n, 0xd0))
-		return;
-stalled:
-	drm_warn(&p->drm, "GE%u verify: no readback (status bit 18 or busy), stopped\n", n);
+	ret = ret ?: impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd0);
+	return ret ?: bad;
 }
 
 /*
- * MgrasDownloadGE11Ucode's start of GE n after a matching verify or with
- * mgras_noverify [S only, no trace reaches it]: load mode 0x200000, the
- * three words of instruction 0, then 0x40010 = 0x100, 0x40018 = 0x493
- * (MgrasDownload's argument 2; 0x9b61 for 0), 0x40000 = 1.
+ * Start of a verified GE (3D §3.3.1, §10.3.1 [T emu readback model, S]):
+ * GE address 0x200000, instruction 0 again, 0x40010 = 0x100, 0x40018 = X,
+ * 0x40000 = 1.  X = 0x493 for GE revision >= 3 (GE12), else 0x9b61
+ * (MgrasDownload passes 2 < revision).
  */
-static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u32 n)
+static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u32 a, u32 d)
 {
-	static const u32 ctl[3][2] = { { 0x40010, 0x100 }, { 0x40018, 0x493 }, { 0x40000, 1 } };
-	const struct impact_chip *c = p->chip;
-	u32 data = c->ge_ucode_data + 8 * n, addr = c->ge_ucode_addr + 8 * n, i;
-	int ret = 0;
+	const u32 ctl[3][2] = {
+		{ 0x40010, 0x100 }, { 0x40018, p->ge_rev >= 3 ? 0x493 : 0x9b61 }, { 0x40000, 1 },
+	};
+	u32 i;
+	int ret;
 
-	imp_wr32(p, addr, 0x200000);
+	ret = impact_ge11_w(p, a, 0x200000);
 	for (i = 0; i < 3 && !ret; i++)
-		ret = impact_ge11_put(p, data, get_unaligned_be32(fw->data + 4 * i));
-	for (i = 0; i < 3 && !ret; i++) {
-		imp_wr32(p, addr, ctl[i][0]);
-		ret = impact_ge11_put(p, data, ctl[i][1]);
-	}
+		ret = impact_ge11_w(p, d, impact_ge11_word(fw, 0, i));
+	for (i = 0; i < 3 && !ret; i++)
+		ret = impact_ge11_w(p, a, ctl[i][0]) ?: impact_ge11_w(p, d, ctl[i][1]);
 	return ret;
 }
 
 /*
- * GE11 microcode of GE n: HQ control (C | 8) with bits 5:4 = 2 + n (0x10ad;
- * 0x10ae/0x10be [T DIR §6.7], HQ3 0x7ead/0x7eae/0x7ebe [T 3D §10.3]) and
- * companion | 0x40, load mode and words through GE n's port pair (GE1 +8
- * [S 3D §10.1]), busy bit 0 per word, both registers restored (3D §3.3).
+ * MgrasDownloadGE11Ucode for every GE (3D §3.3, §3.3.1, §10.3 [T]): HQ
+ * config C and companion C2 saved once; per GE g: (C | 8) with bits 5:4 =
+ * 2 + g, read back, C2 | 0x40, 25 us; address 0x200000 and all words
+ * through GE g's ports (GE1 +8); verify; start when it matched.  Then C2
+ * and C restored.  Returns the number of GEs that failed verify, or < 0.
  */
-static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw, u32 n)
+static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *fw)
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), i;
-	int ret = 0;
+	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), g, i, a, d;
+	int failed = 0, ret = 0, bad;
 
-	imp_wr32(p, c->hq_cfg0, ((cfg0 | 8) & ~0x30) | (2 + n) << 4);
-	imp_rd32(p, c->hq_cfg0);
-	imp_wr32(p, c->hq_cfg1, cfg1 | 0x40);
-	udelay(25);
-	imp_wr32(p, c->ge_ucode_addr + 8 * n, 0x00200000);
-	for (i = 0; i < GE11_BIN_SIZE / 4 && !ret; i++) {
-		ret = impact_ge11_put(p, c->ge_ucode_data + 8 * n, get_unaligned_be32(fw->data + 4 * i));
-		if (ret)
-			drm_err(&p->drm, "GE11 download stalled at word %u\n", i);
+	for (g = 0; g < min(p->num_ge, 2u) && !ret; g++) {
+		a = c->ge_ucode_addr + 8 * g;
+		d = c->ge_ucode_data + 8 * g;
+		imp_wr32(p, c->hq_cfg0, ((cfg0 | 8) & ~0x30) | (2 + g) << 4);
+		imp_rd32(p, c->hq_cfg0);
+		imp_wr32(p, c->hq_cfg1, cfg1 | 0x40);
+		udelay(25);
+		ret = impact_ge11_w(p, a, 0x00200000);
+		for (i = 0; i < GE11_BIN_SIZE / 4 && !ret; i++)
+			ret = impact_ge11_w(p, d, get_unaligned_be32(fw->data + 4 * i));
+		if (ret) {
+			drm_err(&p->drm, "GE%u: GE11 download stalled at word %u\n", g, i);
+			break;
+		}
+		bad = impact_ge11_verify(p, fw, a, d);
+		if (bad < 0) {
+			ret = bad;
+			drm_err(&p->drm, "GE%u: GE11 verify stalled (busy or readback valid bit)\n", g);
+			break;
+		}
+		if (bad) {
+			drm_err(&p->drm, "GE%u: GE11 verify: %d mismatches, GE not started\n", g, bad);
+			failed++;
+			continue;
+		}
+		if (ge_start)
+			ret = impact_ge11_run(p, fw, a, d);
 	}
-	if (!ret && ge_boot >= 2)
-		impact_ge11_verify(p, fw, n);
-	if (!ret && ge_boot >= 1)
-		ret = impact_ge11_run(p, fw, n);
 	imp_wr32(p, c->hq_cfg1, cfg1);
 	imp_wr32(p, c->hq_cfg0, cfg0);
-	return ret;
+	return ret ?: failed;
 }
 
 int impact_ge_init(struct impact_device *p)
@@ -472,7 +508,6 @@ int impact_ge_init(struct impact_device *p)
 	const char *set;
 	char name[3][40];
 	u32 i;
-	u32 n;
 	int ret;
 
 	if (!ge || !p->chip->ge)
@@ -517,8 +552,13 @@ int impact_ge_init(struct impact_device *p)
 	}
 	if (!ret)
 		p->ge.hq_loaded = true;
-	for (n = 0; !ret && n < p->num_ge; n++)
-		ret = impact_ge_load_ge11(p, ge11, n);
+	if (!ret) {
+		if (!p->ge_rev)
+			drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); E-series (GE12) boards need ge_rev=3\n");
+		ret = impact_ge_load_ge11(p, ge11);
+		if (ret > 0)
+			ret = -EIO;
+	}
 	if (!ret) {
 		p->ge.ge_loaded = true;
 		ret = impact_ge_start(p);

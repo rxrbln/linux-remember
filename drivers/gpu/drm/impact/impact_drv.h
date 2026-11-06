@@ -99,7 +99,6 @@ struct impact_chip {
 	u32 cmap_addr, cmap_data, cmap_status;
 	u32 ddc_s0, ddc_s1;
 	u32 hq_ucode, ge_ucode_data, ge_ucode_addr, ctxsw_port;
-	u32 hq_ucode_mask;	/* bits compared after the HQ microcode download */
 	u32 ge_readback;	/* GE verify readback, the second word 4 below */
 	bool ge_rb_wait;	/* status bit 18 before each readback pair (GIO) */
 	u32 cfifo_tok;		/* user port offset of 32-bit kernel command words */
