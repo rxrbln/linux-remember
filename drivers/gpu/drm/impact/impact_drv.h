@@ -48,6 +48,7 @@
 #define IMPACT_CMAP_ROOT	0x11	/* IRIX root (8-bit default map) bank [T] */
 #define IMPACT_CMAP_CURSOR	0x1c	/* cursor colours 0xfd..0xff [T] */
 #define IMPACT_CMAP_RAMP	0x1d	/* TrueColor linear ramp of mgrasBlackCmap [T] */
+#define IMPACT_NUM_CIDS		3	/* rrmCIDInit: 4 records, CID 0 = the screen [S] */
 
 struct impact_chip {
 	const char *name;
@@ -110,6 +111,7 @@ struct impact_did {
 	struct impact_swap_event *swap_event;
 	u64 stack;		/* p->did_stack at the last DID_SET */
 	u32 mode;		/* XMAP mode word from DID_SET, 0: did_mode */
+	u32 cid;		/* clip ID the master filled in, 0: clip rectangles */
 };
 
 struct impact_mode_tables;

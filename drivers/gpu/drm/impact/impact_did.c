@@ -382,43 +382,284 @@ static void impact_did_clip_words(struct impact_device *p, int x1, int y1, int x
 	*yw = (u32)by << 16 | ((by + y2 - y1 - 1) & 0xffff);
 }
 
+struct impact_box {
+	int x1, y1, x2, y2;
+};
+
+/* The GE window clip: rectangle 0 includes, rectangles 1..3 exclude [I, H15] */
+struct impact_clip {
+	u32 n, winmode, w17b;
+	struct impact_box r[4];
+};
+
+static s64 impact_box_area(const struct impact_box *b)
+{
+	return b->x2 > b->x1 && b->y2 > b->y1 ? (s64)(b->x2 - b->x1) * (b->y2 - b->y1) : 0;
+}
+
+static void impact_box_and(struct impact_box *d, const struct impact_box *a, const struct impact_box *b)
+{
+	d->x1 = max(a->x1, b->x1);
+	d->y1 = max(a->y1, b->y1);
+	d->x2 = min(a->x2, b->x2);
+	d->y2 = min(a->y2, b->y2);
+}
+
+static int impact_int_cmp(const void *a, const void *b)
+{
+	const int *x = a, *y = b;
+
+	return *x < *y ? -1 : *x > *y;
+}
+
+static int impact_box_x_cmp(const void *a, const void *b)
+{
+	const struct impact_box *x = a, *y = b;
+
+	return x->x1 < y->x1 ? -1 : x->x1 > y->x1;
+}
+
+/* a - b as up to four disjoint boxes */
+static u32 impact_box_sub(const struct impact_box *a, const struct impact_box *b, struct impact_box o[4])
+{
+	struct impact_box m;
+	u32 n = 0;
+
+	impact_box_and(&m, a, b);
+	if (!impact_box_area(&m)) {
+		o[0] = *a;
+		return impact_box_area(a) ? 1 : 0;
+	}
+	if (m.y1 > a->y1)
+		o[n++] = (struct impact_box){ a->x1, a->y1, a->x2, m.y1 };
+	if (m.y2 < a->y2)
+		o[n++] = (struct impact_box){ a->x1, m.y2, a->x2, a->y2 };
+	if (m.x1 > a->x1)
+		o[n++] = (struct impact_box){ a->x1, m.y1, m.x1, m.y2 };
+	if (m.x2 < a->x2)
+		o[n++] = (struct impact_box){ m.x2, m.y1, a->x2, m.y2 };
+	return n;
+}
+
+/* Append a box to a kvmalloc'ed array that grows by doubling */
+static int impact_box_push(struct impact_box **v, u32 *n, u32 *cap, const struct impact_box *b)
+{
+	if (*n == *cap) {
+		u32 ncap = max(*cap * 2, 16u);
+		struct impact_box *nv = kvmalloc_array(ncap, sizeof(*nv), GFP_KERNEL);
+
+		if (!nv)
+			return -ENOMEM;
+		if (*v)
+			memcpy(nv, *v, *n * sizeof(*nv));
+		kvfree(*v);
+		*v = nv;
+		*cap = ncap;
+	}
+	(*v)[(*n)++] = *b;
+	return 0;
+}
+
+/*
+ * The window's holes = window - visible boxes, y-x banded with bands of
+ * equal spans merged as an X region (mgrasNeedCID's winSize - clipList [S]).
+ */
+static int impact_did_holes(const struct impact_box *win, const struct impact_did *d,
+			    struct impact_box **out, u32 *nout)
+{
+	struct impact_box *vis = NULL, *band = NULL, *h = NULL;
+	u32 nv = 0, nh = 0, caph = 0, prev = 0, nprev = 0, i, k, ny = 0;
+	int *ys = NULL, ret = 0;
+
+	vis = kvmalloc_array(max(d->nr_rects, 1u), sizeof(*vis), GFP_KERNEL);
+	band = kvmalloc_array(max(d->nr_rects, 1u), sizeof(*band), GFP_KERNEL);
+	ys = kvmalloc_array(2 * d->nr_rects + 2, sizeof(*ys), GFP_KERNEL);
+	if (!vis || !band || !ys) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < d->nr_rects; i++) {
+		struct impact_box r = { d->x + d->rects[i].x1, d->y + d->rects[i].y1,
+					d->x + d->rects[i].x2, d->y + d->rects[i].y2 };
+
+		impact_box_and(&vis[nv], &r, win);
+		if (impact_box_area(&vis[nv]))
+			nv++;
+	}
+	ys[ny++] = win->y1;
+	ys[ny++] = win->y2;
+	for (i = 0; i < nv; i++) {
+		ys[ny++] = vis[i].y1;
+		ys[ny++] = vis[i].y2;
+	}
+	sort(ys, ny, sizeof(*ys), impact_int_cmp, NULL);
+
+	for (k = 0; k + 1 < ny; k++) {
+		int ya = ys[k], yb = ys[k + 1], x = win->x1;
+		u32 nb = 0, start = nh, j;
+
+		if (ya == yb)
+			continue;
+		for (i = 0; i < nv; i++)
+			if (vis[i].y1 <= ya && vis[i].y2 > ya)
+				band[nb++] = vis[i];
+		sort(band, nb, sizeof(*band), impact_box_x_cmp, NULL);
+		for (i = 0; i <= nb && x < win->x2; i++) {
+			int e = i < nb ? band[i].x1 : win->x2;
+			struct impact_box hb = { x, ya, e, yb };
+
+			if (e > x) {
+				ret = impact_box_push(&h, &nh, &caph, &hb);
+				if (ret)
+					goto out;
+			}
+			if (i < nb)
+				x = max(x, band[i].x2);
+		}
+		/* a band with the spans of the band above extends it */
+		if (nh - start && nh - start == nprev && h[prev].y2 == ya) {
+			for (j = 0; j < nprev; j++)
+				if (h[prev + j].x1 != h[start + j].x1 || h[prev + j].x2 != h[start + j].x2)
+					break;
+			if (j == nprev) {
+				for (j = 0; j < nprev; j++)
+					h[prev + j].y2 = yb;
+				nh = start;
+				continue;
+			}
+		}
+		prev = start;
+		nprev = nh - start;
+	}
+out:
+	kvfree(ys);
+	kvfree(band);
+	kvfree(vis);
+	if (ret) {
+		kvfree(h);
+		h = NULL;
+		nh = 0;
+	}
+	*out = h;
+	*nout = nh;
+	return ret;
+}
+
+/*
+ * mgrasCoalesceClip [S impact.so 0x55fac0, band details partly decoded]: a
+ * top box T grown from the first hole downwards over holes starting at its
+ * bottom and spanning its width, a bottom box B grown from the last one
+ * upwards, X = H - T - B; X empty: {T, B}; X's extents inside H: {T, B,
+ * extents}; else -1 (CID).  The three boxes are filled in either case.
+ */
+static int impact_did_coalesce(const struct impact_box *h, u32 n, struct impact_box b[3])
+{
+	struct impact_box ext = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+	s64 xarea = 0, inside = 0;
+	u32 i, k;
+
+	b[0] = h[0];
+	for (i = 1; i < n; i++)
+		if (h[i].y1 == b[0].y2 && h[i].x1 <= b[0].x1 && h[i].x2 >= b[0].x2)
+			b[0].y2 = h[i].y2;
+	b[1] = h[n - 1];
+	for (i = n - 1; i-- > 0;)
+		if (h[i].y2 == b[1].y1 && h[i].x1 <= b[1].x1 && h[i].x2 >= b[1].x2)
+			b[1].y1 = h[i].y1;
+
+	/* X = H - T - B: area and extents of the parts of H in neither box */
+	for (i = 0; i < n; i++) {
+		struct impact_box p1[4], p2[4];
+		u32 n1 = impact_box_sub(&h[i], &b[0], p1), j, m;
+
+		for (j = 0; j < n1; j++) {
+			u32 n2 = impact_box_sub(&p1[j], &b[1], p2);
+
+			for (m = 0; m < n2; m++) {
+				xarea += impact_box_area(&p2[m]);
+				ext.x1 = min(ext.x1, p2[m].x1);
+				ext.y1 = min(ext.y1, p2[m].y1);
+				ext.x2 = max(ext.x2, p2[m].x2);
+				ext.y2 = max(ext.y2, p2[m].y2);
+			}
+		}
+	}
+	if (!xarea) {
+		b[2] = b[1];
+		return 2;
+	}
+	b[2] = ext;
+	for (k = 0; k < n; k++) {
+		struct impact_box t;
+
+		impact_box_and(&t, &h[k], &ext);
+		inside += impact_box_area(&t);
+	}
+	return inside == impact_box_area(&ext) ? 3 : -1;
+}
+
+/*
+ * MgrasValidateClip's clip state [S 0x3410..0x392c, T xcov2-cid]: rect 0 =
+ * window on the screen, rects 1..3 = holes, WINMODE = rect bits | 1 << 4;
+ * a CID window: rect 0 only, 0x17b bit 4 + cid; an empty window: two
+ * screen rects, WINMODE 0x23.
+ */
+static void impact_did_clip(struct impact_device *p, const struct impact_did *d, struct impact_clip *c)
+{
+	struct impact_box screen = { 0, 0, p->width, p->height }, win, *h = NULL;
+	struct impact_box w0 = { d->x, d->y, d->x + d->width, d->y + d->height };
+	u32 nh = 0, i;
+	int r;
+
+	memset(c, 0, sizeof(*c));
+	impact_box_and(&win, &w0, &screen);
+	if (!impact_box_area(&win)) {
+		c->n = 2;
+		c->r[0] = c->r[1] = screen;
+		c->winmode = 0x23;
+		return;
+	}
+	c->r[0] = win;
+	c->n = 1;
+	c->winmode = 0x11;
+	if (d->cid) {
+		c->w17b = BIT(4 + d->cid);
+		return;
+	}
+	if (impact_did_holes(&win, d, &h, &nh)) {
+		/* no memory: draw nothing rather than over other windows */
+		c->r[1] = win;
+		c->n = 2;
+	} else if (nh && nh <= 3) {
+		for (i = 0; i < nh; i++)
+			c->r[1 + i] = h[i];
+		c->n = 1 + nh;
+	} else if (nh) {
+		r = impact_did_coalesce(h, nh, &c->r[1]);
+		c->n = r == 2 ? 3 : 4;
+		if (r < 0)
+			dev_info_once(p->dev, "GL window clip needs a clip ID; holes excluded by their bounding box [I]\n");
+	}
+	kvfree(h);
+	c->winmode = GENMASK(c->n - 1, 0) | 0x10;
+}
+
 /*
  * Payload of the GE window token 0xe43c (MgrasValidateClip 0x3650..0x3714
  * [S]): XYWIN, WINMODE, 0x17b word, clip rectangles 3..0 (x, y), draw DRB
- * pointers, 0, read XYWIN, read DRB pointers.  The hardware has four clip
- * rectangles; more visible rectangles are merged into four bands [I].
+ * pointers, 0, read XYWIN, read DRB pointers.
  */
 static void impact_window_words(struct impact_device *p, int x, int y, int ht,
-				const struct drm_impact_rect *rects, int nr, u32 drb, u32 w[15])
+				const struct impact_clip *c, u32 drb, u32 w[15])
 {
 	int by = (int)p->height - (y + ht), i;
-	u32 xw[4] = { 0 }, yw[4] = { 0 }, winmode = 0x10;
+	u32 xw[4] = { 0 }, yw[4] = { 0 };
 
-	if (!nr) {
-		/* invisible: one empty rectangle (min > max) [I] */
-		xw[0] = 1 << 16;
-		yw[0] = 1 << 16;
-		winmode |= 1;
-	} else {
-		int per = DIV_ROUND_UP(nr, 4);
-
-		for (i = 0; i < 4 && i * per < nr; i++) {
-			int k, x1 = INT_MAX, y1 = INT_MAX, x2 = INT_MIN, y2 = INT_MIN;
-
-			for (k = i * per; k < min((i + 1) * per, nr); k++) {
-				x1 = min(x1, x + rects[k].x1);
-				y1 = min(y1, y + rects[k].y1);
-				x2 = max(x2, x + rects[k].x2);
-				y2 = max(y2, y + rects[k].y2);
-			}
-			impact_did_clip_words(p, x1, y1, x2, y2, &xw[i], &yw[i]);
-			winmode |= BIT(i);
-		}
-	}
-
+	for (i = 0; i < c->n; i++)
+		impact_did_clip_words(p, c->r[i].x1, c->r[i].y1, c->r[i].x2, c->r[i].y2, &xw[i], &yw[i]);
 	w[0] = (u32)by << 16 | (x & 0xffff);
-	w[1] = winmode;
-	w[2] = (x & 3) | (by & 3) << 2;
+	w[1] = c->winmode;
+	w[2] = (x & 3) | (by & 3) << 2 | c->w17b;
 	for (i = 0; i < 4; i++) {
 		w[3 + 2 * i] = xw[3 - i];
 		w[4 + 2 * i] = yw[3 - i];
@@ -429,20 +670,27 @@ static void impact_window_words(struct impact_device *p, int x, int y, int ht,
 	w[14] = drb;
 }
 
+static void impact_clip_box(struct impact_clip *c, int x, int y, int w, int h)
+{
+	memset(c, 0, sizeof(*c));
+	c->r[0] = (struct impact_box){ x, y, x + w, y + h };
+	c->n = 1;
+	c->winmode = 0x11;
+}
+
 /* Windows take DRBpointers_main (compute_drb_pointers 0x31ac [S], T 0xc8240) */
 void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
 {
 	struct impact_did *d = &p->did[did];
-	struct drm_impact_rect screen = { 0, 0, p->width, p->height };
+	struct impact_clip c;
 
 	if (!did) {
-		impact_window_words(p, 0, 0, p->height, &screen, 1, p->drb_draw, w);
+		impact_clip_box(&c, 0, 0, p->width, p->height);
+		impact_window_words(p, 0, 0, p->height, &c, p->drb_draw, w);
 		return;
 	}
-	if (d->nr_rects > 4)
-		drm_dbg_driver(&p->drm, "DID %u: %u visible rectangles, clip merged\n", did,
-			       d->nr_rects);
-	impact_window_words(p, d->x, d->y, d->height, d->rects, d->nr_rects, p->drb_draw, w);
+	impact_did_clip(p, d, &c);
+	impact_window_words(p, d->x, d->y, d->height, &c, p->drb_draw, w);
 }
 
 /*
@@ -461,9 +709,10 @@ static u32 impact_pbuf_drb(struct impact_device *p, const struct impact_bo *bo)
 
 void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15])
 {
-	struct drm_impact_rect r = { 0, 0, bo->width, bo->height };
+	struct impact_clip c;
 
-	impact_window_words(p, bo->x, bo->y, bo->height, &r, 1, impact_pbuf_drb(p, bo), w);
+	impact_clip_box(&c, bo->x, bo->y, bo->width, bo->height);
+	impact_window_words(p, bo->x, bo->y, bo->height, &c, impact_pbuf_drb(p, bo), w);
 }
 
 /* Read pane words 13/14 of 0xe43c: XYWIN and DRB pointers of the read drawable [S] */

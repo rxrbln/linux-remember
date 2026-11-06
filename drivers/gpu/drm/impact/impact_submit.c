@@ -690,8 +690,11 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	u32 i;
 	int ret;
 
-	if (!args->did || args->did > p->num_dids || args->flags & ~IMPACT_DID_SET_MODE ||
-	    args->nr_rects > IMPACT_MAX_RECTS)
+	if (!args->did || args->did > p->num_dids ||
+	    args->flags & ~(IMPACT_DID_SET_MODE | IMPACT_DID_SET_CID) ||
+	    args->nr_rects > IMPACT_MAX_RECTS || args->pad)
+		return -EINVAL;
+	if (args->flags & IMPACT_DID_SET_CID ? !args->cid || args->cid > IMPACT_NUM_CIDS : args->cid)
 		return -EINVAL;
 	if (args->flags & IMPACT_DID_SET_MODE ? !impact_did_mode_valid(args->mode) : args->mode)
 		return -EINVAL;
@@ -717,6 +720,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	d->width = args->width;
 	d->height = args->height;
 	d->stack = ++p->did_stack;
+	d->cid = args->cid;
 	/* a new mode word goes to the XMAP with the next visible table build */
 	if (d->mode != args->mode) {
 		d->mode = args->mode;

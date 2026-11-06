@@ -162,6 +162,9 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 	case IMPACT_PARAM_ERAM_FREE:
 		args->value = p->ge.ge_loaded ? p->ge.eram_free : 0;
 		break;
+	case IMPACT_PARAM_NUM_CIDS:
+		args->value = p->num_dids ? IMPACT_NUM_CIDS : 0;
+		break;
 	case IMPACT_PARAM_GE_UCODE_SET:
 		args->value = p->ge.ge_loaded ? p->ge.set : IMPACT_UCODE_NONE;
 		break;

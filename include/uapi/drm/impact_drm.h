@@ -51,6 +51,7 @@ extern "C" {
 #define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
 #define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
 #define IMPACT_PARAM_GE_UCODE_SET	0x0e	/* IMPACT_UCODE_*: microcode set loaded */
+#define IMPACT_PARAM_NUM_CIDS		0x0f	/* clip IDs 1..n for DID_SET; 0 is the screen */
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 /* bank display ID n shows now (0 or 1), n <= NUM_DIDS */
@@ -162,12 +163,21 @@ struct drm_impact_ctx_destroy {
  * colormap bank, bit 10 set, nothing else; without it the kernel's
  * TrueColor 24 default applies.  The bank a display ID shows survives
  * DID_SET and the reuse of the display ID by another window.
+ *
+ * The board clips a GL window with rectangle 0 = the window and up to three
+ * excluded rectangles, which the kernel derives from the visible rectangles.
+ * Windows whose holes do not reduce to three take a clip ID instead: with
+ * IMPACT_DID_SET_CID the master has filled the visible rectangles with cid
+ * (1..IMPACT_PARAM_NUM_CIDS) in the clip-ID planes, and the kernel enables
+ * the clip-ID test for the display ID; without a clip ID such a window is
+ * clipped conservatively (parts may stay undrawn, nothing outside is drawn).
  */
 struct drm_impact_rect {
 	__s16 x1, y1, x2, y2;	/* x2/y2 exclusive */
 };
 
 #define IMPACT_DID_SET_MODE		0x1
+#define IMPACT_DID_SET_CID		0x2
 
 struct drm_impact_did_set {
 	__u32 did;
@@ -177,6 +187,8 @@ struct drm_impact_did_set {
 	__u64 rects;		/* user pointer to struct drm_impact_rect[nr_rects] */
 	__u32 nr_rects;
 	__u32 mode;		/* with IMPACT_DID_SET_MODE, else 0 */
+	__u32 cid;		/* with IMPACT_DID_SET_CID, else 0 */
+	__u32 pad;
 };
 
 /*
