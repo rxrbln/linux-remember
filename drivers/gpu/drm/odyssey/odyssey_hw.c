@@ -70,6 +70,9 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 		if (ret)
 			return ret;
 		u32 end = min(n, i + CHUNK), kind = port == ODSY_USER_PORT ? ODSY_TR_USER : ODSY_TR_KERNEL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&odsy->port_lock, flags);
 
 		/* 64-bit stores deliver the high word first (3D §2, T): half the XIO writes */
 		for (j = i; odsy_qstore && j + 1 < end; j += 2) {
@@ -82,6 +85,7 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 			__raw_writel(w[j], p);
 		}
 		wmb();
+		spin_unlock_irqrestore(&odsy->port_lock, flags);
 	}
 	return 0;
 }
@@ -220,7 +224,7 @@ static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 
 			     s64 timeout_ns, bool intr)
 {
 	s64 limit = min_t(s64, timeout_ns, 3600LL * NSEC_PER_SEC);
-	ktime_t start = ktime_get(), warn = ktime_add_ns(start, 5LL * NSEC_PER_SEC);
+	ktime_t start = ktime_get(), warn = ktime_add_ns(start, NSEC_PER_SEC);
 	ktime_t end = ktime_add_ns(start, limit < 0 ? 0 : limit);
 
 	if (seq > READ_ONCE(odsy->emitted[port]))

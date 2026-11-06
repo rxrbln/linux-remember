@@ -82,6 +82,10 @@ static const struct drm_odyssey_rect *odsy_win_rects(struct odsy_window *win,
 
 static enum hrtimer_restart odsy_swap_poll_fn(struct hrtimer *t);
 
+static bool odsy_swap_poll = true;
+module_param_named(swap_poll, odsy_swap_poll, bool, 0444);
+MODULE_PARM_DESC(swap_poll, "Poll window swaps between retraces every 0.5 ms (default on)");
+
 int odsy_window_init(struct odsy_device *odsy)
 {
 	/* the root's DID and the KMS flip slot are not handed out */
@@ -141,8 +145,14 @@ static void odsy_did_setup(struct odsy_device *odsy, int d, u32 mode)
 {
 	mutex_lock(&odsy->hw_lock);
 	odsy_dbe_op7(odsy, DBE_DPY_MODE(d), mode);
-	if (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(d))
-		odsy_wr(odsy, ODSY_SWAP_CLR, BIT(d));
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&odsy->port_lock, flags);
+		if (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(d))
+			odsy_wr(odsy, ODSY_SWAP_CLR, BIT(d));
+		spin_unlock_irqrestore(&odsy->port_lock, flags);
+	}
 	mutex_unlock(&odsy->hw_lock);
 }
 
@@ -1170,7 +1180,7 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	list_add_tail(&sw->node, &odsy->swaps);
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
-	if (!hrtimer_active(&odsy->swap_poll))
+	if (odsy_swap_poll && !hrtimer_active(&odsy->swap_poll))
 		hrtimer_start(&odsy->swap_poll, ns_to_ktime(500 * NSEC_PER_USEC), HRTIMER_MODE_REL);
 	return 0;
 
@@ -1250,6 +1260,7 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 	return more;
 }
 
+/* the caller holds port_lock */
 void odsy_window_vblank(struct odsy_device *odsy)
 {
 	odsy_window_swaps(odsy, true);
@@ -1263,8 +1274,14 @@ void odsy_window_vblank(struct odsy_device *odsy)
 static enum hrtimer_restart odsy_swap_poll_fn(struct hrtimer *t)
 {
 	struct odsy_device *odsy = container_of(t, struct odsy_device, swap_poll);
+	bool more = true;
 
-	if (!odsy_window_swaps(odsy, false))
+	/* a burst chunk in flight: again in half a ms */
+	if (spin_trylock(&odsy->port_lock)) {
+		more = odsy_window_swaps(odsy, false);
+		spin_unlock(&odsy->port_lock);
+	}
+	if (!more)
 		return HRTIMER_NORESTART;
 	hrtimer_forward_now(t, ns_to_ktime(500 * NSEC_PER_USEC));
 	return HRTIMER_RESTART;

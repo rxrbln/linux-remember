@@ -466,12 +466,14 @@ static void odsy_flip_to(struct odsy_device *odsy, int screen)
 		return;
 	if (screen == 2)
 		odsy_root_flip_mode(odsy);
-	spin_lock_irqsave(&odsy->flip_lock, flags);
+	spin_lock_irqsave(&odsy->port_lock, flags);
+	spin_lock(&odsy->flip_lock);
 	odsy->flip_expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
 	odsy->flip_wait = 0;
 	odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
 	odsy->displayed = screen;
-	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	spin_unlock(&odsy->flip_lock);
+	spin_unlock_irqrestore(&odsy->port_lock, flags);
 }
 
 static void odsy_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -631,13 +633,15 @@ static void odsy_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_comm
 
 	if (cs->color_mgmt_changed)
 		odsy_load_gamma(odsy, cs->gamma_lut);
-	spin_lock_irqsave(&odsy->flip_lock, flags);
+	spin_lock_irqsave(&odsy->port_lock, flags);
+	spin_lock(&odsy->flip_lock);
 	pending = (odsy_rd(odsy, ODSY_SWAP_STATE) & BIT(ODSY_SWAP_SLOT)) != odsy->flip_expect;
 	if (cs->event && pending && !odsy->flip_event && !drm_crtc_vblank_get(crtc)) {
 		odsy->flip_event = cs->event;
 		cs->event = NULL;
 	}
-	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	spin_unlock(&odsy->flip_lock);
+	spin_unlock_irqrestore(&odsy->port_lock, flags);
 	if (cs->event)
 		drm_crtc_vblank_atomic_flush(crtc, state);
 }
@@ -654,9 +658,12 @@ void odsy_retrace(struct odsy_device *odsy)
 	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
 
+	/* a burst chunk in flight: the swap poller and the next retrace take it */
+	if (!spin_trylock_irqsave(&odsy->port_lock, flags))
+		return;
 	odsy_window_vblank(odsy);
 
-	spin_lock_irqsave(&odsy->flip_lock, flags);
+	spin_lock(&odsy->flip_lock);
 	if (odsy->flip_event) {
 		u32 bit = BIT(ODSY_SWAP_SLOT);
 		bool done = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) == odsy->flip_expect;
@@ -672,7 +679,8 @@ void odsy_retrace(struct odsy_device *odsy)
 			odsy->flip_event = NULL;
 		}
 	}
-	spin_unlock_irqrestore(&odsy->flip_lock, flags);
+	spin_unlock(&odsy->flip_lock);
+	spin_unlock_irqrestore(&odsy->port_lock, flags);
 	if (ev) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		drm_crtc_send_vblank_event(crtc, ev);

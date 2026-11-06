@@ -240,6 +240,7 @@ static int odsy_probe(struct platform_device *pdev)
 	odsy->fc = odsy_fc;
 	odsy_dma_init(odsy);
 	spin_lock_init(&odsy->flip_lock);
+	spin_lock_init(&odsy->port_lock);
 	init_waitqueue_head(&odsy->fence_wq);
 	ret = drmm_mutex_init(drm, &odsy->hw_lock);
 	if (!ret)

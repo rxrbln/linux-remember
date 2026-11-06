@@ -350,6 +350,11 @@ struct odsy_device {
 	bool dac_valid;
 	u32 dac;			/* DAC_Cntrl of the last timing load */
 	spinlock_t flip_lock;
+	/*
+	 * Board register accesses outside a burst (swap toggles and state, flips)
+	 * never interleave a command port burst chunk; taken before flip_lock
+	 */
+	spinlock_t port_lock;
 	struct drm_pending_vblank_event *flip_event;
 	u32 flip_expect;		/* display state expected in +0x10d4 */
 	u32 flip_wait;			/* vblanks waited */
