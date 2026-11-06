@@ -145,7 +145,8 @@ static int odsy_dma_build_rect(const struct odsy_xfer_desc *d, struct odsy_host 
 			p = desc + n * (ODSY_DESC_SIZE / 4);
 			memset(p, 0, ODSY_DESC_SIZE);
 			p[0] = cpu_to_be32(d->board_base);
-			p[1] = cpu_to_be32((d->y + r0) << 16 | x);
+			/* GL bands: the first carries host rows 0.. and names the bottom band (TEX §3.5) */
+			p[1] = cpu_to_be32((d->bottom_up ? d->y + d->height - r0 - rows : d->y + r0) << 16 | x);
 			p[2] = cpu_to_be32(d->pitch16);
 			p[3] = cpu_to_be32(rows << 16 | width);
 			p[4] = cpu_to_be32(d->fmt);
@@ -593,6 +594,13 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_board;
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
 		d.strip = strip ? 64 : 0;
+		d.bottom_up = true;
+		/* IRIX never reads with a host gap; +0x1c bit 27 would go with it (TEX §3.4, I) */
+		if (dirn == ODYSSEY_XFER_TO_HOST &&
+		    (u64)x->width * dir_cpp(d.dir) != x->host_pitch) {
+			ret = -EINVAL;
+			goto out_board;
+		}
 		gl_path = true;
 	}
 	/* UNPACK_SWAP_BYTES: host layout bit 10, traced for DrawPixels only (§3.5) */

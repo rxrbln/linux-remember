@@ -156,7 +156,7 @@
  * Buzz A minor 1 and identical on minor 2 (variants reference §4, T).  Buzz B
  * sends half as many descriptors, but its words are not captured: same split.
  */
-#define ODSY_DESC_PAGES		11	/* page entries per descriptor (3D §6) */
+#define ODSY_DESC_PAGES		9	/* page entries per band: IRIX's 9 (3D §6, T); room for 11 */
 #define ODSY_SPAN_MAX		0x4000	/* 16 KiB alenlist chunks (S) */
 #define ODSY_HWR_SIZE		0x10000	/* 64 KiB aligned region (3D §5) */
 #define ODSY_SLOT_KERNEL	2	/* DMA completion slot (T) */
@@ -449,6 +449,7 @@ struct odsy_xfer_desc {
 	u32 fmt, dir;			/* descriptor +0x10, +0x1c */
 	u32 host_pitch;
 	u32 strip;			/* column strip width in pixels, 0 none */
+	bool bottom_up;			/* GL rows: host row 0 is the rectangle's bottom row */
 };
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
