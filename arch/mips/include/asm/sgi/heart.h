@@ -317,6 +317,8 @@ struct ip30_heart_regs {		/* 0x0ff00000 */
 
 extern struct ip30_heart_regs __iomem *heart_regs;
 
+int ip30_heart_flow_ctrl_irq(unsigned int n);
+
 #define heart_read	____raw_readq
 #define heart_write	____raw_writeq
 

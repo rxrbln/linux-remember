@@ -14,6 +14,8 @@
 
 #include <asm/irq_cpu.h>
 #include <asm/sgi/heart.h>
+#include <asm/sn/types.h>
+#include <asm/sn/irq_alloc.h>
 
 #include "ip30-common.h"
 
@@ -23,6 +25,11 @@ struct heart_irq_data {
 };
 
 static DECLARE_BITMAP(heart_irq_map, HEART_NUM_IRQS);
+
+/* graphics flow control bits handed out by ip30_heart_flow_ctrl_irq() */
+static DECLARE_BITMAP(heart_fc_claimed, 2);
+static struct irq_domain *heart_domain;
+static const int heart_fc_marker;
 
 static DEFINE_PER_CPU(unsigned long, irq_enable_mask);
 
@@ -213,7 +220,17 @@ static int heart_domain_alloc(struct irq_domain *domain, unsigned int virq,
 	if (!hd)
 		return -ENOMEM;
 
-	hwirq = heart_alloc_int();
+	if (info->ctrl == &heart_fc_marker) {
+		/* the reserved flow control bits only through ip30_heart_flow_ctrl_irq() */
+		if (info->pin < 0 || info->pin > 1 ||
+		    test_and_set_bit(info->pin, heart_fc_claimed)) {
+			kfree(hd);
+			return -EBUSY;
+		}
+		hwirq = HEART_L0_INT_FLOW_CTRL_HWTR_0 + info->pin;
+	} else {
+		hwirq = heart_alloc_int();
+	}
 	if (hwirq < 0) {
 		kfree(hd);
 		return -EAGAIN;
@@ -234,7 +251,12 @@ static void heart_domain_free(struct irq_domain *domain,
 
 	irqd = irq_domain_get_irq_data(domain, virq);
 	if (irqd) {
-		clear_bit(irqd->hwirq, heart_irq_map);
+		/* flow control bits stay reserved for the next claim */
+		if (irqd->hwirq == HEART_L0_INT_FLOW_CTRL_HWTR_0 ||
+		    irqd->hwirq == HEART_L0_INT_FLOW_CTRL_HWTR_1)
+			clear_bit(irqd->hwirq - HEART_L0_INT_FLOW_CTRL_HWTR_0, heart_fc_claimed);
+		else
+			clear_bit(irqd->hwirq, heart_irq_map);
 		kfree(irqd->chip_data);
 	}
 }
@@ -243,6 +265,21 @@ static const struct irq_domain_ops heart_domain_ops = {
 	.alloc = heart_domain_alloc,
 	.free  = heart_domain_free,
 };
+
+/*
+ * The HEART graphics flow control interrupt n (0, 1: L0 bits 1, 2), for the
+ * graphics driver that attaches flow control.  Returns the Linux irq; free
+ * it with irq_domain_free_irqs().
+ */
+int ip30_heart_flow_ctrl_irq(unsigned int n)
+{
+	struct irq_alloc_info info = { .ctrl = (void *)&heart_fc_marker, .pin = n };
+
+	if (!heart_domain || n > 1)
+		return -ENODEV;
+	return irq_domain_alloc_irqs(heart_domain, 1, NUMA_NO_NODE, &info);
+}
+EXPORT_SYMBOL_GPL(ip30_heart_flow_ctrl_irq);
 
 void __init ip30_install_ipi(void)
 {
@@ -314,6 +351,7 @@ void __init arch_init_irq(void)
 		return;
 
 	irq_set_default_domain(domain);
+	heart_domain = domain;
 
 	irq_set_percpu_devid(IP30_HEART_L0_IRQ);
 	irq_set_chained_handler_and_data(IP30_HEART_L0_IRQ, ip30_normal_irq,
