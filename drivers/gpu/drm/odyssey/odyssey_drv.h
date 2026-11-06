@@ -66,7 +66,9 @@
 #define ODSY_STATUS0		0x001064	/* odysseyfb: bit 17 command FIFO low water */
 #define  ODSY_STATUS0_CFIFO_LW	0x00020000
 #define ODSY_STRAP		0x00106c
-#define  ODSY_STRAP_MEM(v)	(((v) >> 30) & 3)	/* 0 32, 1 64, 2 128 MiB (S) */
+#define  ODSY_STRAP_MEM(v)	(((v) >> 30) & 3)	/* 0 32, 1 64, 2 128, 3 32 MiB (VAR §1) */
+#define  ODSY_STRAP_BANKS4	BIT(29)			/* 4 SDRAM banks, else 2 (VAR §1, S) */
+#define  ODSY_STRAP_CAS2	BIT(28)			/* CAS latency 2, else 3 (VAR §1, S) */
 #define  ODSY_STRAP_REV(v)	(((v) >> 24) & 0xf)	/* PLL / DDC selection (S) */
 #define  ODSY_STRAP_BUSY(v)	(((v) >> 7) & 0x1ff)	/* polled 0 before +0x1084 (S) */
 #define  ODSY_STRAP_LEVEL(v)	((v) & 0x7f)		/* FIFO level (S+T, I: display) */
@@ -266,6 +268,7 @@ struct odsy_device {
 	u32 widget_id;
 	u32 strap;
 	u32 rev;			/* strap 27..24 */
+	u32 buzz_major, buzz_minor;	/* widget ID 31..28: A 0 / B 1, minor (VAR §1) */
 	u64 mem_bytes;
 	bool ucode;			/* our GFX_INITIALIZE ran */
 	struct odsy_trace *trace;	/* NULL: off */

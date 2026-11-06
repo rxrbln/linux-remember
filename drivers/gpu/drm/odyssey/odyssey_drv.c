@@ -14,6 +14,7 @@
 #include <linux/fb.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -68,6 +69,9 @@ static int odsy_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fi
 		break;
 	case ODYSSEY_PARAM_MAX_SUBMIT_DW:
 		a->value = ODSY_MAX_SUBMIT_DW;
+		break;
+	case ODYSSEY_PARAM_BUZZ:
+		a->value = odsy->buzz_major << 8 | odsy->buzz_minor;
 		break;
 	case ODYSSEY_PARAM_DUAL_CHANNEL:
 		/* the DCD option board is not supported */
@@ -143,10 +147,27 @@ static const struct drm_driver odsy_driver = {
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 };
 
-/* odsyGatherInfo: widget ID revision 31..28, strap word +0x106c (DDC §2, MEM §1.1) */
+/* hinv's board name (variants reference §7): Buzz A/B and 32/128 MiB */
+static const char *odsy_model(struct odsy_device *odsy)
+{
+	bool b = odsy->buzz_major == 1;
+
+	if (odsy->mem_bytes == SZ_32M)
+		return b ? "V10" : "V6";
+	if (odsy->mem_bytes == SZ_128M)
+		return b ? "V12" : "V8";
+	return b ? "VPRO+" : "VPRO";
+}
+
+/*
+ * odsyGatherInfo: widget ID revision 31..28, strap word +0x106c (VAR §1,
+ * DDC §2, MEM §1.1).  Memory code 3 is programmed as the 128 MiB
+ * organisation and stored back as 32 MiB by odsyReset (T).
+ */
 static int odsy_identify(struct odsy_device *odsy)
 {
-	u32 id = odsy_rd(odsy, ODSY_WID_ID);
+	static const u32 mib[] = { 32, 64, 128, 32 };
+	u32 id = odsy_rd(odsy, ODSY_WID_ID), n;
 
 	odsy->widget_id = id;
 	if (((id >> 12) & 0xffff) != ODSY_XTALK_PART) {
@@ -155,9 +176,25 @@ static int odsy_identify(struct odsy_device *odsy)
 	}
 	odsy->strap = odsy_rd(odsy, ODSY_STRAP);
 	odsy->rev = ODSY_STRAP_REV(odsy->strap);
-	drm_info(&odsy->drm, "widget %x: Odyssey rev %u, strap %08x (board revision %u, memory code %u, %s PLL)\n",
-		 odsy->widget, id >> 28, odsy->strap, odsy->rev, ODSY_STRAP_MEM(odsy->strap),
-		 odsy->rev > 0 ? "AMI" : "ICS");
+	odsy->mem_bytes = (u64)mib[ODSY_STRAP_MEM(odsy->strap)] << 20;
+	n = id >> 28;
+	if (n >= 1 && n <= 3) {
+		odsy->buzz_major = 0;
+		odsy->buzz_minor = n;
+	} else if (n >= 9) {
+		odsy->buzz_major = 1;
+		odsy->buzz_minor = n - 8;
+	} else {
+		/* "Invalid buzz rev type": IRIX keeps major 0 */
+		drm_warn(&odsy->drm, "widget ID revision %u is not a Buzz A/B revision\n", n);
+		odsy->buzz_major = 0;
+		odsy->buzz_minor = n;
+	}
+	drm_info(&odsy->drm, "widget %x: %s, Buzz %c minor %u, %llu MiB (memory code %u, %u banks, CAS latency %u), board revision %u (%s PLL), strap %08x\n",
+		 odsy->widget, odsy_model(odsy), 'A' + odsy->buzz_major, odsy->buzz_minor,
+		 odsy->mem_bytes >> 20, ODSY_STRAP_MEM(odsy->strap),
+		 odsy->strap & ODSY_STRAP_BANKS4 ? 4 : 2, odsy->strap & ODSY_STRAP_CAS2 ? 2 : 3,
+		 odsy->rev, odsy->rev > 0 ? "AMI" : "ICS", odsy->strap);
 	return 0;
 }
 

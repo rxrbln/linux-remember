@@ -382,11 +382,41 @@ static const u32 odsy_reset_regs[][2] = {
 	{ 0x109c, 0 }, { 0x10a4, 0 }, { 0x10ac, 0 }, { 0x401c, 0 }, { 0x4024, 0 },
 	{ 0x402c, 0 }, { 0x4034, 0 }, { 0x403c, 0 }, { 0x4044, 0x1c08c },
 	{ 0x4014, 0x1840012 }, { 0x404c, 0 }, { 0x4054, 0 }, { 0x405c, 0 },
-	{ 0x10bc, 0 }, { 0x10cc, 0xffffffff }, { 0x1004, 0x400010 }, { 0x1004, 0x400030 },
-	{ 0x1004, 0x400030 }, { 0x1004, 0x400010 }, { 0x1004, 0x400110 }, { 0x1044, 0 },
-	{ 0x103c, 0xffffffff }, { 0x1074, 0 }, { 0x1084, 0 }, { 0x1084, 1 }, { 0x1084, 0 },
-	{ 0x101c, 0xffffffff },
+	{ 0x10bc, 0 }, { 0x10cc, 0xffffffff },
 };
+
+static const u32 odsy_reset_regs2[][2] = {
+	{ 0x1044, 0 }, { 0x103c, 0xffffffff }, { 0x1074, 0 }, { 0x1084, 0 }, { 0x1084, 1 },
+	{ 0x1084, 0 }, { 0x101c, 0xffffffff },
+};
+
+/*
+ * odsyReset's SDRAM configuration +0x1004 (variants reference §1, S; T for
+ * 32/64/128 MiB, code 3 and 4 banks/CAS 2): bits 22..19 = board+0x314 (8 in
+ * every trace, source not decoded), bit 2 four banks, bit 1 CAS latency 2,
+ * bits 4..3 size (code 3 as 128 MiB), then the bit 5 and bit 8 pulses with
+ * odsy_usdelay(400) after all but the repeated write (odsyReset 0x2048..0x20d4, S).
+ */
+static void odsy_sdram_config(struct odsy_device *odsy)
+{
+	static const u32 size_code[] = { 0, 1, 2, 2 };
+	u32 c = 0x400000 | size_code[ODSY_STRAP_MEM(odsy->strap)] << 3;
+
+	if (odsy->strap & ODSY_STRAP_BANKS4)
+		c |= BIT(2);
+	if (odsy->strap & ODSY_STRAP_CAS2)
+		c |= BIT(1);
+	odsy_wr(odsy, 0x1004, 0x400000);
+	odsy_wr(odsy, 0x1004, c);
+	udelay(400);
+	odsy_wr(odsy, 0x1004, c | BIT(5));
+	udelay(400);
+	odsy_wr(odsy, 0x1004, c | BIT(5));
+	odsy_wr(odsy, 0x1004, c);
+	udelay(400);
+	odsy_wr(odsy, 0x1004, c | BIT(8));
+	udelay(400);
+}
 
 static int odsy_wait_strap_idle(struct odsy_device *odsy)
 {
@@ -435,6 +465,9 @@ int odsy_ucode_init(struct odsy_device *odsy)
 	odsy_wr(odsy, ODSY_FLAGS_EN, 0x400000);
 	for (i = 0; i < ARRAY_SIZE(odsy_reset_regs); i++)
 		odsy_wr(odsy, odsy_reset_regs[i][0], odsy_reset_regs[i][1]);
+	odsy_sdram_config(odsy);
+	for (i = 0; i < ARRAY_SIZE(odsy_reset_regs2); i++)
+		odsy_wr(odsy, odsy_reset_regs2[i][0], odsy_reset_regs2[i][1]);
 	ret = odsy_wait_strap_idle(odsy);
 	if (!ret) {
 		odsy_wr(odsy, ODSY_PULSE, 0);

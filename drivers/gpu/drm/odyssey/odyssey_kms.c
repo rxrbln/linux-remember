@@ -113,6 +113,32 @@ static const struct odsy_stereo_preset *odsy_stereo_preset_for(const struct drm_
 	return NULL;
 }
 
+/* widget revision 2 (Buzz A minor 2) default format 1280x720_72 (VAR §5, DDC §8, T) */
+static const struct drm_display_mode odsy_fallback_mode_a2 = {
+	DRM_MODE("1280x720", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED, 90859,
+		 1280, 1328, 1424, 1656, 0, 720, 723, 726, 762, 0,
+		 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC)
+};
+
+static bool odsy_buzz_a2(struct odsy_device *odsy)
+{
+	return odsy->buzz_major == 0 && odsy->buzz_minor == 2;
+}
+
+/*
+ * What the X server refuses on widget revision 2 (VAR §5, T): the
+ * 1280x1024_96s stereo format, and 1280x1024_60 with a 16-byte pixel set.
+ */
+static bool odsy_a2_refused(struct odsy_device *odsy, const struct drm_display_mode *m)
+{
+	if (!odsy_buzz_a2(odsy))
+		return false;
+	if (odsy_stereo_preset_for(m) == &odsy_stereo_presets[1])
+		return true;
+	return m->hdisplay == 1280 && m->vdisplay == 1024 && drm_mode_vrefresh(m) == 60 &&
+	       odsy->scan_depth == 3;
+}
+
 struct odsy_crtc_state {
 	struct drm_crtc_state base;
 	struct odsy_vtg *vtg;		/* tables and records of a new mode */
@@ -704,7 +730,8 @@ static int odsy_connector_get_modes(struct drm_connector *connector)
 		drm_edid_free(edid);
 	}
 	if (!count) {
-		count = odsy_add_mode(connector, &odsy_fallback_mode);
+		count = odsy_add_mode(connector, odsy_buzz_a2(odsy) ? &odsy_fallback_mode_a2 :
+					      &odsy_fallback_mode);
 		count += drm_add_modes_noedid(connector, 1280, 1024);
 	}
 	/* listed to clients with DRM_CLIENT_CAP_STEREO_3D only (DRM core) */
@@ -743,6 +770,8 @@ static enum drm_mode_status odsy_mode_valid(struct drm_device *drm, const struct
 		return MODE_MEM;
 	if (odsy_timing_from_mode(m, &t))
 		return MODE_NO_STEREO;
+	if (odsy_a2_refused(odsy, m))
+		return MODE_BAD;
 	switch (odsy_vtg_check(&t)) {
 	case 0:
 		return MODE_OK;

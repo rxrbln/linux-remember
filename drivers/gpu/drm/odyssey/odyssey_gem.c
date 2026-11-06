@@ -6,6 +6,7 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include <drm/drm_file.h>
@@ -85,12 +86,13 @@ static u32 depth_bytes(u32 code)
  * The display set is the PROM's ConfigFb (DBE 0x2801 main base, 0x2807
  * pitch in tiles, 0x2809 depth code; not rewritten).  The extras have no
  * hardware state (MEM §1.2, §2b.4): the kernel reserves them by the ConfigFb
- * rule, code 2 (four 8-byte buffers) first, then 1, none if neither fits.
+ * rule as IRIX's X server requests them: code 1 (the hardware accumulation
+ * buffer) on 128 MiB boards only, none on 32 and 64 MiB (VAR §3.1, T) or
+ * when the set would not fit.
  */
 int odsy_mm_init(struct odsy_device *odsy)
 {
-	static const u32 mib[] = { 32, 64, 128 };
-	u32 m = ODSY_STRAP_MEM(odsy->strap), bpp, rows, cols, ovl_rd;
+	u32 bpp, rows, cols, ovl_rd;
 	u64 units, main, ovl, ovl_end, ext0, ext_size, end;
 	struct odsy_bo *bo;
 	int i, code;
@@ -147,18 +149,17 @@ int odsy_mm_init(struct odsy_device *odsy)
 	} else {
 		odsy->ovl_base = ovl_rd;
 	}
-	if (m == 3 || !bpp) {
-		drm_warn(&odsy->drm, "memory strap %u / depth code %u unknown: no board memory objects\n",
-			 m, odsy->scan_depth);
+	if (!bpp) {
+		drm_warn(&odsy->drm, "depth code %u unknown: no board memory objects\n",
+			 odsy->scan_depth);
 		return 0;
 	}
-	odsy->mem_bytes = (u64)mib[m] << 20;
 	units = odsy->mem_bytes / ODSY_UNIT;
 	ovl_end = odsy->ovl_base + (u64)cols * rows * TILE_PX * TILE_PX * 2 / ODSY_UNIT;
 	/* extras: packed after the overlay end rounded to 0x800 units, 8 bytes per pixel */
 	ext0 = ALIGN(ovl_end, 0x800);
 	ext_size = (u64)cols * rows * TILE_PX * TILE_PX * 8 / ODSY_UNIT;
-	for (code = 2; code >= 0; code--) {
+	for (code = odsy->mem_bytes == SZ_128M ? 1 : 0; code >= 0; code--) {
 		end = code ? ext0 + 2 * code * ext_size : ovl_end;
 		end = ALIGN(end, 4 * 512);
 		if (end < units)
