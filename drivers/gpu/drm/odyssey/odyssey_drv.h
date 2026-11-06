@@ -341,6 +341,8 @@ struct odsy_device {
 	struct list_head windows_dead;	/* under flip_lock */
 	struct work_struct window_work;
 	u32 ovl_base;			/* ConfigFb overlay entry (units), 0 unknown */
+	u32 extra_code;			/* ConfigFb extra code of the reserved extras */
+	u32 extra_base[ODYSSEY_SCREEN_EXTRAS];	/* entries 3..6 (units), 0 absent */
 	bool clip_dirty;		/* a client batch wrote 0x10840/0x10841/0x1204b */
 	bool did0_mode;			/* 0x1a0 loaded into DID 0 for root flips */
 

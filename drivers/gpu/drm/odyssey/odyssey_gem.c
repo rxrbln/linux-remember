@@ -83,17 +83,17 @@ static u32 depth_bytes(u32 code)
 
 /*
  * The display set is the PROM's ConfigFb (DBE 0x2801 main base, 0x2807
- * pitch in tiles, 0x2809 depth code; not rewritten): its end follows the
- * ConfigFb rules with the extra buffers unknown, so code 2 (four 8-byte
- * buffers) is assumed first, none if that does not fit.
+ * pitch in tiles, 0x2809 depth code; not rewritten).  The extras have no
+ * hardware state (MEM §1.2, §2b.4): the kernel reserves them by the ConfigFb
+ * rule, code 2 (four 8-byte buffers) first, then 1, none if neither fits.
  */
 int odsy_mm_init(struct odsy_device *odsy)
 {
 	static const u32 mib[] = { 32, 64, 128 };
 	u32 m = ODSY_STRAP_MEM(odsy->strap), bpp, rows, cols, ovl_rd;
-	u64 units, main, ovl, ovl_end, extras, end;
+	u64 units, main, ovl, ovl_end, ext0, ext_size, end;
 	struct odsy_bo *bo;
-	int i;
+	int i, code;
 
 	odsy->scan_base = odsy_dbe_read(odsy, DBE_MAIN_BASE);
 	odsy->scan_pitch16 = odsy_dbe_read(odsy, DBE_PITCH);
@@ -155,20 +155,28 @@ int odsy_mm_init(struct odsy_device *odsy)
 	odsy->mem_bytes = (u64)mib[m] << 20;
 	units = odsy->mem_bytes / ODSY_UNIT;
 	ovl_end = odsy->ovl_base + (u64)cols * rows * TILE_PX * TILE_PX * 2 / ODSY_UNIT;
-	extras = 4ull * cols * rows * TILE_PX * TILE_PX * 8 / ODSY_UNIT;
-	end = ALIGN(ovl_end + extras, 4 * 512);
-	if (end >= units)
-		end = ALIGN(ovl_end, 4 * 512);
-	if (end >= units) {
+	/* extras: packed after the overlay end rounded to 0x800 units, 8 bytes per pixel */
+	ext0 = ALIGN(ovl_end, 0x800);
+	ext_size = (u64)cols * rows * TILE_PX * TILE_PX * 8 / ODSY_UNIT;
+	for (code = 2; code >= 0; code--) {
+		end = code ? ext0 + 2 * code * ext_size : ovl_end;
+		end = ALIGN(end, 4 * 512);
+		if (end < units)
+			break;
+	}
+	if (code < 0) {
 		drm_warn(&odsy->drm, "display set ends beyond %llu MiB: no board memory objects\n",
 			 odsy->mem_bytes >> 20);
 		return 0;
 	}
 	odsy->fb_end_units = end;
+	odsy->extra_code = code;
+	for (i = 0; i < 2 * code; i++)
+		odsy->extra_base[i] = ext0 + i * ext_size;
 	drm_mm_init(&odsy->mm, end, units - end);
 	odsy->mm_ready = true;
-	drm_info(&odsy->drm, "%llu MiB board memory, display set %ux%u depth code %u, pool from unit %llx\n",
-		 odsy->mem_bytes >> 20, odsy->prom_w, odsy->prom_h, odsy->scan_depth, end);
+	drm_info(&odsy->drm, "%llu MiB board memory, display set %ux%u depth code %u extras %d, pool from unit %llx\n",
+		 odsy->mem_bytes >> 20, odsy->prom_w, odsy->prom_h, odsy->scan_depth, code, end);
 	return 0;
 }
 
@@ -305,7 +313,7 @@ int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
 	struct drm_odyssey_screen *a = data;
-	int ret;
+	int ret, i;
 
 	if (!odsy->screen[0])
 		return -ENODEV;
@@ -326,5 +334,11 @@ int odsy_ioctl_screen(struct drm_device *drm, void *data, struct drm_file *file)
 	case 2: a->depth = 8; break;
 	default: a->depth = 0; break;
 	}
+	a->extra_code = odsy->extra_code;
+	for (i = 0; i < ODYSSEY_SCREEN_EXTRAS; i++) {
+		a->extra_base[i] = odsy->extra_base[i];
+		a->extra_pitch16[i] = odsy->extra_base[i] ? odsy->scan_pitch16 : 0;
+	}
+	a->pad = 0;
 	return 0;
 }
