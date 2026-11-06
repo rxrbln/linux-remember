@@ -308,18 +308,35 @@ static inline struct impact_bo *to_impact_bo(struct drm_gem_object *obj)
 	return container_of(obj, struct impact_bo, base.base);
 }
 
+/* impact_mtrace.c: MMIO access ring (mmio_trace=N) */
+extern bool impact_mt_on;
+void impact_mtrace_rec(char op, u8 size, u32 off, u64 val);
+void impact_mtrace_mark(const char *s);
+void impact_mtrace_quiet(bool on);
+void impact_mtrace_start(void);
+void impact_mtrace_stop(void);
+void impact_mtrace_init(void);
+void impact_mtrace_fini(void);
+
+#define IMP_MT(op, size, off, v) \
+	do { if (unlikely(READ_ONCE(impact_mt_on))) impact_mtrace_rec(op, size, off, v); } while (0)
+
 /* MMIO: the status registers only answer full-width reads (T2 fbdev fix) */
 static inline u32 imp_rd32(struct impact_device *p, u32 off)
 {
 	u32 v = __raw_readl(p->mmio + off);
 
 	barrier();
+	IMP_MT('R', 4, off, v);
 	return v;
 }
 
 static inline u8 imp_rd8(struct impact_device *p, u32 off)
 {
-	return __raw_readb(p->mmio + off);
+	u8 v = __raw_readb(p->mmio + off);
+
+	IMP_MT('R', 1, off, v);
+	return v;
 }
 
 static inline u16 imp_rd16(struct impact_device *p, u32 off)
@@ -327,27 +344,32 @@ static inline u16 imp_rd16(struct impact_device *p, u32 off)
 	u16 v = __raw_readw(p->mmio + off);
 
 	barrier();
+	IMP_MT('R', 2, off, v);
 	return v;
 }
 
 static inline void imp_wr32(struct impact_device *p, u32 off, u32 v)
 {
+	IMP_MT('W', 4, off, v);
 	__raw_writel(v, p->mmio + off);
 }
 
 static inline void imp_wr16(struct impact_device *p, u32 off, u16 v)
 {
+	IMP_MT('W', 2, off, v);
 	__raw_writew(v, p->mmio + off);
 }
 
 static inline void imp_wr8(struct impact_device *p, u32 off, u8 v)
 {
+	IMP_MT('W', 1, off, v);
 	__raw_writeb(v, p->mmio + off);
 }
 
 /* one 64-bit store also on 32-bit kernels (MIPS __raw_writeq: sd), as the IRIX IP22 kernel does */
 static inline void imp_wr64(struct impact_device *p, u32 off, u64 v)
 {
+	IMP_MT('W', 8, off, v);
 	__raw_writeq(v, p->mmio + off);
 }
 

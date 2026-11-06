@@ -88,8 +88,11 @@ int impact_board_reset(struct impact_device *p)
 		return -ENOMEM;
 	drm_info(&p->drm, "board reset: Xbow port %u (widget control 0x%08x)\n", port, p->widget_ctrl);
 	ctrl = __raw_readl(xb + XB_LINK_CTRL(port));
+	IMP_MT('Y', 4, XB_LINK_CTRL(port), ctrl);
+	IMP_MT('X', 4, XB_LINK_RESET(port), 1);
 	__raw_writel(1, xb + XB_LINK_RESET(port));
 	usleep_range(1000, 1100);
+	IMP_MT('X', 4, XB_LINK_CTRL(port), ctrl);
 	__raw_writel(ctrl, xb + XB_LINK_CTRL(port));
 	for (i = 0; i < 1000 && !(__raw_readl(xb + XB_LINK_STATUS(port)) & XB_LINK_ALIVE); i++)
 		udelay(100);
@@ -379,8 +382,10 @@ static int impact_ccr_init(struct impact_ccr *cc, int *samples, int n, int scale
 {
 	int i, v;
 
+	impact_mtrace_quiet(true);
 	for (i = 0; i < n; i++)
 		samples[i] = impact_ccr_phase_two(cc, impact_ccr_phase_one(cc));
+	impact_mtrace_quiet(false);
 	v = impact_ccr_median(samples, n) * scale / 100;
 	impact_ccr_write_cc(cc, v, 1);
 	return v;

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SGI IMPACT bring-up aid: a ring of the driver's MMIO accesses during
+ * probe and GE initialisation (mmio_trace=N entries), consecutive equal
+ * accesses counted in one entry, read out as text from debugfs
+ * impact/mmio_trace for tools/impact-mmiodiff.py.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/debugfs.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/vmalloc.h>
+
+#include "impact_drv.h"
+
+static unsigned int mmio_trace;
+module_param(mmio_trace, uint, 0444);
+MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init into debugfs impact/mmio_trace (bring-up diff against IRIX captures) (default 0: off)");
+
+struct impact_mt_ent {
+	u64 val;		/* value, or the marker string */
+	u32 off;
+	u32 count;		/* equal consecutive accesses */
+	char op;		/* R, W, X (Xbow write), Y (Xbow read), M marker, Q skipped */
+	u8 size;
+};
+
+bool impact_mt_on;
+static int impact_mt_quiet;
+static u64 impact_mt_skipped;
+static struct impact_mt_ent *impact_mt;
+static u32 impact_mt_head;
+static bool impact_mt_wrapped;
+static DEFINE_RAW_SPINLOCK(impact_mt_lock);
+static struct dentry *impact_mt_dir;
+
+static void impact_mt_put(char op, u8 size, u32 off, u64 val)
+{
+	struct impact_mt_ent *e;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&impact_mt_lock, flags);
+	if (impact_mt_quiet && op != 'M') {
+		impact_mt_skipped++;
+		goto out;
+	}
+	e = &impact_mt[(impact_mt_head ? impact_mt_head : mmio_trace) - 1];
+	if ((impact_mt_head || impact_mt_wrapped) && e->op == op && e->size == size &&
+	    e->off == off && e->val == val && op != 'M' && e->count < U32_MAX) {
+		e->count++;
+		goto out;
+	}
+	e = &impact_mt[impact_mt_head];
+	e->op = op;
+	e->size = size;
+	e->off = off;
+	e->val = val;
+	e->count = 1;
+	if (++impact_mt_head == mmio_trace) {
+		impact_mt_head = 0;
+		impact_mt_wrapped = true;
+	}
+out:
+	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+}
+
+void impact_mtrace_rec(char op, u8 size, u32 off, u64 val)
+{
+	impact_mt_put(op, size, off, val);
+}
+
+/* s must be a string literal: the pointer is kept */
+void impact_mtrace_mark(const char *s)
+{
+	if (impact_mt_on)
+		impact_mt_put('M', 0, 0, (unsigned long)s);
+}
+
+/* Bulk loops (microcode words, CCR) are not recorded, only their access count */
+void impact_mtrace_quiet(bool on)
+{
+	unsigned long flags;
+	u64 n = 0;
+
+	if (!impact_mt_on)
+		return;
+	raw_spin_lock_irqsave(&impact_mt_lock, flags);
+	if (on) {
+		if (!impact_mt_quiet++)
+			impact_mt_skipped = 0;
+	} else if (impact_mt_quiet && !--impact_mt_quiet) {
+		n = impact_mt_skipped;
+	}
+	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+	if (!on && n)
+		impact_mt_put('Q', 0, 0, n);
+}
+
+void impact_mtrace_start(void)
+{
+	if (impact_mt)
+		WRITE_ONCE(impact_mt_on, true);
+}
+
+void impact_mtrace_stop(void)
+{
+	impact_mtrace_mark("phase: end");
+	WRITE_ONCE(impact_mt_on, false);
+}
+
+static void *impact_mt_seq_start(struct seq_file *m, loff_t *pos)
+{
+	u32 n = impact_mt_wrapped ? mmio_trace : impact_mt_head;
+
+	return *pos < n ? pos : NULL;
+}
+
+static void *impact_mt_seq_next(struct seq_file *m, void *v, loff_t *pos)
+{
+	++*pos;
+	return impact_mt_seq_start(m, pos);
+}
+
+static void impact_mt_seq_stop(struct seq_file *m, void *v)
+{
+}
+
+static int impact_mt_seq_show(struct seq_file *m, void *v)
+{
+	loff_t i = *(loff_t *)v;
+	const struct impact_mt_ent *e;
+
+	if (impact_mt_wrapped)
+		i = (i + impact_mt_head) % mmio_trace;
+	e = &impact_mt[i];
+	if (e->op == 'M')
+		seq_printf(m, "M %s\n", (const char *)(unsigned long)e->val);
+	else if (e->op == 'Q')
+		seq_printf(m, "Q %llu\n", e->val);
+	else
+		seq_printf(m, "%c%u 0x%06x 0x%llx x%u\n", e->op, 8 * e->size, e->off, e->val, e->count);
+	return 0;
+}
+
+static const struct seq_operations impact_mt_seq_sops = {
+	.start = impact_mt_seq_start,
+	.next = impact_mt_seq_next,
+	.stop = impact_mt_seq_stop,
+	.show = impact_mt_seq_show,
+};
+DEFINE_SEQ_ATTRIBUTE(impact_mt_seq);
+
+void impact_mtrace_init(void)
+{
+	if (!mmio_trace)
+		return;
+	impact_mt = vcalloc(mmio_trace, sizeof(*impact_mt));
+	if (!impact_mt) {
+		pr_warn("impact-drm: mmio_trace: no memory for %u entries\n", mmio_trace);
+		return;
+	}
+	impact_mt_dir = debugfs_create_dir("impact", NULL);
+	debugfs_create_file("mmio_trace", 0400, impact_mt_dir, NULL, &impact_mt_seq_fops);
+}
+
+void impact_mtrace_fini(void)
+{
+	WRITE_ONCE(impact_mt_on, false);
+	debugfs_remove_recursive(impact_mt_dir);
+	vfree(impact_mt);
+	impact_mt = NULL;
+}

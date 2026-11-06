@@ -365,6 +365,7 @@ MODULE_PARM_DESC(probe_trace, "Log each probe step at emergency level and pause 
 
 void impact_trace(struct impact_device *p, const char *s, bool regs)
 {
+	impact_mtrace_mark(s);
 	if (!impact_probe_trace)
 		return;
 	if (regs)
@@ -485,9 +486,9 @@ void impact_fw_restore(struct impact_device *p)
 	mutex_unlock(&p->hw_lock);
 }
 
-static int impact_probe(struct device *dev, const struct impact_chip *chip,
-			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot,
-			int gio_irq)
+static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
+			   phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot,
+			   int gio_irq)
 {
 	struct impact_device *p;
 	int ret;
@@ -525,6 +526,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	mutex_init(&p->hw_lock);
 	/* ge_reset=1: MgrasReset first, so the board info below reads a reset board as IRIX's GatherInfo */
 	if (impact_ge_reset && chip->xio) {
+		impact_mtrace_mark("phase: mgrasInitBoard");
 		PROBE_STEP("board reset");
 		ret = impact_board_reset(p);
 		if (ret) {
@@ -567,6 +569,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 			return ret;
 		}
 	}
+	impact_mtrace_mark("phase: driver set-up");
 	PROBE_STEP("vc3 cursor reset");
 	impact_vc3_cursor_reset(p);
 	PROBE_STEP("rss init");
@@ -613,6 +616,20 @@ err_dma:
 	impact_ge_fini(p);
 	impact_fence_fini(p);
 	impact_tex_fini(p);
+	return ret;
+}
+
+/* the MMIO trace (mmio_trace=N) covers the whole probe incl. the GE path */
+static int impact_probe(struct device *dev, const struct impact_chip *chip,
+			phys_addr_t phys, bool noncoherent, u64 dma_mask, int gio_slot,
+			int gio_irq)
+{
+	int ret;
+
+	impact_mtrace_start();
+	impact_mtrace_mark("phase: probe");
+	ret = impact_probe_hw(dev, chip, phys, noncoherent, dma_mask, gio_slot, gio_irq);
+	impact_mtrace_stop();
 	return ret;
 }
 
@@ -732,13 +749,18 @@ static int __init impact_init(void)
 	if (drm_firmware_drivers_only())
 		return -ENODEV;
 	impact_gem_module_init();
+	impact_mtrace_init();
 	ret = platform_driver_register(&impact_xio_driver);
-	if (ret)
+	if (ret) {
+		impact_mtrace_fini();
 		return ret;
+	}
 #ifdef IMPACT_GIO
 	ret = gio_register_driver(&impact_gio_driver);
-	if (ret)
+	if (ret) {
 		platform_driver_unregister(&impact_xio_driver);
+		impact_mtrace_fini();
+	}
 #endif
 	return ret;
 }
@@ -749,6 +771,7 @@ static void __exit impact_exit(void)
 	gio_unregister_driver(&impact_gio_driver);
 #endif
 	platform_driver_unregister(&impact_xio_driver);
+	impact_mtrace_fini();
 }
 
 module_init(impact_init);

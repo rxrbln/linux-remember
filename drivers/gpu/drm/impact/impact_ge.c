@@ -40,6 +40,10 @@ static bool ge_probe;
 module_param(ge_probe, bool, 0444);
 MODULE_PARM_DESC(ge_probe, "Run MgrasGatherInfo's GE-alive program sgi/mgras/ge11_probe.bin (0x300 bytes of IRIX mgras_init.o .data) first and log the GE revision it answers; used for the start operand when ge_rev= is unset [T sequence] (default off)");
 
+static bool ge_once;
+module_param(ge_once, bool, 0444);
+MODULE_PARM_DESC(ge_once, "With ge_reset=1: only the probe's reset and bring-up; GFX_INITIALIZE skips its second reset and GFX_START sends InitRSS only [I] (default off)");
+
 static bool ge_train_first;
 module_param(ge_train_first, bool, 0444);
 MODULE_PARM_DESC(ge_train_first, "With ge_reset=1: run the raster back end (DAC, training, timing, CCR, RSS) before the MgrasStart tokens and the idle switch; IRIX runs it after them [T order] (default off)");
@@ -211,7 +215,7 @@ static int impact_ge_start(struct impact_device *p)
 	const struct impact_chip *c = p->chip;
 	int ret;
 
-	if (impact_ge_reset && c->xio && ge_train_first) {
+	if (impact_ge_reset && c->xio && ge_train_first && !ge_once) {
 		ret = impact_raster_init(p, false);
 		if (ret) {
 			p->board_dead = true;
@@ -247,9 +251,9 @@ static int impact_ge_start(struct impact_device *p)
 	impact_trace(p, "ge start: f400/ff04/f200 sent", true);
 
 	/* MgrasInitRasterBackend: after a board reset all of it, else MgrasInitRSS only (PROM state [I]) */
-	if (impact_ge_reset && c->xio && !ge_train_first)
+	if (impact_ge_reset && c->xio && !ge_train_first && !ge_once)
 		ret = impact_raster_init(p, false);
-	else if (!(impact_ge_reset && c->xio))
+	else if (!(impact_ge_reset && c->xio) || ge_once)
 		ret = impact_init_rss_send(p);
 	if (ret) {
 		p->board_dead = impact_ge_reset && c->xio;
@@ -387,13 +391,13 @@ static void impact_ge_initialize(struct impact_device *p)
 		return;
 	}
 	/* GFX_INITIALIZE starts with MgrasReset (ge_reset=1), then MgrasInitHQ [T] */
-	if (impact_ge_reset && c->xio && impact_board_reset(p)) {
+	if (impact_ge_reset && c->xio && !ge_once && impact_board_reset(p)) {
 		drm_err(&p->drm, "GFX_INITIALIZE: board reset failed\n");
 		p->board_dead = true;
 		return;
 	}
 	/* IRIX's GFX_INITIALIZE goes on with MgrasInitHQ; GatherInfo's board accesses (XMAP config, RE read) here too [I] */
-	if (impact_ge_reset && c->xio)
+	if (impact_ge_reset && c->xio && !ge_once)
 		impact_gather_info(p);
 	impact_hq_init(p, p->num_ge);
 	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
@@ -411,6 +415,7 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 {
 	u32 m = 0x00ffffff, i, bad = 0;
 
+	impact_mtrace_quiet(true);
 	for (i = 0; i < HQ3_BIN_SIZE / 4; i++)
 		imp_wr32(p, p->chip->hq_ucode + 4 * i, get_unaligned_be32(fw->data + 4 * i));
 	for (i = 0; i < HQ3_BIN_SIZE / 4; i += 2) {
@@ -420,6 +425,7 @@ static int impact_ge_load_hq(struct impact_device *p, const struct firmware *fw)
 		bad += (hi ^ get_unaligned_be32(fw->data + 4 * i)) & m ? 1 : 0;
 		bad += (lo ^ get_unaligned_be32(fw->data + 4 * i + 4)) & m ? 1 : 0;
 	}
+	impact_mtrace_quiet(false);
 	if (bad)
 		drm_err(&p->drm, "HQ3 microcode verify: %u mismatches\n", bad);
 	return bad ? -EIO : 0;
@@ -506,6 +512,7 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
 		msleep(50);
 		ret = impact_ge11_wait(p);
 		udelay(20);
+		impact_mtrace_quiet(true);
 		for (k = 0; k < 2 * pass && !ret; k++)
 			ret = impact_ge11_pair(p, &v);
 		for (k = 0; k < n / 2 && !ret; k++) {
@@ -523,6 +530,7 @@ static int impact_ge11_verify(struct impact_device *p, const struct firmware *fw
 			if (!ret)
 				bad += impact_ge11_check(p, v, impact_ge11_word(fw, i + 1, 1), pass, k, 2);
 		}
+		impact_mtrace_quiet(false);
 	}
 	ret = ret ?: impact_ge11_w(p, a, 0x40038) ?: impact_ge11_w(p, d, 0xd0);
 	return ret ?: bad;
@@ -615,8 +623,10 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 		imp_wr32(p, c->hq_cfg1, c2 | 0x40);
 		udelay(25);
 		ret = impact_ge11_w(p, a, 0x00200000);
+		impact_mtrace_quiet(true);
 		for (i = 0; i < fw->size / 4 && !ret; i++)
 			ret = impact_ge11_w(p, d, get_unaligned_be32(fw->data + 4 * i));
+		impact_mtrace_quiet(false);
 		if (ret) {
 			drm_err(&p->drm, "GE%u: GE11 download stalled at word %u\n", g, i);
 			break;
@@ -668,6 +678,7 @@ static int impact_ge_probe(struct impact_device *p)
 	u32 v;
 	int ret;
 
+	impact_mtrace_mark("phase: GE probe (GatherInfo diagnostic)");
 	if (firmware_request_nowarn(&fw, "sgi/mgras/ge11_probe.bin", p->dev)) {
 		drm_info(&p->drm, "ge_probe: no sgi/mgras/ge11_probe.bin\n");
 		return -ENOENT;
@@ -756,10 +767,12 @@ int impact_ge_init(struct impact_device *p)
 	/* GFX_INITIALIZE resets the board (ge_reset=1): no idle wait before it, as IRIX */
 	ret = impact_ge_reset && p->chip->xio ? 0 : impact_wait_idle(p);
 	if (!ret) {
+		impact_mtrace_mark("phase: GFX_INITIALIZE");
 		impact_trace(p, "ge: initialize", true);
 		impact_ge_initialize(p);
 		if (p->board_dead)
 			ret = -EIO;
+		impact_mtrace_mark("phase: GFX_DOWNLOAD hq3");
 		impact_trace(p, "ge: load hq", true);
 		ret = impact_ge_load_hq(p, hq);
 	}
@@ -768,6 +781,7 @@ int impact_ge_init(struct impact_device *p)
 	if (!ret) {
 		if (!p->ge_rev)
 			drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); E-series (GE12) boards need ge_rev=3 or ge_probe=1\n");
+		impact_mtrace_mark("phase: GFX_DOWNLOAD ge11");
 		impact_trace(p, "ge: load ge11", true);
 		/* MgrasDownload: 0x493 for GE revision >= 3, else 0x9b61 (3D §3.3.1 [S, T]) */
 		ret = impact_ge_load_ge11(p, ge11, p->ge_rev >= 3 ? 0x493 : 0x9b61);
@@ -777,6 +791,7 @@ int impact_ge_init(struct impact_device *p)
 	}
 	if (!ret) {
 		p->ge.ge_loaded = true;
+		impact_mtrace_mark("phase: GFX_START");
 		impact_trace(p, "ge: start", true);
 		ret = impact_ge_start(p);
 		impact_trace(p, "ge: started", true);
@@ -955,6 +970,7 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	u32 cfg0, en, r30, r50, i;
 	int ret;
 
+	impact_mtrace_mark("MgrasCtxsw");
 	imp_wr32(p, c->intr_ack, 0x80);
 	cfg0 = imp_rd32(p, c->hq_cfg0);
 	en = imp_rd32(p, c->intr_mask);
