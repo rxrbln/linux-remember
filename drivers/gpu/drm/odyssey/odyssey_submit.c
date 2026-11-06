@@ -67,16 +67,15 @@ int odsy_validate(const u32 *w, u32 n, bool *clip)
 	return depth ? -EINVAL : 0;
 }
 
-static u32 *odsy_copy_stream(u64 uptr, u32 ndw)
+/* a user stream with room for pre words before and the fence token after it */
+static u32 *odsy_copy_stream(u64 uptr, u32 ndw, u32 pre)
 {
 	u32 *w;
 
-	if (!ndw)
-		return NULL;
-	w = kvmalloc_array(ndw, sizeof(u32), GFP_KERNEL);
+	w = kvmalloc_array(pre + ndw + 3, sizeof(u32), GFP_KERNEL);
 	if (!w)
 		return ERR_PTR(-ENOMEM);
-	if (copy_from_user(w, u64_to_user_ptr(uptr), ndw * sizeof(u32))) {
+	if (copy_from_user(w + pre, u64_to_user_ptr(uptr), ndw * sizeof(u32))) {
 		kvfree(w);
 		return ERR_PTR(-EFAULT);
 	}
@@ -225,11 +224,11 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct odsy_file *of = file->driver_priv;
 	struct drm_odyssey_submit *a = data;
 	struct drm_gem_object **objs = NULL;
-	u32 *cmds = NULL, *restore = NULL, *buf = NULL, *handles = NULL;
+	u32 *cmds = NULL, *restore = NULL, *handles = NULL;
 	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
 	u32 i, n = 0, nb = 0, m;
-	bool run_restore, ctx_switch, clip = false, clip_restore = false;
+	bool run_restore, ctx_switch, copy_restore, clip = false, clip_restore = false;
 	u64 seq;
 	int ret;
 
@@ -254,17 +253,14 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		ret = odsy_window_wait_swap(odsy, read);
 	if (ret)
 		goto out;
-	cmds = odsy_copy_stream(a->cmds, a->ndw);
-	restore = odsy_copy_stream(a->restore, a->restore_ndw);
-	if (IS_ERR(cmds) || IS_ERR(restore)) {
-		ret = IS_ERR(cmds) ? PTR_ERR(cmds) : PTR_ERR(restore);
-		cmds = IS_ERR(cmds) ? NULL : cmds;
-		restore = IS_ERR(restore) ? NULL : restore;
+	/* the stream after room for the restart words: no second copy */
+	cmds = odsy_copy_stream(a->cmds, a->ndw, 3);
+	if (IS_ERR(cmds)) {
+		ret = PTR_ERR(cmds);
+		cmds = NULL;
 		goto out;
 	}
-	ret = odsy_validate(cmds, a->ndw, &clip);
-	if (!ret)
-		ret = odsy_validate(restore, a->restore_ndw, &clip_restore);
+	ret = odsy_validate(cmds + 3, a->ndw, &clip);
 	if (ret)
 		goto out;
 
@@ -285,6 +281,20 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		}
 	}
 
+	/* the restore stream only runs on a context switch: copied for that only */
+	copy_restore = a->restore_ndw && a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE;
+retry:
+	if (copy_restore && !restore) {
+		restore = odsy_copy_stream(a->restore, a->restore_ndw, 0);
+		if (IS_ERR(restore)) {
+			ret = PTR_ERR(restore);
+			restore = NULL;
+			goto out;
+		}
+		ret = odsy_validate(restore, a->restore_ndw, &clip_restore);
+		if (ret)
+			goto out;
+	}
 	mutex_lock(&of->lock);
 	if (a->ctx) {
 		ctx = idr_find(&of->ctx_idr, a->ctx);
@@ -293,37 +303,35 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			ret = -ENOENT;
 			goto out;
 		}
-		if (restore) {
-			kvfree(ctx->restore);
-			ctx->restore = restore;
-			ctx->restore_ndw = a->restore_ndw;
-			restore = NULL;
-		}
 	}
 
 	mutex_lock(&odsy->submit_lock);
 	odsy->trace_ctx = ctx ? ctx->id : 0;
 	odsy->trace_client = file->client_id;
 	ctx_switch = odsy->cur_ctx != (ctx ? ctx->id : 0);
-	run_restore = ctx && ctx->restore && (ctx_switch || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
-	buf = kvmalloc_array((run_restore ? ctx->restore_ndw : 0) + 3 + 3 + a->ndw + 3, sizeof(u32),
-			     GFP_KERNEL);
-	if (!buf) {
-		ret = -ENOMEM;
-		goto out_unlock;
+	run_restore = ctx && (ctx_switch || a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE);
+	if (ctx && a->restore_ndw) {
+		if (run_restore && !restore) {
+			mutex_unlock(&odsy->submit_lock);
+			mutex_unlock(&of->lock);
+			copy_restore = true;
+			goto retry;
+		}
+		/* a stored stream older than this one is stale */
+		kvfree(ctx->restore);
+		ctx->restore = restore;
+		ctx->restore_ndw = restore ? a->restore_ndw : 0;
+		restore = NULL;
 	}
-	if (run_restore) {
-		memcpy(buf, ctx->restore, ctx->restore_ndw * sizeof(u32));
-		n = ctx->restore_ndw;
-	}
+	run_restore = run_restore && ctx->restore;
 	odsy_dma_retire(odsy);
 	/*
 	 * The restore stream resets clip and origin state (X's odsyInitDefaultHW
 	 * words carry 0x10840/0x10841/0x1204b): it goes first with its own token,
 	 * the select and clip push of the kernel port follow it.
 	 */
-	if (n) {
-		ret = odsy_uport_submit(odsy, buf, n, &seq);
+	if (run_restore) {
+		ret = odsy_uport_submit(odsy, ctx->restore, ctx->restore_ndw, &seq);
 		if (ret)
 			goto out_unlock;
 		odsy->clip_dirty = true;
@@ -340,14 +348,14 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	 * 0x10850 (id << 12) | mode, 0, mode 0xf = no interrupted primitive
 	 * (batches end outside Begin/End); traced ids 0, 1, 2, 0x7f (MEM §4.2, T).
 	 */
-	n = 0;
+	n = 3;
 	if (ctx && ctx_switch) {
-		buf[n++] = CMD_RESTART;
-		buf[n++] = ctx->hwid << 12 | 0xf;
-		buf[n++] = 0;
+		cmds[0] = CMD_RESTART;
+		cmds[1] = ctx->hwid << 12 | 0xf;
+		cmds[2] = 0;
+		n = 0;
 	}
-	memcpy(buf + n, cmds, a->ndw * sizeof(u32));
-	ret = odsy_uport_submit(odsy, buf, n + a->ndw, &seq);
+	ret = odsy_uport_submit(odsy, cmds + n, 3 - n + a->ndw, &seq);
 	if (ret)
 		goto out_unlock;
 	odsy->cur_ctx = ctx ? ctx->id : 0;
@@ -375,7 +383,6 @@ out:
 			drm_gem_object_put(objs[i]);
 	kvfree(objs);
 	kvfree(handles);
-	kvfree(buf);
 	kvfree(restore);
 	kvfree(cmds);
 	if (draw)

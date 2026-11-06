@@ -17,8 +17,12 @@
 #include "odyssey_drv.h"
 
 static bool odsy_cfifo_poll = true;
-module_param_named(cfifo_poll, odsy_cfifo_poll, bool, 0444);
+module_param_named(cfifo_poll, odsy_cfifo_poll, bool, 0644);
 MODULE_PARM_DESC(cfifo_poll, "Wait for the command FIFO low water bit (+0x1064 bit 17, odysseyfb) every 32 words (default on)");
+
+static bool odsy_uport_poll;
+module_param_named(uport_poll, odsy_uport_poll, bool, 0644);
+MODULE_PARM_DESC(uport_poll, "Low water poll also on the flow-controlled user port, which IRIX clients write without: HEART flow control throttles (default off)");
 
 static bool odsy_qstore = true;
 module_param_named(qstore, odsy_qstore, bool, 0444);
@@ -45,7 +49,7 @@ static int odsy_wait_cfifo(struct odsy_device *odsy)
 {
 	int i;
 
-	if (!odsy_cfifo_poll)
+	if (!READ_ONCE(odsy_cfifo_poll))
 		return 0;
 	for (i = 0; i < 10000; i++) {
 		if (odsy_rd(odsy, ODSY_STATUS0) & ODSY_STATUS0_CFIFO_LW)
@@ -65,7 +69,7 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 
 	for (i = 0; i < n; i += CHUNK) {
 		ret = level ? odsy_poll_level(odsy, 0) : 0;
-		if (!ret)
+		if (!ret && (port != ODSY_USER_PORT || READ_ONCE(odsy_uport_poll)))
 			ret = odsy_wait_cfifo(odsy);
 		if (ret)
 			return ret;
@@ -127,6 +131,7 @@ int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n)
 		return odsy_kport_write(odsy, w, n);
 	if (raw_smp_processor_id() == odsy->fc_cpu && !preemptible())
 		return uport_fn(&uw);
+	odsy_stat(odsy, ODSY_ST_UPORT_XCPU, 1);
 	return work_on_cpu(odsy->fc_cpu, uport_fn, &uw);
 }
 

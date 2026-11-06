@@ -251,6 +251,7 @@ int odsy_trace_init(struct odsy_device *odsy)
 static const char * const odsy_stat_names[ODSY_ST_N] = {
 	"submits", "submit_words", "selects", "select_waits", "select_wait_ns",
 	"fence_waits", "fence_wait_ns", "xfers_to_board", "xfers_to_host", "xfer_bytes",
+	"uport_xcpu",
 };
 
 static int odsy_stats_show(struct seq_file *m, void *unused)
