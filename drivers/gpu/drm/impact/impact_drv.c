@@ -519,6 +519,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
 	if (!p->mmio)
 		return -ENOMEM;
+	impact_widget_save(p);
 	p->cfifo = chip->cfifo_vendor && vendor_port ? chip->cfifo_vendor : chip->cfifo;
 
 	mutex_init(&p->hw_lock);
@@ -542,6 +543,14 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 	p->did0_probe = p->did0_mode;
 
+	/* ge_reset=1: mgrasInitBoard's MgrasReset and the raster back end before anything else */
+	if (impact_ge_reset && chip->xio) {
+		PROBE_STEP("board reset + raster back end");
+		mutex_lock(&p->hw_lock);
+		if (!impact_board_reset(p))
+			impact_raster_init(p, true);
+		mutex_unlock(&p->hw_lock);
+	}
 	PROBE_STEP("vc3 cursor reset");
 	impact_vc3_cursor_reset(p);
 	PROBE_STEP("rss init");

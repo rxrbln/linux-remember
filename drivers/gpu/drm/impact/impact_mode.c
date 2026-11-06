@@ -234,12 +234,17 @@ int impact_mode_valid_timing(struct impact_device *p, const struct drm_display_m
 }
 
 /* MgrasSetTiming, MS §10; same scanout size as the PROM: X server path (no RDRAM change) */
-static int impact_set_timing(struct impact_device *p, const struct impact_mode_tables *t)
+/*
+ * full: after a board reset (ge_reset=1) as MgrasInitRasterBackend's boot
+ * MgrasSetTiming: RDRAM geometry and DIB pointers always, the kernel's DID
+ * frame tables 0x500/0x93e (MgrasInitVC3 writes them next) [T].
+ */
+static int impact_set_timing(struct impact_device *p, const struct impact_mode_tables *t, bool full)
 {
 	const struct impact_chip *c = p->chip;
 	const struct impact_vfc_out *o = &t->o;
 	u32 mhz = (t->pixclk + 500000) / 1000000;
-	bool xpath = t->width == p->width && t->height == p->height;
+	bool xpath = !full && t->width == p->width && t->height == p->height;
 	unsigned long flags;
 	u32 bad;
 	int ret;
@@ -277,8 +282,13 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 		drm_warn(&p->drm, "VC3 SRAM readback: %u mismatches\n", bad);
 
 	/* DID tables in the X server layout (RE-PHASE2 §1) for a new height */
-	if (!xpath)
+	if (full) {
+		p->did_frame[0] = 0x500;
+		p->did_frame[1] = 0x93e;
+		p->did_tables = false;
+	} else if (!xpath) {
 		impact_did_layout(p, t->height);
+	}
 	impact_vc3_write(p, IMP_VC3_SCANLEN, (t->width << 5) & 0xffff);
 	impact_vc3_write(p, IMP_VC3_DIDFRAME0, p->did_frame[0]);
 	impact_vc3_write(p, IMP_VC3_DIDFRAME1, p->did_frame[1]);
@@ -370,7 +380,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	t->height = m->vdisplay;
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL | (p->vc3_ctl & IMP_VC3_DCTL_RETRACE_IRQ);
 
-	ret = impact_set_timing(p, t);
+	ret = impact_set_timing(p, t, false);
 	if (ret) {
 		kfree(t);
 		return ret;
@@ -472,6 +482,29 @@ bool impact_mode_is_prom_state(struct impact_device *p, const struct drm_display
 	return impact_is_prom_mode(p, m) && !p->mode_tables;
 }
 
+/* MgrasInitRasterBackend's boot timing: the PROM mode in IRIX's built-in layout, full path; hw_lock held */
+int impact_mode_boot_timing(struct impact_device *p)
+{
+	struct impact_mode_tables *t = kzalloc_obj(*t);
+	struct drm_display_mode prom;
+	int ret = -ENOMEM;
+
+	impact_prom_mode(p, &prom);
+	if (t)
+		ret = impact_mode_compile(p, &prom, &t->o, true, true);
+	if (!ret) {
+		t->pixclk = prom.clock * 1000;
+		t->width = prom.hdisplay;
+		t->height = prom.vdisplay;
+		p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
+		ret = impact_set_timing(p, t, true);
+	}
+	kfree(t);
+	impact_mode_fini(p);
+	p->drb_draw = impact_mode_prom_drb(p);
+	return ret;
+}
+
 /* Back to the PROM timing in IRIX's built-in layout before unload; hw_lock held */
 void impact_mode_restore(struct impact_device *p)
 {
@@ -487,7 +520,7 @@ void impact_mode_restore(struct impact_device *p)
 		t->width = prom.hdisplay;
 		t->height = prom.vdisplay;
 		p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
-		impact_set_timing(p, t);
+		impact_set_timing(p, t, false);
 	}
 	kfree(t);
 	impact_mode_fini(p);

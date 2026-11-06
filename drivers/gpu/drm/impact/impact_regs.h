@@ -187,6 +187,9 @@
 #define IMP_DMACTRL_FROM_RSS(s)		(0xb9u | ((s) << 1))
 
 /* Kernel port (+0x130400): DMA translation tables per selector s */
+/* HQ second config (0x11008 / GIO 0x50114): write-only upper half, never read-modify-write [T] */
+#define IMP_HQ_CFG1_RUN			0x765b900fu
+
 #define IMP_KP_TXBASE(s)		(0x00482008u | ((s) << 9))
 #define IMP_KP_TXMAX(s)			(0x00483004u + ((s) << 8))
 #define IMP_KP_PGBITS(s)		(0x00482b04u + ((s) << 8))

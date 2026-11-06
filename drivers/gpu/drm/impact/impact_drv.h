@@ -255,7 +255,8 @@ struct impact_device {
 	u32 did_mode;		/* default XMAP mode word of client DIDs */
 	u32 did0_mode;		/* XMAP mode word written for DID 0, 0: the PROM's */
 	u32 did0_probe;		/* did0_mode at probe, restored on unload */
-	u8 cursor_ctl;		/* VC3 reg 0x1d as last written */
+	u16 cursor_ctl;		/* VC3 reg 0x1d as last written */
+	u32 widget_ctrl;	/* Octane: widget control word (+0x20) before any reset */
 	u32 dib_topscan;	/* XMAP DIB index 4 of the mode */
 	bool cmap;		/* CMAP writes enabled (cmap=1) */
 	u64 did_stack;		/* DID_SET count, stacking order of overlaps */
@@ -448,6 +449,7 @@ u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);
 bool impact_mode_is_prom_state(struct impact_device *p, const struct drm_display_mode *m);
 void impact_mode_restore(struct impact_device *p);
+int impact_mode_boot_timing(struct impact_device *p);
 void impact_fw_restore(struct impact_device *p);
 struct drm_color_lut;
 void impact_set_gamma(struct impact_device *p, const struct drm_color_lut *lut, u32 n);
@@ -468,7 +470,16 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
 void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now);
 
+/* impact_reset.c: Octane board reset and raster back end (ge_reset=1) */
+extern bool impact_ge_reset;
+void impact_widget_save(struct impact_device *p);
+void impact_dcb_ctrl(struct impact_device *p);
+int impact_board_reset(struct impact_device *p);
+int impact_raster_init(struct impact_device *p, bool board);
+
 /* impact_ge.c */
+void impact_hq_init(struct impact_device *p);
+int impact_init_rss_send(struct impact_device *p);
 int impact_ge_init(struct impact_device *p);
 void impact_ge_fini(struct impact_device *p);
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);

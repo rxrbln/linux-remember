@@ -158,6 +158,38 @@ static const struct {
 	{ 0x001a6804, 0x00000000 },
 };
 
+/* MgrasInitRSS's 110 FIFO words (§2.3 [T]); IP22 by PIO after CFIFO level 0 [S].  hw_lock held. */
+int impact_init_rss_send(struct impact_device *p)
+{
+	u32 w1 = p->width - 1, h1 = p->height - 1, i;
+	int ret;
+
+	if (p->rss_pio) {
+		ret = impact_wait_fifo_empty(p);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(impact_init_rss); i++) {
+		u32 v = impact_init_rss[i].val;
+
+		if (!(i % 16) && !p->rss_pio) {
+			ret = impact_wait_fifo(p, 32);
+			if (ret)
+				return ret;
+		}
+		if (impact_init_rss[i].sz == SZ_W1)
+			v = w1;
+		else if (impact_init_rss[i].sz == SZ_H1)
+			v = h1;
+		else if (impact_init_rss[i].sz == SZ_WH1)
+			v = w1 << 16 | h1;
+		else if (impact_init_rss[i].sz == SZ_TRAM && p->tram_mb == 4)
+			v |= 0x40;	/* 4 MiB TRAM (MgrasInitRSS 0x6440 [S], T 0x40440) */
+		impact_rss_set(p, impact_init_rss[i].hdr, v);
+	}
+	return 0;
+}
+
 /*
  * GFX_START after a PROM boot (MgrasStart, kbringup-1ge/2ge [T]):
  * 0xff04 {GEs} and 0x8c04 {RSS >> 1}, HQ control 0x41084 | GEs, the switch to the idle
@@ -173,7 +205,6 @@ static const struct {
 static int impact_ge_start(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
-	u32 w1 = p->width - 1, h1 = p->height - 1, i;
 	int ret;
 
 	/* IP30: HEART flow attach writes the credit token, 0x40068 = 0 (3D §3.3.2 [T value 0x10c0]) */
@@ -204,29 +235,13 @@ static int impact_ge_start(struct impact_device *p)
 	impact_fifo_tok(p, 0xf200);
 	impact_trace(p, "ge start: f400/ff04/f200 sent", true);
 
-	if (p->rss_pio) {
-		ret = impact_wait_fifo_empty(p);
-		if (ret)
-			return ret;
-	}
-	for (i = 0; i < ARRAY_SIZE(impact_init_rss); i++) {
-		u32 v = impact_init_rss[i].val;
-
-		if (!(i % 16) && !p->rss_pio) {
-			ret = impact_wait_fifo(p, 32);
-			if (ret)
-				return ret;
-		}
-		if (impact_init_rss[i].sz == SZ_W1)
-			v = w1;
-		else if (impact_init_rss[i].sz == SZ_H1)
-			v = h1;
-		else if (impact_init_rss[i].sz == SZ_WH1)
-			v = w1 << 16 | h1;
-		else if (impact_init_rss[i].sz == SZ_TRAM && p->tram_mb == 4)
-			v |= 0x40;	/* 4 MiB TRAM (MgrasInitRSS 0x6440 [S], T 0x40440) */
-		impact_rss_set(p, impact_init_rss[i].hdr, v);
-	}
+	/* MgrasInitRasterBackend: after a board reset all of it, else MgrasInitRSS only (PROM state [I]) */
+	if (impact_ge_reset && c->xio)
+		impact_raster_init(p, false);
+	else
+		ret = impact_init_rss_send(p);
+	if (ret)
+		return ret;
 	ret = impact_wait_fifo(p, 2);
 	if (!ret)
 		impact_fifo_cmd(p, imp_cmd(0x000a0704, 0));
@@ -318,20 +333,34 @@ int impact_ge_manager_texmode(struct impact_device *p)
  * marks, 0x5010c/0x50108/0x50110, FIFO 0x000c0004 {0xe00}, 0x5000c/0x50014
  * = -1, 0x50010 = 0x0011000f, 0x5001c = -1.
  */
+/* MgrasInitHQ on IP30 (3D §3.3.2 [T]); hw_lock held */
+void impact_hq_init(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+	int i;
+
+	imp_wr32(p, c->hq_cfg0, 0x108c | (p->num_ge & 3));
+	imp_wr32(p, c->hq_cfg1, IMP_HQ_CFG1_RUN);
+	for (i = 0; i < 6; i++)
+		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
+	imp_wr32(p, c->r60008, 2);
+	if (!impact_wait_fifo(p, 2))
+		impact_fifo_cmd(p, imp_cmd(0x000c0004, 0xe00));
+	imp_wr32(p, c->intr_ack, 0xffffffff);
+	imp_wr32(p, c->r11038, 0xffffffff);
+	imp_wr32(p, c->r11030, 0x0011000f);
+	imp_wr32(p, c->intr_disable, 0xffffffff);
+	imp_wr32(p, c->r11058, 0xffffffff);
+}
+
 static void impact_ge_initialize(struct impact_device *p)
 {
-	/* MgrasInitDCBctrl on IP30 (3D §3.3.2 [T]) */
-	static const u32 dcb[][2] = {
-		{ 0x061048, 0x1090 }, { 0x061008, 0x1088 }, { 0x061040, 0x210a }, { 0x061028, 0x108c },
-		{ 0x061020, 0x108c }, { 0x061018, 0x108c }, { 0x061030, 0x1084 }, { 0x061038, 0x318c },
-		{ 0x011088, 0x068f }, { 0x060008, 2 }, { 0x061078, 0x14a58 },
-	};
 	const struct impact_chip *c = p->chip;
 	int i;
 
 	if (!c->xio) {
 		imp_wr32(p, c->hq_cfg0, 0x7e8c | (p->num_ge & 3));
-		imp_wr32(p, c->hq_cfg1, 0x765b900f);
+		imp_wr32(p, c->hq_cfg1, IMP_HQ_CFG1_RUN);
 		for (i = 0; i < 6; i++)
 			imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
 		imp_wr32(p, IMP3_HQ_5010C, 2);
@@ -344,23 +373,13 @@ static void impact_ge_initialize(struct impact_device *p)
 		imp_wr32(p, c->intr_disable, 0xffffffff);
 		return;
 	}
-	/* MgrasInitHQ (3D §3.3.2 [T]) */
-	imp_wr32(p, c->hq_cfg0, 0x108c | (p->num_ge & 3));
-	imp_wr32(p, c->hq_cfg1, 0x765b900f);
-	for (i = 0; i < 6; i++)
-		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
-	imp_wr32(p, c->r60008, 2);
-	if (!impact_wait_fifo(p, 2))
-		impact_fifo_cmd(p, imp_cmd(0x000c0004, 0xe00));
-	imp_wr32(p, c->intr_ack, 0xffffffff);
-	imp_wr32(p, c->r11038, 0xffffffff);
-	imp_wr32(p, c->r11030, 0x0011000f);
-	imp_wr32(p, c->intr_disable, 0xffffffff);
-	imp_wr32(p, c->r11058, 0xffffffff);
+	/* GFX_INITIALIZE starts with MgrasReset (ge_reset=1), then MgrasInitHQ [T] */
+	if (impact_ge_reset && c->xio && impact_board_reset(p))
+		drm_warn(&p->drm, "GFX_INITIALIZE: board reset failed\n");
+	impact_hq_init(p);
 	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
 	impact_dma_restart(p);
-	for (i = 0; i < ARRAY_SIZE(dcb); i++)
-		imp_wr32(p, dcb[i][0], dcb[i][1]);
+	impact_dcb_ctrl(p);
 	imp_wr32(p, IMP4_HQ_FC_ENABLE, 0);
 	imp_wr32(p, c->intr_mask, 0x3008a200);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
@@ -526,7 +545,7 @@ static int impact_ge11_run(struct impact_device *p, const struct firmware *fw, u
 static void impact_ge11_peek(struct impact_device *p, const struct firmware *fw, u32 g, u32 a, u32 d)
 {
 	const struct impact_chip *c = p->chip;
-	u32 v[6], i;
+	u32 v[6], i, cfg0;
 
 	if (impact_ge11_w(p, a, 0x40038) || impact_ge11_w(p, d, 0xd1))
 		goto stalled;
@@ -535,10 +554,14 @@ static void impact_ge11_peek(struct impact_device *p, const struct firmware *fw,
 	imp_wr32(p, a, 0x200000);
 	if (impact_ge11_w(p, a, 0x80000001))
 		goto stalled;
+	/* mgras_hqlook sets HQ config bit 7 around reads of the GE port block [S] */
+	cfg0 = imp_rd32(p, c->hq_cfg0);
+	imp_wr32(p, c->hq_cfg0, cfg0 | 0x80);
 	for (i = 0; i < 3; i++) {
 		v[2 * i] = imp_rd32(p, c->ge_readback);
 		v[2 * i + 1] = imp_rd32(p, c->ge_readback - 4);
 	}
+	imp_wr32(p, c->hq_cfg0, cfg0);
 	drm_info(&p->drm, "ge_peek GE%u: %08x %08x / %08x %08x / %08x %08x (image %08x %08x %08x)\n",
 		 g, v[0], v[1], v[2], v[3], v[4], v[5], impact_ge11_word(fw, 0, 0),
 		 impact_ge11_word(fw, 0, 1), impact_ge11_word(fw, 0, 2));
@@ -552,14 +575,17 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 {
 	const struct impact_chip *c = p->chip;
 	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), g, i, a, d;
+	/* the second config reads back its low half only (0x900f on the MXI): constants as IRIX */
+	const u32 c2 = IMP_HQ_CFG1_RUN;
 	int failed = 0, ret = 0, bad;
 
+	drm_info(&p->drm, "GE11 download: HQ config 0x%08x, companion 0x%08x as found\n", cfg0, cfg1);
 	for (g = 0; g < min(p->num_ge, 2u) && !ret; g++) {
 		a = c->ge_ucode_addr + 8 * g;
 		d = c->ge_ucode_data + 8 * g;
 		imp_wr32(p, c->hq_cfg0, ((cfg0 | 8) & ~0x30) | (2 + g) << 4);
 		imp_rd32(p, c->hq_cfg0);
-		imp_wr32(p, c->hq_cfg1, cfg1 | 0x40);
+		imp_wr32(p, c->hq_cfg1, c2 | 0x40);
 		udelay(25);
 		ret = impact_ge11_w(p, a, 0x00200000);
 		for (i = 0; i < fw->size / 4 && !ret; i++)
@@ -596,7 +622,7 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 		if (ge_start)
 			ret = impact_ge11_run(p, fw, a, d, x);
 	}
-	imp_wr32(p, c->hq_cfg1, cfg1);
+	imp_wr32(p, c->hq_cfg1, c2);
 	imp_wr32(p, c->hq_cfg0, cfg0);
 	return ret ?: failed;
 }
@@ -794,7 +820,7 @@ static int impact_ge_hq3_wait(struct impact_device *p, u32 bit, const char *what
 static int impact_ge_switch_gio(struct impact_device *p, u32 slot, const u32 w[63])
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1);
+	u32 cfg0 = imp_rd32(p, c->hq_cfg0);
 	u32 en = imp_rd32(p, c->intr_mask), r10 = imp_rd32(p, IMP3_HQ_50010), v, i;
 	ktime_t end = ktime_add_ms(ktime_get(), 100);
 	int ret = 0;
@@ -830,7 +856,7 @@ static int impact_ge_switch_gio(struct impact_device *p, u32 slot, const u32 w[6
 	ret = impact_ge_hq3_wait(p, BIT(19), "save");
 	imp_wr32(p, c->intr_mask, BIT(6));
 	imp_wr32(p, c->intr_disable, 0xffffffbf);
-	imp_wr32(p, c->hq_cfg1, cfg1);
+	imp_wr32(p, c->hq_cfg1, IMP_HQ_CFG1_RUN);
 	for (i = 0; i < 63 && !ret; i++) {
 		end = ktime_add_ms(ktime_get(), 10);
 		for (;;) {
@@ -889,12 +915,11 @@ static int impact_ge_hq4_wait(struct impact_device *p, u32 bit, const char *what
 static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[63], u32 flag)
 {
 	const struct impact_chip *c = p->chip;
-	u32 cfg0, cfg1, en, r30, r50, i;
+	u32 cfg0, en, r30, r50, i;
 	int ret;
 
 	imp_wr32(p, c->intr_ack, 0x80);
 	cfg0 = imp_rd32(p, c->hq_cfg0);
-	cfg1 = imp_rd32(p, c->hq_cfg1);
 	en = imp_rd32(p, c->intr_mask);
 	r30 = imp_rd32(p, c->r11030);
 	r50 = imp_rd32(p, IMP4_HQ_FC_ENABLE);
@@ -906,7 +931,7 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	imp_wr32(p, c->r11058, 0xffffffef);
 	imp_wr32(p, c->ctxsw_port, 0x4fc);
 	impact_ge_hq4_wait(p, BIT(19), "save");
-	imp_wr32(p, c->hq_cfg1, cfg1);
+	imp_wr32(p, c->hq_cfg1, IMP_HQ_CFG1_RUN);
 	ret = impact_wait_fifo(p, 63);
 	for (i = 0; i < 63 && !ret; i++)
 		impact_fifo_w32(p, 0, w[i]);
