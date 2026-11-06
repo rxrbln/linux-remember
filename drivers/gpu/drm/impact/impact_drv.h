@@ -120,6 +120,8 @@ struct impact_bo {
 	struct drm_gem_shmem_object base;	/* first: shmem frees by this pointer */
 	u64 id;
 	atomic64_t last_seq;
+	atomic64_t write_seq;	/* IP28: last job writing it, U64_MAX while one is built */
+	atomic64_t synced_seq;	/* IP28: last writing job retired and synced for the CPU */
 	bool board;
 	u16 x, y, width, height;
 	u32 bank, did;
@@ -193,6 +195,7 @@ struct impact_device {
 	u32 ge_rev;		/* GE revision (ge_rev=), 0: unknown */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
+	bool spec_unmap;	/* IP28: zap user mappings of objects the board writes */
 	int gio_slot;		/* GIO slot (0 graphics, 1 expansion), -1: XIO */
 	int gio_irq;		/* the slot's GIO level 1 line (gio_device irq) */
 	bool rss_pio;		/* IP22: kernel RSS set-up by PIO at rss + 4 * reg */
@@ -378,6 +381,8 @@ int impact_dma_flag_wait(struct impact_device *p);
 
 /* impact_gem.c */
 struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t size);
+void impact_gem_module_init(void);
+void impact_bo_spec_unmap(struct impact_device *p, struct drm_gem_object *obj);
 bool impact_bo_is_board(struct drm_gem_object *obj);
 int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file);

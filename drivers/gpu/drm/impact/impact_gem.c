@@ -11,6 +11,7 @@
 
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_print.h>
 #include <drm/drm_vma_manager.h>
 
 #include "impact_drv.h"
@@ -28,6 +29,63 @@ struct impact_tex {
 	u64 tag;			/* deferred: retire seq before reuse */
 };
 
+/*
+ * IP28 (R10000, non-coherent): a cached CPU mapping of memory the board
+ * writes may be filled or written back speculatively during the DMA.  As
+ * IRIX's unmaptlb_range, the submission zaps the user mappings of objects
+ * it writes, and the fault path waits until the writing job has retired
+ * and its pages were synced for the CPU.  The mappings stay cached:
+ * uncached ones would make every CPU access to readback data slow and
+ * IRIX keeps them cached too; MIPS has no write-combining.
+ */
+#define IMPACT_FAULT_WAIT_MS	2000
+
+static struct vm_operations_struct impact_spec_vm_ops;
+
+static bool impact_bo_cpu_ready(struct impact_bo *bo)
+{
+	return atomic64_read(&bo->synced_seq) >= atomic64_read(&bo->write_seq);
+}
+
+static vm_fault_t impact_spec_fault(struct vm_fault *vmf)
+{
+	struct drm_gem_object *obj = vmf->vma->vm_private_data;
+	struct impact_device *p = to_impact(obj->dev);
+	struct impact_bo *bo = to_impact_bo(obj);
+
+	if (!wait_event_timeout(p->fence_wq, impact_bo_cpu_ready(bo),
+				msecs_to_jiffies(IMPACT_FAULT_WAIT_MS)))
+		drm_warn_once(&p->drm, "mapping a buffer the board may still write\n");
+	return drm_gem_shmem_vm_ops.fault(vmf);
+}
+
+static const struct drm_gem_object_funcs impact_spec_funcs = {
+	.free = drm_gem_shmem_object_free,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = drm_gem_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = drm_gem_shmem_object_mmap,
+	.vm_ops = &impact_spec_vm_ops,
+};
+
+void impact_gem_module_init(void)
+{
+	impact_spec_vm_ops = drm_gem_shmem_vm_ops;
+	impact_spec_vm_ops.fault = impact_spec_fault;
+}
+
+/* Before the job that writes obj is emitted; hw_lock held */
+void impact_bo_spec_unmap(struct impact_device *p, struct drm_gem_object *obj)
+{
+	if (!p->spec_unmap || impact_bo_is_board(obj))
+		return;
+	atomic64_set(&to_impact_bo(obj)->write_seq, U64_MAX);
+	drm_vma_node_unmap(&obj->vma_node, obj->dev->anon_inode->i_mapping);
+}
+
 struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t size)
 {
 	struct impact_device *p = to_impact(drm);
@@ -36,6 +94,8 @@ struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t s
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
 	bo->id = atomic64_inc_return(&p->bo_ids);
+	if (p->spec_unmap)
+		bo->base.base.funcs = &impact_spec_funcs;
 	return &bo->base.base;
 }
 

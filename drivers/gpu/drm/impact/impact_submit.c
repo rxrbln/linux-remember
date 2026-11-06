@@ -630,6 +630,9 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	mutex_lock(&p->hw_lock);
 	if (p->hung && impact_is_idle(p))
 		p->hung = false;
+	for (i = 0; i < job->nr_objs; i++)
+		if (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE)
+			impact_bo_spec_unmap(p, job->objs[i].obj);
 	for (i = 1; i <= IMPACT_DATA_SELECTORS && !ret; i++) {
 		struct impact_bo *bo;
 
@@ -655,10 +658,17 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
 		imp_wr32(p, p->chip->flags, 0x00100000);	/* glFlush (3D §4.7) */
 
-	args->seq = impact_fence_emit(p, job);
-	atomic64_set(&f->last_seq, args->seq);
-	for (i = 0; i < job->nr_objs; i++)
+	/* the job may retire and be freed once emitted: its objects first (seq_emitted under hw_lock) */
+	args->seq = p->seq_emitted + 1;
+	for (i = 0; i < job->nr_objs; i++) {
 		atomic64_set(&to_impact_bo(job->objs[i].obj)->last_seq, args->seq);
+		if (p->spec_unmap && (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE))
+			atomic64_set(&to_impact_bo(job->objs[i].obj)->write_seq, args->seq);
+	}
+	impact_fence_emit(p, job);
+	atomic64_set(&f->last_seq, args->seq);
+	if (p->spec_unmap)
+		wake_up_all(&p->fence_wq);
 	job = NULL;
 	mutex_unlock(&p->hw_lock);
 	if (ret)

@@ -233,6 +233,8 @@ static void impact_free_job(struct impact_device *p, struct impact_job *job)
 		    to_impact_bo(obj)->base.sgt)
 			dma_sync_sgtable_for_cpu(p->dev, to_impact_bo(obj)->base.sgt,
 						 DMA_BIDIRECTIONAL);
+		if ((job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE) && !impact_bo_is_board(obj))
+			atomic64_set(&to_impact_bo(obj)->synced_seq, job->seq);
 		drm_gem_object_put(obj);
 	}
 	kfree(job);
@@ -251,6 +253,8 @@ static void impact_retire_work(struct work_struct *work)
 
 	list_for_each_entry_safe(job, tmp, &done, node)
 		impact_free_job(p, job);
+	if (p->spec_unmap)
+		wake_up_all(&p->fence_wq);
 }
 
 /* Called under hw_lock after the job's words are completely in the FIFO */

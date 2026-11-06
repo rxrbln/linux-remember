@@ -434,6 +434,7 @@ static int impact_probe(struct device *dev, const struct impact_chip *chip,
 	p->chip = chip;
 	p->noncoherent = noncoherent;
 	p->gio_slot = gio_slot;
+	p->spec_unmap = noncoherent && IS_ENABLED(CONFIG_SGI_IP28);
 	p->gio_irq = gio_irq;
 	p->rss_pio = gio_slot >= 0 && IS_ENABLED(CONFIG_SGI_IP22);
 	/* MgrasInitHQ: IP28 0x20, IP22 0x24, - 2 * ip22_bufpio_adjustment when > 0 [T/S] */
@@ -605,6 +606,7 @@ static int __init impact_init(void)
 
 	if (drm_firmware_drivers_only())
 		return -ENODEV;
+	impact_gem_module_init();
 	ret = platform_driver_register(&impact_xio_driver);
 	if (ret)
 		return ret;
