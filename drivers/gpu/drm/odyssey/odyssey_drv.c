@@ -247,11 +247,10 @@ static int odsy_probe(struct platform_device *pdev)
 	odsy->mmio = devm_ioremap(&pdev->dev, IP30_SWIN_BASE(odsy->widget), ODSY_MAP_SIZE);
 	if (!odsy->mmio)
 		return -ENOMEM;
-	if (odsy->fc) {
-		odsy->heart = devm_ioremap(&pdev->dev, IP30_HEART_BASE, IP30_HEART_SIZE);
-		if (!odsy->heart)
-			return -ENOMEM;
-	}
+	/* also without flow control: odsyInitCfifo reads HEART_STATUS */
+	odsy->heart = devm_ioremap(&pdev->dev, IP30_HEART_BASE, IP30_HEART_SIZE);
+	if (!odsy->heart)
+		return -ENOMEM;
 	ret = odsy_identify(odsy);
 	if (!ret)
 		ret = odsy_trace_init(odsy);
