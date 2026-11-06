@@ -19,6 +19,10 @@
 
 #include "impact_drv.h"
 
+#ifdef CONFIG_SGI_IP30
+#include <asm/sgi/heart.h>
+#endif
+
 bool impact_ge_reset;
 module_param_named(ge_reset, impact_ge_reset, bool, 0444);
 MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe and before the GE download, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses] (default off)");
@@ -728,3 +732,82 @@ int impact_raster_init(struct impact_device *p, bool board)
 	p->cursor_ctl = 0xfffc;
 	return ret;
 }
+
+#ifdef CONFIG_SGI_IP30
+/*
+ * HEART flow control of the board's user port, as IRIX's gfx_flow_init /
+ * gfx_flow_alloc / gfx_flow_pipe_head_init (GFX_INITIALIZE) and
+ * gfx_flow_attach_me / detach_me (MgrasStart, MgrasCtxsw) [T emu values]:
+ * FC mode 0x45, clear ISR bits 1 and 2, timer limit 0x3e8, FC0 credits
+ * 0x80, FC0 address 0x00880f00 << 32 | the widget's +0x020400, then mode |
+ * 0x100 (CPU 0 attached); detach writes mode 0xc00.  The IMR bits of the
+ * flow-control interrupts (HEART L0 1/2) stay Linux's: IRIX's IMR
+ * read-modify-writes are not ported.  The FIFO writer must run on CPU 0
+ * while attached.
+ */
+static struct ip30_heart_regs __iomem *impact_heart(void)
+{
+	return HEART_XKPHYS_BASE;
+}
+
+static void impact_heart_wr(u64 __iomem *r, u64 v)
+{
+	IMP_MT('H', 8, (u32)((unsigned long)r - (unsigned long)HEART_XKPHYS_BASE), v);
+	heart_write(v, r);
+}
+
+static u64 impact_heart_rd(u64 __iomem *r)
+{
+	u64 v = heart_read(r);
+
+	IMP_MT('G', 8, (u32)((unsigned long)r - (unsigned long)HEART_XKPHYS_BASE), v);
+	return v;
+}
+
+void impact_fc_attach(struct impact_device *p)
+{
+	struct ip30_heart_regs __iomem *h = impact_heart();
+	u64 addr = 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
+
+	impact_heart_wr(&h->fc_addr[0], addr);
+	impact_heart_wr(&h->fc_credit_cnt[0], 0x80);
+	impact_heart_wr(&h->fc_mode, impact_heart_rd(&h->fc_mode) | 0x100);
+}
+
+void impact_fc_init(struct impact_device *p)
+{
+	struct ip30_heart_regs __iomem *h = impact_heart();
+	u64 addr = 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
+
+	impact_heart_wr(&h->fc_mode, 0x45);
+	impact_heart_wr(&h->clear_isr, 2);
+	impact_heart_wr(&h->clear_isr, 4);
+	impact_heart_wr(&h->fc_timer_limit, 0x3e8);
+	impact_heart_wr(&h->fc_credit_cnt[0], 0x80);
+	impact_heart_wr(&h->fc_addr[0], addr);
+	impact_heart_wr(&h->fc_mode, impact_heart_rd(&h->fc_mode) | 0x100);
+	p->fc_on = true;
+}
+
+void impact_fc_detach(struct impact_device *p)
+{
+	struct ip30_heart_regs __iomem *h = impact_heart();
+
+	if (!p->fc_on)
+		return;
+	impact_heart_rd(&h->fc_mode);
+	impact_heart_wr(&h->fc_mode, 0xc00);
+}
+#else
+void impact_fc_init(struct impact_device *p)
+{
+}
+
+void impact_fc_attach(struct impact_device *p)
+{
+}
+
+void impact_fc_detach(struct impact_device *p)
+{
+}
+#endif

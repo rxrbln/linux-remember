@@ -135,9 +135,21 @@ static void impact_irq_route(struct impact_device *p, const u32 vec[4])
 	imp_wr32(p, IMP4_WID_INTDEST_LOWER, lo);
 }
 
+/*
+ * MgrasSetHQ4IntrVectors as GFX_INITIALIZE runs it unconditionally [T
+ * sequence]: with irq=1 the HEART vectors, else vector 0 to HEART (IRIX's
+ * real target; the emulator's 0 destination is a model value) [I].
+ */
+void impact_irq_vectors(struct impact_device *p)
+{
+	static const u32 none[4];
+
+	impact_irq_route(p, p->irq_ok ? p->irq_vec : none);
+}
+
 int impact_irq_init(struct impact_device *p)
 {
-	u32 vec[4];
+	u32 *vec = p->irq_vec;
 	int i, ret;
 
 	for (i = 0; i < 4; i++)
@@ -188,6 +200,10 @@ void impact_irq_fini(struct impact_device *p)
 	p->irq_ok = false;
 }
 #else
+void impact_irq_vectors(struct impact_device *p)
+{
+}
+
 int impact_irq_init(struct impact_device *p)
 {
 	int i;

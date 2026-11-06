@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
@@ -222,8 +223,9 @@ static int impact_ge_start(struct impact_device *p)
 			return ret;
 		}
 	}
-	/* IP30: HEART flow attach writes the credit token, 0x40068 = 0 (3D §3.3.2 [T value 0x10c0]) */
+	/* IP30: gfx_flow_attach_me, then the credit token, 0x40068 = 0 (3D §3.3.2 [T value 0x10c0]) */
 	if (c->xio) {
+		impact_fc_attach(p);
 		imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | 0x10c0);
 		imp_wr32(p, IMP4_FLOW_40068, 0);
 	}
@@ -396,15 +398,15 @@ static void impact_ge_initialize(struct impact_device *p)
 		p->board_dead = true;
 		return;
 	}
-	/* IRIX's GFX_INITIALIZE goes on with MgrasInitHQ; GatherInfo's board accesses (XMAP config, RE read) here too [I] */
-	if (impact_ge_reset && c->xio && !ge_once)
-		impact_gather_info(p);
 	impact_hq_init(p, p->num_ge);
 	/* MgrasInitDMA, MgrasInitDCBctrl, then MgrasInitialize's enables and flow registers [T] */
 	impact_dma_restart(p);
 	impact_dcb_ctrl(p);
+	/* MgrasSetHQ4IntrVectors, the enables, the HEART flow set-up (3D §3.3.2 [T order]) */
+	impact_irq_vectors(p);
 	imp_wr32(p, IMP4_HQ_FC_ENABLE, 0);
 	imp_wr32(p, c->intr_mask, 0x3008a200);
+	impact_fc_init(p);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
 	imp_wr32(p, IMP4_FLOW_40078, 0x64);
 	imp_wr32(p, IMP4_FLOW_40070, 0x10c0);
@@ -708,13 +710,37 @@ static int impact_ge_probe(struct impact_device *p)
 	return v & 0xff;
 }
 
+static int impact_ge_init_hw(struct impact_device *p);
+
+static long impact_ge_init_fn(void *arg)
+{
+	return impact_ge_init_hw(arg);
+}
+
+/*
+ * On IP30 the user port is HEART flow-controlled for CPU 0 from GFX_INITIALIZE
+ * on (fc_mode 0x100): the whole GE bring-up runs there, and the flow control
+ * is detached afterwards so the driver's later FIFO writes may come from any
+ * CPU [I].
+ */
+int impact_ge_init(struct impact_device *p)
+{
+	int ret;
+
+	if (!p->chip->xio || !cpu_online(0))
+		return impact_ge_init_hw(p);
+	ret = work_on_cpu(0, impact_ge_init_fn, p);
+	impact_fc_detach(p);
+	return ret;
+}
+
 /* ge=1 will load the GE (and with ge_reset=1 reset the board itself) */
 bool impact_ge_wanted(struct impact_device *p)
 {
 	return ge && p->chip->ge && p->num_ge;
 }
 
-int impact_ge_init(struct impact_device *p)
+static int impact_ge_init_hw(struct impact_device *p)
 {
 	const struct firmware *hq = NULL, *ge11 = NULL, *u = NULL;
 	const char *set;
@@ -992,8 +1018,11 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 		impact_ge_hq4_wait(p, BIT(28), "restore");
 
 	imp_wr32(p, IMP4_FLOW_40068, 1);
+	imp_rd32(p, 0);
+	impact_fc_detach(p);
 	imp_rd32(p, c->fifostatus);
 	imp_wr32(p, IMP4_FLOW_40080, 0);
+	impact_fc_attach(p);
 	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | 0x10c0);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
 	imp_wr32(p, c->intr_disable, 0xffffffff);

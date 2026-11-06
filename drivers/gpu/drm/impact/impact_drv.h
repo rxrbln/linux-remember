@@ -207,7 +207,8 @@ struct impact_device {
 	bool dma_flag_ok;
 	bool dma_wr_pending;
 	bool was_reset;		/* board reset by the driver: no RE sync (status bit 0) waits */
-	bool board_dead;	/* reset bring-up failed: leave the board alone */	/* host->board DMA started, its done flag not seen yet */
+	bool board_dead;	/* reset bring-up failed: leave the board alone */
+	bool fc_on;		/* HEART flow control set up for the user port */	/* host->board DMA started, its done flag not seen yet */
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -269,6 +270,7 @@ struct impact_device {
 	u32 did_moded;		/* DIDs with the GL window mode word */
 
 	int irq[4];		/* HEART vectors: general, low water, retrace, error */
+	u32 irq_vec[4];		/* their HEART interrupt numbers */
 	atomic_t hq_seen;	/* HQ status bits the irq=1 handler took (context switch waits) */
 	bool irq_ok;
 };
@@ -447,6 +449,7 @@ void impact_did_screen_format(struct impact_device *p, u32 format);
 int impact_irq_init(struct impact_device *p);
 void impact_irq_fini(struct impact_device *p);
 void impact_irq_retrace_enable(struct impact_device *p, bool on);
+void impact_irq_vectors(struct impact_device *p);
 
 /* impact_gio.c: HPC3 and GIO interrupts of Indigo2 boards */
 #ifdef IMPACT_GIO
@@ -501,6 +504,9 @@ void impact_widget_save(struct impact_device *p);
 void impact_dcb_ctrl(struct impact_device *p);
 int impact_board_reset(struct impact_device *p);
 void impact_gather_info(struct impact_device *p);
+void impact_fc_init(struct impact_device *p);
+void impact_fc_attach(struct impact_device *p);
+void impact_fc_detach(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */
