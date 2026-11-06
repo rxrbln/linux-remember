@@ -42,14 +42,18 @@ MODULE_FIRMWARE("sgi/mgras/hq3_revB_HQ4.u");
  * _revB_HQ4; 0/1 _revB with a GE revision > 1, plain otherwise and always
  * for 2 GE + 1 RSS.  The .u carries the matching config_args (§6.5).
  */
-static const char *impact_ge_set(struct impact_device *p)
+static u32 impact_ge_set(struct impact_device *p)
 {
 	if (p->board_class >= 2)
-		return "_revB_HQ4";
+		return IMPACT_UCODE_REVB_HQ4;
 	if (p->ge_rev > 1 && !(p->num_ge == 2 && p->num_rss == 1))
-		return "_revB";
-	return "";
+		return IMPACT_UCODE_REVB;
+	return IMPACT_UCODE_PLAIN;
 }
+
+static const char * const impact_ge_set_name[] = {
+	[IMPACT_UCODE_PLAIN] = "", [IMPACT_UCODE_REVB] = "_revB", [IMPACT_UCODE_REVB_HQ4] = "_revB_HQ4",
+};
 
 /*
  * gfxinit config_args from the first 0x82c bytes of the .u (3D §3.5): context
@@ -254,6 +258,7 @@ int impact_ge_init(struct impact_device *p)
 	const struct firmware *hq = NULL, *ge11 = NULL, *u = NULL;
 	const char *set;
 	char name[3][40];
+	u32 i;
 	u32 n;
 	int ret;
 
@@ -263,7 +268,8 @@ int impact_ge_init(struct impact_device *p)
 		drm_info(&p->drm, "no GE on the board, 3D disabled\n");
 		return 0;
 	}
-	set = impact_ge_set(p);
+	p->ge.set = impact_ge_set(p);
+	set = impact_ge_set_name[p->ge.set];
 	snprintf(name[0], sizeof(name[0]), "sgi/mgras/hq3%s.bin", set);
 	snprintf(name[1], sizeof(name[1]), "sgi/mgras/ge11%s.bin", set);
 	snprintf(name[2], sizeof(name[2]), "sgi/mgras/hq3%s.u", set);
@@ -283,6 +289,12 @@ int impact_ge_init(struct impact_device *p)
 		drm_err(&p->drm, "%s: no usable context configuration\n", name[2]);
 		goto out;
 	}
+	/* libGLcore's SYMBOL_LOCATION copy of the .u: bytes 0x2c..0x82b */
+	p->ge.symbols = kmalloc_array(IMPACT_GE_SYMBOLS, sizeof(u32), GFP_KERNEL);
+	if (!p->ge.symbols)
+		goto out;
+	for (i = 0; i < IMPACT_GE_SYMBOLS; i++)
+		p->ge.symbols[i] = get_unaligned_be32(u->data + 0x2c + 4 * i);
 
 	mutex_lock(&p->hw_lock);
 	ret = impact_wait_idle(p);
@@ -318,6 +330,8 @@ out:
 void impact_ge_fini(struct impact_device *p)
 {
 	p->ge.ge_loaded = false;
+	kfree(p->ge.symbols);
+	p->ge.symbols = NULL;
 	if (p->ge.eram_init)
 		drm_mm_takedown(&p->ge.eram_mm);
 	p->ge.eram_init = false;

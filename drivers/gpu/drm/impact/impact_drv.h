@@ -124,6 +124,8 @@ struct impact_ge {
 	u32 eram_free;		/* words above the context slots (3D §3.5) */
 	struct drm_mm eram_mm;
 	bool eram_init;
+	u32 set;		/* IMPACT_UCODE_* loaded */
+	u32 *symbols;		/* .u bytes 0x2c..0x82b, IMPACT_GE_SYMBOLS words */
 };
 
 #define IMPACT_ERAM_RES		8	/* resource variables per context (MgrasPrivate 0x6304) [S] */

@@ -105,6 +105,13 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		args->value = banks[args->param - IMPACT_PARAM_DRB_BANK(0)] & 0x3ff;
 		return 0;
 	}
+	if (args->param >= IMPACT_PARAM_GE_SYMBOL(0) &&
+	    args->param < IMPACT_PARAM_GE_SYMBOL(IMPACT_GE_SYMBOLS)) {
+		if (!p->ge.ge_loaded || !p->ge.symbols)
+			return -ENODEV;
+		args->value = p->ge.symbols[args->param - IMPACT_PARAM_GE_SYMBOL(0)];
+		return 0;
+	}
 	if (args->param >= IMPACT_PARAM_DID_BANK(0) &&
 	    args->param <= IMPACT_PARAM_DID_BANK(p->num_dids)) {
 		unsigned long flags;
@@ -154,6 +161,9 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 		break;
 	case IMPACT_PARAM_ERAM_FREE:
 		args->value = p->ge.ge_loaded ? p->ge.eram_free : 0;
+		break;
+	case IMPACT_PARAM_GE_UCODE_SET:
+		args->value = p->ge.ge_loaded ? p->ge.set : IMPACT_UCODE_NONE;
 		break;
 	default:
 		return -EINVAL;
@@ -361,6 +371,7 @@ err_ddc:
 	impact_ddc_fini(p);
 err_dma:
 	impact_dma_fini(p);
+	impact_ge_fini(p);
 err_fence:
 	impact_fence_fini(p);
 	impact_tex_fini(p);

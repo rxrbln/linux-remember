@@ -50,10 +50,23 @@ extern "C" {
 #define IMPACT_PARAM_MAX_SELECTORS	0x0b	/* highest data DMA selector (1..n) */
 #define IMPACT_PARAM_DRB_POINTERS	0x0c	/* RSS DRBpointers of the current mode */
 #define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
+#define IMPACT_PARAM_GE_UCODE_SET	0x0e	/* IMPACT_UCODE_*: microcode set loaded */
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 /* bank display ID n shows now (0 or 1), n <= NUM_DIDS */
 #define IMPACT_PARAM_DID_BANK(n)	(0x200 + (n))
+/*
+ * Symbol table of the loaded .u (the bytes 0x2c..0x82b libGLcore copies into
+ * SYMBOL_LOCATION): big-endian 32-bit word n, n < IMPACT_GE_SYMBOLS;
+ * -ENODEV without GE microcode.  Clients take every HQ/GE symbol from it.
+ */
+#define IMPACT_PARAM_GE_SYMBOL(n)	(0x400 + (n))
+#define IMPACT_GE_SYMBOLS		512
+
+#define IMPACT_UCODE_NONE		0
+#define IMPACT_UCODE_PLAIN		1	/* hq3.bin, ge11.bin, hq3.u */
+#define IMPACT_UCODE_REVB		2	/* hq3_revB.bin, ge11_revB.bin, hq3_revB.u */
+#define IMPACT_UCODE_REVB_HQ4		3	/* hq3_revB_HQ4.bin, ge11_revB_HQ4.bin, hq3_revB_HQ4.u */
 
 #define IMPACT_CHIP_HQ3			3	/* Indigo2 IMPACT */
 #define IMPACT_CHIP_HQ4			4	/* Octane IMPACTSR */
