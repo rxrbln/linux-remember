@@ -304,8 +304,8 @@ static int fn##_gated(struct drm_device *drm, void *data, struct drm_file *file)
 											\
 	if (!drm_dev_enter(drm, &idx))							\
 		return -ENODEV;								\
-	/* lock-up bisection: mmio_echo=client starts at a render client's first ioctl */\
-	impact_mtrace_mark(drm_is_current_master(file) ? "master " #fn : "client " #fn);\
+	/* lock-up bisection: mmio_echo="ioctl client" starts at a render client's first ioctl */\
+	impact_mtrace_mark(drm_is_current_master(file) ? "ioctl master " #fn : "ioctl client " #fn);\
 	if (locked)									\
 		mutex_lock(&f->lock);							\
 	ret = fn(drm, data, file);							\
