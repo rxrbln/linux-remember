@@ -17,6 +17,10 @@
 
 #include "impact_drv.h"
 
+static bool idle_poll_locked = true;
+module_param(idle_poll_locked, bool, 0444);
+MODULE_PARM_DESC(idle_poll_locked, "Fence idle poll from a work item under hw_lock, never between the FIFO, DMA or DCB accesses of a submission or mode change on another CPU (default on)");
+
 #define IMPACT_POLL_TIMEOUT_US		200000
 #define IMPACT_IDLE_POLL_NS		(100 * NSEC_PER_USEC)
 /* IRIX's RSS idle bound (display ref §6.3 [S]) */
@@ -256,16 +260,17 @@ static int impact_fence_kick(struct impact_device *p)
 	return 0;
 }
 
-static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
+/* one idle poll; true while fences are outstanding */
+static bool impact_idle_poll(struct impact_device *p)
 {
-	struct impact_device *p = container_of(t, struct impact_device, idle_timer);
 	struct impact_job *job, *tmp;
 	unsigned long flags;
 	bool again = false, done = false, stuck = false;
 
 	spin_lock_irqsave(&p->fence_lock, flags);
 	if (p->seq_retired < p->seq_written) {
-		bool idle = __impact_is_idle(p, imp_rd32_untraced);
+		/* traced while the lock-up echo runs, else 10000 reads a second fill the trace */
+		bool idle = __impact_is_idle(p, READ_ONCE(impact_mt_live) ? imp_rd32 : imp_rd32_untraced);
 
 		if (idle)
 			p->busy_since = 0;
@@ -300,7 +305,32 @@ static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
 		wake_up_all(&p->fence_wq);
 		schedule_work(&p->retire_work);
 	}
-	if (!again)
+	return again;
+}
+
+static void impact_idle_work(struct work_struct *work)
+{
+	struct impact_device *p = container_of(work, struct impact_device, idle_work);
+
+	/* hw_lock busy: its holder polls the board itself, retry on the next tick */
+	if (!mutex_trylock(&p->hw_lock)) {
+		impact_fence_kick(p);
+		return;
+	}
+	if (impact_idle_poll(p))
+		impact_fence_kick(p);
+	mutex_unlock(&p->hw_lock);
+}
+
+static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
+{
+	struct impact_device *p = container_of(t, struct impact_device, idle_timer);
+
+	if (idle_poll_locked) {
+		queue_work(system_highpri_wq, &p->idle_work);
+		return HRTIMER_NORESTART;
+	}
+	if (!impact_idle_poll(p))
 		return HRTIMER_NORESTART;
 	hrtimer_forward_now(t, ns_to_ktime(IMPACT_IDLE_POLL_NS));
 	return HRTIMER_RESTART;
@@ -426,6 +456,7 @@ int impact_fence_init(struct impact_device *p)
 	INIT_LIST_HEAD(&p->retired_jobs);
 	init_waitqueue_head(&p->fence_wq);
 	INIT_WORK(&p->retire_work, impact_retire_work);
+	INIT_WORK(&p->idle_work, impact_idle_work);
 	hrtimer_setup(&p->idle_timer, impact_idle_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	return 0;
@@ -436,6 +467,8 @@ void impact_fence_fini(struct impact_device *p)
 	struct impact_job *job, *tmp;
 	unsigned long flags;
 
+	hrtimer_cancel(&p->idle_timer);
+	cancel_work_sync(&p->idle_work);
 	hrtimer_cancel(&p->idle_timer);
 	impact_hw_lock(p);
 	if (!p->board_dead)

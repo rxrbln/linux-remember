@@ -248,6 +248,7 @@ struct impact_device {
 	bool alpha_primed;	/* mgrasDrawPixels' 33 ALPHA writes done since the last readback */
 	ktime_t busy_since;	/* fence poll: first non-idle look, 0 idle */
 	struct work_struct retire_work;
+	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
 
 	struct drm_plane primary;
 	struct drm_plane cursor;
