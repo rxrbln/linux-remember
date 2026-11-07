@@ -28,6 +28,10 @@ static bool mmio_trace_keep;
 module_param(mmio_trace_keep, bool, 0444);
 MODULE_PARM_DESC(mmio_trace_keep, "With mmio_trace: keep recording after probe (uploads, submits) until unload (default off)");
 
+static bool mmio_echo_dcb;
+module_param(mmio_echo_dcb, bool, 0444);
+MODULE_PARM_DESC(mmio_echo_dcb, "With mmio_echo: also echo DCB accesses (0x70000 and up; slow for frame table loads) (default off)");
+
 static char *mmio_echo;
 module_param(mmio_echo, charp, 0444);
 MODULE_PARM_DESC(mmio_echo, "With mmio_trace: from the first marker containing this text on, echo every new trace entry and each read before it is issued at KERN_EMERG with a 20 ms pause (lock-up bisection over netconsole)");
@@ -79,10 +83,14 @@ static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 		impact_mt_wrapped = true;
 	}
 	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
-	/* the live echo covers the HQ, FIFO and DMA range; DCB traffic (0x70000..) would take minutes */
-	if (impact_mt_live && op != 'M' && off < 0x70000) {
+	/*
+	 * the live echo covers the HQ, FIFO and DMA range (DCB with mmio_echo_dcb),
+	 * process context only: a 20 ms echo per retrace access would stop the box
+	 */
+	if (impact_mt_live && op != 'M' && (off < 0x70000 || mmio_echo_dcb) && !in_interrupt()) {
 		pr_emerg("impact-drm: mt > %c%u 0x%06x 0x%llx\n", op, 8 * size, off, val);
-		mdelay(20);
+		/* DCB loads are long and partly under swap_lock: a shorter pause there */
+		mdelay(off < 0x70000 ? 20 : 2);
 	}
 	return;
 out:
@@ -94,7 +102,7 @@ void impact_mtrace_pre(u8 size, u32 off)
 {
 	static u32 last = U32_MAX;
 
-	if (off == last || off >= 0x70000)
+	if (off == last || (off >= 0x70000 && !mmio_echo_dcb) || in_interrupt())
 		return;
 	last = off;
 	pr_emerg("impact-drm: mt < R%u 0x%06x\n", 8 * size, off);
