@@ -1020,45 +1020,45 @@ int impact_ge_init(struct impact_device *p)
  * MgrasCtxsw's flow hand-over [T hw, irixseq Ctxsw]: 0x40068 = 1, B+0 read,
  * gfx_flow_detach_me, CFIFO level, 0x40080 = 0, credits 0x80 - level
  * (gfx_flow_credit_count_set), gfx_flow_attach_me for cpu, 0x40070 & ~0xf8 |
- * credit tnum (0x18 + pipe) << 3, 0x40068 = 0.  The credits come from the
- * FIFO level, not from the detached count: returns in flight while the
- * board's tnum still names the old pipe are not lost.  hw_lock held,
- * preemption off.
+ * credit tnum (0x18 + pipe) << 3, 0x40068 = 0.  hw_lock held, preemption off.
  */
 static void impact_flow_handover(struct impact_device *p, int cpu)
 {
-	u32 lvl, kept;
+	u32 lvl;
 
 	imp_wr32(p, IMP4_FLOW_40068, 1);
 	imp_rd32(p, 0);
 	impact_fc_detach(p);
-	kept = p->fc_credit;
 	lvl = imp_rd32(p, p->chip->fifostatus) & 0xff;
 	imp_wr32(p, IMP4_FLOW_40080, 0);
 	p->fc_credit = (u32)((0x80 - lvl) << 3) >> 3;
-	/* the count the old hand-over carried over, against the FIFO level's */
-	if (kept != p->fc_credit && p->fc_cpu != cpu)
-		dev_info_ratelimited(p->dev, "flow cpu %d -> %d: HEART credits %u, FIFO level %u: %u\n",
-				     p->fc_cpu, cpu, kept, lvl, p->fc_credit);
 	impact_fc_attach(p, cpu);
 	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + cpu) << 3);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
 }
 
-/* the FIFO writer moved to another CPU: the flow follows it (IRIX's Ctxsw hand-over) */
+/*
+ * The FIFO writer moved to another CPU: MgrasSuspend (mgras.o 0x51f0 [S]:
+ * 0x40068 = 1, B+0 read, gfx_flow_detach_me keeping the HEART count) and
+ * MgrasResume (0x5270 [S]: gfx_flow_attach_me with that count, 0x40070 &
+ * ~0xf8 | tnum << 3, 0x40068 = 0).  IRIX carries the count: returns held
+ * while 0x40068 = 1 [I] arrive after the release, so a count below
+ * 0x80 - level at the detach is expected.  hw_lock held, preemption off.
+ */
 void impact_flow_own(struct impact_device *p)
 {
 	int cpu = smp_processor_id();
 
 	if (!p->flow_active || p->board_dead || (p->fc_on && p->fc_cpu == cpu))
 		return;
-	if (!p->fc_on) {
-		impact_fc_attach(p, cpu);
-		imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + cpu) << 3);
-		imp_wr32(p, IMP4_FLOW_40068, 0);
-		return;
+	if (p->fc_on) {
+		imp_wr32(p, IMP4_FLOW_40068, 1);
+		imp_rd32(p, 0);
+		impact_fc_detach(p);
 	}
-	impact_flow_handover(p, cpu);
+	impact_fc_attach(p, cpu);
+	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + cpu) << 3);
+	imp_wr32(p, IMP4_FLOW_40068, 0);
 }
 
 static void impact_eram_mm_release(struct drm_device *drm, void *arg)
