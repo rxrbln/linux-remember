@@ -200,6 +200,7 @@ void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v)
 	preempt_disable();
 	impact_flow_own(p);
 	imp_wr32(p, p->cfifo + lo, v);
+	p->fc_st32++;
 	preempt_enable();
 }
 
@@ -215,6 +216,7 @@ void impact_fifo_pair(struct impact_device *p, u64 w)
 	preempt_disable();
 	impact_flow_own(p);
 	imp_wr64(p, p->cfifo, w);
+	p->fc_st64++;
 	preempt_enable();
 }
 
@@ -294,6 +296,8 @@ static bool impact_idle_poll(struct impact_device *p)
 	}
 	spin_unlock_irqrestore(&p->fence_lock, flags);
 
+	if (done && !stuck)
+		impact_fc_check(p);
 	if (stuck) {
 		drm_err(&p->drm, "fence %llu: board busy for 3 s (status %08x RE %08x fifo %08x dma %08x)\n",
 			p->seq_retired, imp_rd32_untraced(p, p->chip->status),

@@ -833,6 +833,28 @@ void impact_fc_attach(struct impact_device *p, int cpu)
 	p->fc_on = true;
 }
 
+static bool fc_check;
+module_param(fc_check, bool, 0644);
+MODULE_PARM_DESC(fc_check, "Diagnostic: when the board went idle, report HEART credits of the attached CPU that differ from 0x80 - CFIFO level, with the user port stores since (default off)");
+
+/*
+ * fc_check: HEART reads only; an idle board has returned the credits of all
+ * stores, so credits + level should be 0x80 [I: HEART's per-store count]
+ */
+void impact_fc_check(struct impact_device *p)
+{
+	u32 credit, lvl;
+
+	if (!fc_check || !p->fc_on)
+		return;
+	credit = (u32)impact_heart_rd(HEART_FC0_CREDIT + 8 * p->fc_cpu);
+	lvl = imp_rd32_untraced(p, p->chip->fifostatus) & 0xff;
+	if (credit + lvl != 0x80 || credit < 0x20)
+		pr_emerg("impact-drm: fc_check cpu %d: HEART credits %u, CFIFO level %u (%d off) after %u 32-bit and %u 64-bit stores\n",
+			 p->fc_cpu, credit, lvl, (int)(credit + lvl) - 0x80, p->fc_st32, p->fc_st64);
+	p->fc_st32 = p->fc_st64 = 0;
+}
+
 /* gfx_flow_detach_me (0x620 [S]): pipe field 3, enable off, the credit count kept */
 void impact_fc_detach(struct impact_device *p)
 {
@@ -865,6 +887,10 @@ void impact_fc_attach(struct impact_device *p, int cpu)
 }
 
 void impact_fc_detach(struct impact_device *p)
+{
+}
+
+void impact_fc_check(struct impact_device *p)
 {
 }
 #endif

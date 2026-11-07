@@ -230,6 +230,7 @@ struct impact_device {
 	bool flow_active;	/* after GFX_START: the FIFO writer's CPU stays attached */
 	int fc_cpu;		/* CPU the flow is attached for */
 	u32 fc_credit;		/* credit count saved at detach (gfx_flow +0x1c) */
+	u32 fc_st32, fc_st64;	/* user port stores since the last fc_check */
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -593,6 +594,7 @@ void impact_heart_wr(u32 off, u64 v);
 u64 impact_fc_addr(struct impact_device *p);
 void impact_fc_attach(struct impact_device *p, int cpu);
 void impact_fc_detach(struct impact_device *p);
+void impact_fc_check(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */
