@@ -439,6 +439,7 @@ int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const 
 int impact_wait_fifo(struct impact_device *p, u32 slots);
 int impact_wait_fifo_empty(struct impact_device *p);
 int impact_wait_read_done(struct impact_device *p);
+int impact_wait_read_start(struct impact_device *p);
 int impact_wait_dma_done(struct impact_device *p);
 int impact_wait_dma_ready(struct impact_device *p);
 int impact_wait_read_dma(struct impact_device *p);

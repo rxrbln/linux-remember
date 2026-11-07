@@ -387,7 +387,9 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 			p->dma_wr_pending = false;
 			ret = impact_dma_flag_wait(p);
 		}
-		return ret ?: impact_wait_read_dma(p);
+		/* mgrasReadPixels +0x120..0x214 [S]: DMA idle, RSS idle (status bit 1), RE status 0x100 */
+		return ret ?: impact_wait_read_dma(p) ?:
+		       (p->chip->xio ? impact_wait_read_start(p) : 0);
 	case SYNC_WAIT_READ:
 		return impact_wait_fifo_empty(p) ?: impact_wait_read_done(p);
 	case SYNC_WAIT_STATUS0:
