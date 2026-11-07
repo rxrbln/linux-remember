@@ -37,7 +37,7 @@ MODULE_PARM_DESC(boardinfo, "RSS count and TRAM size from the board configuratio
 
 static unsigned int ge_rev;
 module_param(ge_rev, uint, 0444);
-MODULE_PARM_DESC(ge_rev, "GE revision as IRIX gfxinfo prints it (GE11 rev A = 1, B = 2, GE12 >= 3): board name and, on Product ID 0/1 boards, the _revB microcode (default 0: unknown)");
+MODULE_PARM_DESC(ge_rev, "GE revision as IRIX gfxinfo prints it (GE11 rev A = 1, B = 2, GE12 >= 3): board name, the GE start operand and, on Product ID 0/1 boards, the _revB microcode (default 0: the GE-alive program's answer at 0x28004 low byte when ge_reset=1 ran it: 0x15 on an unreset MXI, 3 after the attach sequence [T hw])");
 
 static int bufpio_adj;
 module_param(bufpio_adj, int, 0444);
@@ -45,7 +45,7 @@ MODULE_PARM_DESC(bufpio_adj, "Indigo2 CFIFO high water 0x20 (IP28) / 0x24 (IP22)
 
 static bool vendor_port;
 module_param(vendor_port, bool, 0444);
-MODULE_PARM_DESC(vendor_port, "HQ4 user command port at the IRIX offset +0x120400 instead of the fbdev +0x020400 (default off)");
+MODULE_PARM_DESC(vendor_port, "HQ4 user command port at the IRIX offset +0x120400 instead of the fbdev +0x020400 before the GE is started; after GFX_START the IRIX port is used always (default off)");
 
 static const struct impact_chip impact_hq4 = {
 	.name = "IMPACTSR (HQ4)",
@@ -387,14 +387,6 @@ static const char *impact_board_name(struct impact_device *p, int arch, char *bu
 	return buf;
 }
 
-/*
- * MgrasGatherInfo [S 0xbbc..0x1094, DIR §3.1, §6.1; same decode on IP22/IP28
- * and IP30]: c = probe byte at VC3 +0x488 (GEs 1:0, Product ID 6:5), t = VC3
- * +0x408 (RSS/TRAM codes).  Product ID 1: one RSS, no TRAM; 0: t[6:4] 3 or 7
- * one RSS else two, TRAM 1 << t[1:0] MiB per RSS; >= 2: RSS = GEs, TRAM 4 MiB
- * unless the code is 3.  Read at probe, without IRIX's HQ reset before it;
- * whether the PROM leaves the probe or an echo of its own write is open.
- */
 bool impact_probe_trace;
 module_param_named(probe_trace, impact_probe_trace, bool, 0444);
 MODULE_PARM_DESC(probe_trace, "Log each probe step at emergency level and pause 30 ms so netconsole flushes it (bring-up) (default off)");
@@ -415,6 +407,15 @@ void impact_trace(struct impact_device *p, const char *s, bool regs)
 
 #define PROBE_STEP(s) impact_trace(p, s, false)
 
+/*
+ * MgrasGatherInfo [S 0xbbc..0x1094, DIR §3.1, §6.1; same decode on IP22/IP28
+ * and IP30]: c = probe byte at VC3 +0x488 (GEs 1:0, Product ID 6:5), t = VC3
+ * +0x408 (RSS/TRAM codes).  Product ID 1: one RSS, no TRAM; 0: t[6:4] 3 or 7
+ * one RSS else two, TRAM 1 << t[1:0] MiB per RSS; >= 2: RSS = GEs, TRAM 4 MiB
+ * unless the code is 3.  Read at probe; with ge_reset=1 after the IRIX
+ * table's attach sequence as IRIX's GatherInfo reads it (MXI: c 0xf2, t
+ * 0xf5 [T hw]; the driver's own link reset clears bit 7 of c).
+ */
 static void impact_board_info(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
@@ -565,7 +566,9 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	/*
 	 * ge_reset=1: mgrasInitBoard's MgrasReset .. MgrasInitDMA from the IRIX
 	 * table first, so the board info below reads a reset board as IRIX's
-	 * GatherInfo; the driver's MgrasReset when the table does not apply.
+	 * GatherInfo; the driver's MgrasReset (xwidget_reset's link reset, not
+	 * the attach form: config bit 7 clears [T hw]) when the table does not
+	 * apply.
 	 */
 	if (impact_ge_reset && chip->xio) {
 		PROBE_STEP("board reset");
@@ -601,8 +604,7 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 	p->did0_probe = p->did0_mode;
 
-	/* ge_reset=1: mgrasInitBoard's MgrasReset and the raster back end before anything else */
-	/* ge_reset=1: mgrasInitBoard's bring-up after the reset at probe start, with ge=1 as well */
+	/* ge_reset=1: mgrasInitBoard's raster back end after the attach sequence, with ge=1 as well */
 	if (impact_ge_reset && chip->xio) {
 		PROBE_STEP("raster back end after the board reset");
 		impact_hw_lock(p);

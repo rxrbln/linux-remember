@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * SGI IMPACT bring-up aid: a ring of the driver's MMIO accesses during
- * probe and GE initialisation (mmio_trace=N entries), consecutive equal
+ * probe and GE initialisation (mmio_trace=N entries; mmio_trace_keep=1
+ * also later ones, mmio_echo= live over the console), consecutive equal
  * accesses counted in one entry, read out as text from debugfs
  * impact/mmio_trace for tools/impact-mmiodiff.py.
  *
@@ -21,7 +22,7 @@
 
 static unsigned int mmio_trace;
 module_param(mmio_trace, uint, 0444);
-MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init into debugfs impact/mmio_trace (bring-up diff against IRIX captures) (default 0: off)");
+MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init (with mmio_trace_keep also later ones) into debugfs impact/mmio_trace (bring-up diff against IRIX captures) (default 0: off)");
 
 static bool mmio_trace_keep;
 module_param(mmio_trace_keep, bool, 0444);

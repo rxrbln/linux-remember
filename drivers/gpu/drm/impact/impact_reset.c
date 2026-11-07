@@ -25,7 +25,7 @@
 
 bool impact_ge_reset;
 module_param_named(ge_reset, impact_ge_reset, bool, 0444);
-MODULE_PARM_DESC(ge_reset, "Octane: reset the board as IRIX's MgrasReset (Xbow link reset) at probe, then bring up the raster back end incl. the CCR calibration itself [S code, T accesses]; with ge=1 GFX_INITIALIZE resets it from the IRIX table regardless (default off)");
+MODULE_PARM_DESC(ge_reset, "Octane: at probe mgras_attach's mgrasInitBoard up to MgrasInitDac from the IRIX table (fallback link reset, GatherInfo with the GE-alive program sgi/mgras/ge11_probe.bin, MgrasInitHQ, MgrasInitDMA), then the raster back end incl. the CCR calibration [T, S]; boards the table does not fit or without the probe image get the driver's MgrasReset, whose link reset clears config bit 7 [T hw] (default off)");
 
 static unsigned int train_stop;
 module_param(train_stop, uint, 0444);
@@ -142,10 +142,11 @@ int impact_xbow_reset_fallback(struct impact_device *p)
 }
 
 /*
- * MgrasReset (IP30 mgras_init.o 0x1248 [S], T accesses) at probe: the Xbow
- * link reset, widget control = the saved word, MgrasInitDCBctrl, credit
- * poll, clock register 0x40000000, HQ config 0x108d, companion 0x765b900f.
- * GFX_INITIALIZE's runs from the IRIX table (impact_sq.c).  hw_lock held.
+ * MgrasReset (IP30 mgras_init.o 0x1248 [S], T accesses), the probe fallback
+ * when the IRIX table does not apply: xwidget_reset's link reset (the
+ * attach form, link reset = 1 without a poll, is the table's), widget
+ * control = the saved word, MgrasInitDCBctrl, credit poll, clock register
+ * 0x40000000, HQ config 0x108d, companion 0x765b900f.  hw_lock held.
  */
 int impact_board_reset(struct impact_device *p)
 {
@@ -722,8 +723,9 @@ static int impact_train_stop(struct impact_device *p, u32 step, const char *what
 
 /*
  * After a reset, IRIX's order (3D §3.3.2.1 [S order, T accesses]): with
- * board (mgrasInitBoard, ge=0) MgrasGatherInfo, MgrasInitHQ(0) with InitDMA
- * and DCBctrl first; then MgrasInitRasterBackend: MgrasInitDac,
+ * board (mgrasInitBoard at probe) MgrasGatherInfo, MgrasInitHQ(0) with
+ * InitDMA and DCBctrl first, unless the IRIX table ran them (board_irix);
+ * without (MgrasStart's tail) only MgrasInitRasterBackend: MgrasInitDac,
  * MgrasSyncREPPs, MgrasSyncPPRDRAMs, the boot MgrasSetTiming, MgrasInitVC3,
  * MgrasInitXMAP, MgrasInitCCR, MgrasInitRSS, MgrasInitCMAP,
  * MgrasBlankScreen(0).  No status bit 0 wait anywhere (IRIX has none in
@@ -735,7 +737,8 @@ int impact_raster_init(struct impact_device *p, bool board)
 	u32 cfg = 0x8073f | ((p->num_rss - 1) & 3) << 20;
 	int ret;
 
-	if (board) {
+	/* the IRIX table already ran mgrasInitBoard up to MgrasInitDac */
+	if (board && !p->board_irix) {
 		impact_gather_info(p);
 		impact_hq_init(p, 0);
 		impact_dma_reset_irix(p);
@@ -787,11 +790,11 @@ int impact_raster_init(struct impact_device *p, bool board)
 
 #ifdef CONFIG_SGI_IP30
 /*
- * HEART flow control of the board's user port as IRIX's gfx_flow.o for
- * CPU 0 [S]: GFX_INITIALIZE's set-up and MgrasStart's attach run from the
- * IRIX table; attach / detach here for the later context switches:
- * attach FC0 address, credits, mode & ~0xc00 | 0x100; detach mode | 0xc00
- * & ~0x100.  The IMR bits of the flow-control interrupts stay Linux's.
+ * HEART flow control of the board's user port as IRIX's gfx_flow.o, per
+ * CPU [S]: GFX_INITIALIZE's set-up and MgrasStart's attach run from the
+ * IRIX table; impact_fc_attach / impact_fc_detach for the writer's CPU
+ * (impact_flow_own, the context switch).  The IMR bits of the flow-control
+ * interrupts stay Linux's: FIFO levels are polled instead.
  */
 u64 impact_heart_rd(u32 off)
 {

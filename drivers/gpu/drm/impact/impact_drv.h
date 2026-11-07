@@ -115,6 +115,7 @@ struct impact_dma_table {
 	u32 entries;		/* entries valid on the board */
 	u64 owner_id;		/* BO id installed, 0: kernel or none */
 	bool board_writes;	/* installed for board -> host transfers */
+	u32 pool8;		/* mgrasTeardown's third word: 1 and 5 in turn (pool +8) [S, T] */
 };
 
 struct impact_bo {
@@ -203,6 +204,7 @@ struct impact_device {
 	u32 board_class;	/* Product ID, info+0x28: 0/1 Indigo2 type, 2/3 Octane [I] */
 	u32 ge_rev;		/* GE revision (ge_rev=), 0: unknown */
 	u32 ge_probed;		/* GE revision the GE-alive program answered at probe, 0: not run */
+	bool board_irix;	/* mgrasInitBoard's reset .. InitDMA ran from the IRIX table */
 	u8 monitor_id;
 	bool noncoherent;	/* GIO: DMA buffers need cache maintenance */
 	bool spec_unmap;	/* IP28: zap user mappings of objects the board writes */
@@ -245,6 +247,7 @@ struct impact_device {
 	struct drm_connector connector;
 	u16 width, height;	/* current scanout size */
 	u8 vc3_ctl;
+	bool retrace_irq;	/* retrace interrupt wanted (vblank enabled), OR-ed into vc3_ctl */
 	bool blanked;
 	bool gamma_set;		/* DAC gamma changed from the PROM's */
 	bool edid_dpms;
@@ -553,13 +556,11 @@ u64 impact_heart_rd(u32 off);
 void impact_heart_wr(u32 off, u64 v);
 u64 impact_fc_addr(struct impact_device *p);
 void impact_fc_attach(struct impact_device *p, int cpu);
-void impact_flow_own(struct impact_device *p);
 void impact_fc_detach(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */
 void impact_hq_init(struct impact_device *p, u32 num_ge);
-bool impact_ge_wanted(struct impact_device *p);
 int impact_init_rss_send(struct impact_device *p);
 int impact_ge_init(struct impact_device *p);
 void impact_ge_fini(struct impact_device *p);
@@ -570,6 +571,8 @@ int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);
 void impact_ge_flow_release(struct impact_device *p);
 void impact_irq_hold(struct impact_device *p, bool all, bool hold);
+void impact_hw_recover(struct impact_device *p);
+void impact_vc3_dctl_write(struct impact_device *p);
 int impact_ge_manager_texmode(struct impact_device *p);
 void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
 int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file);

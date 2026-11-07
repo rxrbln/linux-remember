@@ -293,7 +293,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	impact_vc3_write(p, IMP_VC3_SCANLEN, (t->width << 5) & 0xffff);
 	impact_vc3_write(p, IMP_VC3_DIDFRAME0, p->did_frame[0]);
 	impact_vc3_write(p, IMP_VC3_DIDFRAME1, p->did_frame[1]);
-	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+	impact_vc3_dctl_write(p);
 
 	if (!xpath) {
 		/* RDRAM geometry; drbsize from the rules, the kernel derives it from boardinfo [S] */
@@ -304,7 +304,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 			return ret;
 		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBSIZE), o->drb_size);
 		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBPOINTERS), o->drb_main);
-		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+		impact_vc3_dctl_write(p);
 	}
 
 	impact_dcb_wait(p, 8);
@@ -333,7 +333,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 	/* bits 21:20 = RSS count - 1 (DIR §6.7 [S code, T values 0x8073f/0x18073f]) */
 	impact_xmap_write(p, 0, IMP_XMAP_CONFIG, 0x8073f | ((p->num_rss - 1) & 3) << 20);
 
-	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+	impact_vc3_dctl_write(p);
 
 	/*
 	 * What the DDX writes after a live load (MS §3a [T]): DIBTopScan of the
@@ -380,8 +380,9 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	t->pixclk = m->clock * 1000;
 	t->width = m->hdisplay;
 	t->height = m->vdisplay;
-	p->vc3_ctl = IMP_VC3_DCTL_NORMAL | (p->vc3_ctl & IMP_VC3_DCTL_RETRACE_IRQ);
+	p->vc3_ctl = IMP_VC3_DCTL_NORMAL;
 
+	impact_hw_recover(p);
 	ret = impact_ge_x_ctx(p) ?: impact_set_timing(p, t, false);
 	if (ret) {
 		kfree(t);
@@ -477,7 +478,7 @@ void impact_set_blank(struct impact_device *p, bool blank)
 	if (blank == p->blanked)
 		return;
 	if (!blank && p->edid_dpms && c->ddc)
-		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+		impact_vc3_dctl_write(p);
 	impact_dcb_wait(p, 8);
 	imp_wr8(p, c->dac_index, 4);
 	imp_wr8(p, c->dac_data, blank ? 0 : 0xff);

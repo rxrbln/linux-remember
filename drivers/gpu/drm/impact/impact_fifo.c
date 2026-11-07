@@ -65,6 +65,13 @@ int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const 
 	return imp_poll(p, off, mask, want, what);
 }
 
+/* a transient timeout marked the board hung: usable again once it is idle; hw_lock held */
+void impact_hw_recover(struct impact_device *p)
+{
+	if (p->hung && !p->board_dead && impact_is_idle(p))
+		p->hung = false;
+}
+
 int impact_wait_fifo(struct impact_device *p, u32 slots)
 {
 	const struct impact_chip *c = p->chip;
@@ -73,6 +80,8 @@ int impact_wait_fifo(struct impact_device *p, u32 slots)
 
 	if (p->hung)
 		return -EIO;
+	/* more than the FIFO holds: wait for it to drain completely */
+	slots = min(slots, c->cfifo_max);
 	while ((imp_rd32(p, c->fifostatus) & c->cnt_mask) > c->cfifo_max - slots) {
 		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
 			impact_hw_fault(p, "FIFO space");

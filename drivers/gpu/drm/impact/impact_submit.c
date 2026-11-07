@@ -59,6 +59,7 @@ struct impact_parse {
 	struct impact_sel sel[IMPACT_DATA_SELECTORS + 1];
 	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
 	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
+	bool make_current;	/* the stream has libGLcore's MakeCurrent token 0x0600 */
 	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
 	int pending;		/* SYNC_WAIT_* to place, -1 none */
 	enum impact_parse_state state;
@@ -144,6 +145,11 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 		 */
 		if (!ps->master && (op == 0xe4 || op == 0x98 || op == 0xfa || op == 0xfb || op == 0xfd))
 			return -EINVAL;
+		if (op == 0x06)
+			ps->make_current = true;
+		/* HQ / GE control of MgrasStart and the switch (0xff04, 0x8c04, 0xf400): never a client's */
+		if (!ps->master && (op == 0xff || op == 0x8c || op == 0xf4))
+			return -EINVAL;
 		/* register lists 0x7c08 / 0x7f08 {n, words} (3D §4.6) */
 		if (!ps->master && (op == 0x7c || op == 0x7f))
 			return bytes == 8 ? 1 : -EINVAL;
@@ -153,6 +159,9 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			return -EINVAL;	/* 0x0c display-list execute: selector 4 is the kernel's */
 		return 1;
 	case IMP_UNIT_PIX:
+		/* 0x000a0704: MgrasStart's GE pipe word, the master's only */
+		if (op == 0x07 && !ps->master)
+			return -EINVAL;
 		return bytes == 4 && op >= 0x02 && op <= 0x07 ? 1 : -EINVAL;
 	case IMP_UNIT_HQFMT:
 		return op == 0x00 && bytes == 4 ? 0 : -EINVAL;
@@ -691,8 +700,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 
 	impact_hw_lock(p);
-	if (p->hung && impact_is_idle(p))
-		p->hung = false;
+	impact_hw_recover(p);
 	for (i = 0; i < job->nr_objs; i++)
 		if (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE)
 			impact_bo_spec_unmap(p, job->objs[i].obj);
@@ -722,6 +730,13 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, switched) : impact_restore_window(p);
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
+	/*
+	 * IRIX's window entries came after 0x0600 in the client's own list
+	 * (3D §2.6): sent again after a MakeCurrent, which may reset the GE's
+	 * register shadows [I]
+	 */
+	if (!ret && ps.make_current && ctx && ps.ge && !ps.master)
+		ret = impact_ge_window(p, ctx, true);
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
 		imp_wr32(p, p->chip->flags, 0x00100000);	/* glFlush (3D §4.7) */
 

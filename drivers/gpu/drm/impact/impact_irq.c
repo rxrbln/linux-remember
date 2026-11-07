@@ -3,8 +3,8 @@
  * SGI IMPACT interrupts on the Octane (RE-PHASE2 §4): four HEART vectors
  * as mgras_attach connects them (MgrasGeneralInterrupt, low water,
  * MgrasRetraceHandler, MgrasHQ4ErrInterrupt) and the HQ4 destination
- * registers of MgrasSetHQ4IntrVectors [S].  Opt-in (irq=1); without it the
- * vblank timer and polling stand in.
+ * registers of MgrasSetHQ4IntrVectors [S].  On by default on the Octane
+ * (the GE bring-up needs real vectors); irq=0: the vblank timer and polling.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -18,9 +18,9 @@
 
 #include "impact_drv.h"
 
-static bool irq;
-module_param(irq, bool, 0444);
-MODULE_PARM_DESC(irq, "Interrupts for retrace and HQ status: Octane HEART vectors [S MgrasSetHQ4IntrVectors], Indigo2 GIO levels 1/2 [S MgrasSetGioVectors, T handlers] (default off: vblank timer)");
+static int irq = -1;
+module_param(irq, int, 0444);
+MODULE_PARM_DESC(irq, "Interrupts for retrace and HQ status: Octane HEART vectors [S MgrasSetHQ4IntrVectors], Indigo2 GIO levels 1/2 [S MgrasSetGioVectors, T handlers]; the Octane GE bring-up needs them (vector 0 locks the XIO fabric [T hw]) (default -1: on for the Octane, off on GIO: vblank timer)");
 
 #define IMPACT_IRQ_GENERAL	0
 #define IMPACT_IRQ_LOWATER	1
@@ -148,9 +148,10 @@ static void impact_irq_route(struct impact_device *p, const u32 vec[4])
 }
 
 /*
- * GFX_INITIALIZE's MgrasSetHQ4IntrVectors words [T sequence]: with irq=1
- * the HEART vectors, else vector 0 to HEART (IRIX's real target; the
- * emulator's 0 destination is a model value) [I].
+ * GFX_INITIALIZE's MgrasSetHQ4IntrVectors words [T sequence]: the HEART
+ * vectors; without interrupts vector 0 to HEART, only for a bring-up
+ * without the GE: with it MgrasStart's save request locks the XIO fabric
+ * [T hw] (impact_ge_init_hw refuses ge=1 without irq_ok).
  */
 void impact_irq_vector_words(struct impact_device *p, u32 w[5])
 {
@@ -246,7 +247,7 @@ int impact_irq_init(struct impact_device *p)
 
 	for (i = 0; i < 4; i++)
 		p->irq[i] = -1;
-	if (!irq)
+	if (irq <= 0)
 		return 0;
 	if (p->chip->irq == IMPACT_IRQ_GIO)
 		return impact_gio_irq_init(p);
@@ -268,10 +269,23 @@ void impact_irq_hold(struct impact_device *p, bool all, bool hold)
 /* MgrasEnableRetraceInterrupts: VC3 display control bit 0 (MS §3 step 14) [T] */
 void impact_irq_retrace_enable(struct impact_device *p, bool on)
 {
-	if (on)
-		p->vc3_ctl |= IMP_VC3_DCTL_RETRACE_IRQ;
-	else
-		p->vc3_ctl &= ~IMP_VC3_DCTL_RETRACE_IRQ;
+	WRITE_ONCE(p->retrace_irq, on);
 	if (!p->blanked || !p->edid_dpms)
-		impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, p->vc3_ctl);
+		impact_vc3_dctl_write(p);
+}
+
+/*
+ * VC3 display control: the driver's word with the retrace interrupt bit of
+ * the vblank state, computed and written under swap_lock, so a vblank
+ * enable from the vblank path and a mode set under hw_lock lose no bit.
+ */
+void impact_vc3_dctl_write(struct impact_device *p)
+{
+	unsigned long flags;
+	u32 v;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	v = (p->vc3_ctl & ~IMP_VC3_DCTL_RETRACE_IRQ) | (READ_ONCE(p->retrace_irq) ? IMP_VC3_DCTL_RETRACE_IRQ : 0);
+	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, v);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 }

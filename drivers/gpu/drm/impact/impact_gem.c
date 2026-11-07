@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_managed.h>
@@ -125,6 +126,9 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 	int ret;
 
 	/* banks >= 2: pbuffer pairs {2 + 2k, 3 + 2k} of the screen (RE-PHASE2 §1.5) */
+	/* the screen's banks 0/1 are the master's; clients get their DIDs and pbuffer banks */
+	if (!args->did && args->bank < 2 && !drm_is_current_master(file))
+		return -EACCES;
 	if (!args->width || !args->height || args->did > p->num_dids ||
 	    (args->bank >= 2 && (args->did || (args->bank | 1) >= impact_mode_banks(p))) ||
 	    args->x + args->width > p->width || args->y + args->height > p->height)

@@ -4,7 +4,7 @@
  * context switch (3D §3, §5.8, X §11), GFX_START and the ERAM resources of
  * GE contexts (RE-PHASE2 §2, §5).  Octane: GFX_INITIALIZE through
  * MgrasStart's idle switch replayed from the IRIX table (impact_sq.c).
- * Opt-in (ge=1).
+ * Opt-in (ge=1); the Octane needs irq on and the _revB_HQ4 set.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -32,15 +32,15 @@
 
 static bool ge;
 module_param(ge, bool, 0444);
-MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts [T downloads, S start word] (default off)");
+MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts; on the Octane from the IRIX table and only with irq on [T downloads, S start word] (default off)");
 
 static unsigned int ge_verify = 1;
 module_param(ge_verify, uint, 0444);
-MODULE_PARM_DESC(ge_verify, "GE11 readback compare where the IRIX table has the verify (readback order [S]): 1 as IRIX, a GE with mismatches is not started; 2 log the count, start anyway; 0 no compare (the readback reads stay); 3 no verify, as IRIX's mgras_noverify; 4 the verify's writes and clock holds without the readback (default 1)");
+MODULE_PARM_DESC(ge_verify, "GE11 readback compare where the IRIX table has the verify (readback order [S]): 1 as IRIX, a GE with mismatches is not started; 2 log the count, start anyway; 0 no compare (the readback reads stay); 3 no verify, as IRIX's mgras_noverify; 4 the verify's writes and clock holds without the readback (default 1); the Octane table is of IRIX's noverify run: no readback entries (after a reset the readback hangs XIO [T hw])");
 
 static bool ge_probe;
 module_param(ge_probe, bool, 0444);
-MODULE_PARM_DESC(ge_probe, "Run MgrasGatherInfo's GE-alive program sgi/mgras/ge11_probe.bin (0x300 bytes of IRIX mgras_init.o .data) first and log the GE revision it answers; used for the start operand when ge_rev= is unset [T sequence] (default off)");
+MODULE_PARM_DESC(ge_probe, "Run MgrasGatherInfo's GE-alive program sgi/mgras/ge11_probe.bin (0x300 bytes of IRIX mgras_init.o .data) first and log the GE revision it answers; used for the start operand when ge_rev= is unset [T sequence] (default off); with ge_reset=1 on the Octane the IRIX table runs it already (redundant)");
 
 static bool ge_start = true;
 module_param(ge_start, bool, 0444);
@@ -526,8 +526,8 @@ static int impact_ge_load_ge11(struct impact_device *p, const struct firmware *f
 {
 	const struct impact_chip *c = p->chip;
 	u32 cfg0 = imp_rd32(p, c->hq_cfg0), cfg1 = imp_rd32(p, c->hq_cfg1), g, i, a, d;
-	/* the second config reads back its low half only (0x900f on the MXI): constants as IRIX */
-	const u32 c2 = IMP_HQ_CFG1_RUN;
+	/* MgrasDownloadGE11Ucode +0xd4 / +0x280 / +0x704: as read | 0x40, then as read again [S, T table] */
+	const u32 c2 = cfg1;
 	int failed = 0, ret = 0, bad;
 
 	drm_info(&p->drm, "GE11 download: HQ config 0x%08x, companion 0x%08x as found\n", cfg0, cfg1);
@@ -854,6 +854,7 @@ int impact_board_init_irix(struct impact_device *p)
 	}
 	if (!ret && !impact_sq_read_of(&r, IMP4_GE_DIAG1, &v))
 		p->ge_probed = v & 0xff;
+	p->board_irix = !ret;
 	drm_info(&p->drm, "mgrasInitBoard from the IRIX table (ref %s): %d, GE answers 0x%08llx\n",
 		 IMPACT_IRIXSEQ_REF, ret, v);
 	kfree(r.val);
@@ -916,7 +917,7 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	if (!r.val)
 		return -ENOMEM;
 	if (!p->ge_rev)
-		drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); GE12 boards need ge_rev=3 or ge_probe=1\n");
+		drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); GE12 boards need ge_reset=1 (GE-alive program) or ge_rev=3\n");
 	atomic_andnot(BIT(19) | BIT(28), &p->hq_seen);
 	p->fc_on = true;
 	p->fc_cpu = 0;
@@ -1015,12 +1016,6 @@ void impact_flow_own(struct impact_device *p)
 	impact_fc_attach(p, cpu);
 	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + cpu) << 3);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
-}
-
-/* ge=1 will load the GE (and with ge_reset=1 reset the board itself) */
-bool impact_ge_wanted(struct impact_device *p)
-{
-	return ge && p->chip->ge && p->num_ge;
 }
 
 static void impact_eram_mm_release(struct drm_device *drm, void *arg)
@@ -1161,13 +1156,6 @@ void impact_ge_fini(struct impact_device *p)
 	p->ge.symbols = NULL;
 }
 
-/*
- * MgrasCtxsw (X §11): acknowledge, mask, save request 0x130500 = 0x4fc, then
- * 63 words on the command FIFO: ERAM slot address, flag, 61 shadow words.
- * Only the first switch-in form is traced with known words (flag 0xc0000000,
- * zeros); later switch-ins send flag 0 and zeros [I].  The semaphore waits on
- * interrupt bits 19/28 are polled [I].  Called with hw_lock held.
- */
 /*
  * Wait for an HQ3 status bit the IRIX switch sleeps on, enabled alone in the
  * mask: polled [I], or taken by the irq=1 handler, which disables it.  As

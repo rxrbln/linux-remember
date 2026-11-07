@@ -15,7 +15,11 @@ config DRM_IMPACT
 	  IMPACTSR (HQ4 on XIO, platform device "impact") and Indigo2
 	  IMPACT (HQ3 on GIO).  Provides mode setting, fbdev emulation,
 	  buffer objects and a validated command submission interface for
-	  the X driver and Mesa.  3D needs the IRIX microcode
-	  sgi/mgras/{hq3.bin,ge11.bin,hq3.u} and the module parameter ge=1.
+	  the X driver and Mesa.  3D needs the IRIX microcode set of the
+	  board (sgi/mgras/hq3*.bin, ge11*.bin, hq3*.u; the Octane boards
+	  take the _revB_HQ4 set), and ge=1; on the Octane also the HEART
+	  interrupts (irq, on by default there) and with ge_reset=1 the
+	  GE-alive program sgi/mgras/ge11_probe.bin.  The Octane's DDC
+	  probe locks the machine: ddc=0.
 
-	  If M is selected, the module will be called impact.
+	  If M is selected, the module will be called impact_drm.

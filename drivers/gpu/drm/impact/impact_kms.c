@@ -233,11 +233,15 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	int i;
 
 	memset(img, 0, sizeof(img));
+	/*
+	 * Host-order ARGB words: the legacy cursor ioctl labels its buffer
+	 * ARGB8888, but big-endian user space (Xorg) fills it in host order
+	 */
 	for (r = 0; r < IMPACT_CURSOR_SIZE; r++) {
-		const __le32 *row = argb + r * pitch;
+		const u32 *row = argb + r * pitch;
 
 		for (x = 0; x < IMPACT_CURSOR_SIZE; x++) {
-			u32 v = le32_to_cpu(row[x]), lum;
+			u32 v = row[x], lum;
 			u16 bit = 0x8000 >> (x & 15);
 
 			if ((v >> 24) < 0x80)

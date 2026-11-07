@@ -93,10 +93,14 @@ static void impact_dma_teardown(struct impact_device *p, u32 s)
 		return;
 	}
 
-	/* mgrasTeardown [S, T]: the IRIX microcode takes the selector word at the port's +0 */
+	/*
+	 * mgrasTeardown [S, T]: the IRIX microcode takes the selector word at the
+	 * port's +0; the third word is 5 after a 1, else 1 (traced 1, 5, 1, 5)
+	 */
+	p->tbl[s].pool8 = p->tbl[s].pool8 == 1 ? 5 : 1;
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
 	impact_kport_w32(p, p->flow_active ? 0 : 4, IMP_KP_TXBASE(s));
-	impact_kport_cmd(p, 1);
+	impact_kport_cmd(p, p->flow_active ? p->tbl[s].pool8 : 1);
 	if (p->chip->kp_484)
 		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00180000));
 	for (i = 0; i < 5; i++)
@@ -137,11 +141,12 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_w
 	struct impact_dma_table *t = &p->tbl[s];
 	int ret;
 
-	impact_dma_flush(p, t->dma, (size_t)n * sizeof(u32));
+	impact_dma_flush(p, t->dma, (size_t)t->capacity * sizeof(u32));
 	impact_kport_w32(p, p->flow_active ? 0 : 4, IMP_KP_TXBASE(s));
 	impact_kport_cmd(p, (u64)t->dma | !board_writes);
 	t->board_writes = board_writes;
-	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), n));
+	/* TXMAX: 1 << PGBITS for selectors 0..2, the page count for 3 and 4 (mgras_dma.o 0x1028 / 0x1094 [S]) */
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), p->flow_active && s <= 2 ? t->capacity : n));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), ilog2(t->capacity)));
 	t->entries = n;
 	/* IRIX microcode: mgrasDmaUtil's install ends there, no ready word, no waits [S 0x12b0..0x1320, T] */
@@ -176,6 +181,9 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	ret = impact_wait_idle(p);
 	if (ret)
 		return ret;
+	/* a bigger table frees the installed one: off the board first */
+	if (t->entries && roundup_pow_of_two(max(n, 1u)) > t->capacity)
+		impact_dma_teardown(p, sel);
 	ret = impact_table_reserve(p, sel, n);
 	if (ret)
 		return ret;
@@ -187,9 +195,15 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		for (off = 0; off < len && k < n; off += IMP_DMA_PAGE_SIZE)
 			t->vaddr[k++] = (a + off) >> IMP_DMA_PAGE_SHIFT;
 	}
-	if (k != n)
+	if (k != n) {
+		if (t->entries)
+			impact_dma_teardown(p, sel);
 		return -EINVAL;
+	}
 
+	/* TXMAX covers the whole table on selectors 0..2: no stale page in its tail */
+	for (; k < t->capacity; k++)
+		t->vaddr[k] = t->vaddr[0];
 	if (t->entries)
 		impact_dma_teardown(p, sel);
 	ret = impact_table_load(p, sel, n, board_writes);
@@ -206,8 +220,8 @@ int impact_kpool_install(struct impact_device *p)
 	ret = impact_table_reserve(p, 0, n);
 	if (ret)
 		return ret;
-	for (i = 0; i < n; i++)
-		p->tbl[0].vaddr[i] = (p->kpool_dma >> IMP_DMA_PAGE_SHIFT) + i;
+	for (i = 0; i < p->tbl[0].capacity; i++)
+		p->tbl[0].vaddr[i] = (p->kpool_dma >> IMP_DMA_PAGE_SHIFT) + (i < n ? i : 0);
 	return impact_table_load(p, 0, n, false);
 }
 
@@ -371,12 +385,13 @@ void impact_dma_reset_irix(struct impact_device *p)
 	imp_wr32(p, IMP4_HEART_40928, 0x00000000);
 }
 
-/* MgrasInitDMA again inside GFX_INITIALIZE (3D §3.3.2), the kernel pool table back after it; hw_lock held */
+/* probe: MgrasInitDMA unless the IRIX table ran it, then the kernel pool table; hw_lock held */
 int impact_dma_restart(struct impact_device *p)
 {
-	/* after a board reset IRIX's words, without the fbdev waits (they read RE status) */
+	/* after a board reset IRIX's words, without the fbdev waits (they read RE status); none again after the table's */
 	if (p->was_reset && p->chip->xio) {
-		impact_dma_reset_irix(p);
+		if (!p->board_irix)
+			impact_dma_reset_irix(p);
 		return impact_kpool_install(p);
 	}
 	return impact_dma_reset(p) ?: impact_kpool_install(p);
@@ -618,6 +633,7 @@ int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 
 	if (cpp != 4 || w <= 0 || h <= 0)
 		return 0;
+	impact_hw_recover(p);
 	rows = p->kpool_size / (w * 4);
 	if (!rows)
 		return -EINVAL;
