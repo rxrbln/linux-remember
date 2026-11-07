@@ -28,6 +28,7 @@
 enum impact_sync_kind {
 	SYNC_FLAG_CLEAR,	/* host->board start follows: clear the bit-16 flag */
 	SYNC_WAIT_WRITE,	/* after a host->board start: flag, then DMA done */
+	SYNC_WAIT_WRITE_GE,	/* after a host->GE start: the flag only (__glMgrWaitForDMAWrite) */
 	SYNC_WAIT_READ,		/* after a board->host trigger: FIFO empty, DMA done */
 	SYNC_WAIT_STATUS0,	/* after 0xf200: status bit 0 (3D §5.4) */
 	SYNC_WAIT_READ_IDLE,	/* after 0x000e0100: read DMA idle */
@@ -125,7 +126,8 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	impact_parse_sync(ps, pos, rd ? SYNC_BEFORE_READ : SYNC_FLAG_CLEAR);
 	/* IRIX X: sw 0x00080b04, then sd {selector, 0x000e0400 / next} (mgrasReadPixels +0x644 [S]) */
 	impact_parse_sync(ps, pos, SYNC_DMA_SELECT);
-	ps->pending = rd ? SYNC_WAIT_READ : SYNC_WAIT_WRITE;
+	/* host->GE: the GE may need the words after the start before the RSS goes idle */
+	ps->pending = rd ? SYNC_WAIT_READ : base == 0xa1 ? SYNC_WAIT_WRITE_GE : SYNC_WAIT_WRITE;
 	return 0;
 }
 
@@ -393,6 +395,10 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 	case SYNC_WAIT_WRITE:
 		p->dma_wr_pending = false;
 		return impact_dma_flag_wait(p) ?: impact_wait_dma_done(p);
+	case SYNC_WAIT_WRITE_GE:
+		/* libGLcore __glMgrWaitForDMAWrite: 0x20010 bit 16 only [S] */
+		p->dma_wr_pending = false;
+		return impact_dma_flag_wait(p);
 	case SYNC_BEFORE_READ:
 		/*
 		 * HQ4: IRIX sends the trigger right after the set-up's IR_ALIAS! (the RSS is reading
