@@ -408,6 +408,8 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 		/* RSS / RE idle belong before the read set-up (its IR_ALIAS! starts the RSS): X fences there */
 		return ret ?: impact_wait_read_dma(p);
 	case SYNC_WAIT_READ:
+		/* mgrasReadPixels +0x264: the next host->board transfer primes ALPHA again [S] */
+		p->alpha_primed = false;
 		return impact_wait_fifo_empty(p) ?: impact_wait_read_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");

@@ -245,6 +245,7 @@ struct impact_device {
 	struct list_head retired_jobs;
 	wait_queue_head_t fence_wq;
 	struct hrtimer idle_timer;
+	bool alpha_primed;	/* mgrasDrawPixels' 33 ALPHA writes done since the last readback */
 	ktime_t busy_since;	/* fence poll: first non-idle look, 0 idle */
 	struct work_struct retire_work;
 

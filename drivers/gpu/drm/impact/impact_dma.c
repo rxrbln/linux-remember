@@ -496,7 +496,7 @@ static void impact_conv_row(u32 *dst, const void *src, u32 w, u32 format)
  */
 static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w, int h, u32 pitch)
 {
-	u32 bpr = w * 4;
+	u32 bpr = w * 4, i;
 	u64 cmd[40];
 	int n = 0, ret;
 
@@ -523,6 +523,20 @@ static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w
 	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, IMP_XY(h, w));
 	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 1);
 	cmd[n++] = IMP_EXECRSS(RSS_IR_ALIAS, 0x18);
+	ret = impact_fifo_write(p, cmd, n);
+	if (ret)
+		return ret;
+	n = 0;
+	/* mgrasDrawPixels +0x438 [S]: 33 ALPHA writes after a readback */
+	if (!p->alpha_primed) {
+		for (i = 0; i < 33; i++)
+			cmd[n++] = IMP_WRITERSS(RSS_ALPHA, 0);
+		ret = impact_fifo_write(p, cmd, n);
+		if (ret)
+			return ret;
+		n = 0;
+		p->alpha_primed = true;
+	}
 	cmd[n++] = IMP_WRITERSS(RSS_XFRCONTROL, 1);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_LIST_0, 0x80000000);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTH, pitch);
