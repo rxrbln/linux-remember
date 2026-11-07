@@ -27,6 +27,7 @@ struct impact_sq_ops {
 };
 
 struct impact_sq_run {
+	const struct impact_sq_table *tab;	/* impact_sq_table() of the board */
 	const struct impact_sq_ops *ops;
 	void *ctx;
 	u64 sub[SQS_NR];
@@ -41,8 +42,9 @@ struct impact_sq_run {
 	u32 at;				/* entry of the error */
 };
 
-u32 impact_sq_len(void);
-int impact_sq_find(const char *mark);
+const struct impact_sq_table *impact_sq_table(u32 num_ge);
+u32 impact_sq_len(const struct impact_sq_table *t);
+int impact_sq_find(const struct impact_sq_table *t, const char *mark);
 int impact_sq_read_of(const struct impact_sq_run *r, u32 off, u64 *v);
 int impact_sq_check(const struct impact_sq_run *r);
 int impact_sq_replay(struct impact_sq_run *r);

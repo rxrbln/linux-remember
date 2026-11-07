@@ -16,24 +16,37 @@
 #define IMPACT_IRIXSEQ_TABLE
 #include "impact_sq.h"
 
-#define SQ_N		(sizeof(impact_irixseq) / sizeof(impact_irixseq[0]))
+/* the table of a run */
+#define SQ_T(r)		((r)->tab->e)
+#define SQ_N(r)		((r)->tab->n)
 /* MgrasDownloadGE11Ucode polls busy bit 0 after every image store [S] */
 #define SQ_GE_BUSY	0x20200
 
-u32 impact_sq_len(void)
+/* the table of the references for a board with num_ge GEs, or NULL */
+const struct impact_sq_table *impact_sq_table(u32 num_ge)
 {
-	return SQ_N;
+	u32 i;
+
+	for (i = 0; i < IMPACT_IRIXSEQ_NTABLES; i++)
+		if (impact_irixseq_tables[i].num_ge == num_ge)
+			return &impact_irixseq_tables[i];
+	return NULL;
+}
+
+u32 impact_sq_len(const struct impact_sq_table *t)
+{
+	return t->n;
 }
 
 /* index of the MARK entry named mark, or -1 */
-int impact_sq_find(const char *mark)
+int impact_sq_find(const struct impact_sq_table *t, const char *mark)
 {
 	u32 i, k;
 
-	for (i = 0; i < SQ_N; i++) {
-		const char *w = impact_irixseq[i].what;
+	for (i = 0; i < t->n; i++) {
+		const char *w = t->e[i].what;
 
-		if (impact_irixseq[i].op != SQ_MARK || !w)
+		if (t->e[i].op != SQ_MARK || !w)
 			continue;
 		for (k = 0; mark[k] && w[k] == mark[k]; k++)
 			;
@@ -45,7 +58,7 @@ int impact_sq_find(const char *mark)
 
 static u32 sq_end(const struct impact_sq_run *r)
 {
-	return r->end ? r->end : SQ_N;
+	return r->end ? r->end : SQ_N(r);
 }
 
 /* the value the last plain read of off in the replayed range returned */
@@ -54,7 +67,7 @@ int impact_sq_read_of(const struct impact_sq_run *r, u32 off, u64 *v)
 	u32 i;
 
 	for (i = sq_end(r); i-- > r->first;)
-		if (impact_irixseq[i].op == SQ_R && impact_irixseq[i].off == off) {
+		if (SQ_T(r)[i].op == SQ_R && SQ_T(r)[i].off == off) {
 			*v = r->val[i];
 			return 0;
 		}
@@ -82,16 +95,16 @@ int impact_sq_check(const struct impact_sq_run *r)
 	u32 i;
 
 	/* source indices are s16 */
-	if (r->first >= sq_end(r) || sq_end(r) > SQ_N || SQ_N > 0x7fff)
+	if (!r->tab || r->first >= sq_end(r) || sq_end(r) > SQ_N(r) || SQ_N(r) > 0x7fff)
 		return -EINVAL;
 	for (i = r->first; i < sq_end(r); i++) {
-		const struct impact_sq *e = &impact_irixseq[i];
+		const struct impact_sq *e = &SQ_T(r)[i];
 
 		if (e->src >= (s16)i || (e->src >= 0 && e->src < (s16)r->first))
 			return -EINVAL;
 		/* derived values come from a plain board or HEART read of the range */
-		if (e->src >= 0 && impact_irixseq[e->src].op != SQ_R && impact_irixseq[e->src].op != SQ_HR &&
-		    impact_irixseq[e->src].op != SQ_HRMW)
+		if (e->src >= 0 && SQ_T(r)[e->src].op != SQ_R && SQ_T(r)[e->src].op != SQ_HR &&
+		    SQ_T(r)[e->src].op != SQ_HRMW)
 			return -EINVAL;
 		if (e->sub == SQS_CREDIT && e->src < 0)
 			return -EINVAL;
@@ -243,7 +256,7 @@ int impact_sq_replay(struct impact_sq_run *r)
 	int ret = 0;
 
 	for (i = r->first; i < sq_end(r) && !ret; i++) {
-		const struct impact_sq *e = &impact_irixseq[i];
+		const struct impact_sq *e = &SQ_T(r)[i];
 
 		r->at = i;
 		if (sq_skip(r, e))
@@ -320,6 +333,6 @@ int impact_sq_replay(struct impact_sq_run *r)
 		}
 	}
 	if (ret)
-		o->fail(r->ctx, r->at, impact_irixseq[r->at].what, ret, v);
+		o->fail(r->ctx, r->at, SQ_T(r)[r->at].what, ret, v);
 	return ret;
 }

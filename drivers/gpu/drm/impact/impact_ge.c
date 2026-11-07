@@ -808,12 +808,19 @@ static const struct impact_sq_ops impact_sq_board = {
 	.summary = impact_sq_summary, .fail = impact_sq_fail,
 };
 
-/* board config byte (BDVERS1) as the PROM left it: Product ID 2 and 3 have numGE in bits 1:0 */
-static bool impact_board_fits_irixseq(struct impact_device *p)
+/*
+ * The IRIX table of the board from its config byte (BDVERS1) as the PROM
+ * left it: Product ID 2 and 3 (the Octane boards) with numGE in bits 1:0;
+ * the bring-up differs by the GE count only (SI = SI+T, SSI = MXI tables
+ * [T emulator]).  NULL: no table for the board.
+ */
+static const struct impact_sq_table *impact_board_irixseq(struct impact_device *p)
 {
 	u32 cfg = imp_rd8(p, p->chip->vc3 + 0x488);
 
-	return ((cfg >> 5) & 3) >= 2 && (cfg & 3) == IMPACT_IRIXSEQ_NUM_GE;
+	if (((cfg >> 5) & 3) < 2)
+		return NULL;
+	return impact_sq_table(cfg & 3);
 }
 
 /*
@@ -827,12 +834,17 @@ static bool impact_board_fits_irixseq(struct impact_device *p)
 int impact_board_init_irix(struct impact_device *p)
 {
 	struct impact_sq_run r = { .ops = &impact_sq_board, .ctx = p, .poll_us = 100000 };
-	int first = impact_sq_find("phase: mgrasInitBoard"), end = impact_sq_find("phase: GFX_INITIALIZE");
 	const struct firmware *fw = NULL;
+	int first, end;
 	u64 v = 0;
 	int ret;
 
-	if (first < 0 || end < 0 || !impact_board_fits_irixseq(p))
+	r.tab = impact_board_irixseq(p);
+	if (!r.tab)
+		return -ENODEV;
+	first = impact_sq_find(r.tab, "phase: mgrasInitBoard");
+	end = impact_sq_find(r.tab, "phase: GFX_INITIALIZE");
+	if (first < 0 || end < 0)
 		return -ENODEV;
 	if (firmware_request_nowarn(&fw, "sgi/mgras/ge11_probe.bin", p->dev)) {
 		drm_info(&p->drm, "no sgi/mgras/ge11_probe.bin: board reset without the IRIX table\n");
@@ -843,10 +855,10 @@ int impact_board_init_irix(struct impact_device *p)
 	r.probe = fw->data;
 	r.probe_words = fw->size / 4;
 	r.sub[SQS_WCTRL] = p->widget_ctrl;
-	r.val = kcalloc(impact_sq_len(), sizeof(*r.val), GFP_KERNEL);
+	r.val = kcalloc(impact_sq_len(r.tab), sizeof(*r.val), GFP_KERNEL);
 	ret = r.val ? impact_sq_check(&r) : -ENOMEM;
 	if (ret == -EINVAL)
-		drm_err(&p->drm, "IRIX table (ref %s): ge11_probe.bin does not fit\n", IMPACT_IRIXSEQ_REF);
+		drm_err(&p->drm, "IRIX table %s (ref %s): ge11_probe.bin does not fit\n", r.tab->config, r.tab->ref);
 	if (!ret) {
 		impact_hw_lock(p);
 		ret = impact_sq_replay(&r);
@@ -855,8 +867,8 @@ int impact_board_init_irix(struct impact_device *p)
 	if (!ret && !impact_sq_read_of(&r, IMP4_GE_DIAG1, &v))
 		p->ge_probed = v & 0xff;
 	p->board_irix = !ret;
-	drm_info(&p->drm, "mgrasInitBoard from the IRIX table (ref %s): %d, GE answers 0x%08llx\n",
-		 IMPACT_IRIXSEQ_REF, ret, v);
+	drm_info(&p->drm, "mgrasInitBoard from the IRIX table %s (ref %s): %d, GE answers 0x%08llx\n",
+		 r.tab->config, r.tab->ref, ret, v);
 	kfree(r.val);
 	release_firmware(fw);
 	return ret;
@@ -877,19 +889,25 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 		.ops = &impact_sq_board, .ctx = p, .verify = ge_verify, .start = ge_start, .poll_us = 100000,
 		.hq = hq->data, .hq_words = hq->size / 4, .ge = ge11->data, .ge_words = ge11->size / 4,
 	};
-	int first = impact_sq_find("phase: GFX_INITIALIZE");
 	struct task_struct *watch;
+	int first;
 	u32 w[5], i;
 	int ret;
 
+	r.tab = impact_sq_table(p->num_ge);
+	if (!r.tab) {
+		drm_err(&p->drm, "no IRIX table for %u GE; 3D disabled\n", p->num_ge);
+		return -ENODEV;
+	}
+	first = impact_sq_find(r.tab, "phase: GFX_INITIALIZE");
 	if (first < 0)
 		return -EINVAL;
 	r.first = first;
-	if (p->num_ge != IMPACT_IRIXSEQ_NUM_GE || p->num_rss != IMPACT_IRIXSEQ_NUM_RSS ||
-	    strcmp(kbasename(hq_name), IMPACT_IRIXSEQ_HQ3) || strcmp(kbasename(ge_name), IMPACT_IRIXSEQ_GE11)) {
+	if (p->num_rss != r.tab->num_rss || strcmp(kbasename(hq_name), r.tab->hq3) ||
+	    strcmp(kbasename(ge_name), r.tab->ge11)) {
 		drm_err(&p->drm, "IRIX table is of %s (%u GE, %u RSS, %s): board has %u GE, %u RSS, %s; 3D disabled\n",
-			IMPACT_IRIXSEQ_CONFIG, IMPACT_IRIXSEQ_NUM_GE, IMPACT_IRIXSEQ_NUM_RSS, IMPACT_IRIXSEQ_HQ3,
-			p->num_ge, p->num_rss, kbasename(hq_name));
+			r.tab->config, r.tab->num_ge, r.tab->num_rss, r.tab->hq3, p->num_ge, p->num_rss,
+			kbasename(hq_name));
 		return -ENODEV;
 	}
 	impact_irq_vector_words(p, w);
@@ -909,11 +927,11 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	/* gfx_flow_credit_tnum_get: 0x18 + the pipe, CPU 0 [S] */
 	r.sub[SQS_TOKEN] = 0x18 << 3;
 	if (impact_sq_check(&r)) {
-		drm_err(&p->drm, "IRIX table (ref %s) does not fit the microcode files; 3D disabled\n",
-			IMPACT_IRIXSEQ_REF);
+		drm_err(&p->drm, "IRIX table %s (ref %s) does not fit the microcode files; 3D disabled\n",
+			r.tab->config, r.tab->ref);
 		return -EINVAL;
 	}
-	r.val = kcalloc(impact_sq_len(), sizeof(*r.val), GFP_KERNEL);
+	r.val = kcalloc(impact_sq_len(r.tab), sizeof(*r.val), GFP_KERNEL);
 	if (!r.val)
 		return -ENOMEM;
 	if (!p->ge_rev)
@@ -939,7 +957,7 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	}
 	kfree(r.val);
 	drm_info(&p->drm, "IRIX table %s (ref %s): %d at entry %u, HQ3 mismatches %u, GE11 %u/%u\n",
-		 IMPACT_IRIXSEQ_CONFIG, IMPACT_IRIXSEQ_REF, ret, r.at, r.hq_bad, r.ge_bad[0], r.ge_bad[1]);
+		 r.tab->config, r.tab->ref, ret, r.at, r.hq_bad, r.ge_bad[0], r.ge_bad[1]);
 	impact_dma_forget(p);
 	if (!p->was_reset) {
 		p->board_dead = true;
