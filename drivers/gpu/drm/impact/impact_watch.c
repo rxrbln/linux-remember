@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SGI IMPACT DRM: lock-up watch for bring-up kernels without the lockup
+ * detectors.  Per CPU a pinned hrtimer (interrupt context) queues a
+ * heartbeat work item on its CPU; a CPU whose work has not run for
+ * lockup_watch_ms (spinning in the kernel with interrupts on) reports its
+ * interrupted registers and stack, a CPU whose hrtimer stopped (interrupts
+ * off, or a stalled bus access) is reported by the others.  Both reports
+ * add the hw_lock owner and the tail of the MMIO trace.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/cpu.h>
+#include <linux/hrtimer.h>
+#include <linux/kallsyms.h>
+#include <linux/mm.h>
+#include <asm/irq_regs.h>
+#include <linux/module.h>
+#include <linux/percpu.h>
+#include <linux/sched.h>
+#include <linux/string.h>
+#include <linux/sched/debug.h>
+#include <linux/workqueue.h>
+
+#include "impact_drv.h"
+
+static unsigned int lockup_watch_ms;
+module_param(lockup_watch_ms, uint, 0444);
+MODULE_PARM_DESC(lockup_watch_ms, "Report a CPU that has not scheduled (or taken its timer interrupt) for this many ms, with registers, stack, hw_lock owner and trace tail (bring-up; default 0: off)");
+
+struct impact_watch_cpu {
+	struct hrtimer timer;
+	struct work_struct beat;
+	unsigned long beat_at;	/* jiffies of the last heartbeat work */
+	unsigned long tick_at;	/* jiffies of the last hrtimer */
+	bool reported, silent_reported;
+	int cpu;
+};
+
+static DEFINE_PER_CPU(struct impact_watch_cpu, impact_watch);
+static struct impact_device *impact_watch_dev;
+static bool impact_watch_on;
+
+static void impact_watch_beat(struct work_struct *work)
+{
+	struct impact_watch_cpu *w = container_of(work, struct impact_watch_cpu, beat);
+
+	WRITE_ONCE(w->beat_at, jiffies);
+	w->reported = false;
+}
+
+static void impact_watch_state(void)
+{
+	struct impact_device *p = READ_ONCE(impact_watch_dev);
+	struct task_struct *owner;
+
+	if (p) {
+		/* struct mutex keeps the owner task with flag bits 0..2 */
+		owner = (struct task_struct *)(atomic_long_read(&p->hw_lock.owner) & ~0x07UL);
+		pr_emerg("impact-drm: watch: hw_lock %s%s%s, swap_lock %s, seq written %llu retired %llu\n",
+			 owner ? "held by " : "free", owner ? owner->comm : "",
+			 owner ? (task_cpu(owner) == 0 ? " (cpu 0)" : " (cpu 1)") : "",
+			 spin_is_locked(&p->swap_lock) ? "held" : "free",
+			 p->seq_written, p->seq_retired);
+	}
+	impact_mtrace_tail(24);
+}
+
+/* show_regs/show_stack are not exported on MIPS: EPC, RA and the stack's text words */
+static void impact_watch_regs(struct pt_regs *regs)
+{
+	unsigned long *sp = (unsigned long *)regs->regs[29];
+	int i;
+
+	pr_emerg("impact-drm: watch: epc %pS ra %pS sp %px status %lx%s\n",
+		 (void *)regs->cp0_epc, (void *)regs->regs[31], sp, regs->cp0_status,
+		 user_mode(regs) ? " (user mode)" : "");
+	if (user_mode(regs) || !virt_addr_valid(sp))
+		return;
+	/* words kallsyms resolves to symbol+offset: return addresses of the frames */
+	for (i = 0; i < 64 && virt_addr_valid(sp + i); i++) {
+		char sym[KSYM_SYMBOL_LEN];
+
+		sprint_symbol(sym, sp[i]);
+		if (strchr(sym, '+'))
+			pr_emerg("impact-drm: watch:   [sp+%03x] %s\n", 8 * i, sym);
+	}
+}
+
+static enum hrtimer_restart impact_watch_timer(struct hrtimer *t)
+{
+	struct impact_watch_cpu *w = container_of(t, struct impact_watch_cpu, timer);
+	unsigned long now = jiffies, limit = msecs_to_jiffies(lockup_watch_ms);
+	struct pt_regs *regs = get_irq_regs();
+	int cpu;
+
+	WRITE_ONCE(w->tick_at, now);
+	if (time_after(now, READ_ONCE(w->beat_at) + limit) && !w->reported) {
+		w->reported = true;
+		pr_emerg("impact-drm: watch: cpu %d not scheduled for %u ms, running %s pid %d\n",
+			 w->cpu, jiffies_to_msecs(now - w->beat_at), current->comm, current->pid);
+		if (regs)
+			impact_watch_regs(regs);
+		impact_watch_state();
+	}
+	for_each_online_cpu(cpu) {
+		struct impact_watch_cpu *o = per_cpu_ptr(&impact_watch, cpu);
+
+		if (o == w || !time_after(now, READ_ONCE(o->tick_at) + limit) || o->silent_reported)
+			continue;
+		o->silent_reported = true;
+		pr_emerg("impact-drm: watch: cpu %d silent for %u ms (interrupts off or a stalled access)\n",
+			 cpu, jiffies_to_msecs(now - o->tick_at));
+		impact_watch_state();
+	}
+	queue_work_on(w->cpu, system_highpri_wq, &w->beat);
+	hrtimer_forward_now(t, ms_to_ktime(max(lockup_watch_ms / 4, 50u)));
+	return HRTIMER_RESTART;
+}
+
+static void impact_watch_start_cpu(void *unused)
+{
+	struct impact_watch_cpu *w = this_cpu_ptr(&impact_watch);
+
+	hrtimer_start(&w->timer, ms_to_ktime(100), HRTIMER_MODE_REL_PINNED_HARD);
+}
+
+void impact_watch_init(struct impact_device *p)
+{
+	int cpu;
+
+	if (!lockup_watch_ms)
+		return;
+	for_each_online_cpu(cpu) {
+		struct impact_watch_cpu *w = per_cpu_ptr(&impact_watch, cpu);
+
+		w->cpu = cpu;
+		w->beat_at = w->tick_at = jiffies;
+		INIT_WORK(&w->beat, impact_watch_beat);
+		hrtimer_setup(&w->timer, impact_watch_timer, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_PINNED_HARD);
+	}
+	WRITE_ONCE(impact_watch_dev, p);
+	on_each_cpu(impact_watch_start_cpu, NULL, 1);
+	impact_watch_on = true;
+	pr_info("impact-drm: lock-up watch every %u ms\n", lockup_watch_ms);
+}
+
+void impact_watch_fini(void)
+{
+	int cpu;
+
+	if (!impact_watch_on)
+		return;
+	for_each_online_cpu(cpu) {
+		struct impact_watch_cpu *w = per_cpu_ptr(&impact_watch, cpu);
+
+		hrtimer_cancel(&w->timer);
+		cancel_work_sync(&w->beat);
+	}
+	WRITE_ONCE(impact_watch_dev, NULL);
+	impact_watch_on = false;
+}

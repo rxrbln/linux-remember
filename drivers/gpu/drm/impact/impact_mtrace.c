@@ -168,6 +168,31 @@ static void impact_mt_echo(const char *s)
 	mdelay(5);
 }
 
+/* The last n entries, markers included, from any context (lock-up watch) */
+void impact_mtrace_tail(unsigned int n)
+{
+	struct impact_mt_ent e;
+	unsigned long flags;
+	u32 idx, cnt;
+
+	if (!impact_mt || !raw_spin_trylock_irqsave(&impact_mt_lock, flags)) {
+		pr_emerg("impact-drm: watch: trace busy or off\n");
+		return;
+	}
+	cnt = min(n, impact_mt_wrapped ? mmio_trace : impact_mt_head);
+	idx = (impact_mt_head + mmio_trace - cnt) % mmio_trace;
+	while (cnt--) {
+		e = impact_mt[idx];
+		idx = (idx + 1) % mmio_trace;
+		if (e.op == 'M')
+			pr_emerg("impact-drm: watch: mt M %s\n", (const char *)(unsigned long)e.val);
+		else
+			pr_emerg("impact-drm: watch: mt %c%u 0x%06x 0x%llx x%u\n", e.op, 8 * e.size,
+				 e.off, e.val, e.count);
+	}
+	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
+}
+
 /* s must be a string literal: the pointer is kept */
 void impact_mtrace_mark(const char *s)
 {

@@ -663,6 +663,7 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 		 p->num_ge, p->monitor_id, p->ddc_registered ? ", DDC" : "");
 	PROBE_STEP("client setup");
 	drm_client_setup(&p->drm, NULL);
+	impact_watch_init(p);
 	return 0;
 
 err_ddc:
@@ -700,6 +701,7 @@ static void impact_remove(struct device *dev)
 {
 	struct impact_device *p = dev_get_drvdata(dev);
 
+	impact_watch_fini();
 	drm_dev_unplug(&p->drm);
 	drm_atomic_helper_shutdown(&p->drm);
 	/* the restore's context switch writes the HQ enables: the interrupts go after it */

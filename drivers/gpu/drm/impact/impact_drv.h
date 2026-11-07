@@ -351,6 +351,9 @@ void impact_mtrace_start(void);
 void impact_mtrace_stop(void);
 void impact_mtrace_init(void);
 void impact_mtrace_fini(void);
+void impact_mtrace_tail(unsigned int n);
+void impact_watch_init(struct impact_device *p);
+void impact_watch_fini(void);
 
 void impact_flow_own(struct impact_device *p);
 
