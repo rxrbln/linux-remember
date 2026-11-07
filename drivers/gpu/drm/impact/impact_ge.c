@@ -983,8 +983,11 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 		/* tables only while a client context is in (mgrasDmaUtil's RRM_CheckValidFault [S]) */
 		if (!ret)
 			ret = impact_ge_x_ctx(p);
-		if (ret)
+		/* the IRIX microcode runs without a usable context: no 2D either */
+		if (ret) {
 			p->ge.ge_loaded = false;
+			p->board_dead = true;
+		}
 	} else if (impact_raster_init(p, false)) {
 		p->board_dead = true;
 	}
@@ -1293,6 +1296,7 @@ static int impact_ge_hq4_wait(struct impact_device *p, u32 bit, const char *what
 	while (!(imp_rd32(p, p->chip->intr_status) & bit) && !(atomic_read(&p->hq_seen) & bit)) {
 		if (ktime_after(ktime_get(), end)) {
 			drm_warn_once(&p->drm, "context switch: no HQ status 0x%x (%s)\n", bit, what);
+			impact_hw_fault(p, what);
 			return -ETIMEDOUT;
 		}
 		cpu_relax();
@@ -1323,6 +1327,9 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	u32 i, lvl;
 	int ret = 0;
 
+	/* a hung board would only spin the save and restore waits */
+	if (p->hung || p->board_dead)
+		return -EIO;
 	impact_irq_hold(p, false, true);
 	preempt_disable();
 	impact_flow_own(p);
@@ -1340,7 +1347,8 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	cur.en = imp_rd32(p, c->intr_mask);
 	cur.r30 = imp_rd32(p, c->r11030);
 	cur.r50 = imp_rd32(p, IMP4_HQ_FC_ENABLE);
-	g->hq[g->current_slot] = cur;
+	if (!g->current_stale)
+		g->hq[g->current_slot] = cur;
 	in = test_bit(slot, &g->started) ? g->hq[slot] : g->hq[0];
 	imp_wr32(p, c->hq_cfg0, cur.cfg0 & ~0x88);
 	if (!g->current_slot) {
@@ -1404,7 +1412,8 @@ out:
 static u32 impact_ge_switch_word(struct impact_device *p, u32 slot)
 {
 	struct impact_ge *g = &p->ge;
-	bool in_x = test_bit(slot, &g->x_slots), out_x = test_bit(g->current_slot, &g->x_slots);
+	bool in_x = test_bit(slot, &g->x_slots);
+	bool out_x = !g->current_stale && test_bit(g->current_slot, &g->x_slots);
 
 	if (!test_bit(slot, &g->started))
 		return 0xc0000000;
@@ -1438,6 +1447,7 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 		}
 		set_bit(slot, &g->started);
 		g->current_slot = slot;
+		g->current_stale = false;
 		return 0;
 	}
 	ret = impact_ge_switch_xio(p, slot, w);
@@ -1449,6 +1459,7 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 
 	set_bit(slot, &g->started);
 	g->current_slot = slot;
+	g->current_stale = false;
 	/* MgrasPcxSwap +0x1060: the manager's first switch-in sends the texmode1 list [S] */
 	if (slot == g->x_slot)
 		return impact_ge_manager_texmode(p);
@@ -1464,9 +1475,15 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
  */
 int impact_ge_x_ctx(struct impact_device *p)
 {
-	if (!p->ge.ge_loaded || !p->ge.x_slot || p->ge.current_slot == p->ge.x_slot)
+	if (!p->ge.ge_loaded || !p->ge.x_slot || impact_ge_is_current(p, p->ge.x_slot))
 		return 0;
 	return impact_ge_switch(p, p->ge.x_slot);
+}
+
+/* slot is the context in the board (a freed one is not) */
+bool impact_ge_is_current(struct impact_device *p, u32 slot)
+{
+	return slot == p->ge.current_slot && !p->ge.current_stale;
 }
 
 int impact_ge_switch(struct impact_device *p, u32 slot)
@@ -1530,8 +1547,9 @@ static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 			drm_mm_remove_node(&ctx->eram[i].node);
 	clear_bit(ctx->slot, &p->ge.started);
 	clear_bit(ctx->slot, &p->ge.x_slots);
+	/* the board keeps that context until the next switch: no save into it, no "already in" */
 	if (p->ge.current_slot == ctx->slot)
-		p->ge.current_slot = 0;
+		p->ge.current_stale = true;
 	set_bit(ctx->slot, &p->ge.slot_mask);
 	impact_hw_unlock(p);
 	if (ctx->bound)
@@ -1614,7 +1632,7 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 		ret = -ENOSPC;
 		goto out;
 	}
-	if (ctx->slot != g->current_slot) {
+	if (!impact_ge_is_current(p, ctx->slot)) {
 		ret = impact_ge_switch(p, ctx->slot);
 		if (ret)
 			goto err;

@@ -32,6 +32,8 @@ enum impact_sync_kind {
 	SYNC_WAIT_STATUS0,	/* after 0xf200: status bit 0 (3D §5.4) */
 	SYNC_WAIT_READ_IDLE,	/* after 0x000e0100: read DMA idle */
 	SYNC_BEFORE_READ,	/* board->host trigger follows: outstanding host->board DMA done */
+	SYNC_DMA_START,		/* the word at pos is a DMA start header: alone at the port's +4 */
+	SYNC_GE_WINDOW,		/* after the client's MakeCurrent token 0x0600: its window state */
 };
 
 enum impact_parse_state {
@@ -59,7 +61,7 @@ struct impact_parse {
 	struct impact_sel sel[IMPACT_DATA_SELECTORS + 1];
 	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
 	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
-	bool make_current;	/* the stream has libGLcore's MakeCurrent token 0x0600 */
+	struct impact_ctx *ctx;	/* the GE context of the submission, NULL: none */
 	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
 	int pending;		/* SYNC_WAIT_* to place, -1 none */
 	enum impact_parse_state state;
@@ -145,10 +147,11 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 		 */
 		if (!ps->master && (op == 0xe4 || op == 0x98 || op == 0xfa || op == 0xfb || op == 0xfd))
 			return -EINVAL;
-		if (op == 0x06)
-			ps->make_current = true;
-		/* HQ / GE control of MgrasStart and the switch (0xff04, 0x8c04, 0xf400): never a client's */
-		if (!ps->master && (op == 0xff || op == 0x8c || op == 0xf4))
+		if (op == 0x06 && !ps->master && ps->ctx)
+			impact_parse_sync(ps, ps->hdr_pos + 1, SYNC_GE_WINDOW);
+		/* HQ / GE control of MgrasStart and the switch (0xff04, 0xf400): never a client's;
+		 * 0x8c04 {numRSS >> 1} opens libGLcore's MakeCurrent list (Mesa's too) */
+		if (!ps->master && (op == 0xff || op == 0xf4))
 			return -EINVAL;
 		/* register lists 0x7c08 / 0x7f08 {n, words} (3D §4.6) */
 		if (!ps->master && (op == 0x7c || op == 0x7f))
@@ -159,9 +162,6 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			return -EINVAL;	/* 0x0c display-list execute: selector 4 is the kernel's */
 		return 1;
 	case IMP_UNIT_PIX:
-		/* 0x000a0704: MgrasStart's GE pipe word, the master's only */
-		if (op == 0x07 && !ps->master)
-			return -EINVAL;
 		return bytes == 4 && op >= 0x02 && op <= 0x07 ? 1 : -EINVAL;
 	case IMP_UNIT_HQFMT:
 		return op == 0x00 && bytes == 4 ? 0 : -EINVAL;
@@ -173,6 +173,7 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			if (!ps->dma_armed)
 				return -EINVAL;
 			ps->dma_armed = false;
+			impact_parse_sync(ps, ps->hdr_pos, SYNC_DMA_START);
 		}
 		return 0;
 	case IMP_UNIT_RSS:
@@ -280,6 +281,7 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 		}
 		if (ps->list_words)
 			return -EINVAL;	/* a register list header without its block */
+		ps->hdr_pos = g;
 		ret = impact_check_header(ps, w);
 		if (ret < 0)
 			return ret;
@@ -339,7 +341,7 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 	return -EINVAL;
 }
 
-/* 64-bit stores for word pairs; a DMA start always at the port's +4 (IRIX X / GL [T, S]) */
+/* 64-bit stores for word pairs (a DMA start header comes alone through SYNC_DMA_START) */
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
 	u32 i = 0, k = 0;
@@ -351,18 +353,20 @@ static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 			if (ret)
 				return ret;
 		}
-		if (i + 1 < n && w[i] != IMP_HQ_DMA_START) {
+		if (i + 1 < n) {
 			impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
 			i += 2;
 		} else {
-			impact_fifo_w32(p, w[i] == IMP_HQ_DMA_START ? 4 : 0, w[i]);
+			impact_fifo_w32(p, 0, w[i]);
 			i++;
 		}
 	}
 	return 0;
 }
 
-static int impact_run_sync(struct impact_device *p, u32 kind)
+static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched);
+
+static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32 kind)
 {
 	const struct impact_chip *c = p->chip;
 
@@ -387,6 +391,9 @@ static int impact_run_sync(struct impact_device *p, u32 kind)
 		return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
+	case SYNC_GE_WINDOW:
+		/* IRIX's window entries followed 0x0600 in the client's own list (3D §2.6) */
+		return impact_ge_window(p, ps->ctx, true);
 	default:
 		return impact_wait_read_dma(p);
 	}
@@ -420,13 +427,24 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	int ret;
 
 	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
-		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written) ?:
-		      impact_run_sync(p, ps->sync[i].kind);
-		if (ret)
-			impact_stall_dump(p, ps->sync[i].kind, ps->sync[i].pos, buf, bufg, ret);
+		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written);
 		*written = ps->sync[i].pos;
-		if (ret)
+		/* the DMA start header alone at the port's +4, as IRIX X / GL store it [T, S] */
+		if (!ret && ps->sync[i].kind == SYNC_DMA_START) {
+			ret = impact_wait_fifo(p, 2);
+			if (!ret)
+				impact_fifo_w32(p, 4, buf[*written - bufg]);
+			*written += 1;
+			if (ret)
+				return ret;
+			continue;
+		}
+		if (!ret)
+			ret = impact_run_sync(p, ps, ps->sync[i].kind);
+		if (ret) {
+			impact_stall_dump(p, ps->sync[i].kind, ps->sync[i].pos, buf, bufg, ret);
 			return ret;
+		}
 	}
 	for (; i < ps->nsync; i++)
 		ps->sync[k++] = ps->sync[i];
@@ -711,12 +729,15 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	 */
 	switched = false;
 	if (ctx && ps.ge) {
-		switched = ctx->slot != p->ge.current_slot;
+		switched = !impact_ge_is_current(p, ctx->slot);
 		if (switched)
 			ret = impact_ge_switch(p, ctx->slot);
 	} else {
 		ret = impact_ge_x_ctx(p);
 	}
+	/* GIO has no 2D context: MgrasPcxSwap's manager list on the master's first submission */
+	if (!ret && ps.master && !p->chip->xio)
+		ret = impact_ge_manager_texmode(p);
 	for (i = 1; i <= IMPACT_DATA_SELECTORS && !ret; i++) {
 		struct impact_bo *bo;
 
@@ -728,15 +749,10 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 	if (!ret && !ps.master)
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, switched) : impact_restore_window(p);
+	ps.ctx = ctx && ps.ge ? ctx : NULL;
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
-	/*
-	 * IRIX's window entries came after 0x0600 in the client's own list
-	 * (3D §2.6): sent again after a MakeCurrent, which may reset the GE's
-	 * register shadows [I]
-	 */
-	if (!ret && ps.make_current && ctx && ps.ge && !ps.master)
-		ret = impact_ge_window(p, ctx, true);
+
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
 		imp_wr32(p, p->chip->flags, 0x00100000);	/* glFlush (3D §4.7) */
 
@@ -948,8 +964,7 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 {
 	unsigned long flags;
-	bool woke = false;
-	u32 i;
+	u32 i, puts = 0;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
 	for (i = 0; i <= p->num_dids; i++) {
@@ -968,13 +983,15 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 		spin_unlock(&p->drm.event_lock);
 		d->swap_event = NULL;
 		d->swap_pending = false;
-		drm_crtc_vblank_put(&p->crtc);
-		woke = true;
+		puts++;
 	}
 	/* one mask write for all DIDs flipped at this retrace */
-	if (woke)
+	if (puts)
 		__impact_did_show(p, 5);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
-	if (woke)
+	/* outside swap_lock: a put may disable vblank, whose VC3 write takes swap_lock */
+	for (i = 0; i < puts; i++)
+		drm_crtc_vblank_put(&p->crtc);
+	if (puts)
 		wake_up_all(&p->swap_wq);
 }

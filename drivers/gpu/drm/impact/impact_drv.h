@@ -175,6 +175,7 @@ struct impact_ge {
 	u32 ctx_count, ctx_base, ctx_size;
 	unsigned long slot_mask;	/* free slots, slot 0 reserved */
 	u32 current_slot;	/* GE context in the board, 0: none */
+	bool current_stale;	/* current_slot's context was freed: no longer anyone's */
 	u32 x_slot;		/* 2D context of the kernel and X (IRIX: the X server's node), 0: none */
 	unsigned long started;	/* slots switched in at least once */
 	unsigned long x_slots;	/* slots of the X role (the 2D context, the master's GE contexts) */
@@ -569,6 +570,7 @@ int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file
 int impact_ge_switch(struct impact_device *p, u32 slot);
 int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);
+bool impact_ge_is_current(struct impact_device *p, u32 slot);
 void impact_ge_flow_release(struct impact_device *p);
 void impact_irq_hold(struct impact_device *p, bool all, bool hold);
 void impact_hw_recover(struct impact_device *p);

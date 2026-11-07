@@ -313,7 +313,6 @@ static int fn##_gated(struct drm_device *drm, void *data, struct drm_file *file)
 	return ret;									\
 }
 
-IMPACT_GATED(impact_ioctl_wait, false)
 IMPACT_GATED(impact_ioctl_tex_alloc, false)
 IMPACT_GATED(impact_ioctl_tex_free, false)
 IMPACT_GATED(impact_ioctl_did_set, false)
@@ -331,7 +330,7 @@ static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_GEM_CREATE, impact_ioctl_gem_create, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_GEM_MMAP_OFFSET, impact_ioctl_gem_mmap_offset, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_SUBMIT, impact_ioctl_submit_gated, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_WAIT, impact_ioctl_wait_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_WAIT, impact_ioctl_wait, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_CTX_CREATE, impact_ioctl_ctx_create_gated, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_CTX_DESTROY, impact_ioctl_ctx_destroy_gated, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_CTX_BIND, impact_ioctl_ctx_bind_gated, DRM_RENDER_ALLOW),
@@ -667,9 +666,13 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 err_ddc:
 	impact_ddc_fini(p);
 err_irq:
+	/* the restore's context switch writes the HQ enables: the interrupts go after it */
+	impact_fw_restore(p);
 	impact_irq_fini(p);
+	goto err_tables;
 err_dma:
 	impact_fw_restore(p);
+err_tables:
 	impact_dma_fini(p);
 	impact_ge_fini(p);
 	impact_fence_fini(p);
@@ -697,8 +700,9 @@ static void impact_remove(struct device *dev)
 
 	drm_dev_unplug(&p->drm);
 	drm_atomic_helper_shutdown(&p->drm);
-	impact_irq_fini(p);
+	/* the restore's context switch writes the HQ enables: the interrupts go after it */
 	impact_fw_restore(p);
+	impact_irq_fini(p);
 	impact_did_fini(p);
 	impact_fence_fini(p);
 	impact_tex_fini(p);
