@@ -143,7 +143,12 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_w
 
 	impact_dma_flush(p, t->dma, (size_t)t->capacity * sizeof(u32));
 	impact_kport_w32(p, p->flow_active ? 0 : 4, IMP_KP_TXBASE(s));
-	impact_kport_cmd(p, (u64)t->dma | !board_writes);
+	/*
+	 * IRIX microcode: bit 0 clear, the board both reads and writes the pool
+	 * (mgrasCopyPixels' one selector-3 install serves 0xbf and 0xb7 [T]);
+	 * IRIX sets it only for read-only pools (PutImage) and never flips it
+	 */
+	impact_kport_cmd(p, (u64)t->dma | (p->flow_active ? 0 : !board_writes));
 	t->board_writes = board_writes;
 	/* TXMAX: 1 << PGBITS for selectors 0..2, the page count for 3 and 4 (mgras_dma.o 0x1028 / 0x1094 [S]) */
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), p->flow_active && s <= 2 ? t->capacity : n));
@@ -175,7 +180,9 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	unsigned int i;
 	int ret;
 
-	if (owner && t->owner_id == owner && t->entries == n && t->board_writes == board_writes)
+	/* the same object stays installed for both directions under the IRIX microcode */
+	if (owner && t->owner_id == owner && t->entries == n &&
+	    (p->flow_active || t->board_writes == board_writes))
 		return 0;
 
 	ret = impact_wait_idle(p);
