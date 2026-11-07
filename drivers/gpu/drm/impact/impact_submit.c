@@ -62,6 +62,8 @@ struct impact_parse {
 	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
 	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
 	struct impact_ctx *ctx;	/* the GE context of the submission, NULL: none */
+	u32 *x_rss;		/* the X shadow when the master draws in an X-role context, else NULL */
+	u32 rss_reg;		/* register + 1 of the RSS write whose payload follows, 0: none */
 	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
 	int pending;		/* SYNC_WAIT_* to place, -1 none */
 	enum impact_parse_state state;
@@ -298,12 +300,22 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 		}
 		ps->state = ps->left ? ST_DATA : ST_HDR;
 		ps->hold = g + 1;
+		/* the X server's RSS writes: its shadow region in IRIX (MgrasThrowManagerRssShadow) */
+		ps->rss_reg = 0;
+		if (ps->x_rss && ps->left == 1 && !IMP_HDR_PREFIX(w) &&
+		    (IMP_HDR_UNIT(w) == IMP_UNIT_RSS || IMP_HDR_UNIT(w) == IMP_UNIT_RSS_EXEC) &&
+		    IMP_HDR_OP(w) < IMPACT_RSS_REGS)
+			ps->rss_reg = IMP_HDR_OP(w) + 1;
 		if (w == 0x0000f200)
 			impact_parse_sync(ps, g + 1, SYNC_WAIT_STATUS0);
 		else if (w == IMP_HQ_DMA_READY)
 			impact_parse_sync(ps, g + 1, SYNC_WAIT_READ_IDLE);
 		return 0;
 	case ST_DATA:
+		if (ps->rss_reg) {
+			ps->x_rss[ps->rss_reg - 1] = w;
+			ps->rss_reg = 0;
+		}
 		if (!--ps->left)
 			ps->state = ST_HDR;
 		ps->hold = g + 1;
@@ -355,7 +367,7 @@ static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 				return ret;
 		}
 		if (i + 1 < n) {
-			impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
+			impact_fifo_pair(p, (u64)w[i] << 32 | w[i + 1]);
 			i += 2;
 		} else {
 			impact_fifo_w32(p, 0, w[i]);
@@ -553,6 +565,23 @@ static bool impact_pane_same(const struct impact_pane_key *a, const struct impac
  * each followed by the 0x20010 flush.  A swap of either pane's DID bumps
  * its generation, so the next submission sends the new bank state.
  */
+/* the 0xe43c window words and the 0x9808 banks of a context's bound panes */
+static void impact_ge_window_words(struct impact_device *p, struct impact_ctx *ctx, u32 win[15],
+				   u32 back[2], struct impact_pane_key k[2])
+{
+	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
+	struct impact_bo *rbo = ctx->bound_read ? to_impact_bo(ctx->bound_read) : bo;
+
+	back[0] = impact_pane(p, bo, &k[0]);
+	back[1] = impact_pane(p, rbo, &k[1]);
+	if (bo && bo->bank >= 2)
+		impact_pbuf_window_words(p, bo, win);
+	else
+		impact_did_window_words(p, k[0].did, win);
+	if (rbo != bo)
+		impact_pane_read_words(p, rbo, &win[13], &win[14]);
+}
+
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
 {
 	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
@@ -654,6 +683,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 	ps.master = drm_is_current_master(file);
 	ps.ge = ctx && p->ge.ge_loaded;
+	if (ps.master && p->chip->xio && (!ps.ge || test_bit(ctx->slot, &p->ge.x_slots)))
+		ps.x_rss = p->ge.x_rss;
 
 	buf = kvmalloc_array(IMPACT_CHUNK + IMPACT_HOLD, sizeof(u32), GFP_KERNEL);
 	ps.sync = kvmalloc_array(IMPACT_NSYNC, sizeof(*ps.sync), GFP_KERNEL);
@@ -737,6 +768,14 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	switched = false;
 	if (ctx && ps.ge) {
 		switched = !impact_ge_is_current(p, ctx->slot);
+		/* MgrasValidateClip / MgrasValidateBanks: a GL context's record words before its switch-in */
+		if (switched && p->chip->xio && !test_bit(ctx->slot, &p->ge.x_slots)) {
+			struct impact_pane_key k[2];
+			u32 win[15], back[2];
+
+			impact_ge_window_words(p, ctx, win, back, k);
+			impact_ge_record_window(p, ctx->slot, win, back);
+		}
 		if (switched)
 			ret = impact_ge_switch(p, ctx->slot);
 	} else {

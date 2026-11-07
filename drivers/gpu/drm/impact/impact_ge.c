@@ -1402,26 +1402,69 @@ out:
 }
 
 /*
- * The flag word of a switch-in [T X §11, 3D §5.8]: 0xc0000000 on a
- * context's first switch-in, then 0x20000000 X after GL, 0x08000000 GL
- * after X, 0 between GL contexts (X: the 2D context and the master's GE
- * contexts).  The 61 words after it are zeros: the incoming context's
- * shadow-region words are not kept [I]; the GE window (0xe43c) and the
- * X-side register set are re-sent after a switch instead.
+ * MgrasCtxsw's record words 2..62 (index 0 here = word 2) and their flag
+ * bits [S mgras.o]: 0x20000000 words 2..15 window state (MgrasValidateClip,
+ * for the X server MgrasThrowManagerRssShadow), 0x04000000 words 16/17 the
+ * draw banks (MgrasValidateBanks, the 0x9808 values), 0x08000000 words
+ * 18..39 the RSS registers the X server may have changed
+ * (MgrasThrowManagerRssShadow), 0xc0000000 the first switch-in.
  */
-static u32 impact_ge_switch_word(struct impact_device *p, u32 slot)
+static const u16 impact_rec_win[14] = {
+	0x115, 0x14f, 0x17b, 0x14d, 0x14e, 0x14b, 0x14c, 0x149, 0x14a, 0x147, 0x148, 0x16d, 0x115, 0x16d
+};
+static const u16 impact_rec_xregs[22] = {
+	0x046, 0x047, 0x153, 0x110, 0x140, 0x141, 0x112, 0x161, 0x162, 0x163, 0x164,
+	0x176, 0x177, 0x178, 0x160, 0x16f, 0x068, 0x069, 0x113, 0x114, 0x157, 0x156
+};
+
+static bool impact_ge_in_x(struct impact_device *p)
 {
 	struct impact_ge *g = &p->ge;
-	bool in_x = test_bit(slot, &g->x_slots);
-	bool out_x = !g->current_stale && test_bit(g->current_slot, &g->x_slots);
 
-	if (!test_bit(slot, &g->started))
-		return 0xc0000000;
-	if (in_x && !out_x)
-		return 0x20000000;
-	if (!in_x && out_x)
-		return 0x08000000;
-	return 0;
+	return !g->ge_loaded || (!g->current_stale && test_bit(g->current_slot, &g->x_slots));
+}
+
+/* an RSS register write of the X role (kernel or X server) into the X shadow */
+void impact_ge_xshadow(struct impact_device *p, u64 w)
+{
+	u32 h = w >> 32, unit = IMP_HDR_UNIT(h), reg = IMP_HDR_OP(h);
+
+	if (IMP_HDR_PREFIX(h) || IMP_HDR_BYTES(h) != 4 ||
+	    (unit != IMP_UNIT_RSS && unit != IMP_UNIT_RSS_EXEC) || reg >= IMPACT_RSS_REGS)
+		return;
+	if (impact_ge_in_x(p))
+		p->ge.x_rss[reg] = (u32)w;
+}
+
+/* MgrasValidateClip / MgrasValidateBanks for a GL context: its window words (0xe43c form) and banks */
+void impact_ge_record_window(struct impact_device *p, u32 slot, const u32 win[15], const u32 back[2])
+{
+	struct impact_ge *g = &p->ge;
+	u32 *r = g->rec[slot], i;
+
+	/* 0xe43c words 0..11, 13, 14 (word 12 is the token's own) */
+	for (i = 0; i < 12; i++)
+		r[i] = win[i];
+	r[12] = win[13];
+	r[13] = win[14];
+	g->rec_flag[slot] |= 0x20000000;
+	r[14] = back[0];
+	r[15] = back[1];
+	g->rec_flag[slot] |= 0x04000000;
+}
+
+/* MgrasThrowManagerRssShadow: the X role switches out to the incoming context */
+static void impact_ge_throw_x(struct impact_device *p, u32 out, u32 in)
+{
+	struct impact_ge *g = &p->ge;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(impact_rec_win); i++)
+		g->rec[out][i] = g->x_rss[impact_rec_win[i]];
+	g->rec_flag[out] |= 0x20000000;
+	for (i = 0; i < ARRAY_SIZE(impact_rec_xregs); i++)
+		g->rec[in][16 + i] = g->x_rss[impact_rec_xregs[i]];
+	g->rec_flag[in] |= 0x08000000;
 }
 
 static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
@@ -1435,6 +1478,17 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	/* the incoming context's first words: its ERAM slot (idle: the .u base, 0xb27 [T]), flag */
 	w[0] = g->ctx_base + slot * g->ctx_size;
 	w[1] = flag;
+	if (p->chip->xio) {
+		u32 out = g->current_stale ? 0 : g->current_slot;
+
+		/* MgrasPcxSwap: the manager's shadow on its switch-out, then the incoming record */
+		if (out && test_bit(out, &g->x_slots) && !test_bit(slot, &g->x_slots))
+			impact_ge_throw_x(p, out, slot);
+		if (!test_bit(slot, &g->started))
+			g->rec_flag[slot] |= 0xc0000000;
+		w[1] = g->rec_flag[slot];
+		memcpy(&w[2], g->rec[slot], sizeof(g->rec[slot]));
+	}
 	if (!p->chip->xio) {
 		ret = impact_ge_switch_gio(p, slot, w);
 		if (ret)
@@ -1453,6 +1507,8 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	ret = impact_ge_switch_xio(p, slot, w);
 	if (ret)
 		return ret;
+	/* MgrasCtxsw +0x270..0x2b8: the record's flag bits are one-shot */
+	g->rec_flag[slot] = 0;
 	/* MgrasAddTexSpace: texture base slot 0 for a new GL context (3D §5.3 step 1); X takes none [T] */
 	if (slot && !test_bit(slot, &g->started) && !test_bit(slot, &g->x_slots) && !impact_wait_fifo(p, 2))
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
@@ -1490,8 +1546,7 @@ int impact_ge_switch(struct impact_device *p, u32 slot)
 {
 	if (!slot)
 		return 0;
-	return impact_ge_switch_flag(p, slot, p->chip->xio ? impact_ge_switch_word(p, slot) :
-				     test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
+	return impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
 }
 
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
@@ -1546,6 +1601,8 @@ static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 		if (drm_mm_node_allocated(&ctx->eram[i].node))
 			drm_mm_remove_node(&ctx->eram[i].node);
 	clear_bit(ctx->slot, &p->ge.started);
+	memset(p->ge.rec[ctx->slot], 0, sizeof(p->ge.rec[ctx->slot]));
+	p->ge.rec_flag[ctx->slot] = 0;
 	clear_bit(ctx->slot, &p->ge.x_slots);
 	/* the board keeps that context until the next switch: no save into it, no "already in" */
 	if (p->ge.current_slot == ctx->slot)

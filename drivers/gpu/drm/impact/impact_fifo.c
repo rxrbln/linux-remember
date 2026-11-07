@@ -205,12 +205,20 @@ void impact_fifo_tok(struct impact_device *p, u32 v)
 	impact_fifo_w32(p, p->chip->cfifo_tok, v);
 }
 
-void impact_fifo_cmd(struct impact_device *p, u64 w)
+/* a pair of a parsed stream: its RSS writes went into the X shadow at parse time */
+void impact_fifo_pair(struct impact_device *p, u64 w)
 {
 	preempt_disable();
 	impact_flow_own(p);
 	imp_wr64(p, p->cfifo, w);
 	preempt_enable();
+}
+
+/* a kernel command: an RSS write of the X role also goes into the X shadow */
+void impact_fifo_cmd(struct impact_device *p, u64 w)
+{
+	impact_ge_xshadow(p, w);
+	impact_fifo_pair(p, w);
 }
 
 void impact_kport_cmd(struct impact_device *p, u64 w)

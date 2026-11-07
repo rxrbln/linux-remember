@@ -49,6 +49,7 @@
 #define IMPACT_HW_DIDS		32	/* VC3 line table DIDs; 32..39 are overlay [I] */
 #define IMPACT_CURSOR_SIZE	32
 #define IMPACT_MAX_CTX		16
+#define IMPACT_RSS_REGS		0x180
 #define IMPACT_CMAP_ROOT	0x11	/* IRIX root (8-bit default map) bank [T] */
 #define IMPACT_CMAP_CURSOR	0x1c	/* cursor colours 0xfd..0xff [T] */
 #define IMPACT_CMAP_RAMP	0x1d	/* TrueColor linear ramp of mgrasBlackCmap [T] */
@@ -180,6 +181,11 @@ struct impact_ge {
 	unsigned long started;	/* slots switched in at least once */
 	unsigned long x_slots;	/* slots of the X role (the 2D context, the master's GE contexts) */
 	struct impact_ctx_hq hq[IMPACT_MAX_CTX];	/* saved at switch-out; new slots: the idle's (MgrasCreateDDRN) */
+	/* MgrasCtxsw record per slot: the 61 words after slot and flag, and the flag (record +0x38) */
+	u32 rec[IMPACT_MAX_CTX][61];
+	u32 rec_flag[IMPACT_MAX_CTX];
+	/* the X role's RSS registers as last written (IRIX: the X server's shadow region, 4 * reg) */
+	u32 x_rss[IMPACT_RSS_REGS];
 	u32 eram_free;		/* words above the context slots (3D §3.5) */
 	struct drm_mm eram_mm;
 	bool eram_init;
@@ -447,6 +453,7 @@ bool impact_is_idle(struct impact_device *p);
 int impact_dcb_wait(struct impact_device *p, u32 limit);
 int impact_fifo_write(struct impact_device *p, const u64 *w, u32 n);
 void impact_fifo_cmd(struct impact_device *p, u64 w);
+void impact_fifo_pair(struct impact_device *p, u64 w);
 void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v);
 void impact_fifo_tok(struct impact_device *p, u32 v);
 void impact_kport_cmd(struct impact_device *p, u64 w);
@@ -585,6 +592,8 @@ void impact_ge_fini(struct impact_device *p);
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ge_switch(struct impact_device *p, u32 slot);
+void impact_ge_xshadow(struct impact_device *p, u64 w);
+void impact_ge_record_window(struct impact_device *p, u32 slot, const u32 win[15], const u32 back[2]);
 int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);
 bool impact_ge_is_current(struct impact_device *p, u32 slot);
