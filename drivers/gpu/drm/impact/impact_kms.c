@@ -128,7 +128,6 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	struct drm_rect clip;
 	int sx, sy, idx;
 
-	impact_mtrace_mark("primary plane update");
 	if (!fb || !ps->visible || !drm_dev_enter(&p->drm, &idx))
 		return;
 
