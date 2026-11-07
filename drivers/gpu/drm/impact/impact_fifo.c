@@ -106,13 +106,6 @@ int impact_wait_read_done(struct impact_device *p)
 	       imp_poll_us(p, p->chip->status, 2, 2, 3 * USEC_PER_SEC, "RSS idle");
 }
 
-/* HQ4 read prologue after the DMA idle wait: RSS idle, then the RE status ready bit */
-int impact_wait_read_start(struct impact_device *p)
-{
-	return imp_poll_us(p, p->chip->status, 2, 2, 3 * USEC_PER_SEC, "RSS idle") ?:
-	       imp_poll_us(p, p->chip->rss + RSS_RESTATUS, 0x100, 0x100, 3 * USEC_PER_SEC, "RE status");
-}
-
 int impact_wait_fifo_empty(struct impact_device *p)
 {
 	return imp_poll(p, p->chip->fifostatus, p->chip->cnt_mask, 0, "FIFO empty");
