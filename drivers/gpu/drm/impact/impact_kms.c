@@ -25,6 +25,10 @@
 
 #include "impact_drv.h"
 
+static bool retrace_irq;
+module_param(retrace_irq, bool, 0444);
+MODULE_PARM_DESC(retrace_irq, "Vblank from the VC3 retrace interrupt; off: the DRM vblank timer, no VC3 access from the vblank path (default off)");
+
 static bool cursor;
 module_param(cursor, bool, 0444);
 MODULE_PARM_DESC(cursor, "VC3 hardware cursor (sequence T, position transform S; colours with cmap=1, ARGB to two colours I) (default off)");
@@ -583,7 +587,8 @@ int impact_kms_init(struct impact_device *p)
 	}
 
 	ret = drm_crtc_init_with_planes(drm, &p->crtc, &p->primary, cursor_plane,
-					p->irq_ok ? &impact_crtc_irq_funcs : &impact_crtc_funcs, NULL);
+					p->irq_ok && retrace_irq ? &impact_crtc_irq_funcs : &impact_crtc_funcs,
+					NULL);
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&p->crtc, &impact_crtc_helper_funcs);
