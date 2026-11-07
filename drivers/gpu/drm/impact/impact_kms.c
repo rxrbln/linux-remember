@@ -339,10 +339,14 @@ static void impact_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_co
 
 	/* a C8 screen's palette is CMAP bank 0x11, TrueColor gamma the DAC ramp */
 	if (cs->color_mgmt_changed && cs->gamma_lut) {
-		if (p->cmap && fb && fb->format->format == DRM_FORMAT_C8)
+		if (p->cmap && fb && fb->format->format == DRM_FORMAT_C8) {
 			impact_cmap_palette(p, cs->gamma_lut->data, 256);
-		else
+		} else {
+			/* gamma address and data words on the DCB: not interleaved with other DCB users */
+			impact_hw_lock(p);
 			impact_set_gamma(p, cs->gamma_lut->data, 256);
+			impact_hw_unlock(p);
+		}
 	}
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }

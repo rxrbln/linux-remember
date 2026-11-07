@@ -132,9 +132,12 @@ bool impact_is_idle(struct impact_device *p)
 {
 	const struct impact_chip *c = p->chip;
 
+	/* status bit 0 (RE sync) as impact_wait_dma_done: not set after a board reset */
+	u32 sync = p->was_reset ? 2 : 3;
+
 	return !(imp_rd32(p, c->fifostatus) & c->cnt_mask) &&
 	       !(imp_rd32(p, c->dmabusy) & 0x1f) &&
-	       (imp_rd32(p, c->status) & 3) == 3 &&
+	       (imp_rd32(p, c->status) & sync) == sync &&
 	       (imp_rd32(p, c->rss + RSS_RESTATUS) & 0x100);
 }
 

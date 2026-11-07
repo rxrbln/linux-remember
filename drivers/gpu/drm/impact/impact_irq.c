@@ -64,6 +64,13 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(10) | BIT(0));
 	} else if (st & HQ_ERR_BITS) {
 		imp_wr32(p, IMP4_HQ_INTR_ACK, st & HQ_ERR_BITS);
+		/* bit 29: IRIX dumps HEART's flow control (+0x40..+0x80) and ISR / IMSR (0x81a4 [S]) */
+		if (st & BIT(29))
+			drm_err_once(&p->drm,
+				     "HQ4 bit 29: HEART FC mode %llx timer %llx addr %llx/%llx credit %llx/%llx status %llx isr %llx imsr %llx\n",
+				     impact_heart_rd(0x40), impact_heart_rd(0x48), impact_heart_rd(0x50),
+				     impact_heart_rd(0x58), impact_heart_rd(0x60), impact_heart_rd(0x68),
+				     impact_heart_rd(0x80), impact_heart_rd(0x10030), impact_heart_rd(0x10038));
 		for (i = 0; i < ARRAY_SIZE(err); i++) {
 			if (!(st & err[i].bit))
 				continue;
