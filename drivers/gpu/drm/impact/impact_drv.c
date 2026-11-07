@@ -590,16 +590,18 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	ret = impact_dma_init(p);
 	if (ret)
 		goto err_dma;
+	/* IRIX has its HQ vectors and handler before GFX_INITIALIZE: the GE bring-up's switch waits on them */
+	PROBE_STEP("irq init");
+	impact_irq_init(p);
 	PROBE_STEP("ge init");
 	ret = impact_ge_init(p);
 	if (ret)
-		goto err_dma;
+		goto err_irq;
 	PROBE_STEP("ddc init");
 	ret = impact_ddc_init(p);
 	if (ret)
-		goto err_dma;
-	PROBE_STEP("irq + kms init");
-	impact_irq_init(p);
+		goto err_irq;
+	PROBE_STEP("kms init");
 	ret = impact_kms_init(p);
 	if (ret)
 		goto err_ddc;
@@ -615,8 +617,9 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	return 0;
 
 err_ddc:
-	impact_irq_fini(p);
 	impact_ddc_fini(p);
+err_irq:
+	impact_irq_fini(p);
 err_dma:
 	impact_fw_restore(p);
 	impact_dma_fini(p);

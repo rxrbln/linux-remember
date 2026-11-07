@@ -23,6 +23,10 @@ static unsigned int mmio_trace;
 module_param(mmio_trace, uint, 0444);
 MODULE_PARM_DESC(mmio_trace, "Record up to N MMIO accesses of probe and GE init into debugfs impact/mmio_trace (bring-up diff against IRIX captures) (default 0: off)");
 
+static bool mmio_trace_keep;
+module_param(mmio_trace_keep, bool, 0444);
+MODULE_PARM_DESC(mmio_trace_keep, "With mmio_trace: keep recording after probe (uploads, submits) until unload (default off)");
+
 static char *mmio_echo;
 module_param(mmio_echo, charp, 0444);
 MODULE_PARM_DESC(mmio_echo, "With mmio_trace: from the first marker containing this text on, echo every new trace entry and each read before it is issued at KERN_EMERG with a 20 ms pause (lock-up bisection over netconsole)");
@@ -184,6 +188,8 @@ void impact_mtrace_start(void)
 void impact_mtrace_stop(void)
 {
 	impact_mtrace_mark("phase: end");
+	if (mmio_trace_keep)
+		return;
 	WRITE_ONCE(impact_mt_on, false);
 	impact_mt_live = false;
 }

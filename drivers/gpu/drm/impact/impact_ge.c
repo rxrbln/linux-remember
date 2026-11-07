@@ -12,6 +12,7 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -702,9 +703,73 @@ static void impact_sq_wait_hq(void *ctx, u32 bit, const char *what)
 	impact_ge_hq4_wait(ctx, bit, what);
 }
 
+static bool ge_watch;
+module_param(ge_watch, bool, 0444);
+MODULE_PARM_DESC(ge_watch, "IRIX replay: from GFX_START on (200 ms earlier) a CPU 1 thread reports HEART ISR/cause/status/bus error changes, every 100 ms at least, over the console, no board or Xbow access (lock-up diagnosis) (default off)");
+
+static bool impact_watch_on;
+
+#ifdef CONFIG_SGI_IP30
+
+/* busy waits only: the thread must not depend on CPU 0; HEART only, no Xbow access */
+static int impact_watch_fn(void *arg)
+{
+	u64 v[6], last[6] = { 0 }, t0 = 0;
+	u32 n = 0, k;
+
+	while (!kthread_should_stop()) {
+		if (!READ_ONCE(impact_watch_on)) {
+			msleep(1);
+			continue;
+		}
+		v[0] = impact_heart_rd(0x20000);
+		v[1] = impact_heart_rd(0x10030);
+		v[2] = impact_heart_rd(0x10040);
+		v[3] = impact_heart_rd(0x80);
+		v[4] = impact_heart_rd(0x88);
+		v[5] = impact_heart_rd(0x90);
+		/* HEART status bit 15 toggles on its own */
+		for (k = 1; k < 6 && (v[k] == last[k] || (k == 3 && !((v[k] ^ last[k]) & ~0x8000ull))); k++)
+			;
+		if (k < 6 || v[0] - t0 > 1250000) {
+			pr_emerg("impact-drm: watch %u: count %llx isr %llx cause %llx status %llx berr %llx/%llx\n",
+				 n++, v[0], v[1], v[2], v[3], v[4], v[5]);
+			memcpy(last, v, sizeof(v));
+			t0 = v[0];
+		}
+		udelay(200);
+	}
+	return 0;
+}
+
+static struct task_struct *impact_watch_start(struct impact_device *p)
+{
+	struct task_struct *t;
+
+	if (!ge_watch || num_online_cpus() < 2)
+		return NULL;
+	t = kthread_create(impact_watch_fn, p, "impact-watch");
+	if (IS_ERR(t))
+		return NULL;
+	kthread_bind(t, 1);
+	wake_up_process(t);
+	return t;
+}
+#else
+static struct task_struct *impact_watch_start(struct impact_device *p)
+{
+	return NULL;
+}
+#endif
+
 static void impact_sq_mark(void *ctx, const char *s)
 {
 	impact_mtrace_mark(s);
+	/* ge_watch: the CPU 1 report runs 200 ms before GFX_START's first access */
+	if (ge_watch && !strcmp(s, "phase: GFX_START")) {
+		WRITE_ONCE(impact_watch_on, true);
+		msleep(200);
+	}
 }
 
 static void impact_sq_quiet(void *ctx, bool on)
@@ -801,6 +866,7 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 		.hq = hq->data, .hq_words = hq->size / 4, .ge = ge11->data, .ge_words = ge11->size / 4,
 	};
 	int first = impact_sq_find("phase: GFX_INITIALIZE");
+	struct task_struct *watch;
 	u32 w[5], i;
 	int ret;
 
@@ -843,7 +909,11 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	atomic_andnot(BIT(19) | BIT(28), &p->hq_seen);
 	p->fc_on = true;
 	p->was_reset = false;
+	watch = impact_watch_start(p);
 	ret = impact_sq_replay(&r);
+	WRITE_ONCE(impact_watch_on, false);
+	if (watch)
+		kthread_stop(watch);
 	kfree(r.val);
 	drm_info(&p->drm, "IRIX table %s (ref %s): %d at entry %u, HQ3 mismatches %u, GE11 %u/%u\n",
 		 IMPACT_IRIXSEQ_CONFIG, IMPACT_IRIXSEQ_REF, ret, r.at, r.hq_bad, r.ge_bad[0], r.ge_bad[1]);
@@ -878,8 +948,23 @@ static long impact_ge_init_fn(void *arg)
  * On IP30 the user port is HEART flow-controlled for CPU 0 from GFX_INITIALIZE
  * on (fc_mode 0x100): the whole GE bring-up runs there, and the flow control
  * is detached afterwards so the driver's later FIFO writes may come from any
- * CPU [I].
+ * CPU [I], with IRIX's detach sequence (Initialize, UnMapGfx, Suspend, Ctxsw
+ * [S]): 0x40068 = 1 (HQ side held), a B+0 read, gfx_flow_detach_me.
  */
+static long impact_ge_flow_detach_fn(void *arg)
+{
+	struct impact_device *p = arg;
+
+	mutex_lock(&p->hw_lock);
+	if (p->fc_on && !p->board_dead) {
+		imp_wr32(p, IMP4_FLOW_40068, 1);
+		imp_rd32(p, 0);
+		impact_fc_detach(p);
+	}
+	mutex_unlock(&p->hw_lock);
+	return 0;
+}
+
 int impact_ge_init(struct impact_device *p)
 {
 	int ret;
@@ -887,7 +972,7 @@ int impact_ge_init(struct impact_device *p)
 	if (!p->chip->xio || !cpu_online(0))
 		return impact_ge_init_hw(p);
 	ret = work_on_cpu(0, impact_ge_init_fn, p);
-	impact_fc_detach(p);
+	work_on_cpu(0, impact_ge_flow_detach_fn, p);
 	return ret;
 }
 

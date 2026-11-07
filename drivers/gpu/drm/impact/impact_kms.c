@@ -395,7 +395,9 @@ static bool impact_retrace_work(struct impact_device *p)
 
 void impact_retrace(struct impact_device *p)
 {
-	impact_retrace_work(p);
+	/* the handler is installed before the vblank set-up */
+	if (p->drm.num_crtcs)
+		impact_retrace_work(p);
 }
 
 /* Without the retrace interrupt the vblank timer stands in for it */
