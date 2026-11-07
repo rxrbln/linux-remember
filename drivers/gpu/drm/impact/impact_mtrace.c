@@ -79,7 +79,8 @@ static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 		impact_mt_wrapped = true;
 	}
 	raw_spin_unlock_irqrestore(&impact_mt_lock, flags);
-	if (impact_mt_live && op != 'M') {
+	/* the live echo covers the HQ, FIFO and DMA range; DCB traffic (0x70000..) would take minutes */
+	if (impact_mt_live && op != 'M' && off < 0x70000) {
 		pr_emerg("impact-drm: mt > %c%u 0x%06x 0x%llx\n", op, 8 * size, off, val);
 		mdelay(20);
 	}
@@ -93,7 +94,7 @@ void impact_mtrace_pre(u8 size, u32 off)
 {
 	static u32 last = U32_MAX;
 
-	if (off == last)
+	if (off == last || off >= 0x70000)
 		return;
 	last = off;
 	pr_emerg("impact-drm: mt < R%u 0x%06x\n", 8 * size, off);
