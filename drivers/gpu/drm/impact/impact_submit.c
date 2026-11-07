@@ -115,6 +115,16 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 		return -EINVAL;
 	if (!ps->rows || !ps->bpr || (ps->bpr > ps->pitch && ps->rows > 1))
 		return -EINVAL;
+	/*
+	 * host->RSS: an unaligned start or pitch left the DMA busy for good
+	 * (0x20200 = 0x800, X copies from a pixmap at odd x); IRIX bounces
+	 * such uploads [S pitch, I start]: refused, the client bounces them
+	 */
+	if (base == 0xb1 && ((ps->start | ps->off) & 7 || (ps->rows > 1 && ps->pitch & 7))) {
+		pr_warn_ratelimited("impact-drm: host->RSS DMA start 0x%x+%u pitch %u: not 8-byte aligned, refused\n",
+				    ps->start, ps->off, ps->pitch);
+		return -EINVAL;
+	}
 	/* 0x00080504: byte offset 0..7 inside the first doubleword (X GetImage chunks [T]) */
 	end = ps->start + ps->off + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
 	if (end > sel->obj->size)
