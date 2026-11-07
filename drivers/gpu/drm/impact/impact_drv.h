@@ -239,6 +239,7 @@ struct impact_device {
 	struct list_head retired_jobs;
 	wait_queue_head_t fence_wq;
 	struct hrtimer idle_timer;
+	ktime_t busy_since;	/* fence poll: first non-idle look, 0 idle */
 	struct work_struct retire_work;
 
 	struct drm_plane primary;
@@ -368,6 +369,15 @@ static inline u32 imp_rd32(struct impact_device *p, u32 off)
 
 	barrier();
 	IMP_MT('R', 4, off, v);
+	return v;
+}
+
+/* reads outside the MMIO trace (the fence poll timer would fill the ring) */
+static inline u32 imp_rd32_untraced(struct impact_device *p, u32 off)
+{
+	u32 v = __raw_readl(p->mmio + off);
+
+	barrier();
 	return v;
 }
 

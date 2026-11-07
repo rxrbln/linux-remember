@@ -19,6 +19,8 @@
 
 #define IMPACT_POLL_TIMEOUT_US		200000
 #define IMPACT_IDLE_POLL_NS		(100 * NSEC_PER_USEC)
+/* IRIX's RSS idle bound (display ref §6.3 [S]) */
+#define IMPACT_IDLE_LIMIT_NS		(3 * NSEC_PER_SEC)
 #define IMPACT_FIFO_BATCH		16
 
 void impact_hw_fault(struct impact_device *p, const char *what)
@@ -128,17 +130,22 @@ int impact_wait_idle(struct impact_device *p)
 	return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
 }
 
-bool impact_is_idle(struct impact_device *p)
+static bool __impact_is_idle(struct impact_device *p, u32 (*rd)(struct impact_device *, u32))
 {
 	const struct impact_chip *c = p->chip;
 
 	/* status bit 0 (RE sync) as impact_wait_dma_done: not set after a board reset */
 	u32 sync = p->was_reset ? 2 : 3;
 
-	return !(imp_rd32(p, c->fifostatus) & c->cnt_mask) &&
-	       !(imp_rd32(p, c->dmabusy) & 0x1f) &&
-	       (imp_rd32(p, c->status) & sync) == sync &&
-	       (imp_rd32(p, c->rss + RSS_RESTATUS) & 0x100);
+	return !(rd(p, c->fifostatus) & c->cnt_mask) &&
+	       !(rd(p, c->dmabusy) & 0x1f) &&
+	       (rd(p, c->status) & sync) == sync &&
+	       (rd(p, c->rss + RSS_RESTATUS) & 0x100);
+}
+
+bool impact_is_idle(struct impact_device *p)
+{
+	return __impact_is_idle(p, imp_rd32);
 }
 
 /*
@@ -234,11 +241,21 @@ static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
 	struct impact_device *p = container_of(t, struct impact_device, idle_timer);
 	struct impact_job *job, *tmp;
 	unsigned long flags;
-	bool again = false, done = false;
+	bool again = false, done = false, stuck = false;
 
 	spin_lock_irqsave(&p->fence_lock, flags);
 	if (p->seq_retired < p->seq_written) {
-		if (impact_is_idle(p)) {
+		bool idle = __impact_is_idle(p, imp_rd32_untraced);
+
+		if (idle)
+			p->busy_since = 0;
+		else if (!p->busy_since)
+			p->busy_since = ktime_get();
+		else if (ktime_after(ktime_get(), ktime_add_ns(p->busy_since, IMPACT_IDLE_LIMIT_NS)))
+			stuck = true;
+		/* a board busy past the limit: hung, its fences retire so waiters return */
+		if (idle || stuck) {
+			p->busy_since = 0;
 			p->seq_retired = p->seq_written;
 			list_for_each_entry_safe(job, tmp, &p->jobs, node) {
 				if (job->seq > p->seq_retired)
@@ -252,6 +269,13 @@ static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)
 	}
 	spin_unlock_irqrestore(&p->fence_lock, flags);
 
+	if (stuck) {
+		drm_err(&p->drm, "fence %llu: board busy for 3 s (status %08x RE %08x fifo %08x dma %08x)\n",
+			p->seq_retired, imp_rd32_untraced(p, p->chip->status),
+			imp_rd32_untraced(p, p->chip->rss + RSS_RESTATUS),
+			imp_rd32_untraced(p, p->chip->fifostatus), imp_rd32_untraced(p, p->chip->dmabusy));
+		p->hung = true;
+	}
 	if (done) {
 		wake_up_all(&p->fence_wq);
 		schedule_work(&p->retire_work);
