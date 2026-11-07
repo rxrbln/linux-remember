@@ -211,11 +211,16 @@ static void impact_cursor_vc3(struct impact_device *p, u8 reg, u16 data)
  */
 static void impact_cursor_move(struct impact_device *p, int x, int y)
 {
+	unsigned long flags;
+
+	/* the DCB lock (swap_lock): a retrace or vblank write must not split the pair */
+	spin_lock_irqsave(&p->swap_lock, flags);
 	impact_dcb_wait(p, 7);
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
 		 (u32)IMP_VC3_CURSOR_X << 24 | (u32)(u16)(x + 31) << 8);
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
 		 (u32)IMP_VC3_CURSOR_Y << 24 | (u32)(u16)(y + 31) << 8);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
 /*
@@ -230,6 +235,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 {
 	u16 img[128];
 	u32 r, x, rgb[3] = { 0, 0xffffff00, 0 };
+	unsigned long flags;
 	int i;
 
 	memset(img, 0, sizeof(img));
@@ -259,6 +265,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 
 	/* SRAM address and data words: not interleaved with a DID table load (hw_lock) */
 	impact_hw_lock(p);
+	spin_lock_irqsave(&p->swap_lock, flags);
 	p->cursor_ctl = 0;
 	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 	impact_cursor_vc3(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
@@ -270,6 +277,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	impact_cursor_vc3(p, 0x01, IMP_VC3_CURSOR_SRAM);
 	p->cursor_ctl = 3;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 	if (p->cmap)
 		impact_cmap_write(p, IMPACT_CMAP_CURSOR << 8 | 0xfd, rgb, 3);
 	impact_hw_unlock(p);

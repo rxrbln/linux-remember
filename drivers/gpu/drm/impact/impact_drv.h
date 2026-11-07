@@ -539,6 +539,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m);
 void impact_mode_fini(struct impact_device *p);
 void impact_prom_mode(struct impact_device *p, struct drm_display_mode *m);
 void impact_vc3_write(struct impact_device *p, u8 reg, u16 data);
+void __impact_vc3_write(struct impact_device *p, u8 reg, u16 data);
 void impact_xmap_write(struct impact_device *p, u8 idx, u32 reg, u32 v);
 void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n);
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term);

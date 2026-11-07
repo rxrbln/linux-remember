@@ -293,6 +293,6 @@ void impact_vc3_dctl_write(struct impact_device *p)
 
 	spin_lock_irqsave(&p->swap_lock, flags);
 	v = (p->vc3_ctl & ~IMP_VC3_DCTL_RETRACE_IRQ) | (READ_ONCE(p->retrace_irq) ? IMP_VC3_DCTL_RETRACE_IRQ : 0);
-	impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, v);
+	__impact_vc3_write(p, IMP_VC3_DISPLAY_CTL, v);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 }

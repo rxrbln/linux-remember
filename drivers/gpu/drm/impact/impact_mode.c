@@ -52,48 +52,71 @@ struct impact_mode_tables {
 	u16 width, height;
 };
 
-void impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
+/*
+ * DCB sequences (credit wait, then the writes) run under swap_lock, as IRIX
+ * holds its board DCB spinlock: a retrace or vblank write on another CPU
+ * must not take the credits a sequence counted on, nor split an SRAM load.
+ */
+void __impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
 {
 	impact_dcb_wait(p, 8);
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)reg << 24 | (u32)data << 8);
 }
 
+void impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	__impact_vc3_write(p, reg, data);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+}
+
 /* MgrasLoadVC3SRAM: address, then 16-bit words with a DCB poll every 8 */
 void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n)
 {
+	unsigned long flags;
 	u32 i;
 
-	impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
+	spin_lock_irqsave(&p->swap_lock, flags);
+	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
 	for (i = 0; i < n; i++) {
 		if (!(i % 8))
 			impact_dcb_wait(p, 8);
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, w[i]);
 	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
 /* MgrasVerifyVC3SRAM: mismatch count, IRIX ignores it */
 static u32 impact_vc3_verify(struct impact_device *p, u16 addr, const u16 *w, u32 n)
 {
+	unsigned long flags;
 	u32 i, bad = 0;
 
-	impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
+	spin_lock_irqsave(&p->swap_lock, flags);
+	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
 	for (i = 0; i < n; i++) {
 		if (!(i % 8))
 			impact_dcb_wait(p, 8);
 		bad += imp_rd16(p, p->chip->vc3 + IMP_VC3_RAM) != w[i];
 	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 	return bad;
 }
 
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term)
 {
+	unsigned long flags;
 	u32 i;
 
-	impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
+	spin_lock_irqsave(&p->swap_lock, flags);
+	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
 	for (i = 0; i <= n; i++) {
 		impact_dcb_wait(p, 8);
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, i < n ? v : term);
 	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
 /* XMAP index/data pairs exclude the retrace's buffer mask writes */
