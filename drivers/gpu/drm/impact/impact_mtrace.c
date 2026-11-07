@@ -113,9 +113,9 @@ void impact_mtrace_sum(const char *kind, u8 size, u32 off, u64 n)
 }
 
 /*
- * A marker also goes out at KERN_EMERG with the last 16 accesses before it
- * and a 5 ms pause, so netconsole holds the last phase before a lock-up; at
- * most 50 markers per second are echoed.
+ * With mmio_echo= a marker also goes out at KERN_EMERG with the last 16
+ * accesses before it and a 5 ms pause, so netconsole holds the last phase
+ * before a lock-up; at most 50 markers per second are echoed.
  */
 static void impact_mt_echo(const char *s)
 {
@@ -154,9 +154,12 @@ void impact_mtrace_mark(const char *s)
 {
 	if (!impact_mt_on)
 		return;
-	if (mmio_echo && *mmio_echo && strstr(s, mmio_echo))
-		impact_mt_live = true;
-	impact_mt_echo(s);
+	/* the marker echo (5 ms each) only for lock-up bisection: it changes the timing */
+	if (mmio_echo && *mmio_echo) {
+		if (strstr(s, mmio_echo))
+			impact_mt_live = true;
+		impact_mt_echo(s);
+	}
 	impact_mt_put('M', 0, 0, (unsigned long)s, NULL);
 }
 

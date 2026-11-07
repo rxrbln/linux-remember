@@ -127,6 +127,8 @@
 #define RSS_XFRCONTROL			0x102
 #define RSS_FILLMODE			0x110
 #define RSS_CONFIG			0x112
+#define RSS_WINSIZEX			0x113	/* window width - 1 */
+#define RSS_WINSIZEY			0x114	/* window height - 1 */
 #define RSS_XYWIN			0x115
 #define RSS_XFRSIZE			0x153
 #define RSS_XFRMASKLO			0x156

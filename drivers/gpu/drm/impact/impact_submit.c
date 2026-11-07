@@ -32,7 +32,7 @@ enum impact_sync_kind {
 	SYNC_WAIT_STATUS0,	/* after 0xf200: status bit 0 (3D §5.4) */
 	SYNC_WAIT_READ_IDLE,	/* after 0x000e0100: read DMA idle */
 	SYNC_BEFORE_READ,	/* board->host trigger follows: outstanding host->board DMA done */
-	SYNC_DMA_START,		/* the word at pos is a DMA start header: alone at the port's +4 */
+	SYNC_DMA_SELECT,	/* the word at pos is the 0x00080b04 selector header: alone at +0 */
 	SYNC_GE_WINDOW,		/* after the client's MakeCurrent token 0x0600: its window state */
 };
 
@@ -121,6 +121,8 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	ps->dma_armed = true;
 
 	impact_parse_sync(ps, pos, rd ? SYNC_BEFORE_READ : SYNC_FLAG_CLEAR);
+	/* IRIX X: sw 0x00080b04, then sd {selector, 0x000e0400 / next} (mgrasReadPixels +0x644 [S]) */
+	impact_parse_sync(ps, pos, SYNC_DMA_SELECT);
 	ps->pending = rd ? SYNC_WAIT_READ : SYNC_WAIT_WRITE;
 	return 0;
 }
@@ -173,7 +175,6 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			if (!ps->dma_armed)
 				return -EINVAL;
 			ps->dma_armed = false;
-			impact_parse_sync(ps, ps->hdr_pos, SYNC_DMA_START);
 		}
 		return 0;
 	case IMP_UNIT_RSS:
@@ -341,7 +342,7 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 	return -EINVAL;
 }
 
-/* 64-bit stores for word pairs (a DMA start header comes alone through SYNC_DMA_START) */
+/* 64-bit stores for word pairs (the DMA selector header comes alone through SYNC_DMA_SELECT) */
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
 	u32 i = 0, k = 0;
@@ -429,11 +430,10 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
 		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written);
 		*written = ps->sync[i].pos;
-		/* the DMA start header alone at the port's +4, as IRIX X / GL store it [T, S] */
-		if (!ret && ps->sync[i].kind == SYNC_DMA_START) {
+		if (!ret && ps->sync[i].kind == SYNC_DMA_SELECT) {
 			ret = impact_wait_fifo(p, 2);
 			if (!ret)
-				impact_fifo_w32(p, 4, buf[*written - bufg]);
+				impact_fifo_w32(p, 0, buf[*written - bufg]);
 			*written += 1;
 			if (ret)
 				return ret;
@@ -505,8 +505,8 @@ static int impact_restore_window(struct impact_device *p)
 		IMP_WRITERSS(RSS_CONFIG, 0xcac),
 		IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16),
 		IMP_WRITERSS(RSS_DRBPOINTERS, p->drb_draw),
-		IMP_WRITERSS(0x113, p->width - 1),
-		IMP_WRITERSS(0x114, p->height - 1),
+		IMP_WRITERSS(RSS_WINSIZEX, p->width - 1),
+		IMP_WRITERSS(RSS_WINSIZEY, p->height - 1),
 		IMP_WRITERSS(0x147, p->width - 1),
 		IMP_WRITERSS(0x148, p->height - 1),
 	};

@@ -500,6 +500,9 @@ static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w
 
 	cmd[n++] = IMP_WRITERSS(RSS_CONFIG, 0xcac);
 	cmd[n++] = IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16);
+	/* window size as mgrasInitHW: X's context switch-in leaves it 0, block transfers clip to it */
+	cmd[n++] = IMP_WRITERSS(RSS_WINSIZEX, p->width - 1);
+	cmd[n++] = IMP_WRITERSS(RSS_WINSIZEY, p->height - 1);
 	cmd[n++] = IMP_WRITERSS(RSS_PP1FILLMODE, 0x0c006204);
 	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSA, 0x00ffffff);
 	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSB, 0x00ffffff);
