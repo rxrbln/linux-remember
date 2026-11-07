@@ -11,6 +11,7 @@
 
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <drm/drm_vma_manager.h>
 
@@ -210,12 +211,22 @@ static void impact_tex_reclaim(struct impact_device *p, bool all)
 	}
 }
 
+/* the allocator outlives remove: files closed later free their nodes into it */
+static void impact_tex_mm_release(struct drm_device *drm, void *arg)
+{
+	struct impact_device *p = arg;
+
+	drm_mm_takedown(&p->tex_mm);
+}
+
 void impact_tex_init(struct impact_device *p)
 {
 	mutex_init(&p->tex_lock);
 	INIT_LIST_HEAD(&p->tex_deferred);
 	p->tex_mem = tex_mem_kb ? (u32)min(tex_mem_kb, 1u << 21) * 1024 : p->tram_mb << 20;
 	drm_mm_init(&p->tex_mm, 0, p->tex_mem);
+	if (drmm_add_action(&p->drm, impact_tex_mm_release, p))
+		drm_warn(&p->drm, "texture allocator not released at device release\n");
 }
 
 void impact_tex_fini(struct impact_device *p)
@@ -223,7 +234,6 @@ void impact_tex_fini(struct impact_device *p)
 	mutex_lock(&p->tex_lock);
 	impact_tex_reclaim(p, true);
 	mutex_unlock(&p->tex_lock);
-	drm_mm_takedown(&p->tex_mm);
 }
 
 void impact_tex_file_close(struct impact_device *p, struct impact_file *f)

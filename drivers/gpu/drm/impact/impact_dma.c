@@ -242,7 +242,8 @@ void impact_rss_init(struct impact_device *p)
 	const struct impact_chip *c = p->chip;
 	int i;
 
-	for (i = 0; i < 6; i++)
+	/* the FIFO parameters are MgrasInitHQ's: not rewritten under the IRIX microcode */
+	for (i = 0; i < 6 && !p->flow_active; i++)
 		imp_wr32(p, c->fifo_reg[i], i ? c->fifo_val[i] : p->cfifo_hw);
 
 	impact_wait_fifo(p, 16);
@@ -464,6 +465,75 @@ static void impact_conv_row(u32 *dst, const void *src, u32 w, u32 format)
 	}
 }
 
+/*
+ * IRIX microcode (after GFX_START): IRIX X's TrueColor-24 host->RSS DMA
+ * write, mgrasDrawPixels (xscene-v200013-tc24 putimage-z-128x64 [T]): RSS
+ * set-up, PIXELFORMAT 0x600, PIXCMD 3, FILLMODE 0x11400000, SCANWIDTH and
+ * DMATYPE 0xc, XFRMODE / XFRSIZE / XFRCOUNTERS, GLINE 1, IR_ALIAS! 0x18,
+ * XFRCONTROL 1, the unit 0x08 page set-up, 0x20018 = 0x10000, 0x00080b04
+ * {selector word, 0x000e0400}, 0x20010 bit 16, then the restores.  The
+ * kernel pool is selector 0 (IRIX's X scratch selector, 0xb1); its
+ * CONFIG / XYWIN, written by X's window validation, come first.
+ */
+static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w, int h)
+{
+	u32 bpr = w * 4;
+	u64 cmd[40];
+	int n = 0, ret;
+
+	cmd[n++] = IMP_WRITERSS(RSS_CONFIG, 0xcac);
+	cmd[n++] = IMP_WRITERSS(RSS_XYWIN, (u32)(p->height - 1) << 16);
+	cmd[n++] = IMP_WRITERSS(RSS_PP1FILLMODE, 0x0c006204);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSA, 0x00ffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKLSBSB, 0x00ffffff);
+	cmd[n++] = IMP_WRITERSS(RSS_COLORMASKMSBS, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_PACKEDCOLOR, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_DRBPOINTERS, p->drb_draw);
+	cmd[n++] = IMP_WRITERSS(RSS_BLOCKXYSTARTI, IMP_XY(x, y));
+	cmd[n++] = IMP_WRITERSS(RSS_BLOCKXYENDI, IMP_XY(x + w - 1, y + h - 1));
+	cmd[n++] = imp_cmd(IMP_HQ_PIXELFORMAT, 0x600);
+	cmd[n++] = IMP_WRITERSS(RSS_PIXCMD, 3);
+	cmd[n++] = IMP_WRITERSS(RSS_FILLMODE, 0x11400000);
+	cmd[n++] = imp_cmd(IMP_HQ_SCANWIDTH, bpr);
+	cmd[n++] = imp_cmd(IMP_HQ_DMATYPE, 0x0c);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRMODE, 0x00080);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRSIZE, IMP_XY(h, w));
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, IMP_XY(h, w));
+	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 1);
+	cmd[n++] = IMP_EXECRSS(RSS_IR_ALIAS, 0x18);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCONTROL, 1);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_LIST_0, 0x80000000);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTH, bpr);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_OFFSET, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_STARTADDR, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_LINECNT, h);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTHA, bpr);
+	ret = impact_fifo_write(p, cmd, n);
+	if (ret)
+		return ret;
+
+	impact_dma_flag_clear(p);
+	ret = impact_wait_fifo(p, 4);
+	if (ret)
+		return ret;
+	impact_fifo_w32(p, 0, IMP_HQ_DMACTRL);
+	impact_fifo_cmd(p, (u64)IMP_DMACTRL_TO_RSS(0) << 32 | IMP_HQ_DMA_START);
+	ret = impact_dma_flag_wait(p);
+	if (!ret && !p->dma_flag_ok)
+		ret = impact_wait_dma_done(p);
+	if (ret)
+		return ret;
+
+	n = 0;
+	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_RE_TOGGLECNTX, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, 0);
+	cmd[n++] = IMP_WRITERSS(RSS_PIXCMD, 0);
+	cmd[n++] = imp_cmd(IMP_HQ_PIXELFORMAT, 0xe00);
+	cmd[n++] = IMP_WRITERSS(0x14f, 0);
+	return impact_fifo_write(p, cmd, n);
+}
+
 /* xf86-video-impact 0.3.0 ImpactRefreshBoxDMA (hardware proven) for one chunk */
 static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int h)
 {
@@ -565,7 +635,8 @@ int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 			impact_conv_row((u32 *)p->kpool + r * w, src + (size_t)r * pitch, w, format);
 		impact_dma_flush(p, p->kpool_dma, (size_t)n * w * 4);
 
-		ret = impact_upload_chunk(p, x, y, w, n);
+		ret = p->flow_active ? impact_upload_chunk_irix(p, x, y, w, n) :
+				       impact_upload_chunk(p, x, y, w, n);
 		if (ret)
 			return ret;
 		src += (size_t)n * pitch;

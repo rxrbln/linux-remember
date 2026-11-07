@@ -195,11 +195,33 @@ err:
 	return 0;
 }
 
+/*
+ * Hold the board's interrupts (all: an Xbow link reset; general only: a
+ * context switch, which IRIX runs at splhi and which polls the status
+ * bits itself) and release them again.  Process context.
+ */
+void impact_irq_hold(struct impact_device *p, bool all, bool hold)
+{
+	int i;
+
+	if (!p->irq_ok)
+		return;
+	for (i = 0; i < 4; i++) {
+		if (p->irq[i] < 0 || (!all && i != IMPACT_IRQ_GENERAL))
+			continue;
+		if (hold)
+			disable_irq(p->irq[i]);
+		else
+			enable_irq(p->irq[i]);
+	}
+}
+
 void impact_irq_fini(struct impact_device *p)
 {
 	int i;
 
-	if (p->irq_ok) {
+	/* a board that hangs the bus takes no further access */
+	if (p->irq_ok && !p->board_dead) {
 		impact_irq_retrace_enable(p, false);
 		imp_wr32(p, IMP4_HQ_INTR_DISABLE, 0xffffffff);
 	}
@@ -236,6 +258,10 @@ void impact_irq_fini(struct impact_device *p)
 {
 	impact_gio_irq_fini(p);
 	p->irq_ok = false;
+}
+
+void impact_irq_hold(struct impact_device *p, bool all, bool hold)
+{
 }
 #endif
 

@@ -163,6 +163,11 @@ struct impact_did {
 
 struct impact_mode_tables;
 
+/* HQ registers MgrasCtxsw saves per context and restores at its switch-in (+0x20..+0x30 of the node) [S] */
+struct impact_ctx_hq {
+	u32 cfg0, cfg1, en, r30, r50;
+};
+
 struct impact_ge {
 	bool hq_loaded, ge_loaded;
 	u32 cfg[12];		/* config_args from the .u (3D §3.5, DIR §6.5) */
@@ -171,6 +176,8 @@ struct impact_ge {
 	u32 current_slot;	/* GE context in the board, 0: none */
 	u32 x_slot;		/* 2D context of the kernel and X (IRIX: the X server's node), 0: none */
 	unsigned long started;	/* slots switched in at least once */
+	unsigned long x_slots;	/* slots of the X role (the 2D context, the master's GE contexts) */
+	struct impact_ctx_hq hq[IMPACT_MAX_CTX];	/* saved at switch-out; new slots: the idle's (MgrasCreateDDRN) */
 	u32 eram_free;		/* words above the context slots (3D §3.5) */
 	struct drm_mm eram_mm;
 	bool eram_init;
@@ -300,6 +307,7 @@ struct impact_ctx {
 };
 
 struct impact_file {
+	struct mutex lock;		/* contexts and their bindings: lookup to last use */
 	struct xarray ctxs;
 	struct list_head tex;		/* texture memory ranges, under tex_lock */
 	atomic64_t last_seq;		/* last submission of this file */
@@ -560,6 +568,8 @@ int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file
 int impact_ge_switch(struct impact_device *p, u32 slot);
 int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);
+void impact_ge_flow_release(struct impact_device *p);
+void impact_irq_hold(struct impact_device *p, bool all, bool hold);
 int impact_ge_manager_texmode(struct impact_device *p);
 void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
 int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file);

@@ -81,12 +81,19 @@ int impact_sq_check(const struct impact_sq_run *r)
 {
 	u32 i;
 
-	if (r->first >= sq_end(r) || sq_end(r) > SQ_N)
+	/* source indices are s16 */
+	if (r->first >= sq_end(r) || sq_end(r) > SQ_N || SQ_N > 0x7fff)
 		return -EINVAL;
 	for (i = r->first; i < sq_end(r); i++) {
 		const struct impact_sq *e = &impact_irixseq[i];
 
 		if (e->src >= (s16)i || (e->src >= 0 && e->src < (s16)r->first))
+			return -EINVAL;
+		/* derived values come from a plain board or HEART read of the range */
+		if (e->src >= 0 && impact_irixseq[e->src].op != SQ_R && impact_irixseq[e->src].op != SQ_HR &&
+		    impact_irixseq[e->src].op != SQ_HRMW)
+			return -EINVAL;
+		if (e->sub == SQS_CREDIT && e->src < 0)
 			return -EINVAL;
 		if ((e->op == SQ_R || e->op == SQ_POLL_ZERO || e->op == SQ_POLL_CREDIT || e->op == SQ_POLL_BELOW) &&
 		    e->size > 4)
@@ -211,6 +218,7 @@ static u64 sq_value(const struct impact_sq_run *r, const struct impact_sq *e)
 {
 	u64 s;
 
+	/* gfx_flow_credit_count_set: 0x80 - CFIFO level, unclamped as IRIX's [S] */
 	if (e->sub == SQS_CREDIT)
 		return (u32)((0x80 - ((u32)r->val[e->src] & 0xff)) << 3) >> 3;
 	s = e->sub == SQS_TOKEN ? r->sub[SQS_TOKEN] : e->val;

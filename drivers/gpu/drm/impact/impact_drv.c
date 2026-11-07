@@ -275,6 +275,7 @@ static int impact_open(struct drm_device *drm, struct drm_file *file)
 
 	if (!f)
 		return -ENOMEM;
+	mutex_init(&f->lock);
 	xa_init_flags(&f->ctxs, XA_FLAGS_ALLOC1);
 	INIT_LIST_HEAD(&f->tex);
 	file->driver_priv = f;
@@ -290,22 +291,57 @@ static void impact_postclose(struct drm_device *drm, struct drm_file *file)
 	kfree(f);
 }
 
+/*
+ * ioctls touching the board or its tables run inside drm_dev_enter (none
+ * after unplug); those using the file's contexts also under its lock, so a
+ * parallel CTX_DESTROY / CTX_BIND cannot free what another one uses.
+ */
+#define IMPACT_GATED(fn, locked)							\
+static int fn##_gated(struct drm_device *drm, void *data, struct drm_file *file)	\
+{											\
+	struct impact_file *f = file->driver_priv;					\
+	int idx, ret;									\
+											\
+	if (!drm_dev_enter(drm, &idx))							\
+		return -ENODEV;								\
+	if (locked)									\
+		mutex_lock(&f->lock);							\
+	ret = fn(drm, data, file);							\
+	if (locked)									\
+		mutex_unlock(&f->lock);							\
+	drm_dev_exit(idx);								\
+	return ret;									\
+}
+
+IMPACT_GATED(impact_ioctl_wait, false)
+IMPACT_GATED(impact_ioctl_tex_alloc, false)
+IMPACT_GATED(impact_ioctl_tex_free, false)
+IMPACT_GATED(impact_ioctl_did_set, false)
+IMPACT_GATED(impact_ioctl_cmap_load, false)
+IMPACT_GATED(impact_ioctl_submit, true)
+IMPACT_GATED(impact_ioctl_ctx_create, true)
+IMPACT_GATED(impact_ioctl_ctx_destroy, true)
+IMPACT_GATED(impact_ioctl_ctx_bind, true)
+IMPACT_GATED(impact_ioctl_swap, true)
+IMPACT_GATED(impact_ioctl_eram_alloc, true)
+IMPACT_GATED(impact_ioctl_eram_free, true)
+
 static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_GETPARAM, impact_ioctl_getparam, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_GEM_CREATE, impact_ioctl_gem_create, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_GEM_MMAP_OFFSET, impact_ioctl_gem_mmap_offset, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_SUBMIT, impact_ioctl_submit, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_WAIT, impact_ioctl_wait, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_CTX_CREATE, impact_ioctl_ctx_create, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_CTX_DESTROY, impact_ioctl_ctx_destroy, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_CTX_BIND, impact_ioctl_ctx_bind, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_SWAP, impact_ioctl_swap, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_DID_SET, impact_ioctl_did_set, DRM_MASTER),
-	DRM_IOCTL_DEF_DRV(IMPACT_TEX_ALLOC, impact_ioctl_tex_alloc, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_TEX_FREE, impact_ioctl_tex_free, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_ALLOC, impact_ioctl_eram_alloc, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(IMPACT_CMAP_LOAD, impact_ioctl_cmap_load, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(IMPACT_SUBMIT, impact_ioctl_submit_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_WAIT, impact_ioctl_wait_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_CREATE, impact_ioctl_ctx_create_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_DESTROY, impact_ioctl_ctx_destroy_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CTX_BIND, impact_ioctl_ctx_bind_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_SWAP, impact_ioctl_swap_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_DID_SET, impact_ioctl_did_set_gated, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(IMPACT_TEX_ALLOC, impact_ioctl_tex_alloc_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_TEX_FREE, impact_ioctl_tex_free_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_ALLOC, impact_ioctl_eram_alloc_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_CMAP_LOAD, impact_ioctl_cmap_load_gated, DRM_MASTER),
 };
 
 DEFINE_DRM_GEM_FOPS(impact_fops);
@@ -458,6 +494,8 @@ void impact_fw_restore(struct impact_device *p)
 	if (p->board_dead)
 		return;
 	impact_hw_lock(p);
+	/* the IRIX microcode takes 2D only in a client context (impact_ge_x_ctx) */
+	impact_ge_x_ctx(p);
 	impact_wait_idle(p);
 	impact_mode_restore(p);
 	p->did0_mode = p->did0_probe;
@@ -597,6 +635,14 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	ret = impact_ge_init(p);
 	if (ret)
 		goto err_irq;
+	/* the GE bring-up reset the board: DID 0's mode, the colormap ramp and the cursor again */
+	if (p->ge.ge_loaded) {
+		impact_hw_lock(p);
+		impact_rss_init(p);
+		impact_hw_unlock(p);
+		impact_vc3_cursor_reset(p);
+		impact_cmap_init(p);
+	}
 	PROBE_STEP("ddc init");
 	ret = impact_ddc_init(p);
 	if (ret)
@@ -654,8 +700,9 @@ static void impact_remove(struct device *dev)
 	impact_did_fini(p);
 	impact_fence_fini(p);
 	impact_tex_fini(p);
-	impact_ge_fini(p);
+	/* the tables go with the microcode still in charge: the IRIX forms need flow_active */
 	impact_dma_fini(p);
+	impact_ge_fini(p);
 	impact_ddc_fini(p);
 	impact_mode_fini(p);
 }
@@ -690,6 +737,8 @@ static void impact_xio_shutdown(struct platform_device *pdev)
 
 	drm_atomic_helper_shutdown(&p->drm);
 	impact_fw_restore(p);
+	/* kexec / reboot: no HEART flow control left attached */
+	impact_ge_flow_release(p);
 }
 
 static const struct platform_device_id impact_xio_ids[] = {

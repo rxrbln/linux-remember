@@ -359,6 +359,7 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 {
 	struct impact_mode_tables *t;
+	unsigned long flags;
 	int ret;
 
 	if (impact_is_prom_mode(p, m) && !p->mode_tables)
@@ -386,8 +387,12 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 		kfree(t);
 		return ret;
 	}
-	kfree(p->mode_tables);
-	p->mode_tables = t;
+	/* readers without hw_lock copy the banks under swap_lock (impact_mode_drb_banks) */
+	spin_lock_irqsave(&p->swap_lock, flags);
+	swap(p->mode_tables, t);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	kfree(t);
+	t = p->mode_tables;
 	impact_rss_init(p);
 	impact_ge_screenres(p);
 	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words\n",
@@ -401,13 +406,18 @@ u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6])
 {
 	struct drm_display_mode prom;
 	struct impact_vfc_out *o;
+	unsigned long flags;
 	u32 n = 2;
 
 	memset(banks, 0, 6 * sizeof(*banks));
+	spin_lock_irqsave(&p->swap_lock, flags);
 	if (p->mode_tables) {
 		memcpy(banks, p->mode_tables->o.banks, sizeof(p->mode_tables->o.banks));
-		return p->mode_tables->o.total_banks;
+		n = p->mode_tables->o.total_banks;
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		return n;
 	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
 	if (!p->chip->timing)
 		return n;
 	o = kmalloc_obj(*o);

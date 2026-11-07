@@ -51,10 +51,15 @@ struct impact_sel {
 	u32 flags;
 };
 
+/* page list, pitch, offset, start, rows, bytes per row */
+#define IMPACT_DMA_SET_ALL	(BIT(0) | BIT(4) | BIT(5) | BIT(6) | BIT(7) | BIT(8))
+
 struct impact_parse {
 	bool master, ge;
 	struct impact_sel sel[IMPACT_DATA_SELECTORS + 1];
-	u32 pitch, start, rows, bpr, pix_bpr, pix_rows;
+	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
+	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
+	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
 	int pending;		/* SYNC_WAIT_* to place, -1 none */
 	enum impact_parse_state state;
 	u32 left, hdr, hdr_pos, npl, pl[2];
@@ -97,14 +102,20 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	sel = &ps->sel[s];
 	if (!sel->obj || !(sel->flags & (rd ? IMPACT_SUBMIT_BO_WRITE : IMPACT_SUBMIT_BO_READ)))
 		return -EINVAL;
+	/* every page register of the transfer in this submission: the HQ keeps them across submissions */
+	if ((ps->dma_set & IMPACT_DMA_SET_ALL) != IMPACT_DMA_SET_ALL)
+		return -EINVAL;
 	if (!ps->rows || !ps->bpr || (ps->bpr > ps->pitch && ps->rows > 1))
 		return -EINVAL;
-	end = ps->start + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
+	/* 0x00080504: byte offset 0..7 inside the first doubleword (X GetImage chunks [T]) */
+	end = ps->start + ps->off + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
 	if (end > sel->obj->size)
 		return -EINVAL;
 	if (rd && ps->pix_rows && ps->pix_bpr &&
-	    ps->start + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
+	    ps->start + ps->off + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
 		return -EINVAL;
+	ps->dma_set = 0;
+	ps->dma_armed = true;
 
 	impact_parse_sync(ps, pos, rd ? SYNC_BEFORE_READ : SYNC_FLAG_CLEAR);
 	ps->pending = rd ? SYNC_WAIT_READ : SYNC_WAIT_WRITE;
@@ -146,7 +157,15 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 	case IMP_UNIT_HQFMT:
 		return op == 0x00 && bytes == 4 ? 0 : -EINVAL;
 	case IMP_UNIT_DMACTL:
-		return (op == 0x01 || op == 0x04) && !bytes ? 0 : -EINVAL;
+		if (bytes || (op != 0x01 && op != 0x04))
+			return -EINVAL;
+		/* a DMA start only right after a checked transfer: no restart of an earlier one */
+		if (op == 0x04) {
+			if (!ps->dma_armed)
+				return -EINVAL;
+			ps->dma_armed = false;
+		}
+		return 0;
 	case IMP_UNIT_RSS:
 	case IMP_UNIT_RSS_EXEC:
 		if (bytes != 4)
@@ -181,6 +200,8 @@ static int impact_check_payload(struct impact_parse *ps)
 			ps->pix_rows = v >> 16;
 		return 0;
 	}
+	if (op <= 0x08)
+		ps->dma_set |= BIT(op);
 	switch (op) {
 	case 0x00:
 		return v == 0x80000000 ? 0 : -EINVAL;
@@ -188,7 +209,10 @@ static int impact_check_payload(struct impact_parse *ps)
 		ps->pitch = v;
 		return 0;
 	case 0x05:
-		return v ? -EINVAL : 0;
+		if (v > 7)
+			return -EINVAL;
+		ps->off = v;
+		return 0;
 	case 0x06:
 		ps->start = v;
 		return 0;
@@ -306,7 +330,7 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 	return -EINVAL;
 }
 
-/* 64-bit stores for word pairs, lone words as fbdev does (DMA start at +4) */
+/* 64-bit stores for word pairs; a DMA start always at the port's +4 (IRIX X / GL [T, S]) */
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
 	u32 i = 0, k = 0;
@@ -318,7 +342,7 @@ static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 			if (ret)
 				return ret;
 		}
-		if (i + 1 < n) {
+		if (i + 1 < n && w[i] != IMP_HQ_DMA_START) {
 			impact_fifo_cmd(p, (u64)w[i] << 32 | w[i + 1]);
 			i += 2;
 		} else {
@@ -544,7 +568,9 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	ret = impact_fifo_stream(p, s, n);
 	if (ret)
 		return ret;
-	imp_wr32(p, p->chip->flags, 0x00100000);
+	/* glFlush (3D §4.7): the HQ4 flags register; the HQ3 table has none */
+	if (p->chip->flags)
+		imp_wr32(p, p->chip->flags, 0x00100000);
 
 	i = 0;
 	s[i++] = 0x00009808;
@@ -553,7 +579,8 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	ret = impact_fifo_stream(p, s, i);
 	if (ret)
 		return ret;
-	imp_wr32(p, p->chip->flags, 0x00100000);
+	if (p->chip->flags)
+		imp_wr32(p, p->chip->flags, 0x00100000);
 	ctx->win[0] = k[0];
 	ctx->win[1] = k[1];
 	return 0;
@@ -580,6 +607,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	struct impact_ctx *ctx = NULL;
 	struct impact_job *job = NULL;
 	u32 *buf = NULL, i;
+	bool switched;
 	int ret;
 
 	if (!args->ndw || args->ndw > IMPACT_SUBMIT_MAX_DW || args->nr_bos > IMPACT_MAX_BOS ||
@@ -627,7 +655,9 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		job->objs[i].obj = obj;
 		job->objs[i].flags = ubos[i].flags;
 		board = impact_bo_is_board(obj);
+		/* selector 2 is the kernel's texture backing in IRIX: users get 1 and 3 [S] */
 		if (board != !ubos[i].selector || ubos[i].selector > IMPACT_DATA_SELECTORS ||
+		    ubos[i].selector == 2 ||
 		    (!board && ps.sel[ubos[i].selector].obj)) {
 			ret = -EINVAL;
 			goto out;
@@ -666,6 +696,19 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	for (i = 0; i < job->nr_objs; i++)
 		if (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE)
 			impact_bo_spec_unmap(p, job->objs[i].obj);
+	/*
+	 * IRIX order: the submitting context is switched in first (MgrasPcxSwap,
+	 * the manager list on X's first switch-in), then its DMA tables
+	 * (mgrasDmaUtil under RRM_CheckValidFault [S]), then the window.
+	 */
+	switched = false;
+	if (ctx && ps.ge) {
+		switched = ctx->slot != p->ge.current_slot;
+		if (switched)
+			ret = impact_ge_switch(p, ctx->slot);
+	} else {
+		ret = impact_ge_x_ctx(p);
+	}
 	for (i = 1; i <= IMPACT_DATA_SELECTORS && !ret; i++) {
 		struct impact_bo *bo;
 
@@ -675,20 +718,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id,
 					 ps.sel[i].flags & IMPACT_SUBMIT_BO_WRITE);
 	}
-	if (!ret && ps.master)
-		ret = impact_ge_manager_texmode(p);
-	if (!ret && ctx && ps.ge) {
-		bool switched = ctx->slot != p->ge.current_slot;
-
-		if (switched)
-			ret = impact_ge_switch(p, ctx->slot);
-		if (!ret && !ps.master)
-			ret = impact_ge_window(p, ctx, switched);
-	} else if (!ret) {
-		ret = impact_ge_x_ctx(p);
-		if (!ret && !ps.master)
-			ret = impact_restore_window(p);
-	}
+	if (!ret && !ps.master)
+		ret = ctx && ps.ge ? impact_ge_window(p, ctx, switched) : impact_restore_window(p);
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)

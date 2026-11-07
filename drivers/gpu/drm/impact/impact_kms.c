@@ -253,6 +253,8 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 		}
 	}
 
+	/* SRAM address and data words: not interleaved with a DID table load (hw_lock) */
+	impact_hw_lock(p);
 	p->cursor_ctl = 0;
 	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 	impact_cursor_vc3(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
@@ -264,11 +266,9 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	impact_cursor_vc3(p, 0x01, IMP_VC3_CURSOR_SRAM);
 	p->cursor_ctl = 3;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
-	if (p->cmap) {
-		impact_hw_lock(p);
+	if (p->cmap)
 		impact_cmap_write(p, IMPACT_CMAP_CURSOR << 8 | 0xfd, rgb, 3);
-		impact_hw_unlock(p);
-	}
+	impact_hw_unlock(p);
 }
 
 static void impact_cursor_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
