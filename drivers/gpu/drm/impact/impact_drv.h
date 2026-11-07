@@ -372,6 +372,9 @@ static inline u32 imp_rd32(struct impact_device *p, u32 off)
 	return v;
 }
 
+/* 0x20200 bits of a board->host DMA in flight, IRIX's wait after the trigger (mgrasReadPixels +0x65c [S]) */
+#define IMPACT_READ_DMA_BUSY	0x162f
+
 /* reads outside the MMIO trace (the fence poll timer would fill the ring) */
 static inline u32 imp_rd32_untraced(struct impact_device *p, u32 off)
 {
@@ -433,6 +436,7 @@ static inline void imp_wr64(struct impact_device *p, u32 off, u64 v)
 int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what);
 int impact_wait_fifo(struct impact_device *p, u32 slots);
 int impact_wait_fifo_empty(struct impact_device *p);
+int impact_wait_read_done(struct impact_device *p);
 int impact_wait_dma_done(struct impact_device *p);
 int impact_wait_dma_ready(struct impact_device *p);
 int impact_wait_read_dma(struct impact_device *p);

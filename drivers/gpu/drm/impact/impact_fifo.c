@@ -94,6 +94,18 @@ int impact_wait_fifo(struct impact_device *p, u32 slots)
 	return 0;
 }
 
+/*
+ * After a board->host trigger.  HQ4: mgrasReadPixels +0x65c / +0x6ac [S], 0x20200 & 0x162f clear, then RSS
+ * idle: bits 9 and 12 outlast the low five.  HQ3: the fbdev DMA done wait.
+ */
+int impact_wait_read_done(struct impact_device *p)
+{
+	if (!p->chip->xio)
+		return impact_wait_dma_done(p);
+	return imp_poll_us(p, p->chip->dmabusy, IMPACT_READ_DMA_BUSY, 0, 3 * USEC_PER_SEC, "read DMA done") ?:
+	       imp_poll_us(p, p->chip->status, 2, 2, 3 * USEC_PER_SEC, "RSS idle");
+}
+
 int impact_wait_fifo_empty(struct impact_device *p)
 {
 	return imp_poll(p, p->chip->fifostatus, p->chip->cnt_mask, 0, "FIFO empty");
@@ -138,7 +150,7 @@ static bool __impact_is_idle(struct impact_device *p, u32 (*rd)(struct impact_de
 	u32 sync = p->was_reset ? 2 : 3;
 
 	return !(rd(p, c->fifostatus) & c->cnt_mask) &&
-	       !(rd(p, c->dmabusy) & 0x1f) &&
+	       !(rd(p, c->dmabusy) & (c->xio ? 0x1f | IMPACT_READ_DMA_BUSY : 0x1f)) &&
 	       (rd(p, c->status) & sync) == sync &&
 	       (rd(p, c->rss + RSS_RESTATUS) & 0x100);
 }

@@ -389,7 +389,7 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 		}
 		return ret ?: impact_wait_read_dma(p);
 	case SYNC_WAIT_READ:
-		return impact_wait_fifo_empty(p) ?: impact_wait_dma_done(p);
+		return impact_wait_fifo_empty(p) ?: impact_wait_read_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
 	case SYNC_GE_WINDOW:
