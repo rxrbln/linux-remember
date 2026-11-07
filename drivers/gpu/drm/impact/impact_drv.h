@@ -596,6 +596,8 @@ void impact_fc_attach(struct impact_device *p, int cpu);
 void impact_fc_detach(struct impact_device *p);
 void impact_fc_check(struct impact_device *p);
 void impact_fc_report(struct impact_device *p);
+void impact_fc_resync(struct impact_device *p);
+void impact_flow_handover(struct impact_device *p, int cpu);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */

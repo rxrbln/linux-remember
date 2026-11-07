@@ -323,6 +323,8 @@ static void impact_idle_work(struct work_struct *work)
 	}
 	if (impact_idle_poll(p))
 		impact_fence_kick(p);
+	else
+		impact_fc_resync(p);
 	mutex_unlock(&p->hw_lock);
 }
 

@@ -856,6 +856,28 @@ void impact_fc_check(struct impact_device *p)
 	p->fc_st32 = p->fc_st64 = 0;
 }
 
+static bool flow_resync;
+module_param(flow_resync, bool, 0644);
+MODULE_PARM_DESC(flow_resync, "When the board went idle with HEART credits other than 0x80, reset them with MgrasCtxsw's traced flow hand-over (credits 0x80 - CFIFO level) (default off)");
+
+/* the idle fence poll, hw_lock held: MgrasCtxsw's count reset at an idle board [T hw sequence, I site] */
+void impact_fc_resync(struct impact_device *p)
+{
+	u32 credit;
+
+	if (!flow_resync || !p->fc_on || p->hung || p->board_dead)
+		return;
+	preempt_disable();
+	impact_flow_own(p);
+	credit = (u32)impact_heart_rd(HEART_FC0_CREDIT + 8 * p->fc_cpu);
+	if (credit != 0x80 && !(imp_rd32_untraced(p, p->chip->fifostatus) & 0xff)) {
+		impact_flow_handover(p, p->fc_cpu);
+		dev_info_ratelimited(p->dev, "flow_resync cpu %d: HEART credits %u -> %u\n",
+				     p->fc_cpu, credit, p->fc_credit);
+	}
+	preempt_enable();
+}
+
 /*
  * Lock-up report: HEART status bits 12 + pipe = credits out (polled by
  * mgras_hq4_hiwater_intr [S]) and both CPUs' credit counts; HEART reads only
@@ -888,6 +910,10 @@ void impact_fc_detach(struct impact_device *p)
 	p->fc_on = false;
 }
 #else
+void impact_fc_resync(struct impact_device *p)
+{
+}
+
 void impact_fc_report(struct impact_device *p)
 {
 }

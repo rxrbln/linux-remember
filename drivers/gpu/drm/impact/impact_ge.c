@@ -1022,7 +1022,7 @@ int impact_ge_init(struct impact_device *p)
  * (gfx_flow_credit_count_set), gfx_flow_attach_me for cpu, 0x40070 & ~0xf8 |
  * credit tnum (0x18 + pipe) << 3, 0x40068 = 0.  hw_lock held, preemption off.
  */
-static void impact_flow_handover(struct impact_device *p, int cpu)
+void impact_flow_handover(struct impact_device *p, int cpu)
 {
 	u32 lvl;
 
