@@ -124,6 +124,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	struct drm_rect clip;
 	int sx, sy, idx;
 
+	impact_mtrace_mark("primary plane update");
 	if (!fb || !ps->visible || !drm_dev_enter(&p->drm, &idx))
 		return;
 
@@ -213,6 +214,7 @@ static void impact_cursor_move(struct impact_device *p, int x, int y)
 {
 	unsigned long flags;
 
+	impact_mtrace_mark("cursor move");
 	/* the DCB lock (swap_lock): a retrace or vblank write must not split the pair */
 	spin_lock_irqsave(&p->swap_lock, flags);
 	impact_dcb_wait(p, 7);
@@ -264,6 +266,7 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	}
 
 	/* SRAM address and data words: not interleaved with a DID table load (hw_lock) */
+	impact_mtrace_mark("cursor load");
 	impact_hw_lock(p);
 	spin_lock_irqsave(&p->swap_lock, flags);
 	p->cursor_ctl = 0;
@@ -424,12 +427,14 @@ static bool impact_crtc_vblank_timeout(struct drm_crtc *crtc)
 
 static int impact_crtc_enable_vblank_irq(struct drm_crtc *crtc)
 {
+	impact_mtrace_mark("vblank on");
 	impact_irq_retrace_enable(to_impact(crtc->dev), true);
 	return 0;
 }
 
 static void impact_crtc_disable_vblank_irq(struct drm_crtc *crtc)
 {
+	impact_mtrace_mark("vblank off");
 	impact_irq_retrace_enable(to_impact(crtc->dev), false);
 }
 
