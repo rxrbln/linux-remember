@@ -121,7 +121,7 @@ int impact_wait_dma_done(struct impact_device *p)
 	 * (bit 0) poll is the fbdev one; IRIX has it only in its GL read-DMA set-up and
 	 * nothing sets it after a board reset: skipped then (3D §3.3.2.1 [S]).
 	 */
-	return imp_poll(p, c->dmabusy, 0x1f, 0, "DMA busy") ?:
+	return imp_poll(p, c->dmabusy, IMPACT_DMA_IDLE_MASK(p), 0, "DMA busy") ?:
 	       (p->was_reset ? 0 : imp_poll_us(p, c->status, 1, 1, 2000000, "status bit 0")) ?:
 	       imp_poll_us(p, c->status, 2, 2, 3000000, "RSS idle") ?:
 	       imp_poll(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "RE status");
@@ -150,7 +150,7 @@ static bool __impact_is_idle(struct impact_device *p, u32 (*rd)(struct impact_de
 	u32 sync = p->was_reset ? 2 : 3;
 
 	return !(rd(p, c->fifostatus) & c->cnt_mask) &&
-	       !(rd(p, c->dmabusy) & (c->xio ? 0x1f | IMPACT_READ_DMA_BUSY : 0x1f)) &&
+	       !(rd(p, c->dmabusy) & IMPACT_DMA_IDLE_MASK(p)) &&
 	       (rd(p, c->status) & sync) == sync &&
 	       (rd(p, c->rss + RSS_RESTATUS) & 0x100);
 }

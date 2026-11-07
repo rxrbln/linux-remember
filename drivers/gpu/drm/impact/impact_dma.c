@@ -181,8 +181,8 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	ret = impact_wait_idle(p);
 	if (ret)
 		return ret;
-	/* a bigger table frees the installed one: off the board first */
-	if (t->entries && roundup_pow_of_two(max(n, 1u)) > t->capacity)
+	/* the installed table off the board (flush words) before its entries change, as IRIX's edits */
+	if (t->entries)
 		impact_dma_teardown(p, sel);
 	ret = impact_table_reserve(p, sel, n);
 	if (ret)
@@ -195,17 +195,12 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		for (off = 0; off < len && k < n; off += IMP_DMA_PAGE_SIZE)
 			t->vaddr[k++] = (a + off) >> IMP_DMA_PAGE_SHIFT;
 	}
-	if (k != n) {
-		if (t->entries)
-			impact_dma_teardown(p, sel);
+	if (k != n)
 		return -EINVAL;
-	}
 
 	/* TXMAX covers the whole table on selectors 0..2: no stale page in its tail */
 	for (; k < t->capacity; k++)
 		t->vaddr[k] = t->vaddr[0];
-	if (t->entries)
-		impact_dma_teardown(p, sel);
 	ret = impact_table_load(p, sel, n, board_writes);
 	if (!ret)
 		t->owner_id = owner;

@@ -374,6 +374,8 @@ static inline u32 imp_rd32(struct impact_device *p, u32 off)
 
 /* 0x20200 bits of a board->host DMA in flight, IRIX's wait after the trigger (mgrasReadPixels +0x65c [S]) */
 #define IMPACT_READ_DMA_BUSY	0x162f
+/* HQ4 DMA idle: IRIX kernel read-DMA wait 0x1eff (covers 0x162f) [S]; HQ3: the fbdev 0x1f */
+#define IMPACT_DMA_IDLE_MASK(p)	((p)->chip->xio ? 0x1eff : 0x1f)
 
 /* reads outside the MMIO trace (the fence poll timer would fill the ring) */
 static inline u32 imp_rd32_untraced(struct impact_device *p, u32 off)
