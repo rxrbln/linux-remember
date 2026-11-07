@@ -457,7 +457,7 @@ void impact_fw_restore(struct impact_device *p)
 
 	if (p->board_dead)
 		return;
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_wait_idle(p);
 	impact_mode_restore(p);
 	p->did0_mode = p->did0_probe;
@@ -483,7 +483,7 @@ void impact_fw_restore(struct impact_device *p)
 	}
 	p->blanked = true;
 	impact_set_blank(p, false);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 }
 
 static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
@@ -567,9 +567,9 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	/* ge_reset=1: mgrasInitBoard's bring-up after the reset at probe start, with ge=1 as well */
 	if (impact_ge_reset && chip->xio) {
 		PROBE_STEP("raster back end after the board reset");
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		ret = impact_raster_init(p, true);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		/* a dead raster back end hangs the bus on the first DMA: stop here */
 		if (ret) {
 			drm_err(&p->drm, "board reset failed (%d), giving up\n", ret);

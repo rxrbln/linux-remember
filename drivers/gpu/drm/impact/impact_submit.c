@@ -660,7 +660,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 			dma_sync_sgtable_for_device(p->dev, sgt, DMA_BIDIRECTIONAL);
 	}
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	if (p->hung && impact_is_idle(p))
 		p->hung = false;
 	for (i = 0; i < job->nr_objs; i++)
@@ -684,8 +684,10 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 			ret = impact_ge_switch(p, ctx->slot);
 		if (!ret && !ps.master)
 			ret = impact_ge_window(p, ctx, switched);
-	} else if (!ret && !ps.master) {
-		ret = impact_restore_window(p);
+	} else if (!ret) {
+		ret = impact_ge_x_ctx(p);
+		if (!ret && !ps.master)
+			ret = impact_restore_window(p);
 	}
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
@@ -704,7 +706,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (p->spec_unmap)
 		wake_up_all(&p->fence_wq);
 	job = NULL;
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	if (ret)
 		drm_dbg_driver(drm, "submission %llu stopped: %d\n", args->seq, ret);
 
@@ -757,7 +759,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	}
 
 	d = &p->did[args->did];
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	swap(d->rects, rects);
 	d->nr_rects = args->nr_rects;
 	d->x = args->x;
@@ -773,7 +775,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	}
 	atomic64_inc(&d->gen);
 	ret = impact_did_update(p);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	kfree(rects);
 	return ret;
 }

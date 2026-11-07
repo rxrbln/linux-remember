@@ -93,8 +93,9 @@ static void impact_dma_teardown(struct impact_device *p, u32 s)
 		return;
 	}
 
+	/* mgrasTeardown [S, T]: the IRIX microcode takes the selector word at the port's +0 */
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
-	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+	impact_kport_w32(p, p->flow_active ? 0 : 4, IMP_KP_TXBASE(s));
 	impact_kport_cmd(p, 1);
 	if (p->chip->kp_484)
 		impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00180000));
@@ -128,6 +129,8 @@ static int impact_table_reserve(struct impact_device *p, u32 s, u32 n)
  * Install n valid entries of table s: TXBASE, table base, TXMAX, PGBITS =
  * log2 capacity.  Base bit 0 set: the board reads host memory; clear: the
  * board writes it (mgrasDmaUtil direction field, 3D §10.3 [T IP28, S IP30]).
+ * PROM microcode: the fbdev form (TXBASE at the port's +4, ready word and
+ * waits); IRIX microcode (after GFX_START): mgrasDmaUtil's form.
  */
 static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_writes)
 {
@@ -135,12 +138,15 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_w
 	int ret;
 
 	impact_dma_flush(p, t->dma, (size_t)n * sizeof(u32));
-	impact_kport_w32(p, 4, IMP_KP_TXBASE(s));
+	impact_kport_w32(p, p->flow_active ? 0 : 4, IMP_KP_TXBASE(s));
 	impact_kport_cmd(p, (u64)t->dma | !board_writes);
 	t->board_writes = board_writes;
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), n));
 	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), ilog2(t->capacity)));
 	t->entries = n;
+	/* IRIX microcode: mgrasDmaUtil's install ends there, no ready word, no waits [S 0x12b0..0x1320, T] */
+	if (p->flow_active)
+		return 0;
 	/* GIO MgrasInstallTxTbl_Kern: the end word, no ready words or waits [T] */
 	if (impact_dma_gio(p)) {
 		imp_wr32(p, p->chip->tbl_end, 0);
@@ -386,11 +392,11 @@ int impact_dma_init(struct impact_device *p)
 	if (!p->kpool)
 		return -ENOMEM;
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_trace(p, "dma: reset", true);
 	ret = impact_dma_restart(p);
 	impact_trace(p, "dma: kpool installed", true);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	return ret;
 }
 
@@ -398,13 +404,13 @@ void impact_dma_fini(struct impact_device *p)
 {
 	u32 s;
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	if (!p->board_dead && !impact_wait_idle(p))
 		for (s = 0; s < IMP_MAX_POOLS; s++)
 			if (p->tbl[s].entries)
 				impact_dma_teardown(p, s);
 	impact_wait_fifo_empty(p);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 
 	for (s = 0; s < IMP_MAX_POOLS; s++)
 		if (p->tbl[s].vaddr)
@@ -545,6 +551,9 @@ int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 	rows = p->kpool_size / (w * 4);
 	if (!rows)
 		return -EINVAL;
+	ret = impact_ge_x_ctx(p);
+	if (ret)
+		return ret;
 
 	while (h > 0) {
 		u32 n = min_t(u32, rows, h);

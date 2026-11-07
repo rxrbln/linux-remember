@@ -169,6 +169,7 @@ struct impact_ge {
 	u32 ctx_count, ctx_base, ctx_size;
 	unsigned long slot_mask;	/* free slots, slot 0 reserved */
 	u32 current_slot;	/* GE context in the board, 0: none */
+	u32 x_slot;		/* 2D context of the kernel and X (IRIX: the X server's node), 0: none */
 	unsigned long started;	/* slots switched in at least once */
 	u32 eram_free;		/* words above the context slots (3D §3.5) */
 	struct drm_mm eram_mm;
@@ -209,7 +210,10 @@ struct impact_device {
 	bool dma_wr_pending;
 	bool was_reset;		/* board reset by the driver: no RE sync (status bit 0) waits */
 	bool board_dead;	/* reset bring-up failed: leave the board alone */
-	bool fc_on;		/* HEART flow control set up for the user port */
+	bool fc_on;		/* HEART flow control attached for the user port */
+	bool flow_active;	/* after GFX_START: the FIFO writer's CPU stays attached */
+	int fc_cpu;		/* CPU the flow is attached for */
+	u32 fc_credit;		/* credit count saved at detach (gfx_flow +0x1c) */
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -321,6 +325,19 @@ void impact_mtrace_start(void);
 void impact_mtrace_stop(void);
 void impact_mtrace_init(void);
 void impact_mtrace_fini(void);
+
+void impact_flow_own(struct impact_device *p);
+
+/* command FIFO, DMA tables and kernel pool; FIFO stores follow the flow control (impact_fifo.c) */
+static inline void impact_hw_lock(struct impact_device *p)
+{
+	mutex_lock(&p->hw_lock);
+}
+
+static inline void impact_hw_unlock(struct impact_device *p)
+{
+	mutex_unlock(&p->hw_lock);
+}
 
 #define IMP_MT(op, size, off, v) \
 	do { if (unlikely(READ_ONCE(impact_mt_on))) impact_mtrace_rec(op, size, off, v); } while (0)
@@ -527,7 +544,8 @@ void impact_gather_info(struct impact_device *p);
 u64 impact_heart_rd(u32 off);
 void impact_heart_wr(u32 off, u64 v);
 u64 impact_fc_addr(struct impact_device *p);
-void impact_fc_attach(struct impact_device *p);
+void impact_fc_attach(struct impact_device *p, int cpu);
+void impact_flow_own(struct impact_device *p);
 void impact_fc_detach(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
@@ -541,6 +559,7 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ge_switch(struct impact_device *p, u32 slot);
 int impact_ge_screenres(struct impact_device *p);
+int impact_ge_x_ctx(struct impact_device *p);
 int impact_ge_manager_texmode(struct impact_device *p);
 void impact_ge_file_close(struct impact_device *p, struct impact_file *f);
 int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file *file);

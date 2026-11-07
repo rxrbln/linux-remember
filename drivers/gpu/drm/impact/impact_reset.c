@@ -813,20 +813,34 @@ u64 impact_fc_addr(struct impact_device *p)
 	return 0x00880f0000000000ull | (u32)(p->mmio_phys + 0x020400);
 }
 
-void impact_fc_attach(struct impact_device *p)
+/*
+ * gfx_flow_attach_me for cpu (gfx_flow.o 0x53c [S]): FC[cpu] address, the
+ * saved credit count, mode pipe field 10 + 2 cpu = cpu and enable 8 + cpu.
+ * heart_flow_control_enable's IMR bit is Linux's: FIFO levels are polled.
+ */
+void impact_fc_attach(struct impact_device *p, int cpu)
 {
-	impact_heart_wr(HEART_FC0_ADDR, impact_fc_addr(p));
-	impact_heart_wr(HEART_FC0_CREDIT, 0x80);
-	impact_heart_wr(HEART_FC_MODE, (impact_heart_rd(HEART_FC_MODE) & ~0xc00ull) | 0x100);
+	u64 m;
+
+	impact_heart_wr(HEART_FC0_ADDR + 8 * cpu, impact_fc_addr(p));
+	impact_heart_wr(HEART_FC0_CREDIT + 8 * cpu, p->fc_credit);
+	m = impact_heart_rd(HEART_FC_MODE) & ~(3ull << (10 + 2 * cpu));
+	impact_heart_wr(HEART_FC_MODE, m | (u64)cpu << (10 + 2 * cpu) | BIT_ULL(8 + cpu));
+	p->fc_cpu = cpu;
 	p->fc_on = true;
 }
 
+/* gfx_flow_detach_me (0x620 [S]): pipe field 3, enable off, the credit count kept */
 void impact_fc_detach(struct impact_device *p)
 {
+	int cpu = p->fc_cpu;
+
 	if (!p->fc_on)
 		return;
-	impact_heart_wr(HEART_FC_MODE, (impact_heart_rd(HEART_FC_MODE) | 0xc00) & ~0x100ull);
-	impact_heart_rd(HEART_FC0_CREDIT);
+	impact_heart_wr(HEART_FC_MODE, (impact_heart_rd(HEART_FC_MODE) | 3ull << (10 + 2 * cpu)) &
+		       ~BIT_ULL(8 + cpu));
+	p->fc_credit = (u32)impact_heart_rd(HEART_FC0_CREDIT + 8 * cpu);
+	p->fc_on = false;
 }
 #else
 u64 impact_heart_rd(u32 off)
@@ -843,7 +857,7 @@ u64 impact_fc_addr(struct impact_device *p)
 	return 0;
 }
 
-void impact_fc_attach(struct impact_device *p)
+void impact_fc_attach(struct impact_device *p, int cpu)
 {
 }
 

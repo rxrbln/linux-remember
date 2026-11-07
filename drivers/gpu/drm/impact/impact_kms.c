@@ -130,9 +130,9 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 	if (impact_fb_is_board(fb)) {
 		u32 bank = to_impact_bo(fb->obj[0])->bank;
 
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		impact_did_screen_format(p, fb->format->format);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
 		/* with an event the bank changes at the next (timer) retrace */
 		if (cs && cs->event)
@@ -144,7 +144,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 
 	sx = ps->src.x1 >> 16;
 	sy = ps->src.y1 >> 16;
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_did_screen_format(p, fb->format->format);
 	impact_show_bank(p, 0, 0, false);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
@@ -162,7 +162,7 @@ static void impact_primary_atomic_update(struct drm_plane *plane, struct drm_ato
 			break;
 		}
 	}
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 out:
 	drm_dev_exit(idx);
 }
@@ -265,9 +265,9 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	p->cursor_ctl = 3;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
 	if (p->cmap) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		impact_cmap_write(p, IMPACT_CMAP_CURSOR << 8 | 0xfd, rgb, 3);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 	}
 }
 
@@ -350,13 +350,13 @@ static void impact_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_c
 	int idx, ret;
 
 	if (drm_dev_enter(&p->drm, &idx)) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		ret = impact_mode_set(p, &cs->adjusted_mode);
 		if (ret)
 			drm_err(&p->drm, "mode %s: %d, keeping %ux%u\n", cs->adjusted_mode.name,
 				ret, p->width, p->height);
 		impact_set_blank(p, false);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		drm_dev_exit(idx);
 	}
 	drm_crtc_vblank_atomic_enable(crtc, state);
@@ -373,9 +373,9 @@ static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_
 	if (cs->active && impact_mode_is_prom_state(p, &cs->adjusted_mode))
 		return;
 	if (drm_dev_enter(&p->drm, &idx)) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		impact_set_blank(p, true);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		drm_dev_exit(idx);
 	}
 }

@@ -5,6 +5,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/preempt.h>
 #include <linux/ktime.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -154,20 +155,31 @@ int impact_dcb_wait(struct impact_device *p, u32 limit)
 	return 0;
 }
 
+/*
+ * User port stores come from the CPU the HEART flow control is attached
+ * for, as IRIX keeps its graphics process attached (impact_flow_own): the
+ * attachment is checked with preemption off around each store.
+ */
 void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v)
 {
+	preempt_disable();
+	impact_flow_own(p);
 	imp_wr32(p, p->cfifo + lo, v);
+	preempt_enable();
 }
 
 /* 32-bit command word of the kernel: HQ3 0x70084, HQ4 the port itself (3D §10.5 [T]) */
 void impact_fifo_tok(struct impact_device *p, u32 v)
 {
-	imp_wr32(p, p->cfifo + p->chip->cfifo_tok, v);
+	impact_fifo_w32(p, p->chip->cfifo_tok, v);
 }
 
 void impact_fifo_cmd(struct impact_device *p, u64 w)
 {
+	preempt_disable();
+	impact_flow_own(p);
 	imp_wr64(p, p->cfifo, w);
+	preempt_enable();
 }
 
 void impact_kport_cmd(struct impact_device *p, u64 w)
@@ -368,10 +380,10 @@ void impact_fence_fini(struct impact_device *p)
 	unsigned long flags;
 
 	hrtimer_cancel(&p->idle_timer);
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	if (!p->board_dead)
 		impact_wait_idle(p);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 
 	spin_lock_irqsave(&p->fence_lock, flags);
 	p->seq_retired = p->seq_written;

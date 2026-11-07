@@ -214,9 +214,9 @@ static int impact_ge_start_tail(struct impact_device *p)
 			impact_fifo_cmd(p, imp_cmd(0x000a0704, 0));
 		}
 	}
-	/* MgrasStart clears the manager flag (board+0x658 = 0) [S] */
+	/* MgrasStart clears the manager flag (board+0x658 = 0) [S]; the GE screen height comes with a mode set */
 	p->ge.manager_texmode = false;
-	return ret ?: impact_ge_screenres(p);
+	return ret;
 }
 
 /*
@@ -270,7 +270,8 @@ static void impact_ge_var_write(struct impact_device *p, u32 addr, u32 var)
  * mgrasInit [T]: 0xfd04 {2}, raw {0x3ff, 0}, 0xfb08 {em_screenres, 1}, 0xfa00
  * with em_screenres 0xa9a / 0xb26 from the .u): value = timing height - 1
  * [S lhu, T 0x3ff at 1024 lines].  IRIX sends it on the X server's mode set,
- * not at boot; here after GFX_START and on every mode set [I].  hw_lock held.
+ * not at boot (in the idle context after GFX_START it stalls the FIFO [T
+ * hw]); here on every mode set.  hw_lock held.
  */
 int impact_ge_screenres(struct impact_device *p)
 {
@@ -837,9 +838,9 @@ int impact_board_init_irix(struct impact_device *p)
 	if (ret == -EINVAL)
 		drm_err(&p->drm, "IRIX table (ref %s): ge11_probe.bin does not fit\n", IMPACT_IRIXSEQ_REF);
 	if (!ret) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		ret = impact_sq_replay(&r);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 	}
 	if (!ret && !impact_sq_read_of(&r, IMP4_GE_DIAG1, &v))
 		p->ge_probed = v & 0xff;
@@ -908,6 +909,8 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 		drm_info(&p->drm, "GE revision unknown: GE start operand 0x9b61 (GE11); GE12 boards need ge_rev=3 or ge_probe=1\n");
 	atomic_andnot(BIT(19) | BIT(28), &p->hq_seen);
 	p->fc_on = true;
+	p->fc_cpu = 0;
+	p->fc_credit = 0x80;
 	p->was_reset = false;
 	watch = impact_watch_start(p);
 	ret = impact_sq_replay(&r);
@@ -926,7 +929,14 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 		p->ge.hq_loaded = p->ge.ge_loaded = true;
 		set_bit(0, &p->ge.started);
 		p->ge.current_slot = 0;
+		p->flow_active = true;
 		ret = impact_ge_start_tail(p);
+		/* the 2D context: the first free slot, like the X server's node the first client of the board */
+		p->ge.x_slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
+		if (p->ge.x_slot < BITS_PER_LONG)
+			clear_bit(p->ge.x_slot, &p->ge.slot_mask);
+		else
+			p->ge.x_slot = 0;
 		if (ret)
 			p->ge.ge_loaded = false;
 	} else if (impact_raster_init(p, false)) {
@@ -946,34 +956,38 @@ static long impact_ge_init_fn(void *arg)
 
 /*
  * On IP30 the user port is HEART flow-controlled for CPU 0 from GFX_INITIALIZE
- * on (fc_mode 0x100): the whole GE bring-up runs there, and the flow control
- * is detached afterwards so the driver's later FIFO writes may come from any
- * CPU [I], with IRIX's detach sequence (Initialize, UnMapGfx, Suspend, Ctxsw
- * [S]): 0x40068 = 1 (HQ side held), a B+0 read, gfx_flow_detach_me.
+ * on (fc_mode 0x100): the whole GE bring-up runs there.  Afterwards the flow
+ * stays attached as IRIX keeps it for the graphics process, and follows the
+ * CPU that stores to the user port (impact_flow_own).
  */
-static long impact_ge_flow_detach_fn(void *arg)
+int impact_ge_init(struct impact_device *p)
 {
-	struct impact_device *p = arg;
+	if (!p->chip->xio || !cpu_online(0))
+		return impact_ge_init_hw(p);
+	return work_on_cpu(0, impact_ge_init_fn, p);
+}
 
-	mutex_lock(&p->hw_lock);
-	if (p->fc_on && !p->board_dead) {
+/*
+ * The FIFO writer moved to another CPU: IRIX's detach (UnMapGfx, Suspend,
+ * Ctxsw [S]: 0x40068 = 1, a B+0 read, gfx_flow_detach_me), then its attach
+ * (MgrasMapGfx: gfx_flow_attach_me, 0x40070 & ~0xf8 | credit tnum << 3 with
+ * gfx_flow_credit_tnum_get = 0x18 + the pipe, 0x40068 = 0).  hw_lock held,
+ * preemption off.
+ */
+void impact_flow_own(struct impact_device *p)
+{
+	int cpu = smp_processor_id();
+
+	if (!p->flow_active || p->board_dead || (p->fc_on && p->fc_cpu == cpu))
+		return;
+	if (p->fc_on) {
 		imp_wr32(p, IMP4_FLOW_40068, 1);
 		imp_rd32(p, 0);
 		impact_fc_detach(p);
 	}
-	mutex_unlock(&p->hw_lock);
-	return 0;
-}
-
-int impact_ge_init(struct impact_device *p)
-{
-	int ret;
-
-	if (!p->chip->xio || !cpu_online(0))
-		return impact_ge_init_hw(p);
-	ret = work_on_cpu(0, impact_ge_init_fn, p);
-	work_on_cpu(0, impact_ge_flow_detach_fn, p);
-	return ret;
+	impact_fc_attach(p, cpu);
+	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + cpu) << 3);
+	imp_wr32(p, IMP4_FLOW_40068, 0);
 }
 
 /* ge=1 will load the GE (and with ge_reset=1 reset the board itself) */
@@ -997,9 +1011,9 @@ static int impact_ge_init_hw(struct impact_device *p)
 		return 0;
 	}
 	if (ge_probe) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		ret = impact_wait_idle(p) ?: impact_ge_probe(p);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		if (ret >= 0 && !p->ge_rev)
 			p->ge_rev = ret;
 	}
@@ -1031,7 +1045,7 @@ static int impact_ge_init_hw(struct impact_device *p)
 	for (i = 0; i < IMPACT_GE_SYMBOLS; i++)
 		p->ge.symbols[i] = get_unaligned_be32(u->data + 0x2c + 4 * i);
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	if (p->chip->xio) {
 		ret = impact_ge_irix(p, hq, ge11, name[0], name[1]);
 		goto loaded;
@@ -1063,7 +1077,7 @@ loaded:
 		drm_mm_init(&p->ge.eram_mm, 0x10000 - p->ge.eram_free, p->ge.eram_free);
 		p->ge.eram_init = true;
 	}
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	drm_info(&p->drm, "microcode set \"%s\" %s for %u GE, %u GE contexts at 0x%x size 0x%x, emh 0x%x\n",
 		 set, p->ge.ge_loaded ? "loaded" : "failed", p->num_ge, p->ge.ctx_count - 1,
 		 p->ge.ctx_base, p->ge.ctx_size, p->ge.cfg[10]);
@@ -1075,8 +1089,24 @@ out:
 	return p->board_dead ? -EIO : 0;
 }
 
+/* MgrasDestroyDDRN, last request gone: flow detached, B+0x40070 = 0 [S] */
+static void impact_flow_release(struct impact_device *p)
+{
+	mutex_lock(&p->hw_lock);
+	p->flow_active = false;
+	if (p->fc_on && !p->board_dead) {
+		imp_wr32(p, IMP4_FLOW_40068, 1);
+		imp_rd32(p, 0);
+		impact_fc_detach(p);
+		imp_wr32(p, IMP4_FLOW_40070, 0);
+	}
+	mutex_unlock(&p->hw_lock);
+}
+
 void impact_ge_fini(struct impact_device *p)
 {
+	if (p->flow_active)
+		impact_flow_release(p);
 	p->ge.ge_loaded = false;
 	kfree(p->ge.symbols);
 	p->ge.symbols = NULL;
@@ -1260,8 +1290,8 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	impact_fc_detach(p);
 	imp_rd32(p, c->fifostatus);
 	imp_wr32(p, IMP4_FLOW_40080, 0);
-	impact_fc_attach(p);
-	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | 0x10c0);
+	impact_fc_attach(p, p->fc_cpu);
+	imp_wr32(p, IMP4_FLOW_40070, (imp_rd32(p, IMP4_FLOW_40070) & ~0xf8u) | (0x18u + p->fc_cpu) << 3);
 	imp_wr32(p, IMP4_FLOW_40068, 0);
 	imp_wr32(p, c->intr_disable, 0xffffffff);
 	imp_wr32(p, c->r40088, 1);
@@ -1315,6 +1345,20 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	return 0;
 }
 
+/*
+ * 2D work after GFX_START runs in a context of its own, as the IRIX X server
+ * draws only in its node's context and MgrasStart leaves the idle context
+ * parked behind its 0xf200 / 0x000a0704 tokens (the next FIFO words stay in
+ * the FIFO [T hw]): switched in before kernel uploads, mode sets and
+ * submissions without a GE context.  hw_lock held.
+ */
+int impact_ge_x_ctx(struct impact_device *p)
+{
+	if (!p->ge.ge_loaded || !p->ge.x_slot || p->ge.current_slot == p->ge.x_slot)
+		return 0;
+	return impact_ge_switch(p, p->ge.x_slot);
+}
+
 int impact_ge_switch(struct impact_device *p, u32 slot)
 {
 	if (!slot)
@@ -1340,11 +1384,11 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 		return -ENOMEM;
 	ctx->win[0].gen = -1;
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	ctx->slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
 	if (ctx->slot < BITS_PER_LONG)
 		clear_bit(ctx->slot, &p->ge.slot_mask);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	if (ctx->slot >= BITS_PER_LONG) {
 		kfree(ctx);
 		return -EBUSY;
@@ -1352,9 +1396,9 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 
 	ret = xa_alloc(&f->ctxs, &id, ctx, xa_limit_31b, GFP_KERNEL);
 	if (ret) {
-		mutex_lock(&p->hw_lock);
+		impact_hw_lock(p);
 		set_bit(ctx->slot, &p->ge.slot_mask);
-		mutex_unlock(&p->hw_lock);
+		impact_hw_unlock(p);
 		kfree(ctx);
 		return ret;
 	}
@@ -1366,7 +1410,7 @@ static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 {
 	int i;
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	for (i = 0; i < IMPACT_ERAM_RES; i++)
 		if (drm_mm_node_allocated(&ctx->eram[i].node))
 			drm_mm_remove_node(&ctx->eram[i].node);
@@ -1374,7 +1418,7 @@ static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 	if (p->ge.current_slot == ctx->slot)
 		p->ge.current_slot = 0;
 	set_bit(ctx->slot, &p->ge.slot_mask);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	if (ctx->bound)
 		drm_gem_object_put(ctx->bound);
 	if (ctx->bound_read)
@@ -1441,7 +1485,7 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 	if (size > g->eram_free)
 		return -EINVAL;
 
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	for (res = 0; res < IMPACT_ERAM_RES; res++)
 		if (!drm_mm_node_allocated(&ctx->eram[res].node))
 			break;
@@ -1474,7 +1518,7 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 err:
 	drm_mm_remove_node(node);
 out:
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	return ret;
 }
 
@@ -1492,11 +1536,11 @@ int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *
 	if (!ctx)
 		return -ENOENT;
 	/* MgrasEramBufFree: no board access [S, T] */
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	if (drm_mm_node_allocated(&ctx->eram[args->index].node))
 		drm_mm_remove_node(&ctx->eram[args->index].node);
 	else
 		ret = -EINVAL;
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	return ret;
 }

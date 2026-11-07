@@ -381,7 +381,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	t->height = m->vdisplay;
 	p->vc3_ctl = IMP_VC3_DCTL_NORMAL | (p->vc3_ctl & IMP_VC3_DCTL_RETRACE_IRQ);
 
-	ret = impact_set_timing(p, t, false);
+	ret = impact_ge_x_ctx(p) ?: impact_set_timing(p, t, false);
 	if (ret) {
 		kfree(t);
 		return ret;
@@ -603,9 +603,9 @@ void impact_cmap_init(struct impact_device *p)
 	}
 	for (k = 0; k < 256; k++)
 		ramp[k] = k << 24 | k << 16 | k << 8;
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_cmap_write(p, IMPACT_CMAP_RAMP << 8, ramp, 256);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	kfree(ramp);
 }
 
@@ -619,9 +619,9 @@ void impact_cmap_palette(struct impact_device *p, const struct drm_color_lut *lu
 		return;
 	for (i = 0; i < n; i++)
 		rgb[i] = (lut[i].red >> 8) << 24 | (lut[i].green >> 8) << 16 | (lut[i].blue >> 8) << 8;
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_cmap_write(p, IMPACT_CMAP_ROOT << 8, rgb, n);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	kfree(rgb);
 }
 
@@ -646,9 +646,9 @@ int impact_ioctl_cmap_load(struct drm_device *drm, void *data, struct drm_file *
 	rgb = memdup_array_user(u64_to_user_ptr(args->entries), args->count, sizeof(*rgb));
 	if (IS_ERR(rgb))
 		return PTR_ERR(rgb);
-	mutex_lock(&p->hw_lock);
+	impact_hw_lock(p);
 	impact_cmap_write(p, (args->bank << 8) + args->start, rgb, args->count);
-	mutex_unlock(&p->hw_lock);
+	impact_hw_unlock(p);
 	kfree(rgb);
 	return 0;
 }
