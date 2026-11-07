@@ -488,9 +488,11 @@ static void impact_conv_row(u32 *dst, const void *src, u32 w, u32 format)
  * XFRCONTROL 1, the unit 0x08 page set-up, 0x20018 = 0x10000, 0x00080b04
  * {selector word, 0x000e0400}, 0x20010 bit 16, then the restores.  The
  * kernel pool is selector 0 (IRIX's X scratch selector, 0xb1); its
- * CONFIG / XYWIN, written by X's window validation, come first.
+ * CONFIG / XYWIN, written by X's window validation, come first.  Rows at a
+ * pitch of 8 bytes (mgrasDrawImage24 bounces others +0x184..0x1a4), XFRMODE
+ * 16:14 = row end pad to 8 (mgrasDrawPixels +0x31c..0x3f8 [S]).
  */
-static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w, int h)
+static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w, int h, u32 pitch)
 {
 	u32 bpr = w * 4;
 	u64 cmd[40];
@@ -511,14 +513,14 @@ static int impact_upload_chunk_irix(struct impact_device *p, int x, int y, int w
 	cmd[n++] = IMP_WRITERSS(RSS_FILLMODE, 0x11400000);
 	cmd[n++] = imp_cmd(IMP_HQ_SCANWIDTH, bpr);
 	cmd[n++] = imp_cmd(IMP_HQ_DMATYPE, 0x0c);
-	cmd[n++] = IMP_WRITERSS(RSS_XFRMODE, 0x00080);
+	cmd[n++] = IMP_WRITERSS(RSS_XFRMODE, 0x00080 | ((8 - bpr % 8) % 8) << 14);
 	cmd[n++] = IMP_WRITERSS(RSS_XFRSIZE, IMP_XY(h, w));
 	cmd[n++] = IMP_WRITERSS(RSS_XFRCOUNTERS, IMP_XY(h, w));
 	cmd[n++] = IMP_WRITERSS(RSS_GLINE_XSTARTF, 1);
 	cmd[n++] = IMP_EXECRSS(RSS_IR_ALIAS, 0x18);
 	cmd[n++] = IMP_WRITERSS(RSS_XFRCONTROL, 1);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_LIST_0, 0x80000000);
-	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTH, bpr);
+	cmd[n++] = imp_cmd(IMP_HQ_PG_WIDTH, pitch);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_OFFSET, 0);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_STARTADDR, 0);
 	cmd[n++] = imp_cmd(IMP_HQ_PG_LINECNT, h);
@@ -628,13 +630,15 @@ static int impact_upload_chunk(struct impact_device *p, int x, int y, int w, int
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		       u32 cpp, u32 format, int x, int y, int w, int h)
 {
-	u32 rows, r;
+	u32 rows, r, pitch8;
 	int ret;
 
 	if (cpp != 4 || w <= 0 || h <= 0)
 		return 0;
 	impact_hw_recover(p);
-	rows = p->kpool_size / (w * 4);
+	/* the IRIX microcode's DMA takes 8-byte aligned row starts only */
+	pitch8 = p->flow_active ? ALIGN(w * 4, 8) : w * 4;
+	rows = p->kpool_size / pitch8;
 	if (!rows)
 		return -EINVAL;
 	ret = impact_ge_x_ctx(p);
@@ -648,10 +652,10 @@ int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,
 		if (ret)
 			return ret;
 		for (r = 0; r < n; r++)
-			impact_conv_row((u32 *)p->kpool + r * w, src + (size_t)r * pitch, w, format);
-		impact_dma_flush(p, p->kpool_dma, (size_t)n * w * 4);
+			impact_conv_row(p->kpool + r * pitch8, src + (size_t)r * pitch, w, format);
+		impact_dma_flush(p, p->kpool_dma, (size_t)n * pitch8);
 
-		ret = p->flow_active ? impact_upload_chunk_irix(p, x, y, w, n) :
+		ret = p->flow_active ? impact_upload_chunk_irix(p, x, y, w, n, pitch8) :
 				       impact_upload_chunk(p, x, y, w, n);
 		if (ret)
 			return ret;
