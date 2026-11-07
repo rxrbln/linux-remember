@@ -32,6 +32,11 @@ static bool mmio_echo_dcb;
 module_param(mmio_echo_dcb, bool, 0644);
 MODULE_PARM_DESC(mmio_echo_dcb, "With mmio_echo: also echo DCB accesses (0x70000 and up; slow for frame table loads) (default off)");
 
+static unsigned int mmio_echo_max;
+module_param(mmio_echo_max, uint, 0644);
+MODULE_PARM_DESC(mmio_echo_max, "With mmio_echo: echo at most this many accesses per matching marker, the next match re-arms (default 0: no limit)");
+static unsigned int impact_mt_live_left;
+
 static char *mmio_echo;
 module_param(mmio_echo, charp, 0644);
 MODULE_PARM_DESC(mmio_echo, "With mmio_trace: from the first marker containing this text on, echo every new trace entry and each read before it is issued at KERN_EMERG with a 20 ms pause (lock-up bisection over netconsole)");
@@ -88,6 +93,8 @@ static void impact_mt_put(char op, u8 size, u32 off, u64 val, const char *kind)
 	 * interrupt context ("i") without the pause: 20 ms per retrace access would stop the box
 	 */
 	if (impact_mt_live && op != 'M' && (off < 0x70000 || mmio_echo_dcb)) {
+		if (mmio_echo_max && !--impact_mt_live_left)
+			WRITE_ONCE(impact_mt_live, false);
 		pr_emerg("impact-drm: mt >%s %c%u 0x%06x 0x%llx\n", in_interrupt() ? "i" : "", op,
 			 8 * size, off, val);
 		/* DCB loads are long and partly under swap_lock: a shorter pause there */
@@ -168,8 +175,10 @@ void impact_mtrace_mark(const char *s)
 		return;
 	/* the marker echo (5 ms each) only for lock-up bisection: it changes the timing */
 	if (mmio_echo && *mmio_echo) {
-		if (strstr(s, mmio_echo))
+		if (strstr(s, mmio_echo)) {
+			impact_mt_live_left = mmio_echo_max;
 			impact_mt_live = true;
+		}
 		impact_mt_echo(s);
 	}
 	impact_mt_put('M', 0, 0, (unsigned long)s, NULL);

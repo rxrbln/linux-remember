@@ -403,6 +403,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 	struct drm_impact_wait *args = data;
 	u64 seq = args->seq;
 
+	impact_mtrace_mark("ioctl wait");
 	if (args->flags & ~IMPACT_WAIT_NOWAIT)
 		return -EINVAL;
 	if (args->handle) {

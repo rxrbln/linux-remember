@@ -163,6 +163,7 @@ int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file 
 	struct drm_gem_shmem_object *shmem;
 	int ret;
 
+	impact_mtrace_mark("ioctl gem_create");
 	if (args->flags == IMPACT_BO_BOARD)
 		return impact_board_bo_create(p, file, args);
 	if (args->flags != IMPACT_BO_HOST || !args->size || args->size > IMPACT_MAX_HOST_BO)
@@ -184,6 +185,7 @@ int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_
 	struct drm_gem_object *obj;
 	int ret;
 
+	impact_mtrace_mark("ioctl gem_mmap_offset");
 	if (args->pad)
 		return -EINVAL;
 	obj = drm_gem_object_lookup(file, args->handle);

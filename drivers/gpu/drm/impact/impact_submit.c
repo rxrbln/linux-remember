@@ -892,6 +892,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	atomic64_inc(&d->gen);
 	ret = impact_did_update(p);
 	impact_hw_unlock(p);
+	impact_mtrace_mark("did_set done");
 	kfree(rects);
 	return ret;
 }
