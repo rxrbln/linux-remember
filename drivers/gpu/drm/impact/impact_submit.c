@@ -382,7 +382,13 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 		p->dma_wr_pending = false;
 		return impact_dma_flag_wait(p) ?: impact_wait_dma_done(p);
 	case SYNC_BEFORE_READ:
-		/* the copy stall on the MXI (0x20200 bits 3/9/11) [I: a host->board DMA still active] */
+		/*
+		 * HQ4: IRIX sends the trigger right after the set-up's IR_ALIAS! (the RSS is reading
+		 * already); its prologue waits come before the set-up (X fences there, uploads wait
+		 * for their flag): no wait here, a gap stalled the read DMA at 0x20200 = 0xa08
+		 */
+		if (p->chip->xio)
+			return 0;
 		if (p->dma_wr_pending) {
 			p->dma_wr_pending = false;
 			ret = impact_dma_flag_wait(p);

@@ -78,7 +78,7 @@ static int impact_detach_init(struct impact_device *p, u32 s)
  * Teardown before a selector is re-registered (3D §5.1, NOTES); GIO:
  * MgrasResetTxTbl_Kern, TXBASE, 9, TXMAX 0, PGBITS 0, 0x50900 [T].
  */
-static void impact_dma_teardown(struct impact_device *p, u32 s)
+void impact_dma_teardown(struct impact_device *p, u32 s)
 {
 	int i;
 
