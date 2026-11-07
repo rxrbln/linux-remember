@@ -46,6 +46,7 @@ MODULE_PARM_DESC(ccr, "With ge_reset=1: run the MgrasInitCCR clock-phase calibra
 #define HEART_FC_MODE		0x40
 #define HEART_FC0_ADDR		0x50
 #define HEART_FC0_CREDIT	0x60
+#define HEART_STATUS		0x80
 
 #define IMP4_WIDGET_CTRL	0x000020
 #define IMP4_DAC_CTL		0x071988
@@ -855,6 +856,25 @@ void impact_fc_check(struct impact_device *p)
 	p->fc_st32 = p->fc_st64 = 0;
 }
 
+/*
+ * Lock-up report: HEART status bits 12 + pipe = credits out (polled by
+ * mgras_hq4_hiwater_intr [S]) and both CPUs' credit counts; HEART reads only
+ */
+void impact_fc_report(struct impact_device *p)
+{
+	u64 st;
+
+	if (!p->chip->xio)
+		return;
+	st = heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_STATUS));
+	pr_emerg("impact-drm: watch: HEART status %llx (credits out cpu0 %d cpu1 %d), FC mode %llx, credits %llu / %llu, flow %s cpu %d\n",
+		 st, !!(st & BIT_ULL(12)), !!(st & BIT_ULL(13)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_FC_MODE)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_FC0_CREDIT)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_FC0_CREDIT + 8)),
+		 p->fc_on ? "on" : "off", p->fc_cpu);
+}
+
 /* gfx_flow_detach_me (0x620 [S]): pipe field 3, enable off, the credit count kept */
 void impact_fc_detach(struct impact_device *p)
 {
@@ -868,6 +888,10 @@ void impact_fc_detach(struct impact_device *p)
 	p->fc_on = false;
 }
 #else
+void impact_fc_report(struct impact_device *p)
+{
+}
+
 u64 impact_heart_rd(u32 off)
 {
 	return 0;

@@ -63,6 +63,7 @@ static void impact_watch_state(void)
 			 owner ? (task_cpu(owner) == 0 ? " (cpu 0)" : " (cpu 1)") : "",
 			 spin_is_locked(&p->swap_lock) ? "held" : "free",
 			 p->seq_written, p->seq_retired);
+		impact_fc_report(p);
 	}
 	impact_mtrace_tail(24);
 }
