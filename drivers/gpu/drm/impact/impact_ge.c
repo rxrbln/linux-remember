@@ -1417,7 +1417,7 @@ static const u16 impact_rec_xregs[22] = {
 	0x176, 0x177, 0x178, 0x160, 0x16f, 0x068, 0x069, 0x113, 0x114, 0x157, 0x156
 };
 
-static bool impact_ge_in_x(struct impact_device *p)
+bool impact_ge_in_x(struct impact_device *p)
 {
 	struct impact_ge *g = &p->ge;
 

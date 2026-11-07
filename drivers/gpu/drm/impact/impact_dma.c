@@ -185,7 +185,8 @@ int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 	    (p->flow_active || t->board_writes == board_writes))
 		return 0;
 
-	ret = impact_wait_idle(p);
+	/* a GE context: libGLcore's GE fence before the next transfer, X: board idle */
+	ret = p->flow_active && !impact_ge_in_x(p) ? impact_ge_fence(p) : impact_wait_idle(p);
 	if (ret)
 		return ret;
 	/* the installed table off the board (flush words) before its entries change, as IRIX's edits */
@@ -443,6 +444,27 @@ void impact_dma_flag_clear(struct impact_device *p)
 {
 	if (p->dma_flag_ok)
 		imp_wr32(p, p->chip->flags_clr, 0x10000);
+}
+
+/*
+ * libGLcore's GE fence at the start of glTexImage2D (HQ4 [T]): flag bit 17
+ * cleared, GE token 0xa20c {3, 0, 0}, 0x20010 bit 17 set by the GE, then
+ * 0x28004 read; the GE has finished its earlier work, the board need not be
+ * idle (a texture load leaves status bit 1 clear).
+ */
+int impact_ge_fence(struct impact_device *p)
+{
+	const u64 w[2] = { (u64)0x0000a20c << 32 | 3, 0 };
+	int ret;
+
+	imp_wr32(p, p->chip->flags_clr, 0x20000);
+	ret = impact_fifo_write(p, w, 2);
+	if (ret)
+		return ret;
+	ret = impact_wait_reg(p, p->chip->flags, 0x20000, 0x20000, "GE fence");
+	if (!ret)
+		imp_rd32(p, IMP4_GE_DIAG1);
+	return ret;
 }
 
 int impact_dma_flag_wait(struct impact_device *p)
