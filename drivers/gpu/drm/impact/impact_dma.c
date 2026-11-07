@@ -452,19 +452,28 @@ void impact_dma_flag_clear(struct impact_device *p)
  * 0x28004 read; the GE has finished its earlier work, the board need not be
  * idle (a texture load leaves status bit 1 clear).
  */
+void impact_ge_fence_clear(struct impact_device *p)
+{
+	imp_wr32(p, p->chip->flags_clr, 0x20000);
+}
+
+int impact_ge_fence_wait(struct impact_device *p)
+{
+	int ret = impact_wait_reg(p, p->chip->flags, 0x20000, 0x20000, "GE fence");
+
+	if (!ret)
+		imp_rd32(p, IMP4_GE_DIAG1);
+	return ret;
+}
+
 int impact_ge_fence(struct impact_device *p)
 {
 	const u64 w[2] = { (u64)0x0000a20c << 32 | 3, 0 };
 	int ret;
 
-	imp_wr32(p, p->chip->flags_clr, 0x20000);
+	impact_ge_fence_clear(p);
 	ret = impact_fifo_write(p, w, 2);
-	if (ret)
-		return ret;
-	ret = impact_wait_reg(p, p->chip->flags, 0x20000, 0x20000, "GE fence");
-	if (!ret)
-		imp_rd32(p, IMP4_GE_DIAG1);
-	return ret;
+	return ret ?: impact_ge_fence_wait(p);
 }
 
 int impact_dma_flag_wait(struct impact_device *p)

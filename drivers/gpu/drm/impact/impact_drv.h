@@ -606,6 +606,8 @@ int impact_ge_switch(struct impact_device *p, u32 slot);
 void impact_ge_xshadow(struct impact_device *p, u64 w);
 bool impact_ge_in_x(struct impact_device *p);
 int impact_ge_fence(struct impact_device *p);
+void impact_ge_fence_clear(struct impact_device *p);
+int impact_ge_fence_wait(struct impact_device *p);
 void impact_ge_record_window(struct impact_device *p, u32 slot, const u32 win[15], const u32 back[2]);
 int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);

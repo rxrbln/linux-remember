@@ -35,6 +35,8 @@ enum impact_sync_kind {
 	SYNC_BEFORE_READ,	/* board->host trigger follows: outstanding host->board DMA done */
 	SYNC_DMA_SELECT,	/* the word at pos is the 0x00080b04 selector header: alone at +0 */
 	SYNC_GE_WINDOW,		/* after the client's MakeCurrent token 0x0600: its window state */
+	SYNC_GE_FENCE_CLEAR,	/* before a client's GE fence token 0xa20c: flag bit 17 cleared */
+	SYNC_GE_FENCE_WAIT,	/* after its {3, 0, 0}: bit 17 set by the GE, 0x28004 read */
 };
 
 enum impact_parse_state {
@@ -155,6 +157,11 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			return -EINVAL;
 		if (op == 0x06 && !ps->master && ps->ctx)
 			impact_parse_sync(ps, ps->hdr_pos + 1, SYNC_GE_WINDOW);
+		/* libGLcore's GE fence at each glTexImage2D start: the CPU waits for the GE there [T] */
+		if (op == 0xa2 && bytes == 12 && !ps->master && ps->ctx) {
+			impact_parse_sync(ps, ps->hdr_pos, SYNC_GE_FENCE_CLEAR);
+			impact_parse_sync(ps, ps->hdr_pos + 4, SYNC_GE_FENCE_WAIT);
+		}
 		/* HQ / GE control of MgrasStart and the switch (0xff04, 0xf400): never a client's;
 		 * 0x8c04 {numRSS >> 1} opens libGLcore's MakeCurrent list (Mesa's too) */
 		if (!ps->master && (op == 0xff || op == 0xf4))
@@ -419,6 +426,12 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 		return impact_wait_fifo_empty(p) ?: impact_wait_read_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
+	case SYNC_GE_FENCE_CLEAR:
+		if (p->chip->xio)
+			impact_ge_fence_clear(p);
+		return 0;
+	case SYNC_GE_FENCE_WAIT:
+		return p->chip->xio ? impact_ge_fence_wait(p) : 0;
 	case SYNC_GE_WINDOW:
 		/* IRIX's window entries followed 0x0600 in the client's own list (3D §2.6) */
 		return impact_ge_window(p, ps->ctx, true);
