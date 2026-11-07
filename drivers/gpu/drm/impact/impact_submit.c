@@ -51,7 +51,6 @@ struct impact_sync {
 struct impact_sel {
 	struct drm_gem_object *obj;
 	u32 flags;
-	u64 end;		/* highest byte the submission's transfers reach + 1 */
 };
 
 /* page list, pitch, offset, start, rows, bytes per row */
@@ -117,14 +116,9 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	end = ps->start + ps->off + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
 	if (end > sel->obj->size)
 		return -EINVAL;
-	sel->end = max(sel->end, end);
-	if (rd && ps->pix_rows && ps->pix_bpr) {
-		u64 pend = ps->start + ps->off + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr;
-
-		if (pend > sel->obj->size)
-			return -EINVAL;
-		sel->end = max(sel->end, pend);
-	}
+	if (rd && ps->pix_rows && ps->pix_bpr &&
+	    ps->start + ps->off + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
+		return -EINVAL;
 	ps->dma_set = 0;
 	ps->dma_armed = true;
 
@@ -798,10 +792,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		if (!ps.sel[i].obj)
 			continue;
 		bo = to_impact_bo(ps.sel[i].obj);
-		/* IRIX microcode: the pages the call's transfers reach, as mgrasDmaUtil pins them [T] */
-		ret = impact_dma_install(p, i, bo->base.sgt,
-					 p->flow_active && ps.sel[i].end ? ps.sel[i].end : ps.sel[i].obj->size,
-					 p->flow_active ? 0 : bo->id, ps.sel[i].flags & IMPACT_SUBMIT_BO_WRITE);
+		ret = impact_dma_install(p, i, bo->base.sgt, ps.sel[i].obj->size, bo->id,
+					 ps.sel[i].flags & IMPACT_SUBMIT_BO_WRITE);
 	}
 	if (!ret && !ps.master)
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, switched) : impact_restore_window(p);
