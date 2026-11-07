@@ -42,6 +42,29 @@ MODULE_PARM_DESC(irq, "Interrupts for retrace and HQ status: Octane HEART vector
  * disable per bit; IRIX then calls mgras_error unless bit 14 was set, not
  * ported), bit 19; anything else is not acknowledged.
  */
+/*
+ * Storm guard: an interrupt that keeps firing holds a CPU in its handler
+ * (retrace and low water touch no register) and locks the box without
+ * a trace; past 5000 per second the line is disabled and reported.
+ */
+static bool impact_irq_storm(struct impact_device *p, int i)
+{
+	static const char *const name[4] = { "general", "low water", "retrace", "error" };
+	struct impact_irq_rate *r = &p->irq_rate[i];
+
+	if (time_after(jiffies, r->window + HZ)) {
+		r->window = jiffies;
+		r->count = 0;
+	}
+	r->total++;
+	if (++r->count < 5000)
+		return false;
+	disable_irq_nosync(p->irq[i]);
+	pr_emerg("impact-drm: %s interrupt storm (%u in 1 s, %llu total), line disabled\n",
+		 name[i], r->count, r->total);
+	return true;
+}
+
 static irqreturn_t impact_irq_general(int irqn, void *data)
 {
 	static const struct { u32 bit; const char *what; } err[] = {
@@ -49,8 +72,11 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 		{ BIT(14), "0xaa8" }, { BIT(15), "0xaa9" },
 	};
 	struct impact_device *p = data;
-	u32 st = imp_rd32(p, IMP4_HQ_INTR_STATUS) & imp_rd32(p, IMP4_HQ_INTR_MASK), i;
+	u32 st, i;
 
+	if (impact_irq_storm(p, IMPACT_IRQ_GENERAL))
+		return IRQ_HANDLED;
+	st = imp_rd32(p, IMP4_HQ_INTR_STATUS) & imp_rd32(p, IMP4_HQ_INTR_MASK);
 	if (!st)
 		return IRQ_NONE;
 	atomic_or(st, &p->hq_seen);
@@ -93,12 +119,14 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 /* MgrasRetraceHandler writes no acknowledge [S]; the periodic mgras_update_pp1ccv is not ported */
 static irqreturn_t impact_irq_retrace(int irqn, void *data)
 {
-	impact_retrace(data);
+	if (!impact_irq_storm(data, IMPACT_IRQ_RETRACE))
+		impact_retrace(data);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t impact_irq_lowater(int irqn, void *data)
 {
+	impact_irq_storm(data, IMPACT_IRQ_LOWATER);
 	return IRQ_HANDLED;
 }
 
@@ -106,6 +134,8 @@ static irqreturn_t impact_irq_error(int irqn, void *data)
 {
 	struct impact_device *p = data;
 
+	if (impact_irq_storm(p, IMPACT_IRQ_ERROR))
+		return IRQ_HANDLED;
 	drm_err_ratelimited(&p->drm, "HQ4 widget error interrupt\n");
 	return IRQ_HANDLED;
 }

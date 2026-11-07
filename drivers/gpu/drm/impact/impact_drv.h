@@ -294,6 +294,11 @@ struct impact_device {
 	u32 did_moded;		/* DIDs with the GL window mode word */
 
 	int irq[4];		/* HEART vectors: general, low water, retrace, error */
+	struct impact_irq_rate {
+		unsigned long window;
+		u32 count;
+		u64 total;
+	} irq_rate[4];		/* storm guard per line */
 	u32 irq_vec[4];		/* their HEART interrupt numbers */
 	atomic_t hq_seen;	/* HQ status bits the irq=1 handler took (context switch waits) */
 	bool irq_ok;
