@@ -281,6 +281,14 @@ struct drm_odyssey_wait {
 /* GL pixel formats on WINDOW objects of the 8-byte layer: the visual's colour
  * is 4/4/4/4 (RGBA4 double with depth); refused on other objects and layers */
 #define ODYSSEY_XFER_FLAG_RGBA4		0x20
+/*
+ * TO_BOARD GL colour draws with fragment operations in the pixel state
+ * (blend, alpha, logic op, depth, stencil, stipple, a partial colour mask):
+ * read-modify-write column strips, each inside a pixel rectangle of colour
+ * 1.0 and depth raster_z (3D reference 12m); without it the direct layout
+ * writes the pixels as they are.
+ */
+#define ODYSSEY_XFER_FLAG_FRAGMENT	0x40
 
 struct drm_odyssey_xfer {
 	__u32 direction;	/* ODYSSEY_XFER_TO_* */
@@ -295,7 +303,7 @@ struct drm_odyssey_xfer {
 	__u32 tex_format;	/* TEXTURE objects: ODYSSEY_TEX_*, else 0 */
 	__u32 level_offset;	/* TEXTURE: level (or 3-D slice) start, 16-byte units */
 	__u32 level_pitch16;	/* TEXTURE: tile columns of the level, max(2, w / 16) */
-	__u32 pad;
+	__u32 raster_z;		/* FRAGMENT: rectangle z, float bits (EyeZ24 with the depth test, else 0) */
 	__u64 fence;		/* out */
 };
 

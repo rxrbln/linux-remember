@@ -340,7 +340,9 @@ static const u32 odsy_strip_flush[] = {
  * with y0 at host row 0, Begin 0xa, Vertex2i 0 0, the strip's descriptors,
  * End, the flush preamble.  The vendor takes the rectangle colour from the
  * context shadow; it is 0 in the 16-byte X-window traces (gl-pix
- * 0x200023), and the data words carry these draws' fragments.
+ * 0x200023), and the data words carry these draws' fragments.  GL draws
+ * through the fragment pipeline (XFER_FLAG_FRAGMENT) have colour 1.0 and
+ * the raster position's z (3D §12m, T).
  */
 static int odsy_dma_prepare(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			    struct odsy_host *h, u64 off, struct odsy_dma_op *op)
@@ -376,15 +378,19 @@ static int odsy_dma_prepare(struct odsy_device *odsy, const struct odsy_xfer_des
 			const u32 ya = d->bottom_up ? d->y + d->height : d->y;
 			const u32 yb = d->bottom_up ? d->y : d->y + d->height;
 
+			const u32 c = d->fragment ? 0x3f800000 : 0, z = d->fragment ? d->rect_z : 0;
+
 			op->w[n++] = 0xcf80a92f;
-			memset(op->w + n, 0, 4 * sizeof(u32));
-			n += 4;
+			op->w[n++] = c;
+			op->w[n++] = c;
+			op->w[n++] = c;
+			op->w[n++] = c;
 			op->w[n++] = odsy_f32(x0);
 			op->w[n++] = odsy_f32(ya);
-			op->w[n++] = 0;
+			op->w[n++] = z;
 			op->w[n++] = odsy_f32(x1);
 			op->w[n++] = odsy_f32(yb);
-			op->w[n++] = 0;
+			op->w[n++] = z;
 			op->w[n++] = CMD_BEGIN;
 			op->w[n++] = 0xa;
 			op->w[n++] = 0x8080c800;
@@ -737,7 +743,9 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	    (u64)x->x + x->width > 0x10000 || (u64)x->y + x->height > 0x10000 ||
 	    x->flags & ~(ODYSSEY_XFER_FLAG_WAIT | ODYSSEY_XFER_FLAG_FRONT |
 			 ODYSSEY_XFER_FLAG_SWAP_BYTES | ODYSSEY_XFER_FLAG_RIGHT |
-			 ODYSSEY_XFER_FLAG_DEPTH | ODYSSEY_XFER_FLAG_RGBA4))
+			 ODYSSEY_XFER_FLAG_DEPTH | ODYSSEY_XFER_FLAG_RGBA4 |
+			 ODYSSEY_XFER_FLAG_FRAGMENT) ||
+	    (x->raster_z && !(x->flags & ODYSSEY_XFER_FLAG_FRAGMENT)))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(odsy_layouts); i++)
 		if (odsy_layouts[i].format == x->format)
@@ -792,7 +800,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		d.fmt = t->fmt;
 		d.dir = t->dir;
 		d.strip = t->strip ? odsy_strip_px(odsy) : 0;
-	} else if (x->tex_format || x->level_offset || x->level_pitch16 || x->pad) {
+	} else if (x->tex_format || x->level_offset || x->level_pitch16) {
 		goto out_board;
 	} else if (x->x + x->width > bo->width || x->y + x->height > bo->height) {
 		goto out_board;
@@ -816,6 +824,17 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		d.board_base = dirn == ODYSSEY_XFER_TO_BOARD ? GL_DRAW_BUFFER_CODE : GL_READ_BUFFER_CODE;
 		d.strip = strip ? odsy_strip_px(odsy) : 0;
 		d.bottom_up = true;
+		/* fragment operations: the read-modify-write layout in strips (3D §12m) */
+		if (x->flags & ODYSSEY_XFER_FLAG_FRAGMENT) {
+			if (dirn != ODYSSEY_XFER_TO_BOARD) {
+				ret = -EINVAL;
+				goto out_board;
+			}
+			d.dir |= BIT(27);
+			d.strip = odsy_strip_px(odsy);
+			d.fragment = true;
+			d.rect_z = x->raster_z;
+		}
 		/* IRIX never reads with a host gap; +0x1c bit 27 would go with it (TEX §3.4, I) */
 		if (dirn == ODYSSEY_XFER_TO_HOST &&
 		    (u64)x->width * dir_cpp(d.dir) != x->host_pitch) {

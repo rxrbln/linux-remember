@@ -501,6 +501,8 @@ struct odsy_xfer_desc {
 	u32 host_pitch;
 	u32 strip;			/* column strip width in pixels, 0 none */
 	bool bottom_up;			/* GL rows: host row 0 is the rectangle's bottom row */
+	bool fragment;			/* strip rectangles colour 1.0 and z rect_z (3D §12m) */
+	u32 rect_z;
 };
 int odsy_dma_stage_upload(struct odsy_device *odsy, const struct odsy_xfer_desc *d,
 			  dma_addr_t bus, u64 *seq);
