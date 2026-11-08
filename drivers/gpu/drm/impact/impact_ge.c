@@ -1657,6 +1657,11 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 		kfree(ctx);
 		return -EBUSY;
 	}
+#ifdef MODULE
+	/* which process takes which slot (an X server GL context is marked an X context) */
+	dev_info_ratelimited(p->dev, "GE context slot %u for %s %d%s\n", ctx->slot, current->comm,
+			     task_pid_nr(current), drm_is_current_master(file) ? " (master: X context)" : "");
+#endif
 
 	ret = xa_alloc(&f->ctxs, &id, ctx, xa_limit_31b, GFP_KERNEL);
 	if (ret) {
