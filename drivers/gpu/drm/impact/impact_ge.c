@@ -217,6 +217,9 @@ static int impact_ge_start_tail(struct impact_device *p)
 	}
 	/* MgrasStart clears the manager flag (board+0x658 = 0) [S]; the GE screen height comes with a mode set */
 	p->ge.manager_texmode = false;
+	/* MgrasStart +0x294..0x2b0: the idle context's record flag after its switch-in [S, T irixemu] */
+	if (p->chip->xio)
+		p->ge.rec_flag[0] = 0x90000000;
 	return ret;
 }
 
@@ -1364,13 +1367,6 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	preempt_disable();
 	impact_flow_own(p);
 	impact_mtrace_mark("MgrasCtxsw");
-	/* MgrasPcxSwap: a pending glFlush (0x20010 bit 20) first, MgrasFlushHQ3 (0x20200 & 0x17) [S] */
-	if (imp_rd32(p, c->flags) & BIT(20)) {
-		imp_wr32(p, c->flags_clr, 0x00100000);
-		ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "glFlush");
-		if (ret)
-			goto out;
-	}
 	imp_wr32(p, c->intr_ack, 0x80);
 	cur.cfg0 = imp_rd32(p, c->hq_cfg0);
 	cur.cfg1 = imp_rd32(p, c->hq_cfg1);
@@ -1417,7 +1413,6 @@ restore:
 	imp_wr32(p, c->r11030, in.r30);
 	if (!slot && !ret)
 		impact_fifo_w32(p, 0, 0xf400);
-out:
 	preempt_enable();
 	impact_irq_hold(p, false, false);
 	return ret;
@@ -1501,12 +1496,8 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	w[0] = g->ctx_base + slot * g->ctx_size;
 	w[1] = flag;
 	if (p->chip->xio) {
-		u32 out = g->current_stale ? 0 : g->current_slot;
-
-		/* MgrasPcxSwap: the manager's shadow on its switch-out, then the incoming record */
-		if (out && test_bit(out, &g->x_slots) && !test_bit(slot, &g->x_slots))
-			impact_ge_throw_x(p, out, slot);
-		if (!test_bit(slot, &g->started))
+		/* the idle context's MgrasStart switch-in sends 0 (later its 0x90000000) [T] */
+		if (slot && !test_bit(slot, &g->started))
 			g->rec_flag[slot] |= 0xc0000000;
 		w[1] = g->rec_flag[slot];
 		memcpy(&w[2], g->rec[slot], sizeof(g->rec[slot]));
@@ -1529,8 +1520,8 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	ret = impact_ge_switch_xio(p, slot, w);
 	if (ret)
 		return ret;
-	/* MgrasCtxsw +0x270..0x2b8: the record's flag bits are one-shot */
-	g->rec_flag[slot] = 0;
+	/* MgrasCtxsw +0x264..0x2b8: one-shot flag bits, of the idle context only 0x08000000 [S] */
+	g->rec_flag[slot] &= slot ? ~0xec000000u : ~0x08000000u;
 	/* MgrasAddTexSpace: texture base slot 0 for a new GL context (3D §5.3 step 1); X takes none [T] */
 	if (slot && !test_bit(slot, &g->started) && !test_bit(slot, &g->x_slots) && !impact_wait_fifo(p, 2))
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
@@ -1564,11 +1555,65 @@ bool impact_ge_is_current(struct impact_device *p, u32 slot)
 	return slot == p->ge.current_slot && !p->ge.current_stale;
 }
 
+/* MgrasResetTxTbl_Kern(selector) [S mgras_dma.o 0x290, T irix_seq_rrm x-fill-after-a] */
+static void impact_ge_reset_txtbl(struct impact_device *p, u32 s)
+{
+	u32 i;
+
+	impact_kport_w32(p, 0, IMP_KP_TXBASE(s));
+	impact_kport_cmd(p, 9);
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(s), 0));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_484B(s), 0x00180000));
+	for (i = 0; i < 5; i++)
+		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+}
+
+/*
+ * MgrasPcxSwap before its MgrasCtxsw [S mgras.o 0x3f88..0x4048, 0x4764..0x4790,
+ * T irix_seq_rrm]: out of the manager (X) MgrasFlushHQ3 poll (0x20200 & 0x17)
+ * and MgrasThrowManagerRssShadow; out of any context but idle a pending
+ * glFlush (0x20010 bit 20) acknowledged and the FIFO empty (MgrasFlushHQ3
+ * level 0); out of idle MgrasResetTxTbl_Kern(2) and the 0x20200 & 0x17 poll.
+ */
+static int impact_ge_pcx_pre(struct impact_device *p, u32 slot)
+{
+	const struct impact_chip *c = p->chip;
+	struct impact_ge *g = &p->ge;
+	u32 out = g->current_slot;
+	int ret = 0;
+
+	if (!c->xio || !g->ge_loaded || p->hung || p->board_dead)
+		return 0;
+	preempt_disable();
+	impact_flow_own(p);
+	if (!out) {
+		impact_ge_reset_txtbl(p, 2);
+		ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "TX table 2 reset");
+		goto done;
+	}
+	if (!g->current_stale && test_bit(out, &g->x_slots)) {
+		ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "manager shadow");
+		if (ret)
+			goto done;
+		if (!test_bit(slot, &g->x_slots))
+			impact_ge_throw_x(p, out, slot);
+	}
+	if (imp_rd32(p, c->flags) & BIT(20)) {
+		imp_wr32(p, c->flags_clr, 0x00100000);
+		ret = impact_wait_fifo_empty(p);
+	}
+done:
+	preempt_enable();
+	return ret;
+}
+
 int impact_ge_switch(struct impact_device *p, u32 slot)
 {
 	if (!slot)
 		return 0;
-	return impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
+	return impact_ge_pcx_pre(p, slot) ?:
+	       impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
 }
 
 /* diagnostic: a new context avoids the freed slot the board still holds (current_stale) */
