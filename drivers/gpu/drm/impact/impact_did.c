@@ -137,7 +137,8 @@ u32 impact_did_count(struct impact_device *p)
  */
 void impact_did_layout(struct impact_device *p, u32 h)
 {
-	static const u16 list0[2] = { DID_RUN(0, 0), DID_RUN_END };
+	/* vc3Init's two lists: 0000 ffff each [T x-octane-20261106/did-a-x.txt] */
+	static const u16 list0[2] = { 0x0000, 0xffff };
 	static const u16 list1[2] = { 0x0000, 0xffff };
 	u16 a, m;
 
