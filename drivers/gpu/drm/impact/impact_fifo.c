@@ -81,17 +81,30 @@ void impact_hw_recover(struct impact_device *p)
 		p->hung = false;
 }
 
+/* diagnostic: a polling ceiling below the FIFO depth (0x47: the HQ4 table's 0x40000) */
+static unsigned int fifo_ceiling;
+module_param(fifo_ceiling, uint, 0644);
+MODULE_PARM_DESC(fifo_ceiling, "Diagnostic: CFIFO level the submission polling fills to at most, below the FIFO depth (0: the depth) (default 0)");
+
+static u32 impact_fifo_max(const struct impact_chip *c)
+{
+	u32 m = READ_ONCE(fifo_ceiling);
+
+	return m && m < c->cfifo_max ? m : c->cfifo_max;
+}
+
 int impact_wait_fifo(struct impact_device *p, u32 slots)
 {
 	const struct impact_chip *c = p->chip;
 	ktime_t end = ktime_add_us(ktime_get(), IMPACT_POLL_TIMEOUT_US);
+	u32 max = impact_fifo_max(c);
 	unsigned int n = 0;
 
 	if (p->hung)
 		return -EIO;
 	/* more than the FIFO holds: wait for it to drain completely */
-	slots = min(slots, c->cfifo_max);
-	while ((imp_rd32(p, c->fifostatus) & c->cnt_mask) > c->cfifo_max - slots) {
+	slots = min(slots, max);
+	while ((imp_rd32(p, c->fifostatus) & c->cnt_mask) > max - slots) {
 		if (!(++n & 0xff) && ktime_after(ktime_get(), end)) {
 			impact_hw_fault(p, "FIFO space");
 			return -ETIMEDOUT;
@@ -135,7 +148,7 @@ int impact_wait_fifo_sleep(struct impact_device *p, u32 slots)
 
 	if (p->hung)
 		return -EIO;
-	level = c->cfifo_max - min(slots, c->cfifo_max);
+	level = impact_fifo_max(c) - min(slots, impact_fifo_max(c));
 	if (!fifo_lowater || !c->xio || !p->irq_ok)
 		return impact_wait_fifo(p, slots);
 	if (impact_fifo_poll_level(p, level))
