@@ -474,6 +474,7 @@ struct impact_own_vbl {
 	struct hrtimer timer;
 	struct impact_device *p;
 	atomic_t on;
+	atomic_t armed;		/* a callback chain runs: one starter only */
 	ktime_t interval;
 };
 
@@ -481,8 +482,13 @@ static enum hrtimer_restart impact_own_vbl_fn(struct hrtimer *t)
 {
 	struct impact_own_vbl *v = container_of(t, struct impact_own_vbl, timer);
 
-	if (!atomic_read(&v->on))
-		return HRTIMER_NORESTART;
+	if (!atomic_read(&v->on)) {
+		/* stopping: an enable from here on starts the timer itself */
+		atomic_set(&v->armed, 0);
+		smp_mb__after_atomic();
+		if (!atomic_read(&v->on) || atomic_xchg(&v->armed, 1))
+			return HRTIMER_NORESTART;
+	}
 	/* forward first, as DRM's timer: the timestamp is the expiry minus one interval */
 	hrtimer_forward_now(t, READ_ONCE(v->interval));
 	impact_retrace_work(v->p);
@@ -498,7 +504,10 @@ static int impact_crtc_enable_vblank_own(struct drm_crtc *crtc)
 	ns = drm_crtc_vblank_crtc(crtc)->framedur_ns;
 	WRITE_ONCE(v->interval, ns_to_ktime(ns ? ns : NSEC_PER_SEC / 60));
 	atomic_set(&v->on, 1);
-	hrtimer_start(&v->timer, READ_ONCE(v->interval), HRTIMER_MODE_REL_HARD);
+	smp_mb__after_atomic();
+	/* a running chain sees the flag; else this arms it (no forward on a queued timer) */
+	if (!atomic_xchg(&v->armed, 1))
+		hrtimer_start(&v->timer, READ_ONCE(v->interval), HRTIMER_MODE_REL_HARD);
 	return 0;
 }
 
@@ -525,6 +534,7 @@ static void impact_own_vbl_release(struct drm_device *drm, void *arg)
 
 	atomic_set(&v->on, 0);
 	hrtimer_cancel(&v->timer);
+	atomic_set(&v->armed, 0);
 }
 
 static int impact_own_vbl_init(struct impact_device *p)
