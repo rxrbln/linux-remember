@@ -136,8 +136,10 @@ static void odsy_postclose(struct drm_device *drm, struct drm_file *file)
 	struct odsy_device *odsy = to_odsy(drm);
 
 	odsy_swaps_cancel(odsy, file);
+	/* a transfer it left open ends with its end words */
 	mutex_lock(&odsy->submit_lock);
-	odsy_hold_release(odsy, file);
+	if (odsy->pix_hold == file)
+		odsy_hold_break(odsy, "file closed");
 	mutex_unlock(&odsy->submit_lock);
 	odsy_dma_kick(odsy);
 	odsy_file_ctx_fini(odsy, of);

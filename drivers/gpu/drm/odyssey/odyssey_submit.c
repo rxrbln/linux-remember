@@ -193,48 +193,6 @@ static int odsy_lookup_drawable(struct drm_file *file, u32 handle, struct odsy_b
  * One user port submission: after the kernel port work before it (port
  * order unknown), followed by its fence token; buf has 3 spare words.
  */
-/*
- * submit_lock for a writer of command streams: a pixel transfer of another
- * file (SUBMIT_FLAG_HOLD up to its closing SUBMIT) runs as one unit, its
- * pixel program state, DMA and end without other contexts' batches or
- * kernel streams between (they hung the board: piglit fbo-nodepth-test,
- * an X fill between texture upload state and end).  file NULL: kernel
- * work, which waits uninterruptibly.  A hold open for 2 s is broken.
- */
-int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file)
-{
-	long t;
-
-	mutex_lock(&odsy->submit_lock);
-	while (odsy->pix_hold && odsy->pix_hold != file && !READ_ONCE(odsy->dead)) {
-		mutex_unlock(&odsy->submit_lock);
-		if (file)
-			t = wait_event_interruptible_timeout(odsy->fence_wq,
-				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead), 2 * HZ);
-		else
-			t = wait_event_timeout(odsy->fence_wq,
-				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead), 2 * HZ);
-		if (t < 0)
-			return t;
-		mutex_lock(&odsy->submit_lock);
-		if (!t && odsy->pix_hold && odsy->pix_hold != file) {
-			drm_err_ratelimited(&odsy->drm, "pixel transfer of client %llu open for 2 s: released\n",
-					    odsy->pix_hold->client_id);
-			odsy->pix_hold = NULL;
-		}
-	}
-	return 0;
-}
-
-/* the holder's transfer is closed (or the file gone): the others continue */
-void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file)
-{
-	if (odsy->pix_hold == file) {
-		odsy->pix_hold = NULL;
-		wake_up_all(&odsy->fence_wq);
-	}
-}
-
 static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seqp)
 {
 	u64 seq;
@@ -260,13 +218,81 @@ static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seq
 	return 0;
 }
 
+/*
+ * A pixel transfer of another file (SUBMIT_FLAG_HOLD up to its closing
+ * SUBMIT) runs as one unit: its pixel program state, DMA and end without
+ * other contexts' batches or kernel streams between (they hung the board:
+ * piglit fbo-nodepth-test, an X fill between texture upload state and
+ * end).  The holder's context stays current, so a broken hold ends the
+ * pixel program with the holder's own end words.
+ */
+void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file)
+{
+	if (file && odsy->pix_hold == file) {
+		odsy->pix_hold = NULL;
+		kvfree(odsy->pix_close);
+		odsy->pix_close = NULL;
+		odsy->pix_close_ndw = 0;
+		wake_up_all(&odsy->fence_wq);
+	}
+}
+
+/* the hold ends without the holder's closing SUBMIT: its end words first */
+void odsy_hold_break(struct odsy_device *odsy, const char *why)
+{
+	u64 seq;
+
+	lockdep_assert_held(&odsy->submit_lock);
+	if (!odsy->pix_hold)
+		return;
+	drm_err_ratelimited(&odsy->drm, "pixel transfer of client %llu %s: ended by the kernel\n",
+			    odsy->pix_hold->client_id, why);
+	if (odsy->pix_close && !READ_ONCE(odsy->dead) &&
+	    odsy_uport_submit(odsy, odsy->pix_close, odsy->pix_close_ndw, &seq))
+		drm_err_ratelimited(&odsy->drm, "end words of the pixel transfer not written\n");
+	odsy_hold_release(odsy, odsy->pix_hold);
+}
+
+/*
+ * submit_lock for a writer of command streams, after another file's open
+ * pixel transfer; one open for 2 s (from its start: interrupted waiters
+ * retry) is broken.  file NULL: kernel work, which waits uninterruptibly.
+ */
+int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file)
+{
+	long t;
+
+	mutex_lock(&odsy->submit_lock);
+	while (odsy->pix_hold && odsy->pix_hold != file && !READ_ONCE(odsy->dead)) {
+		s64 left = (s64)(odsy->pix_hold_ns + 2 * NSEC_PER_SEC - ktime_get_ns());
+
+		if (left <= 0) {
+			odsy_hold_break(odsy, "open for 2 s");
+			break;
+		}
+		mutex_unlock(&odsy->submit_lock);
+		if (file)
+			t = wait_event_interruptible_timeout(odsy->fence_wq,
+				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead),
+				nsecs_to_jiffies(left) + 1);
+		else
+			t = wait_event_timeout(odsy->fence_wq,
+				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead),
+				nsecs_to_jiffies(left) + 1);
+		if (t < 0)
+			return t;
+		mutex_lock(&odsy->submit_lock);
+	}
+	return 0;
+}
+
 int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct odsy_device *odsy = to_odsy(drm);
 	struct odsy_file *of = file->driver_priv;
 	struct drm_odyssey_submit *a = data;
 	struct drm_gem_object **objs = NULL;
-	u32 *cmds = NULL, *restore = NULL, *handles = NULL;
+	u32 *cmds = NULL, *restore = NULL, *handles = NULL, *close = NULL;
 	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
 	u32 i, n = 0, nb = 0, m;
@@ -305,6 +331,25 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = odsy_validate(cmds + 3, a->ndw, &clip);
 	if (ret)
 		goto out;
+	/* the end words of a pixel transfer this batch opens (none: no end on a break) */
+	if (a->close_ndw && (!(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) ||
+			     a->close_ndw > ODYSSEY_MAX_CLOSE_DW)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (a->close_ndw) {
+		bool cclip;
+
+		close = odsy_copy_stream(a->close, a->close_ndw, 0);
+		if (IS_ERR(close)) {
+			ret = PTR_ERR(close);
+			close = NULL;
+			goto out;
+		}
+		ret = odsy_validate(close, a->close_ndw, &cclip);
+		if (ret)
+			goto out;
+	}
 
 	if (a->nbos) {
 		handles = kvmalloc_array(a->nbos, sizeof(u32), GFP_KERNEL);
@@ -419,16 +464,32 @@ retry:
 	odsy_stat(odsy, ODSY_ST_SUBMIT, 1);
 	odsy_stat(odsy, ODSY_ST_SUBMIT_DW, a->ndw);
 out_unlock:
-	/* a failed batch opens no transfer */
-	if (!ret && a->flags & ODYSSEY_SUBMIT_FLAG_HOLD)
-		odsy->pix_hold = file;
-	else
+	if (!ret && a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) {
 		odsy_hold_release(odsy, file);
+		odsy->pix_hold = file;
+		odsy->pix_hold_ns = ktime_get_ns();
+		odsy->pix_close = close;
+		odsy->pix_close_ndw = close ? a->close_ndw : 0;
+		close = NULL;
+	} else if (ret && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) && odsy->pix_hold == file) {
+		/* the closing batch did not run: the end words of the transfer */
+		odsy_hold_break(odsy, "closing batch failed");
+	} else {
+		/* a failed HOLD batch opens no transfer */
+		odsy_hold_release(odsy, file);
+	}
 	odsy->trace_ctx = 0;
 	odsy->trace_client = 0;
 	mutex_unlock(&odsy->submit_lock);
 	mutex_unlock(&of->lock);
 out:
+	/* a closing batch refused before submit_lock (its window gone) */
+	if (ret && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) && READ_ONCE(odsy->pix_hold) == file) {
+		mutex_lock(&odsy->submit_lock);
+		if (odsy->pix_hold == file)
+			odsy_hold_break(odsy, "closing batch failed");
+		mutex_unlock(&odsy->submit_lock);
+	}
 	for (i = 0; i < nb; i++)
 		if (objs[i])
 			drm_gem_object_put(objs[i]);
@@ -436,6 +497,7 @@ out:
 	kvfree(handles);
 	kvfree(restore);
 	kvfree(cmds);
+	kvfree(close);
 	if (draw)
 		drm_gem_object_put(&draw->base);
 	if (read)

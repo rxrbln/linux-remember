@@ -175,6 +175,7 @@ struct drm_odyssey_ctx_destroy {
  * context inside the pixel program hangs the board).
  */
 #define ODYSSEY_SUBMIT_FLAG_HOLD	0x4
+#define ODYSSEY_MAX_CLOSE_DW		64
 
 /*
  * Logical draw buffers (SetDrawBuffer request m); the kernel maps them to
@@ -199,6 +200,14 @@ struct drm_odyssey_submit {
 	__u32 read_window;	/* WINDOW object read from, 0: the root set */
 	__u32 buffers;		/* ODYSSEY_BUF_* drawn (draw window) */
 	__u64 fence;		/* out: sequence number of this submission */
+	/*
+	 * SUBMIT_FLAG_HOLD: the words that end the open pixel transfer, run by
+	 * the kernel when the hold ends without this file's closing SUBMIT
+	 * (timeout, closed file, failed closing SUBMIT)
+	 */
+	__u64 close;		/* user pointer to __u32 words */
+	__u32 close_ndw;
+	__u32 pad;
 };
 
 /* DRM_ODYSSEY_WAIT: fence passed, or the last use of bo when handle != 0 */

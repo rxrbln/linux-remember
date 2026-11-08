@@ -262,8 +262,10 @@ static void odsy_fence_update(struct odsy_device *odsy, enum odsy_port port)
 	u64 e = READ_ONCE(odsy->emitted[port]);
 	u64 c = e - (u16)((u16)e - h);
 
-	if (c <= e && c > READ_ONCE(odsy->retired[port]))
+	if (c <= e && c > READ_ONCE(odsy->retired[port])) {
 		WRITE_ONCE(odsy->retired[port], c);
+		WRITE_ONCE(odsy->progress_ns[port], ktime_get_ns());
+	}
 }
 
 bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq)
@@ -320,8 +322,10 @@ static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 
 			return -EIO;
 		if (timeout_ns >= 0 && ktime_after(ktime_get(), end))
 			return -ETIMEDOUT;
+		/* since the port last made progress: interrupted waiters retry */
 		if (timeout_ns < 0 && odsy_hang_timeout &&
-		    ktime_ms_delta(ktime_get(), start) >= odsy_hang_timeout * 1000LL) {
+		    ktime_get_ns() - READ_ONCE(odsy->progress_ns[port]) >=
+		    odsy_hang_timeout * (u64)NSEC_PER_SEC) {
 			odsy_board_hung(odsy, port, seq);
 			return -EIO;
 		}
@@ -392,6 +396,10 @@ int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 
 	if (ret)
 		return ret;
+	/* an idle port's first fence starts the hang clock */
+	odsy_fence_update(odsy, port);
+	if (READ_ONCE(odsy->retired[port]) >= odsy->emitted[port])
+		WRITE_ONCE(odsy->progress_ns[port], ktime_get_ns());
 	WRITE_ONCE(odsy->emitted[port], seq);
 	if (port == ODSY_PORT_KERNEL)
 		ret = odsy_kport_write(odsy, w, 3);

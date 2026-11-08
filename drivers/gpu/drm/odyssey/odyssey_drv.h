@@ -313,6 +313,9 @@ struct odsy_device {
 	atomic_t retraces;
 	wait_queue_head_t fence_wq;	/* fences, board stop, pixel transfer close */
 	struct drm_file *pix_hold;	/* SUBMIT_FLAG_HOLD: this file's pixel transfer is open */
+	u64 pix_hold_ns;		/* since */
+	u32 *pix_close;			/* its end words, run when the hold is broken */
+	u32 pix_close_ndw;
 
 	struct mutex hw_lock;		/* DBE port, kernel port */
 	struct mutex submit_lock;	/* user port, fences, contexts */
@@ -325,6 +328,7 @@ struct odsy_device {
 	dma_addr_t hwr_bus;
 	u64 emitted[ODSY_NPORTS];
 	u64 retired[ODSY_NPORTS];
+	u64 progress_ns[ODSY_NPORTS];	/* last retirement, or a fence emitted when idle */
 	struct list_head dma_ops;	/* under submit_lock */
 	struct list_head dma_done;	/* retired, freed by retire_work */
 	struct work_struct retire_work;
@@ -524,6 +528,7 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo);
 int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file);
 void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file);
+void odsy_hold_break(struct odsy_device *odsy, const char *why);
 int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
 		u32 m, bool force);
 void odsy_select_invalidate(struct odsy_device *odsy);
