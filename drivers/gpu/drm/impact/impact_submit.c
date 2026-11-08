@@ -37,6 +37,7 @@ enum impact_sync_kind {
 	SYNC_GE_WINDOW,		/* after the client's MakeCurrent token 0x0600: its window state */
 	SYNC_GE_FENCE_CLEAR,	/* before a client's GE fence token 0xa20c: flag bit 17 cleared */
 	SYNC_GE_FENCE_WAIT,	/* after its {3, 0, 0}: bit 17 set by the GE, 0x28004 read */
+	SYNC_READ_PROLOGUE,	/* before the X server's readback CONFIG: DMA, RSS and RE idle */
 };
 
 enum impact_parse_state {
@@ -202,6 +203,9 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 	case IMP_UNIT_RSS_EXEC:
 		if (bytes != 4)
 			return -EINVAL;
+		/* CONFIG: a readback's value needs the prologue polls before it */
+		if (ps->master && unit == IMP_UNIT_RSS && op == RSS_CONFIG)
+			return 1;
 		if (ps->master)
 			return 0;
 		/* render clients: window state is kernel state of the display ID */
@@ -223,6 +227,19 @@ static int impact_check_payload(struct impact_parse *ps)
 		ps->list_op = op;
 		ps->list_n = v;
 		ps->list_words = want;
+		return 0;
+	}
+	if (unit == IMP_UNIT_RSS && op == RSS_CONFIG) {
+		if (ps->x_rss)
+			ps->x_rss[RSS_CONFIG] = v;
+		/*
+		 * mgrasReadPixels polls 0x20200 & 0x1f, status bit 1 and RE status
+		 * bit 8 right before the readback's CONFIG 0xca4 | parity [T-dis,
+		 * irixemu xcopy order]; a wait between its set-up and trigger
+		 * stalled the read DMA (0xa08)
+		 */
+		if ((v & ~1u) == 0xca4)
+			impact_parse_sync(ps, ps->hdr_pos, SYNC_READ_PROLOGUE);
 		return 0;
 	}
 	if (unit == IMP_UNIT_PIX) {
@@ -436,6 +453,12 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 		return impact_wait_fifo_empty(p) ?: impact_wait_read_done(p);
 	case SYNC_WAIT_STATUS0:
 		return impact_wait_reg(p, c->status, 1, 1, "status bit 0");
+	case SYNC_READ_PROLOGUE:
+		if (!p->chip->xio)
+			return 0;
+		return impact_wait_reg(p, c->dmabusy, 0x1f, 0, "read prologue DMA") ?:
+		       impact_wait_reg(p, c->status, 2, 2, "read prologue RSS idle") ?:
+		       impact_wait_reg(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "read prologue RE");
 	case SYNC_GE_FENCE_CLEAR:
 		if (p->chip->xio)
 			impact_ge_fence_clear(p);
