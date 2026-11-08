@@ -25,6 +25,11 @@
 #define IMPACT_HOLD		(3 * IMPACT_MAX_LIST + 16)
 #define IMPACT_NSYNC		1024
 
+/* opt-in until board-verified: the first board run with it locked at the first readback */
+static bool read_prologue;
+module_param(read_prologue, bool, 0644);
+MODULE_PARM_DESC(read_prologue, "mgrasReadPixels' DMA, RSS and RE idle polls before the X server's readback CONFIG (default off)");
+
 enum impact_sync_kind {
 	SYNC_FLAG_CLEAR,	/* host->board start follows: clear the bit-16 flag */
 	SYNC_WAIT_WRITE,	/* after a host->board start: flag, then DMA done */
@@ -238,7 +243,7 @@ static int impact_check_payload(struct impact_parse *ps)
 		 * irixemu xcopy order]; a wait between its set-up and trigger
 		 * stalled the read DMA (0xa08)
 		 */
-		if ((v & ~1u) == 0xca4)
+		if (read_prologue && (v & ~1u) == 0xca4)
 			impact_parse_sync(ps, ps->hdr_pos, SYNC_READ_PROLOGUE);
 		return 0;
 	}
