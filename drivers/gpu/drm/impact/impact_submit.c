@@ -44,6 +44,7 @@ enum impact_sync_kind {
 	SYNC_GE_FENCE_WAIT,	/* after its {3, 0, 0}: bit 17 set by the GE, 0x28004 read */
 	SYNC_READ_PROLOGUE,	/* before the X server's readback CONFIG: DMA, RSS and RE idle */
 	SYNC_READ_ACK,		/* a client's board->host start: 0x20018 = 0x10000 after its header */
+	SYNC_GE_FINISH,		/* after a client's 0xa20c {enables A}: RSS idle, __glMgrim_Finish */
 };
 
 enum impact_parse_state {
@@ -82,6 +83,8 @@ struct impact_parse {
 	bool in_list;
 	u32 hold;		/* first word not yet released to the FIFO */
 	u32 ndw;
+	u32 finish_sel;		/* the .u's enables A selector, the query of __glMgrim_Finish */
+	u32 finish_pos;		/* position of a client query's selector word, 0: none */
 	struct impact_sync *sync;
 	u32 nsync;
 };
@@ -182,6 +185,7 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 		if (op == 0xa2 && bytes == 12 && !ps->master && ps->ctx) {
 			impact_parse_sync(ps, ps->hdr_pos, SYNC_GE_FENCE_CLEAR);
 			impact_parse_sync(ps, ps->hdr_pos + 4, SYNC_GE_FENCE_WAIT);
+			ps->finish_pos = ps->hdr_pos + 1;
 		}
 		/* HQ / GE control of MgrasStart and the switch (0xff04, 0xf400): never a client's;
 		 * 0x8c04 {numRSS >> 1} opens libGLcore's MakeCurrent list (Mesa's too) */
@@ -358,6 +362,12 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 			impact_parse_sync(ps, g + 1, SYNC_WAIT_READ_IDLE);
 		return 0;
 	case ST_DATA:
+		/* glFinish (DoReadPixels before its RSS save and each chunk): query enables A, then 0x20000 bit 1 [T] */
+		if (ps->finish_pos == g) {
+			if (w == ps->finish_sel)
+				impact_parse_sync(ps, g + 3, SYNC_GE_FINISH);
+			ps->finish_pos = 0;
+		}
 		if (ps->rss_reg) {
 			ps->x_rss[ps->rss_reg - 1] = w;
 			ps->rss_reg = 0;
@@ -472,6 +482,8 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 	case SYNC_READ_ACK:
 		impact_dma_flag_clear(p);
 		return 0;
+	case SYNC_GE_FINISH:
+		return impact_wait_reg(p, c->status, 2, 2, "glFinish RSS idle");
 	case SYNC_GE_FENCE_CLEAR:
 		if (p->chip->xio)
 			impact_ge_fence_clear(p);
@@ -892,6 +904,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (!ret && !ps.master)
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, fresh) : impact_restore_window(p);
 	ps.ctx = ctx && ps.ge ? ctx : NULL;
+	ps.finish_sel = ps.ctx ? p->ge.symbols[IMPACT_SYM(0x184)] : ~0u;
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
 
