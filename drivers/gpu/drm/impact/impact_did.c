@@ -151,8 +151,12 @@ static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode)
 	unsigned long flags;
 	int i;
 
-	impact_dcb_wait(p, 6);
 	spin_lock_irqsave(&p->swap_lock, flags);
+	/* the credit poll inside swap_lock as every DCB sequence; none on a full FIFO */
+	if (impact_dcb_wait(p, 6)) {
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		return;
+	}
 	for (i = 0; i < 1000; i++) {
 		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 8);
 		if (imp_rd32(p, c->xmap + IMP_XMAP_CONFIG))

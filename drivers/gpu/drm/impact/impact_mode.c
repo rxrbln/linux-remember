@@ -59,7 +59,9 @@ struct impact_mode_tables {
  */
 void __impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
 {
-	impact_dcb_wait(p, 8);
+	/* a failed credit poll (DCB FIFO full, board hung): no write */
+	if (impact_dcb_wait(p, 8))
+		return;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)reg << 24 | (u32)data << 8);
 }
 
@@ -72,20 +74,39 @@ void impact_vc3_write(struct impact_device *p, u8 reg, u16 data)
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
-/* MgrasLoadVC3SRAM: address, then 16-bit words with a DCB poll every 8 */
-void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n)
+/*
+ * MgrasLoadVC3SRAM: address, then 16-bit words with a DCB poll every 8.
+ * swap_lock per credit group, not across the table: the retrace's and the
+ * cursor's DCB writes only must not take the credits a group counted on;
+ * the other SRAM loaders hold hw_lock (IRIX's X loads its DID tables from
+ * user space beside the retrace handler [S]).  A table of 1025 words under
+ * one lock kept interrupts off on both CPUs (the retrace spinning) for as
+ * long as the DCB took.  A failed poll ends the load: no write into a full
+ * DCB FIFO or a hung board.
+ */
+static void impact_vc3_put(struct impact_device *p, u16 addr, const u16 *w, u16 v, u32 n, u16 term)
 {
 	unsigned long flags;
-	u32 i;
+	u32 i = 0, k;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
 	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
-	for (i = 0; i < n; i++) {
-		if (!(i % 8))
-			impact_dcb_wait(p, 8);
-		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, w[i]);
-	}
 	spin_unlock_irqrestore(&p->swap_lock, flags);
+	while (i < n) {
+		spin_lock_irqsave(&p->swap_lock, flags);
+		if (impact_dcb_wait(p, 8)) {
+			spin_unlock_irqrestore(&p->swap_lock, flags);
+			return;
+		}
+		for (k = 0; k < 8 && i < n; k++, i++)
+			imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, w ? w[i] : i + 1 < n ? v : term);
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+	}
+}
+
+void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n)
+{
+	impact_vc3_put(p, addr, w, 0, n, 0);
 }
 
 /* MgrasVerifyVC3SRAM: mismatch count, IRIX ignores it */
@@ -97,26 +118,20 @@ static u32 impact_vc3_verify(struct impact_device *p, u16 addr, const u16 *w, u3
 	spin_lock_irqsave(&p->swap_lock, flags);
 	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
 	for (i = 0; i < n; i++) {
-		if (!(i % 8))
-			impact_dcb_wait(p, 8);
+		if (!(i % 8) && impact_dcb_wait(p, 8)) {
+			bad += n - i;
+			break;
+		}
 		bad += imp_rd16(p, p->chip->vc3 + IMP_VC3_RAM) != w[i];
 	}
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 	return bad;
 }
 
+/* n words of v, then term (n + 1 SRAM words) */
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term)
 {
-	unsigned long flags;
-	u32 i;
-
-	spin_lock_irqsave(&p->swap_lock, flags);
-	__impact_vc3_write(p, IMP_VC3_SRAMADDR, addr);
-	for (i = 0; i <= n; i++) {
-		impact_dcb_wait(p, 8);
-		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, i < n ? v : term);
-	}
-	spin_unlock_irqrestore(&p->swap_lock, flags);
+	impact_vc3_put(p, addr, NULL, v, n + 1, term);
 }
 
 /* XMAP index/data pairs exclude the retrace's buffer mask writes */

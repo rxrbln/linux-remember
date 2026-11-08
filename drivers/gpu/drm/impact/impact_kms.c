@@ -211,7 +211,8 @@ static int impact_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic
 /* MgrasWriteBfifo batch, the Octane DDX's cursor path: credit level 0, then the VC3 words (X §0.5, §8 [T]) */
 static void impact_cursor_vc3(struct impact_device *p, u8 reg, u16 data)
 {
-	impact_dcb_wait(p, 1);
+	if (impact_dcb_wait(p, 1))
+		return;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)reg << 24 | (u32)data << 8);
 }
 
@@ -229,11 +230,12 @@ static void impact_cursor_move(struct impact_device *p, int x, int y)
 	impact_mtrace_mark("cursor move");
 	/* the DCB lock (swap_lock): a retrace or vblank write must not split the pair */
 	spin_lock_irqsave(&p->swap_lock, flags);
-	impact_dcb_wait(p, 7);
-	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
-		 (u32)IMP_VC3_CURSOR_X << 24 | (u32)(u16)(x + 31) << 8);
-	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
-		 (u32)IMP_VC3_CURSOR_Y << 24 | (u32)(u16)(y + 31) << 8);
+	if (!impact_dcb_wait(p, 7)) {
+		imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
+			 (u32)IMP_VC3_CURSOR_X << 24 | (u32)(u16)(x + 31) << 8);
+		imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA,
+			 (u32)IMP_VC3_CURSOR_Y << 24 | (u32)(u16)(y + 31) << 8);
+	}
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 }
 
@@ -285,8 +287,8 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	impact_cursor_vc3(p, IMP_VC3_CURSOR_CTL, 0x0000);
 	impact_cursor_vc3(p, IMP_VC3_SRAMADDR, IMP_VC3_CURSOR_SRAM);
 	for (i = 0; i < ARRAY_SIZE(img); i++) {
-		if (!(i % 8))
-			impact_dcb_wait(p, 1);
+		if (!(i % 8) && impact_dcb_wait(p, 1))
+			break;
 		imp_wr16(p, p->chip->vc3 + IMP_VC3_RAM, img[i]);
 	}
 	impact_cursor_vc3(p, 0x01, IMP_VC3_CURSOR_SRAM);
