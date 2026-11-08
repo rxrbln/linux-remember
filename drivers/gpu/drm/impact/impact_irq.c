@@ -85,9 +85,10 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 	} else if (st & BIT(28)) {
 		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(28));
 	} else if (st & BIT(10)) {
-		/* swap token 0x3700 done; the driver swaps by buffer select, not the token */
+		/* swap token 0x3700 done: MgrasGeneralInterrupt 0x11048 = 0x400, 0x11028 = 0x401, SchedSwapBufFinish [S] */
 		imp_wr32(p, IMP4_HQ_INTR_DISABLE, BIT(10));
 		imp_wr32(p, IMP4_HQ_INTR_ACK, BIT(10) | BIT(0));
+		impact_swap_token_done(p);
 	} else if (st & HQ_ERR_BITS) {
 		imp_wr32(p, IMP4_HQ_INTR_ACK, st & HQ_ERR_BITS);
 		/* bit 29: IRIX dumps HEART's flow control (+0x40..+0x80) and ISR / IMSR (0x81a4 [S]) */

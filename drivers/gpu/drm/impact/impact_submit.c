@@ -979,6 +979,92 @@ static int impact_file_owns_did(struct impact_file *f, u32 did)
 	return r;
 }
 
+bool impact_swap_token;
+module_param_named(swap_token, impact_swap_token, bool, 0444);
+MODULE_PARM_DESC(swap_token, "Window swaps ordered by the board as IRIX's MgrasSchedSwapBuf: token 0x3700 into the FIFO behind the frame, the buffer select at the retrace after HQ status bit 10 instead of the CPU fence; vblank stays on (Octane HQ4 with irq) (default off)");
+
+static bool impact_swap_token_usable(struct impact_device *p)
+{
+	return impact_swap_token && p->chip->xio && p->irq_ok && p->ge.ge_loaded && !p->hung && !p->board_dead;
+}
+
+/*
+ * MgrasSchedSwapBufFinish from MgrasGeneralInterrupt's bit 10 [S]: the swap
+ * task of the token's DID is due at the next retrace (MgrasSchedSwapTask
+ * count interval + last - now, at least 1); interval 1 here [I: >= 2 not
+ * mapped onto DRI2's target MSC beyond it].
+ */
+static void impact_swap_token_finish(struct impact_device *p, bool timeout)
+{
+	struct impact_did *d;
+	unsigned long flags;
+	u64 next;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	if (!p->swap_tok_busy) {
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		return;
+	}
+	d = &p->did[p->swap_tok_did];
+	next = drm_crtc_vblank_count(&p->crtc) + 1;
+	if (d->swap_pending && d->swap_tok) {
+		d->swap_tok = false;
+		/* timeout: the CPU fence decides, as without the token */
+		if (timeout)
+			d->swap_seq = READ_ONCE(p->seq_emitted);
+		else
+			d->swap_seq = 0;
+		if (d->swap_msc < next)
+			d->swap_msc = next;
+	}
+	p->swap_tok_busy = false;
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	wake_up_all(&p->swap_wq);
+}
+
+void impact_swap_token_done(struct impact_device *p)
+{
+	cancel_delayed_work(&p->swap_tok_work);
+	impact_swap_token_finish(p, false);
+}
+
+/* mgras_finishtimeout (15 x 100 ticks, then mgras_error [S]): here 1.5 s, then the fence */
+static void impact_swap_token_timeout(struct work_struct *work)
+{
+	struct impact_device *p = container_of(to_delayed_work(work), struct impact_device, swap_tok_work);
+
+	if (READ_ONCE(p->swap_tok_busy))
+		drm_warn_once(&p->drm, "swap token 0x3700: no HQ status bit 10 in 1.5 s, swaps by the fence\n");
+	impact_swap_token_finish(p, true);
+}
+
+void impact_swap_token_init(struct impact_device *p)
+{
+	INIT_DELAYED_WORK(&p->swap_tok_work, impact_swap_token_timeout);
+}
+
+/*
+ * MgrasSchedSwapBuf's board side [T: rrm-swap-1ge, xgl-rrm]: stale bits 0/10
+ * of 0x20010 acknowledged at 0x11028 = 0x401, HQ interrupt enable 0x11040 =
+ * 0x400, the 32-bit token 0x3700 at the user port.  The 0x9808 banks of
+ * MgrasValidateBanks go with the context's next submission (impact_ge_window).
+ */
+static int impact_swap_token_emit(struct impact_device *p)
+{
+	const struct impact_chip *c = p->chip;
+	int ret;
+
+	impact_hw_lock(p);
+	if (imp_rd32(p, c->flags) & 0x401)
+		imp_wr32(p, c->intr_ack, 0x401);
+	imp_wr32(p, c->intr_mask, 0x400);
+	ret = impact_wait_fifo(p, 1);
+	if (!ret)
+		impact_fifo_tok(p, 0x3700);
+	impact_hw_unlock(p);
+	return ret;
+}
+
 int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct impact_device *p = to_impact(drm);
@@ -986,6 +1072,7 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	struct impact_swap_event *e;
 	struct impact_did *d;
 	unsigned long flags;
+	bool tok, ref;
 	u64 cur;
 	int ret;
 
@@ -1013,17 +1100,30 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 		kfree(e);
 		return ret;
 	}
-	ret = drm_crtc_vblank_get(&p->crtc);
-	if (ret) {
-		drm_event_cancel_free(drm, &e->base);
-		return ret;
+	tok = impact_swap_token_usable(p);
+	/* one token in flight, as MgrasSchedSwapBuf's psema(board+0x770) */
+	if (tok && wait_event_interruptible_timeout(p->swap_wq, !READ_ONCE(p->swap_tok_busy),
+						    msecs_to_jiffies(1000)) <= 0)
+		tok = false;
+	/* the token path keeps vblank on: no disable/enable per swap */
+	ref = !tok || !test_bit(0, &p->swap_vref);
+	if (ref) {
+		ret = drm_crtc_vblank_get(&p->crtc);
+		if (ret) {
+			drm_event_cancel_free(drm, &e->base);
+			return ret;
+		}
+		if (tok && test_and_set_bit(0, &p->swap_vref))
+			drm_crtc_vblank_put(&p->crtc);
+		ref = !tok;
 	}
 
 	d = &p->did[args->did];
 	spin_lock_irqsave(&p->swap_lock, flags);
-	if (d->swap_pending) {
+	if (d->swap_pending || (tok && p->swap_tok_busy)) {
 		spin_unlock_irqrestore(&p->swap_lock, flags);
-		drm_crtc_vblank_put(&p->crtc);
+		if (ref)
+			drm_crtc_vblank_put(&p->crtc);
 		drm_event_cancel_free(drm, &e->base);
 		return -EBUSY;
 	}
@@ -1031,10 +1131,24 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	d->swap_msc = (args->flags & IMPACT_SWAP_ASYNC) || args->target_msc <= cur ?
 		      cur + 1 : args->target_msc;
 	d->swap_seq = READ_ONCE(p->seq_emitted);
+	d->swap_tok = tok;
+	d->swap_ref = ref;
 	d->swap_event = e;
 	d->swap_pending = true;
+	if (tok) {
+		p->swap_tok_busy = true;
+		p->swap_tok_did = args->did;
+	}
 	args->msc = d->swap_msc;
 	spin_unlock_irqrestore(&p->swap_lock, flags);
+
+	if (tok) {
+		schedule_delayed_work(&p->swap_tok_work, msecs_to_jiffies(1500));
+		if (impact_swap_token_emit(p)) {
+			cancel_delayed_work(&p->swap_tok_work);
+			impact_swap_token_finish(p, true);
+		}
+	}
 	return 0;
 }
 
@@ -1042,14 +1156,16 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 {
 	unsigned long flags;
-	u32 i, puts = 0;
+	u32 i, flips = 0, puts = 0;
 
 	spin_lock_irqsave(&p->swap_lock, flags);
 	for (i = 0; i <= p->num_dids; i++) {
 		struct impact_did *d = &p->did[i];
 		struct impact_swap_event *e = d->swap_event;
 
-		if (!d->swap_pending || msc < d->swap_msc || !impact_seq_retired(p, d->swap_seq))
+		/* swap_token: the board's bit 10 orders the swap, the fence only after a timeout */
+		if (!d->swap_pending || d->swap_tok || msc < d->swap_msc ||
+		    (d->swap_seq && !impact_seq_retired(p, d->swap_seq)))
 			continue;
 		d->bank ^= 1;
 		atomic64_inc(&d->gen);
@@ -1061,15 +1177,17 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 		spin_unlock(&p->drm.event_lock);
 		d->swap_event = NULL;
 		d->swap_pending = false;
-		puts++;
+		flips++;
+		puts += d->swap_ref;
+		d->swap_ref = false;
 	}
 	/* one mask write for all DIDs flipped at this retrace */
-	if (puts)
+	if (flips)
 		__impact_did_show(p, 5);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 	/* outside swap_lock: a put may disable vblank, whose VC3 write takes swap_lock */
 	for (i = 0; i < puts; i++)
 		drm_crtc_vblank_put(&p->crtc);
-	if (puts)
+	if (flips)
 		wake_up_all(&p->swap_wq);
 }

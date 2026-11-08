@@ -157,6 +157,8 @@ struct impact_did {
 	bool swap_pending;
 	u64 swap_msc;		/* retrace count to flip at */
 	u64 swap_seq;		/* rendering submitted before the swap */
+	bool swap_tok;		/* swap_token: 0x3700 sent, HQ status bit 10 not yet seen */
+	bool swap_ref;		/* the swap holds a vblank reference of its own */
 	struct impact_swap_event *swap_event;
 	u64 stack;		/* p->did_stack at the last DID_SET */
 	u32 mode;		/* XMAP mode word from DID_SET, 0: did_mode */
@@ -251,6 +253,11 @@ struct impact_device {
 	struct work_struct retire_work;
 	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
 	struct work_struct retrace_work;	/* retrace_locked: flips under hw_lock */
+	/* swap_token: one 0x3700 in flight (MgrasSchedSwapBuf psema board+0x770), under swap_lock */
+	bool swap_tok_busy;
+	u32 swap_tok_did;
+	unsigned long swap_vref;	/* bit 0: the token path's lasting vblank reference */
+	struct delayed_work swap_tok_work;	/* mgras_finishtimeout stand-in */
 
 	struct drm_plane primary;
 	struct drm_plane cursor;
@@ -599,6 +606,9 @@ void impact_fc_check(struct impact_device *p);
 void impact_fc_report(struct impact_device *p);
 void impact_fc_resync(struct impact_device *p);
 void impact_flow_handover(struct impact_device *p, int cpu);
+extern bool impact_swap_token;
+void impact_swap_token_done(struct impact_device *p);
+void impact_swap_token_init(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);
 
 /* impact_ge.c */

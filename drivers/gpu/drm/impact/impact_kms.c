@@ -18,6 +18,7 @@
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -415,6 +416,13 @@ static void impact_retrace_flips(struct impact_device *p)
 	impact_swap_retrace(p, drm_crtc_vblank_count(&p->crtc), ktime_get());
 }
 
+static void impact_swap_token_release(struct drm_device *drm, void *arg)
+{
+	struct impact_device *p = arg;
+
+	cancel_delayed_work_sync(&p->swap_tok_work);
+}
+
 static void impact_retrace_locked_work(struct work_struct *work)
 {
 	struct impact_device *p = container_of(work, struct impact_device, retrace_work);
@@ -586,6 +594,10 @@ int impact_kms_init(struct impact_device *p)
 	drm->mode_config.funcs = &impact_mode_config_funcs;
 	atomic_set(&p->flip_bank, -1);
 	INIT_WORK(&p->retrace_work, impact_retrace_locked_work);
+	impact_swap_token_init(p);
+	ret = drmm_add_action_or_reset(drm, impact_swap_token_release, p);
+	if (ret)
+		return ret;
 
 	ret = drm_universal_plane_init(drm, &p->primary, 0, &impact_plane_funcs,
 				       impact_primary_formats,
