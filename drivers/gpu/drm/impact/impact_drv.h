@@ -402,11 +402,13 @@ struct impact_bc {
 	char op;
 	u8 size;
 	const char *where;
+	struct task_struct *task;	/* the task of the last access (where can be stale after a migration) */
 };
 extern struct impact_bc impact_bc[IMPACT_BC_CPUS];
 #define IMP_BC(o, sz, a) do { \
 	struct impact_bc *__b = &impact_bc[raw_smp_processor_id() & (IMPACT_BC_CPUS - 1)]; \
 	WRITE_ONCE(__b->off, (a)); WRITE_ONCE(__b->size, (sz)); WRITE_ONCE(__b->op, (o)); \
+	WRITE_ONCE(__b->task, current); \
 } while (0)
 /* entry point name; returns the previous one for nested contexts (interrupts) */
 static inline const char *impact_bc_enter(const char *s)

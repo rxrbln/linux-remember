@@ -70,9 +70,11 @@ static void impact_watch_state(void)
 		const struct impact_bc *b = &impact_bc[i];
 		const char *w = READ_ONCE(b->where);
 
-		pr_emerg("impact-drm: watch: cpu %u last board access %c%u 0x%06x in %s\n", i,
+		struct task_struct *t = READ_ONCE(b->task);
+
+		pr_emerg("impact-drm: watch: cpu %u last board access %c%u 0x%06x in %s by %s %d\n", i,
 			 READ_ONCE(b->op) ? READ_ONCE(b->op) : '-', 8 * READ_ONCE(b->size),
-			 READ_ONCE(b->off), w ? w : "no driver entry");
+			 READ_ONCE(b->off), w ? w : "no driver entry", t ? t->comm : "-", t ? t->pid : 0);
 	}
 	if (p && p->xio_be)
 		pr_emerg("impact-drm: watch: HEART widget error type %llx (bit 3 PIO read, 2 PIO write timeout)\n",
