@@ -145,29 +145,51 @@ void impact_did_layout(struct impact_device *p, u32 h)
 }
 
 /* MgrasSetDisplayMode [S, values T]: XMAP index 8 ready read, then the DID's mode word */
+/*
+ * MgrasSetDisplayMode [S mgras_retrace.o 0x1468..0x14b8]: DCB credits <
+ * 6, then { sb 8 at 0x71c88; lw 0x71d00 } until nonzero, unbounded under
+ * the board spinlock, then sb (did & 31) << 2, sw mode & ~bit 30 at
+ * 0x71e00/0x71e80.  IRIX's retrace path writes mode words without that
+ * poll [S 0x39c..0x42c], so the index-8 word is taken as a retrace state
+ * [I]: each try holds swap_lock only for one poll and, when ready, the
+ * mode word; between tries interrupts run.  Never a mode word written
+ * into a not-ready XMAP: after about one and a half frames it is dropped.
+ */
 static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode)
 {
 	const struct impact_chip *c = p->chip;
+	ktime_t t0 = ktime_get(), end = ktime_add_ms(t0, 25);
+	static unsigned int logged;
 	unsigned long flags;
-	int i;
+	unsigned int tries = 0;
+	bool ready = false;
 
-	spin_lock_irqsave(&p->swap_lock, flags);
-	/* the credit poll inside swap_lock as every DCB sequence; none on a full FIFO */
-	if (impact_dcb_wait(p, 6)) {
-		spin_unlock_irqrestore(&p->swap_lock, flags);
-		return;
-	}
-	for (i = 0; i < 1000; i++) {
+	for (;;) {
+		spin_lock_irqsave(&p->swap_lock, flags);
+		if (impact_dcb_wait(p, 6)) {
+			spin_unlock_irqrestore(&p->swap_lock, flags);
+			return;
+		}
 		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 8);
-		if (imp_rd32(p, c->xmap + IMP_XMAP_CONFIG))
+		ready = imp_rd32(p, c->xmap + IMP_XMAP_CONFIG) != 0;
+		if (ready) {
+			imp_wr8(p, c->xmap + IMP_XMAP_INDEX, (did & 0x1f) << 2);
+			imp_wr32(p, c->xmap + (did < 32 ? IMP_XMAP_MAIN_MODE : IMP_XMAP_OVL_MODE),
+				 mode & ~BIT(30));
+		}
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		tries++;
+		if (ready || ktime_after(ktime_get(), end))
 			break;
-		cpu_relax();
+		udelay(20);
 	}
-	if (i == 1000)
-		dev_warn_once(p->dev, "XMAP index 8 never ready, writing the DID mode anyway\n");
-	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, (did & 0x1f) << 2);
-	imp_wr32(p, c->xmap + (did < 32 ? IMP_XMAP_MAIN_MODE : IMP_XMAP_OVL_MODE), mode & ~BIT(30));
-	spin_unlock_irqrestore(&p->swap_lock, flags);
+	/* the first ones tell how the index-8 word behaves on the board */
+	if (logged < 8) {
+		logged++;
+		dev_info(p->dev, "XMAP mode DID %u: %s after %u tries, %lld us\n", did,
+			 ready ? "ready" : "NOT ready, mode word dropped", tries,
+			 ktime_us_delta(ktime_get(), t0));
+	}
 }
 
 /*
