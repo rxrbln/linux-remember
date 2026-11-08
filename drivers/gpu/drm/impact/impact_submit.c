@@ -979,6 +979,11 @@ out:
  * the VC3 DID line tables show the DID's buffer in those rectangles and
  * the screen (DID 0) everywhere else (RE-PHASE2 §1).
  */
+/* diagnostic: DID_SET keeps the window record but leaves the board alone (no mode word, no VC3 tables) */
+static bool did_board_skip;
+module_param(did_board_skip, bool, 0644);
+MODULE_PARM_DESC(did_board_skip, "Diagnostic: DID_SET writes neither XMAP mode words nor VC3 DID tables (GL windows are not shown right) (default off)");
+
 /* diagnostic: VC3 DID table rebuilds only on an idle board (no GE work in flight) */
 static bool did_wait_idle;
 module_param(did_wait_idle, bool, 0644);
@@ -1032,7 +1037,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	atomic64_inc(&d->gen);
 	/* IRIX's X writes DID tables owning the board: the outgoing context drained first [S order, I site] */
 	ret = did_wait_idle && !p->hung ? impact_wait_idle(p) : 0;
-	if (!ret)
+	if (!ret && !did_board_skip)
 		ret = impact_did_update(p);
 	impact_hw_unlock(p);
 	impact_mtrace_mark("did_set done");
