@@ -1571,6 +1571,11 @@ int impact_ge_switch(struct impact_device *p, u32 slot)
 	return impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
 }
 
+/* diagnostic: a new context avoids the freed slot the board still holds (current_stale) */
+static bool ctx_avoid_stale;
+module_param(ctx_avoid_stale, bool, 0644);
+MODULE_PARM_DESC(ctx_avoid_stale, "Diagnostic: a new GE context takes another free slot than the freed one still loaded on the board (default off)");
+
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct impact_device *p = to_impact(drm);
@@ -1591,6 +1596,12 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 
 	impact_hw_lock(p);
 	ctx->slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
+	if (ctx_avoid_stale && p->ge.current_stale && ctx->slot == p->ge.current_slot) {
+		u32 next = find_next_bit(&p->ge.slot_mask, BITS_PER_LONG, ctx->slot + 1);
+
+		if (next < BITS_PER_LONG)
+			ctx->slot = next;
+	}
 	if (ctx->slot < BITS_PER_LONG) {
 		clear_bit(ctx->slot, &p->ge.slot_mask);
 		/* the master's GE contexts are the X server's: X/GL switch flag words */
