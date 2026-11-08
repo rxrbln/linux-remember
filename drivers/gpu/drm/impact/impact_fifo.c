@@ -18,6 +18,8 @@
 
 #include "impact_drv.h"
 
+struct impact_bc impact_bc[IMPACT_BC_CPUS];
+
 static bool idle_poll_locked = true;
 module_param(idle_poll_locked, bool, 0444);
 MODULE_PARM_DESC(idle_poll_locked, "Fence idle poll from a work item under hw_lock, never between the FIFO, DMA or DCB accesses of a submission or mode change on another CPU (default on)");
@@ -397,7 +399,7 @@ static bool impact_idle_poll(struct impact_device *p)
 	return again;
 }
 
-static void impact_idle_work(struct work_struct *work)
+static void impact_idle_work_body(struct work_struct *work)
 {
 	struct impact_device *p = container_of(work, struct impact_device, idle_work);
 
@@ -411,6 +413,14 @@ static void impact_idle_work(struct work_struct *work)
 	else
 		impact_fc_resync(p);
 	mutex_unlock(&p->hw_lock);
+}
+
+static void impact_idle_work(struct work_struct *work)
+{
+	const char *bc = impact_bc_enter("idle work");
+
+	impact_idle_work_body(work);
+	impact_bc_leave(bc);
 }
 
 static enum hrtimer_restart impact_idle_timer(struct hrtimer *t)

@@ -437,7 +437,7 @@ static void impact_retrace_locked_work(struct work_struct *work)
 }
 
 /* Retrace work: pending flip of the screen, vblank, DID swaps (MgrasRetraceHandler) */
-static bool impact_retrace_work(struct impact_device *p)
+static bool impact_retrace_work_body(struct impact_device *p)
 {
 	bool ret = drm_crtc_handle_vblank(&p->crtc);
 
@@ -446,6 +446,16 @@ static bool impact_retrace_work(struct impact_device *p)
 	else
 		impact_retrace_flips(p);
 	return ret;
+}
+
+static bool impact_retrace_work(struct impact_device *p)
+{
+	const char *bc = impact_bc_enter("retrace");
+	bool r;
+
+	r = impact_retrace_work_body(p);
+	impact_bc_leave(bc);
+	return r;
 }
 
 void impact_retrace(struct impact_device *p)

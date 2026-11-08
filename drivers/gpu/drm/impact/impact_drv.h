@@ -383,12 +383,46 @@ static inline void impact_hw_unlock(struct impact_device *p)
 	mutex_unlock(&p->hw_lock);
 }
 
+/*
+ * Per-CPU breadcrumb: the last board access (r = read issued, R = read done,
+ * W = write) and the driver entry point, plain stores the lock-up watch
+ * prints for a stalled CPU
+ */
+#define IMPACT_BC_CPUS	4
+struct impact_bc {
+	u32 off;
+	char op;
+	u8 size;
+	const char *where;
+};
+extern struct impact_bc impact_bc[IMPACT_BC_CPUS];
+#define IMP_BC(o, sz, a) do { \
+	struct impact_bc *__b = &impact_bc[raw_smp_processor_id() & (IMPACT_BC_CPUS - 1)]; \
+	WRITE_ONCE(__b->off, (a)); WRITE_ONCE(__b->size, (sz)); WRITE_ONCE(__b->op, (o)); \
+} while (0)
+/* entry point name; returns the previous one for nested contexts (interrupts) */
+static inline const char *impact_bc_enter(const char *s)
+{
+	struct impact_bc *b = &impact_bc[raw_smp_processor_id() & (IMPACT_BC_CPUS - 1)];
+	const char *prev = READ_ONCE(b->where);
+
+	WRITE_ONCE(b->where, s);
+	return prev;
+}
+
+static inline void impact_bc_leave(const char *prev)
+{
+	WRITE_ONCE(impact_bc[raw_smp_processor_id() & (IMPACT_BC_CPUS - 1)].where, prev);
+}
+
 #define IMP_MT(op, size, off, v) \
-	do { if (unlikely(READ_ONCE(impact_mt_on))) impact_mtrace_rec(op, size, off, v); } while (0)
+	do { IMP_BC(op, size, off); \
+	     if (unlikely(READ_ONCE(impact_mt_on))) impact_mtrace_rec(op, size, off, v); } while (0)
 extern bool impact_mt_live;
 void impact_mtrace_pre(u8 size, u32 off);
 #define IMP_MT_PRE(size, off) \
-	do { if (unlikely(READ_ONCE(impact_mt_live))) impact_mtrace_pre(size, off); } while (0)
+	do { IMP_BC('r', size, off); \
+	     if (unlikely(READ_ONCE(impact_mt_live))) impact_mtrace_pre(size, off); } while (0)
 
 /* MMIO: the status registers only answer full-width reads (T2 fbdev fix) */
 static inline u32 imp_rd32(struct impact_device *p, u32 off)
@@ -411,9 +445,13 @@ static inline u32 imp_rd32(struct impact_device *p, u32 off)
 /* reads outside the MMIO trace (the fence poll timer would fill the ring) */
 static inline u32 imp_rd32_untraced(struct impact_device *p, u32 off)
 {
-	u32 v = __raw_readl(p->mmio + off);
+	u32 v;
+
+	IMP_BC('r', 4, off);
+	v = __raw_readl(p->mmio + off);
 
 	barrier();
+	IMP_BC('R', 4, off);
 	return v;
 }
 

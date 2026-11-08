@@ -300,6 +300,7 @@ static void impact_postclose(struct drm_device *drm, struct drm_file *file)
 static int fn##_gated(struct drm_device *drm, void *data, struct drm_file *file)	\
 {											\
 	struct impact_file *f = file->driver_priv;					\
+	const char *bc;									\
 	int idx, ret;									\
 											\
 	if (!drm_dev_enter(drm, &idx))							\
@@ -308,7 +309,9 @@ static int fn##_gated(struct drm_device *drm, void *data, struct drm_file *file)
 	impact_mtrace_mark(drm_is_current_master(file) ? "ioctl_master " #fn : "ioctl_client " #fn);\
 	if (locked)									\
 		mutex_lock(&f->lock);							\
+	bc = impact_bc_enter(#fn);							\
 	ret = fn(drm, data, file);							\
+	impact_bc_leave(bc);								\
 	if (locked)									\
 		mutex_unlock(&f->lock);							\
 	drm_dev_exit(idx);								\

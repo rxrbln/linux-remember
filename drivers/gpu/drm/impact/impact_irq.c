@@ -65,7 +65,7 @@ static bool impact_irq_storm(struct impact_device *p, int i)
 	return true;
 }
 
-static irqreturn_t impact_irq_general(int irqn, void *data)
+static irqreturn_t impact_irq_general_body(int irqn, void *data)
 {
 	static const struct { u32 bit; const char *what; } err[] = {
 		{ BIT(29), "0xaa5" }, { BIT(9), "0xaa6" }, { BIT(13), "0xaa7" },
@@ -117,6 +117,16 @@ static irqreturn_t impact_irq_general(int irqn, void *data)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t impact_irq_general(int irqn, void *data)
+{
+	const char *bc = impact_bc_enter("irq general");
+	irqreturn_t r;
+
+	r = impact_irq_general_body(irqn, data);
+	impact_bc_leave(bc);
+	return r;
+}
+
 /* MgrasRetraceHandler writes no acknowledge [S]; the periodic mgras_update_pp1ccv is not ported */
 static irqreturn_t impact_irq_retrace(int irqn, void *data)
 {
@@ -125,11 +135,21 @@ static irqreturn_t impact_irq_retrace(int irqn, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t impact_irq_lowater(int irqn, void *data)
+static irqreturn_t impact_irq_lowater_body(int irqn, void *data)
 {
 	if (!impact_irq_storm(data, IMPACT_IRQ_LOWATER))
 		impact_fifo_lowater_irq(data);
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t impact_irq_lowater(int irqn, void *data)
+{
+	const char *bc = impact_bc_enter("irq low water");
+	irqreturn_t r;
+
+	r = impact_irq_lowater_body(irqn, data);
+	impact_bc_leave(bc);
+	return r;
 }
 
 static irqreturn_t impact_irq_error(int irqn, void *data)

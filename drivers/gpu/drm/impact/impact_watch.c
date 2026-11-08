@@ -52,6 +52,7 @@ static void impact_watch_beat(struct work_struct *work)
 
 static void impact_watch_state(void)
 {
+	unsigned int i;
 	struct impact_device *p = READ_ONCE(impact_watch_dev);
 	struct task_struct *owner;
 
@@ -64,6 +65,14 @@ static void impact_watch_state(void)
 			 spin_is_locked(&p->swap_lock) ? "held" : "free",
 			 p->seq_written, p->seq_retired);
 		impact_fc_report(p);
+	}
+	for (i = 0; i < IMPACT_BC_CPUS && i < nr_cpu_ids; i++) {
+		const struct impact_bc *b = &impact_bc[i];
+		const char *w = READ_ONCE(b->where);
+
+		pr_emerg("impact-drm: watch: cpu %u last board access %c%u 0x%06x in %s\n", i,
+			 READ_ONCE(b->op) ? READ_ONCE(b->op) : '-', 8 * READ_ONCE(b->size),
+			 READ_ONCE(b->off), w ? w : "no driver entry");
 	}
 	impact_mtrace_tail(24);
 }
