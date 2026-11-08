@@ -1633,9 +1633,9 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
  * returns the slot.  Off: the slot stays loaded (current_stale) and the next
  * context may get it.
  */
-bool impact_ctx_free_idle;
+bool impact_ctx_free_idle = true;
 module_param_named(ctx_free_idle, impact_ctx_free_idle, bool, 0644);
-MODULE_PARM_DESC(ctx_free_idle, "A destroyed GE context the board still holds is switched out to the idle context before its slot is freed, as IRIX MgrasDestroyDDRN (default off)");
+MODULE_PARM_DESC(ctx_free_idle, "A destroyed GE context the board still holds is switched out to the idle context before its slot is freed, as IRIX MgrasDestroyDDRN (default on)");
 
 static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 {

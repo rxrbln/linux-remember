@@ -985,9 +985,9 @@ module_param(did_board_skip, bool, 0644);
 MODULE_PARM_DESC(did_board_skip, "Diagnostic: DID_SET writes neither XMAP mode words nor VC3 DID tables (GL windows are not shown right) (default off)");
 
 /* diagnostic: VC3 DID table rebuilds only on an idle board (no GE work in flight) */
-static bool did_wait_idle;
+static bool did_wait_idle = true;
 module_param(did_wait_idle, bool, 0644);
-MODULE_PARM_DESC(did_wait_idle, "DID_SET waits for an idle board before it rewrites the VC3 DID tables, as IRIX's X owns the board then (default off)");
+MODULE_PARM_DESC(did_wait_idle, "DID_SET waits for an idle board before it rewrites the VC3 DID tables, as IRIX's X owns the board then (default on)");
 
 int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *file)
 {

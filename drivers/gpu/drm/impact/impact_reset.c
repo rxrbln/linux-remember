@@ -253,44 +253,52 @@ static void impact_init_vc3(struct impact_device *p)
 }
 
 /*
- * MgrasInitXMAP [T, 106 accesses]: PP1 select 1, config B 0x48, DIB 0x1c =
- * 0x653, 0x?f80 = 0x10214, config | 0x400000, buffer selects 0, main modes
- * of DID 0..31 = 8, overlay modes of 32..39 = 0, then the config.
+ * MgrasInitXMAP [T, 106 accesses; S waits mgras_init.o 0x2c2c..0x3000]:
+ * PP1 select 1, config B 0x48, DIB 0x1c = 0x653, 0x?f80 = 0x10214, config
+ * | 0x400000, buffer selects 0, main modes of DID 0..31 = 8, overlay modes
+ * of 32..39 = 0, then the config.  DCB credit waits as IRIX (L =
+ * ((0x20100 & 0x1f) + 1) >> 1): L < 8, L < 3, L < 3, L == 0 before and
+ * after every eight mode words, L < 7 before the final config.  A failed
+ * wait ends the sequence.
  */
 static void impact_init_xmap(struct impact_device *p, u32 cfg)
 {
 	const struct impact_chip *c = p->chip;
 	u32 d;
 
-	impact_dcb_wait(p, 8);
+	if (impact_dcb_wait(p, 8))
+		return;
 	imp_wr8(p, c->xmap + IMP_XMAP_PP1SELECT, 1);
-	impact_dcb_wait(p, 8);
+	if (impact_dcb_wait(p, 3))
+		return;
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 1);
 	imp_wr8(p, c->xmap + IMP_XMAP_CONFIGB, 0x48);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0x1c);
 	imp_wr32(p, c->xmap + IMP_XMAP_DIB, 0x653);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 	imp_wr32(p, c->xmap + IMP_XMAP_DIB + 0x80, 0x10214);
-	impact_dcb_wait(p, 8);
+	if (impact_dcb_wait(p, 3))
+		return;
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 	imp_wr32(p, c->xmap + IMP_XMAP_CONFIG, cfg | 0x400000);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 	imp_wr32(p, c->xmap + IMP_XMAP_BUF_SELECT, 0);
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 4);
 	imp_wr32(p, c->xmap + IMP_XMAP_BUF_SELECT, 0);
+	if (impact_dcb_wait(p, 1))
+		return;
 	for (d = 0; d < 32; d++) {
-		if (!(d % 8))
-			impact_dcb_wait(p, 8);
 		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, d << 2);
 		imp_wr32(p, c->xmap + IMP_XMAP_MAIN_MODE, 8);
+		if (d % 8 == 7 && impact_dcb_wait(p, 1))
+			return;
 	}
 	for (d = 0; d < 8; d++) {
-		if (!d)
-			impact_dcb_wait(p, 8);
 		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, d << 2);
 		imp_wr32(p, c->xmap + IMP_XMAP_OVL_MODE, 0);
 	}
-	impact_dcb_wait(p, 8);
+	if (impact_dcb_wait(p, 1) || impact_dcb_wait(p, 7))
+		return;
 	imp_wr8(p, c->xmap + IMP_XMAP_INDEX, 0);
 	imp_wr32(p, c->xmap + IMP_XMAP_CONFIG, cfg);
 }
