@@ -71,6 +71,9 @@
 
 /* HQ4 registers of GFX_INITIALIZE/GFX_START/MgrasCtxsw (3D §3.3.2 [T]) */
 #define IMP4_HQ_FC_ENABLE		0x011050	/* flow-control interrupt enable set */
+#define IMP4_HQ_FC_DISABLE		0x011058	/* its clear: mgras_hq4_lowater_intr, MgrasFlushHQ3 [S] */
+#define IMP4_HQ_LOWATER		BIT(4)		/* 0x11050 enable and 0x20000 status of low water [S] */
+#define IMP4_FIFO_LOWATER		0x040008	/* low-water level + 1; 0x14 outside MgrasFlushHQ3 [T, S] */
 #define IMP4_FLOW_40068			0x040068
 #define IMP4_FLOW_40070			0x040070	/* (v & ~0xf8) | HEART credit token << 3 */
 #define IMP4_FLOW_40078			0x040078

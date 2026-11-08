@@ -5,6 +5,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/delay.h>
 #include <linux/preempt.h>
 #include <linux/ktime.h>
 #include <linux/sched/signal.h>
@@ -96,6 +97,88 @@ int impact_wait_fifo(struct impact_device *p, u32 slots)
 		cpu_relax();
 	}
 	return 0;
+}
+
+static bool fifo_lowater;
+module_param(fifo_lowater, bool, 0644);
+MODULE_PARM_DESC(fifo_lowater, "Submissions wait for FIFO space as IRIX's MgrasFlushHQ3: 1 ms of polling, then asleep until the HQ4 low-water interrupt (Octane with irq=1) (default off: polling)");
+
+/* MgrasFlushHQ3Poll, level mode [S]: CFIFO level <= level, 1000 x 1 us */
+static bool impact_fifo_poll_level(struct impact_device *p, u32 level)
+{
+	const struct impact_chip *c = p->chip;
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		if ((imp_rd32(p, c->fifostatus) & c->cnt_mask) <= level)
+			return true;
+		udelay(1);
+	}
+	return (imp_rd32(p, c->fifostatus) & c->cnt_mask) <= level;
+}
+
+/*
+ * MgrasFlushHQ3 (mgras.o 0xbc [S]): after the short poll the low-water level
+ * B+0x40008 = level + 1, the enable 0x11050 bit 4 on and bit 3 off (0x11058 =
+ * changed bits, then 0x11050), asleep until mgras_hq4_lowater_intr; 0x40008 =
+ * 0x14 again and up to five short polls.  Process context, hw_lock held.
+ */
+int impact_wait_fifo_sleep(struct impact_device *p, u32 slots)
+{
+	const struct impact_chip *c = p->chip;
+	u32 level, v, at;
+	unsigned long flags;
+	long left;
+	int i;
+
+	if (p->hung)
+		return -EIO;
+	level = c->cfifo_max - min(slots, c->cfifo_max);
+	if (!fifo_lowater || !c->xio || !p->irq_ok)
+		return impact_wait_fifo(p, slots);
+	if (impact_fifo_poll_level(p, level))
+		return 0;
+	spin_lock_irqsave(&p->lowater_lock, flags);
+	p->lowater_hit = false;
+	imp_wr32(p, IMP4_FIFO_LOWATER, level + 1);
+	v = imp_rd32(p, IMP4_HQ_FC_ENABLE);
+	at = (v & ~0x8u) | IMP4_HQ_LOWATER;
+	imp_wr32(p, IMP4_HQ_FC_DISABLE, at ^ v);
+	imp_wr32(p, IMP4_HQ_FC_ENABLE, at);
+	spin_unlock_irqrestore(&p->lowater_lock, flags);
+	/* mgras_fifotimer: itimeout of 100 ticks */
+	left = wait_event_timeout(p->lowater_wq, READ_ONCE(p->lowater_hit) || p->hung, HZ);
+	if (!left) {
+		imp_wr32(p, IMP4_HQ_FC_DISABLE, IMP4_HQ_LOWATER);
+		imp_wr32(p, IMP4_FIFO_LOWATER, 0x14);
+		impact_hw_fault(p, "FIFO low water");
+		return -ETIMEDOUT;
+	}
+	imp_wr32(p, IMP4_FIFO_LOWATER, 0x14);
+	for (i = 0; i < 5; i++)
+		if (impact_fifo_poll_level(p, level))
+			return 0;
+	return impact_wait_fifo(p, slots);
+}
+
+/* mgras_hq4_lowater_intr (mgras.o 0x7948 [S]): status and enable bit 4, then disable, wake the writer */
+bool impact_fifo_lowater_irq(struct impact_device *p)
+{
+	bool hit;
+
+	if (!fifo_lowater)
+		return false;
+	spin_lock(&p->lowater_lock);
+	hit = (imp_rd32(p, p->chip->status) & IMP4_HQ_LOWATER) &&
+	      (imp_rd32(p, IMP4_HQ_FC_ENABLE) & IMP4_HQ_LOWATER);
+	if (hit) {
+		imp_wr32(p, IMP4_HQ_FC_DISABLE, IMP4_HQ_LOWATER);
+		WRITE_ONCE(p->lowater_hit, true);
+	}
+	spin_unlock(&p->lowater_lock);
+	if (hit)
+		wake_up_all(&p->lowater_wq);
+	return hit;
 }
 
 /*
@@ -229,11 +312,13 @@ void impact_fifo_cmd(struct impact_device *p, u64 w)
 
 void impact_kport_cmd(struct impact_device *p, u64 w)
 {
+	p->fc_kp++;
 	imp_wr64(p, p->chip->cfifop, w);
 }
 
 void impact_kport_w32(struct impact_device *p, u32 lo, u32 v)
 {
+	p->fc_kp++;
 	imp_wr32(p, p->chip->cfifop + lo, v);
 }
 
@@ -461,6 +546,8 @@ int impact_fence_init(struct impact_device *p)
 	INIT_LIST_HEAD(&p->jobs);
 	INIT_LIST_HEAD(&p->retired_jobs);
 	init_waitqueue_head(&p->fence_wq);
+	init_waitqueue_head(&p->lowater_wq);
+	spin_lock_init(&p->lowater_lock);
 	INIT_WORK(&p->retire_work, impact_retire_work);
 	INIT_WORK(&p->idle_work, impact_idle_work);
 	hrtimer_setup(&p->idle_timer, impact_idle_timer, CLOCK_MONOTONIC,

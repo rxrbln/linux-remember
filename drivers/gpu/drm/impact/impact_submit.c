@@ -381,7 +381,7 @@ static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 
 	while (i < n) {
 		if (!(k++ % 16)) {
-			ret = impact_wait_fifo(p, 32);
+			ret = impact_wait_fifo_sleep(p, 32);
 			if (ret)
 				return ret;
 		}

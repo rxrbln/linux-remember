@@ -127,7 +127,8 @@ static irqreturn_t impact_irq_retrace(int irqn, void *data)
 
 static irqreturn_t impact_irq_lowater(int irqn, void *data)
 {
-	impact_irq_storm(data, IMPACT_IRQ_LOWATER);
+	if (!impact_irq_storm(data, IMPACT_IRQ_LOWATER))
+		impact_fifo_lowater_irq(data);
 	return IRQ_HANDLED;
 }
 

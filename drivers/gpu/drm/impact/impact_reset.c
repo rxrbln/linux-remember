@@ -851,9 +851,9 @@ void impact_fc_check(struct impact_device *p)
 	credit = (u32)impact_heart_rd(HEART_FC0_CREDIT + 8 * p->fc_cpu);
 	lvl = imp_rd32_untraced(p, p->chip->fifostatus) & 0xff;
 	if (credit + lvl != 0x80 || credit < 0x20)
-		pr_emerg("impact-drm: fc_check cpu %d: HEART credits %u, CFIFO level %u (%d off) after %u 32-bit and %u 64-bit stores\n",
-			 p->fc_cpu, credit, lvl, (int)(credit + lvl) - 0x80, p->fc_st32, p->fc_st64);
-	p->fc_st32 = p->fc_st64 = 0;
+		pr_emerg("impact-drm: fc_check cpu %d: HEART credits %u, CFIFO level %u (%d off) after %u 32-bit and %u 64-bit stores, %u kernel port\n",
+			 p->fc_cpu, credit, lvl, (int)(credit + lvl) - 0x80, p->fc_st32, p->fc_st64, p->fc_kp);
+	p->fc_st32 = p->fc_st64 = p->fc_kp = 0;
 }
 
 static bool flow_resync;

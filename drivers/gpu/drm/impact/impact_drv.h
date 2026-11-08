@@ -233,6 +233,11 @@ struct impact_device {
 	int fc_cpu;		/* CPU the flow is attached for */
 	u32 fc_credit;		/* credit count saved at detach (gfx_flow +0x1c) */
 	u32 fc_st32, fc_st64;	/* user port stores since the last fc_check */
+	u32 fc_kp;		/* kernel port stores since the last fc_check */
+	/* fifo_lowater: MgrasFlushHQ3's sleep, woken by mgras_hq4_lowater_intr */
+	wait_queue_head_t lowater_wq;
+	spinlock_t lowater_lock;
+	bool lowater_hit;
 
 	struct impact_dma_table tbl[IMP_MAX_POOLS];
 	void *kpool;		/* selector 0: bounce buffer for uploads */
@@ -461,6 +466,8 @@ static inline void imp_wr64(struct impact_device *p, u32 off, u64 v)
 
 /* impact_fifo.c */
 int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const char *what);
+int impact_wait_fifo_sleep(struct impact_device *p, u32 slots);
+bool impact_fifo_lowater_irq(struct impact_device *p);
 int impact_wait_fifo(struct impact_device *p, u32 slots);
 int impact_wait_fifo_empty(struct impact_device *p);
 int impact_wait_read_done(struct impact_device *p);
