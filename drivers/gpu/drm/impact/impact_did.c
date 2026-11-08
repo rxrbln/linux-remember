@@ -173,11 +173,17 @@ static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode)
  * and every kernel XMAP access holds swap_lock.  slots: free FIFO entries,
  * 5 at the retrace, 7 for an immediate change [S].  Caller holds swap_lock.
  */
+static bool did_show_skip;
+module_param(did_show_skip, bool, 0644);
+MODULE_PARM_DESC(did_show_skip, "Diagnostic: buffer swaps complete without the XMAP buffer-select writes (no board access; the display does not flip) (default off)");
+
 void __impact_did_show(struct impact_device *p, u32 slots)
 {
 	const struct impact_chip *c = p->chip;
 	u32 mask = 0, i;
 
+	if (did_show_skip)
+		return;
 	for (i = 0; i < IMPACT_HW_DIDS; i++)
 		mask |= (p->did[i].bank & 1) << i;
 	/* status bit 19 while set, at most 10 us [S]; GIO: HPC3 EXT_IO (§7.3) */
