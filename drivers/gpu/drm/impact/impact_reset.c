@@ -935,7 +935,12 @@ void impact_xio_setup(struct impact_device *p)
 {
 	u64 et;
 
-	if (!xio_timeout || !p->chip->xio)
+	if (!p->chip->xio)
+		return;
+	/* the PROM's value: a 32-bit read as IRIX giobr_attach does [S] */
+	dev_info(p->dev, "HEART XIO request timeout %u (PROM)\n",
+		 __raw_readl(impact_heart_wid(HEART_WID_REQ_TIMEOUT)));
+	if (!xio_timeout)
 		return;
 	if (xio_errmask) {
 		heart_write(0, impact_heart_wid(HEART_WID_ERR_MASK));
