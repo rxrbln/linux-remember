@@ -140,8 +140,13 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	end = ps->start + ps->off + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
 	if (end > sel->obj->size)
 		return -EINVAL;
+	/*
+	 * the pixels the board writes stay inside the mapped rows: rows x bpr
+	 * covers pix_rows x pix_bpr (a contiguous read is coalesced into fewer,
+	 * longer DMA rows, so the DMA pitch is not the pixel row pitch)
+	 */
 	if (rd && ps->pix_rows && ps->pix_bpr &&
-	    ps->start + ps->off + (u64)(ps->pix_rows - 1) * ps->pitch + ps->pix_bpr > sel->obj->size)
+	    (u64)ps->pix_rows * ps->pix_bpr > (u64)ps->rows * ps->bpr)
 		return -EINVAL;
 	ps->dma_set = 0;
 	ps->dma_armed = true;
