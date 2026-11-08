@@ -75,6 +75,38 @@ int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const 
 }
 
 /*
+ * hw_lock for a writer: another file's open hold (IMPACT_SUBMIT_HOLD up to
+ * its next submission) runs as one unit, without other contexts' streams
+ * between (on VPro an X fill inside a pixel transfer hung the board,
+ * odyssey f7a448766b33).  file NULL: kernel work.  A hold open for 2 s is
+ * broken.
+ */
+void impact_board_lock(struct impact_device *p, struct drm_file *file)
+{
+	long t;
+
+	mutex_lock(&p->hw_lock);
+	while (p->pix_hold && p->pix_hold != file && !p->board_dead) {
+		mutex_unlock(&p->hw_lock);
+		t = wait_event_timeout(p->fence_wq, !READ_ONCE(p->pix_hold), 2 * HZ);
+		mutex_lock(&p->hw_lock);
+		if (!t && p->pix_hold && p->pix_hold != file) {
+			drm_err_ratelimited(&p->drm, "board hold of a client open for 2 s: released\n");
+			p->pix_hold = NULL;
+		}
+	}
+}
+
+/* the holder's unit is closed (or its file gone): the others continue; hw_lock held */
+void impact_hold_release(struct impact_device *p, struct drm_file *file)
+{
+	if (p->pix_hold == file) {
+		p->pix_hold = NULL;
+		wake_up_all(&p->fence_wq);
+	}
+}
+
+/*
  * A board that stopped answering stays hung by default: every later
  * submission went on writing into its FIFO until a store stalled the
  * XIO bus and the machine locked (2026-11-08 read DMA stalls).
@@ -555,6 +587,7 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 	struct impact_device *p = to_impact(drm);
 	struct drm_impact_wait *args = data;
 	u64 seq = args->seq;
+	int ret;
 
 	impact_mtrace_mark("ioctl wait");
 	if (args->flags & ~IMPACT_WAIT_NOWAIT)
@@ -569,7 +602,9 @@ int impact_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file)
 	} else if (seq > READ_ONCE(p->seq_emitted)) {
 		return -EINVAL;
 	}
-	return impact_fence_wait(p, seq, args->timeout_ns, args->flags & IMPACT_WAIT_NOWAIT);
+	ret = impact_fence_wait(p, seq, args->timeout_ns, args->flags & IMPACT_WAIT_NOWAIT);
+	/* a fence retired by the hang report is no completion (VPro's hang_timeout -EIO) */
+	return !ret && (READ_ONCE(p->hung) || READ_ONCE(p->board_dead)) ? -EIO : ret;
 }
 
 int impact_fence_init(struct impact_device *p)

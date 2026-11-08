@@ -112,6 +112,11 @@ struct drm_impact_gem_mmap_offset {
  */
 #define IMPACT_SUBMIT_MAX_DW		(1 << 20)	/* ndw limit */
 #define IMPACT_SUBMIT_FLUSH		0x1	/* flush the GE pipeline after the stream (glFlush) */
+/*
+ * keep the board to this file until its next submission without the flag
+ * (a pixel transfer's set-up, DMA and end as one unit); broken after 2 s
+ */
+#define IMPACT_SUBMIT_HOLD		0x2
 #define IMPACT_SUBMIT_BO_READ		0x1	/* the board reads the object (host->board) */
 #define IMPACT_SUBMIT_BO_WRITE		0x2	/* the board writes the object (readback) */
 

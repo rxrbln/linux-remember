@@ -285,7 +285,12 @@ static int impact_open(struct drm_device *drm, struct drm_file *file)
 static void impact_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct impact_file *f = file->driver_priv;
+	struct impact_device *p = to_impact(drm);
 
+	/* a hold of the closing file ends here, before its teardown takes hw_lock */
+	mutex_lock(&p->hw_lock);
+	impact_hold_release(p, file);
+	mutex_unlock(&p->hw_lock);
 	impact_ge_file_close(to_impact(drm), f);
 	impact_tex_file_close(to_impact(drm), f);
 	kfree(f);

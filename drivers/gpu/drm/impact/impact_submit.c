@@ -755,7 +755,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	int ret;
 
 	if (!args->ndw || args->ndw > IMPACT_SUBMIT_MAX_DW || args->nr_bos > IMPACT_MAX_BOS ||
-	    args->flags & ~IMPACT_SUBMIT_FLUSH)
+	    args->flags & ~(IMPACT_SUBMIT_FLUSH | IMPACT_SUBMIT_HOLD))
 		return -EINVAL;
 	if (args->ctx) {
 		ctx = xa_load(&f->ctxs, args->ctx);
@@ -836,7 +836,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 			dma_sync_sgtable_for_device(p->dev, sgt, DMA_BIDIRECTIONAL);
 	}
 
-	impact_hw_lock(p);
+	impact_board_lock(p, file);
 	impact_hw_recover(p);
 	/* a hung board gets no further word: its FIFO would fill and stall the bus */
 	ret = p->hung || p->board_dead ? -EIO : 0;
@@ -899,6 +899,11 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 	impact_fence_emit(p, job);
 	atomic64_set(&f->last_seq, args->seq);
+	/* a failed submission opens no hold */
+	if (!ret && args->flags & IMPACT_SUBMIT_HOLD)
+		p->pix_hold = file;
+	else
+		impact_hold_release(p, file);
 	if (p->spec_unmap)
 		wake_up_all(&p->fence_wq);
 	job = NULL;

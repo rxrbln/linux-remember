@@ -259,6 +259,7 @@ struct impact_device {
 	struct work_struct retire_work;
 	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
 	struct work_struct retrace_work;	/* retrace_locked: flips under hw_lock */
+	struct drm_file *pix_hold;	/* IMPACT_SUBMIT_HOLD: this file keeps the board */
 	struct impact_own_vbl *own_vbl;	/* vblank_own_timer: the driver's vblank timer */
 	/* swap_token: one 0x3700 in flight (MgrasSchedSwapBuf psema board+0x770), under swap_lock */
 	bool swap_tok_busy;
@@ -374,9 +375,13 @@ void impact_watch_fini(void);
 void impact_flow_own(struct impact_device *p);
 
 /* command FIFO, DMA tables and kernel pool; FIFO stores follow the flow control (impact_fifo.c) */
+void impact_board_lock(struct impact_device *p, struct drm_file *file);
+void impact_hold_release(struct impact_device *p, struct drm_file *file);
+
+/* hw_lock; waits while another file holds the board (IMPACT_SUBMIT_HOLD) */
 static inline void impact_hw_lock(struct impact_device *p)
 {
-	mutex_lock(&p->hw_lock);
+	impact_board_lock(p, NULL);
 }
 
 static inline void impact_hw_unlock(struct impact_device *p)
