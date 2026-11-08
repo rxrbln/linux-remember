@@ -250,6 +250,7 @@ struct impact_device {
 	ktime_t busy_since;	/* fence poll: first non-idle look, 0 idle */
 	struct work_struct retire_work;
 	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
+	struct work_struct retrace_work;	/* retrace_locked: flips under hw_lock */
 
 	struct drm_plane primary;
 	struct drm_plane cursor;

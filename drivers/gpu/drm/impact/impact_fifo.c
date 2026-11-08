@@ -475,6 +475,8 @@ void impact_fence_fini(struct impact_device *p)
 
 	hrtimer_cancel(&p->idle_timer);
 	cancel_work_sync(&p->idle_work);
+	if (p->retrace_work.func)
+		cancel_work_sync(&p->retrace_work);
 	hrtimer_cancel(&p->idle_timer);
 	impact_hw_lock(p);
 	if (!p->board_dead)

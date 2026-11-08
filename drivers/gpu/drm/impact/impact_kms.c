@@ -25,6 +25,10 @@
 
 #include "impact_drv.h"
 
+static bool retrace_locked;
+module_param(retrace_locked, bool, 0444);
+MODULE_PARM_DESC(retrace_locked, "Diagnostic: the retrace's flips and DID swaps from a work item under hw_lock instead of the vblank context, serialized with submissions (default off)");
+
 static bool retrace_irq;
 module_param(retrace_irq, bool, 0444);
 MODULE_PARM_DESC(retrace_irq, "Vblank from the VC3 retrace interrupt; off: the DRM vblank timer, no VC3 access from the vblank path (default off)");
@@ -402,16 +406,33 @@ static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_
 	}
 }
 
-/* Retrace work: pending flip of the screen, vblank, DID swaps (MgrasRetraceHandler) */
-static bool impact_retrace_work(struct impact_device *p)
+static void impact_retrace_flips(struct impact_device *p)
 {
 	int bank = atomic_xchg(&p->flip_bank, -1);
-	bool ret;
 
 	if (bank >= 0)
 		impact_show_bank(p, 0, bank, true);
-	ret = drm_crtc_handle_vblank(&p->crtc);
 	impact_swap_retrace(p, drm_crtc_vblank_count(&p->crtc), ktime_get());
+}
+
+static void impact_retrace_locked_work(struct work_struct *work)
+{
+	struct impact_device *p = container_of(work, struct impact_device, retrace_work);
+
+	impact_hw_lock(p);
+	impact_retrace_flips(p);
+	impact_hw_unlock(p);
+}
+
+/* Retrace work: pending flip of the screen, vblank, DID swaps (MgrasRetraceHandler) */
+static bool impact_retrace_work(struct impact_device *p)
+{
+	bool ret = drm_crtc_handle_vblank(&p->crtc);
+
+	if (retrace_locked)
+		queue_work(system_highpri_wq, &p->retrace_work);
+	else
+		impact_retrace_flips(p);
 	return ret;
 }
 
@@ -564,6 +585,7 @@ int impact_kms_init(struct impact_device *p)
 	drm->mode_config.cursor_height = IMPACT_CURSOR_SIZE;
 	drm->mode_config.funcs = &impact_mode_config_funcs;
 	atomic_set(&p->flip_bank, -1);
+	INIT_WORK(&p->retrace_work, impact_retrace_locked_work);
 
 	ret = drm_universal_plane_init(drm, &p->primary, 0, &impact_plane_funcs,
 				       impact_primary_formats,
