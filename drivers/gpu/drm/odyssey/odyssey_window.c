@@ -184,6 +184,11 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 	win->did = ODSY_ROOT_DID;
 	if (a->flags & ODYSSEY_WINDOW_DOUBLE) {
 		win->did = odsy_did_alloc(odsy);
+		/* the DIDs of destroyed windows come back from the window work */
+		if (win->did == -ENOSPC) {
+			flush_work(&odsy->window_work);
+			win->did = odsy_did_alloc(odsy);
+		}
 		if (win->did < 0) {
 			ret = win->did;
 			kfree(win);
