@@ -258,6 +258,7 @@ struct impact_device {
 	struct work_struct retire_work;
 	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
 	struct work_struct retrace_work;	/* retrace_locked: flips under hw_lock */
+	struct impact_own_vbl *own_vbl;	/* vblank_own_timer: the driver's vblank timer */
 	/* swap_token: one 0x3700 in flight (MgrasSchedSwapBuf psema board+0x770), under swap_lock */
 	bool swap_tok_busy;
 	u32 swap_tok_did;

@@ -30,6 +30,10 @@ static bool retrace_locked;
 module_param(retrace_locked, bool, 0444);
 MODULE_PARM_DESC(retrace_locked, "Diagnostic: the retrace's flips and DID swaps from a work item under hw_lock instead of the vblank context, serialized with submissions (default off)");
 
+static bool vblank_own_timer;
+module_param(vblank_own_timer, bool, 0444);
+MODULE_PARM_DESC(vblank_own_timer, "Vblank from the driver's own timer instead of DRM's vblank timer, whose enable waits for a running callback with vblank_time_lock held while that callback takes the lock on the other CPU (default off)");
+
 static bool retrace_irq;
 module_param(retrace_irq, bool, 0444);
 MODULE_PARM_DESC(retrace_irq, "Vblank from the VC3 retrace interrupt; off: the DRM vblank timer, no VC3 access from the vblank path (default off)");
@@ -457,6 +461,84 @@ static bool impact_crtc_vblank_timeout(struct drm_crtc *crtc)
 	return impact_retrace_work(to_impact(crtc->dev));
 }
 
+/*
+ * vblank_own_timer: DRM's drm_crtc_vblank_start_timer spins on
+ * hrtimer_active() from enable_vblank, inside drm_vblank_enable with
+ * vblank_time_lock held and interrupts off, while a running callback on the
+ * other CPU (impact_retrace_work -> drm_handle_vblank) waits for that lock.
+ * Here enable only arms the timer (hrtimer_start never waits; an arming
+ * while the callback runs stays queued), disable clears the flag and the
+ * callback stops itself.
+ */
+struct impact_own_vbl {
+	struct hrtimer timer;
+	struct impact_device *p;
+	atomic_t on;
+	ktime_t interval;
+};
+
+static enum hrtimer_restart impact_own_vbl_fn(struct hrtimer *t)
+{
+	struct impact_own_vbl *v = container_of(t, struct impact_own_vbl, timer);
+
+	if (!atomic_read(&v->on))
+		return HRTIMER_NORESTART;
+	/* forward first, as DRM's timer: the timestamp is the expiry minus one interval */
+	hrtimer_forward_now(t, READ_ONCE(v->interval));
+	impact_retrace_work(v->p);
+	return HRTIMER_RESTART;
+}
+
+static int impact_crtc_enable_vblank_own(struct drm_crtc *crtc)
+{
+	struct impact_own_vbl *v = to_impact(crtc->dev)->own_vbl;
+	u64 ns;
+
+	drm_calc_timestamping_constants(crtc, &crtc->mode);
+	ns = drm_crtc_vblank_crtc(crtc)->framedur_ns;
+	WRITE_ONCE(v->interval, ns_to_ktime(ns ? ns : NSEC_PER_SEC / 60));
+	atomic_set(&v->on, 1);
+	hrtimer_start(&v->timer, READ_ONCE(v->interval), HRTIMER_MODE_REL_HARD);
+	return 0;
+}
+
+static void impact_crtc_disable_vblank_own(struct drm_crtc *crtc)
+{
+	atomic_set(&to_impact(crtc->dev)->own_vbl->on, 0);
+}
+
+static bool impact_crtc_vblank_own_time(struct drm_crtc *crtc, int *max_error,
+					ktime_t *vblank_time, bool in_vblank_irq)
+{
+	struct impact_own_vbl *v = to_impact(crtc->dev)->own_vbl;
+
+	if (!READ_ONCE(drm_crtc_vblank_crtc(crtc)->enabled) || !atomic_read(&v->on))
+		*vblank_time = ktime_get();
+	else
+		*vblank_time = ktime_sub(hrtimer_get_expires(&v->timer), READ_ONCE(v->interval));
+	return true;
+}
+
+static void impact_own_vbl_release(struct drm_device *drm, void *arg)
+{
+	struct impact_own_vbl *v = arg;
+
+	atomic_set(&v->on, 0);
+	hrtimer_cancel(&v->timer);
+}
+
+static int impact_own_vbl_init(struct impact_device *p)
+{
+	struct impact_own_vbl *v = drmm_kzalloc(&p->drm, sizeof(*v), GFP_KERNEL);
+
+	if (!v)
+		return -ENOMEM;
+	v->p = p;
+	hrtimer_setup(&v->timer, impact_own_vbl_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+	p->own_vbl = v;
+	return drmm_add_action_or_reset(&p->drm, impact_own_vbl_release, v);
+}
+
 static int impact_crtc_enable_vblank_irq(struct drm_crtc *crtc)
 {
 	impact_mtrace_mark("vblank on");
@@ -486,6 +568,18 @@ static const struct drm_crtc_funcs impact_crtc_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_crtc_funcs impact_crtc_own_funcs = {
+	IMPACT_CRTC_STATE_FUNCS,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = impact_crtc_enable_vblank_own,
+	.disable_vblank = impact_crtc_disable_vblank_own,
+	.get_vblank_timestamp = impact_crtc_vblank_own_time,
 };
 
 static const struct drm_crtc_funcs impact_crtc_irq_funcs = {
@@ -598,6 +692,11 @@ int impact_kms_init(struct impact_device *p)
 	ret = drmm_add_action_or_reset(drm, impact_swap_token_release, p);
 	if (ret)
 		return ret;
+	if (vblank_own_timer && !(p->irq_ok && retrace_irq)) {
+		ret = impact_own_vbl_init(p);
+		if (ret)
+			return ret;
+	}
 
 	ret = drm_universal_plane_init(drm, &p->primary, 0, &impact_plane_funcs,
 				       impact_primary_formats,
@@ -620,7 +719,8 @@ int impact_kms_init(struct impact_device *p)
 	}
 
 	ret = drm_crtc_init_with_planes(drm, &p->crtc, &p->primary, cursor_plane,
-					p->irq_ok && retrace_irq ? &impact_crtc_irq_funcs : &impact_crtc_funcs,
+					p->irq_ok && retrace_irq ? &impact_crtc_irq_funcs :
+					p->own_vbl ? &impact_crtc_own_funcs : &impact_crtc_funcs,
 					NULL);
 	if (ret)
 		return ret;
