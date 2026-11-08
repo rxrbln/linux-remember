@@ -679,9 +679,11 @@ static int odsy_gl_words(struct odsy_device *odsy, struct odsy_bo *bo, const str
 			cbits = 0x00200000;
 		if (rgba4)
 			cbits = 0x02300000;
-	} else if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8) {
-		code = 2;	/* the 8-byte pbuffer (T) */
-		dbl = true;
+	} else if (bo->type == ODYSSEY_GEM_TYPE_COLOR && bo->cpp == 8 &&
+		   (odsy->scan_depth == 2 || odsy->scan_depth == 3)) {
+		/* the single-buffered pbuffer of the 16 and 8-byte layers: w4 x2223042 (MEM §2c.4, T) */
+		code = 2;
+		dbl = false;
 	} else {
 		return -EINVAL;
 	}

@@ -263,6 +263,7 @@ struct odsy_swap {
 	u32 expect;			/* +0x10d4 bit after the toggle */
 	u32 waited;			/* vblanks since the toggle */
 	bool toggled;
+	ktime_t t_toggle;		/* stats: time of the toggle */
 };
 
 struct odsy_file {
@@ -280,6 +281,9 @@ enum odsy_stat {
 	ODSY_ST_FC_SAMPLES, ODSY_ST_FC_CR_SUM, ODSY_ST_FC_CR_LT69, ODSY_ST_FC_CR_LT128,
 	ODSY_ST_FC_CR_LT256, ODSY_ST_FC_CR_FULL, ODSY_ST_FC_CR_OVER, ODSY_ST_FC_CR_OUT,
 	ODSY_ST_FC_HIWATER, ODSY_ST_FC_STALL,
+	/* window swaps: time from the +0x10b4 toggle to the +0x10d4 change */
+	ODSY_ST_SWAPS, ODSY_ST_SWAP_US, ODSY_ST_SWAP_LT1MS, ODSY_ST_SWAP_LT5MS, ODSY_ST_SWAP_LT17MS,
+	ODSY_ST_SWAP_FORCED,
 	ODSY_ST_N
 };
 

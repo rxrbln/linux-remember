@@ -419,16 +419,29 @@ static u32 odsy_clip_push(struct odsy_device *odsy, struct odsy_bo *draw, struct
 	struct odsy_window *win = draw->win;
 	struct drm_odyssey_rect tmp, bounds;
 	const struct drm_odyssey_rect *rc;
-	u32 nr, n = 0, i, cmp = 0, slots[8];
-	u32 dorg = ((u32)win->y & 0xffff) << 16 | ((u32)win->x & 0xffff);
-	u32 rorg = read && read->win ? ((u32)read->win->y & 0xffff) << 16 | ((u32)read->win->x & 0xffff) : 0;
+	u32 nr, n = 0, i, cmp = 0, slots[8], x = 0, y = 0;
+	u32 dorg, rorg = read && read->win ?
+		((u32)read->win->y & 0xffff) << 16 | ((u32)read->win->x & 0xffff) : 0;
 
 	for (i = 0; i < 4; i++) {
 		slots[2 * i] = SLOT_EMPTY_MIN;
 		slots[2 * i + 1] = 0;
 	}
-	rc = odsy_win_rects(win, &tmp, &nr);
-	if (!nr) {
+	/* a pbuffer: origin 0, its own rectangle, DID compare off (MEM §2c.3, T) */
+	if (!win) {
+		slots[0] = 0;
+		slots[1] = (draw->width - 1) << 12 | (draw->height - 1);
+		nr = 0;
+		rc = NULL;
+	} else {
+		x = win->x;
+		y = win->y;
+		rc = odsy_win_rects(win, &tmp, &nr);
+	}
+	dorg = (y & 0xffff) << 16 | (x & 0xffff);
+	if (!win) {
+		/* slots above */
+	} else if (!nr) {
 		cmp = 0xf800;
 	} else if (nr <= 4) {
 		for (i = 0; i < nr; i++)
@@ -445,8 +458,8 @@ static u32 odsy_clip_push(struct odsy_device *odsy, struct odsy_bo *draw, struct
 	w[n++] = 0x9000bda2;
 	w[n++] = 0x00010019;
 	w[n++] = 0x00010841;
-	w[n++] = win->x & 0x1fff;
-	w[n++] = win->y & 0x1fff;
+	w[n++] = x & 0x1fff;
+	w[n++] = y & 0x1fff;
 	w[n++] = 0x00010840;
 	w[n++] = odsy->ovl_base;
 	w[n++] = cmp;
@@ -521,7 +534,8 @@ int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *
 	u32 d = (draw ? draw->board_base : odsy->scan_base) | (pd ? 0 : BIT(31));
 	u32 r = (read ? read->board_base : odsy->scan_base) | (pr ? 0 : BIT(31));
 	u32 serial = draw && draw->win ? draw->win->serial : 0;
-	bool win = draw && draw->win;
+	/* pbuffers are kernel-bound drawables with a clip of their own (MEM §2c.3) */
+	bool win = draw && (draw->win || (!draw->screen && draw->type == ODYSSEY_GEM_TYPE_COLOR));
 	u32 w[ARRAY_SIZE(odsy_flush) + 2 + ARRAY_SIZE(odsy_pre) + 4 + CLIP_PUSH_DW], n = 0;
 	int ret;
 
@@ -1224,6 +1238,7 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 			sw->expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
 			odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
 			sw->toggled = true;
+			sw->t_toggle = ktime_get();
 			continue;
 		}
 		state = odsy_rd(odsy, ODSY_SWAP_STATE) & bit;
@@ -1237,8 +1252,17 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 				odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
 			continue;
 		}
-		if (!done)
+		if (!done) {
 			drm_warn_once(drm, "display state of DID %d does not follow +0x10b4\n", win->did);
+			odsy_stat(odsy, ODSY_ST_SWAP_FORCED, 1);
+		} else {
+			s64 us = ktime_us_delta(ktime_get(), sw->t_toggle);
+
+			odsy_stat(odsy, ODSY_ST_SWAPS, 1);
+			odsy_stat(odsy, ODSY_ST_SWAP_US, us);
+			odsy_stat(odsy, us < 1000 ? ODSY_ST_SWAP_LT1MS : us < 5000 ? ODSY_ST_SWAP_LT5MS :
+					us < 17000 ? ODSY_ST_SWAP_LT17MS : ODSY_ST_SWAPS, us < 17000);
+		}
 		WRITE_ONCE(win->parity, !!state);
 		sw->ev->event.msc = msc;
 		sw->ev->event.ust = ktime_to_us(now);
