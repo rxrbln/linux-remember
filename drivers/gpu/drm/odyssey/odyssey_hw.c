@@ -412,7 +412,7 @@ int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 
 static bool odsy_fc_irq_on = true;
 module_param_named(fc_irq, odsy_fc_irq_on, bool, 0444);
-MODULE_PARM_DESC(fc_irq, "HEART flow control high-water interrupt instead of the user port low water poll (needs the IP30 ip30_heart_flow_ctrl_irq kernel, default on)");
+MODULE_PARM_DESC(fc_irq, "HEART flow control high-water interrupt (needs the IP30 ip30_heart_flow_ctrl_irq kernel, default on); without it client streams take the kernel port");
 
 int ip30_heart_flow_ctrl_irq(unsigned int n);
 
@@ -445,20 +445,20 @@ static void odsy_fc_irq_init(struct odsy_device *odsy)
 	int virq, ret;
 
 	if (!get) {
-		drm_warn(&odsy->drm, "kernel without ip30_heart_flow_ctrl_irq: user port low water poll\n");
+		drm_warn(&odsy->drm, "kernel without ip30_heart_flow_ctrl_irq: client streams through the kernel port\n");
 		return;
 	}
 	virq = get(odsy->fc_cpu);
 	symbol_put(ip30_heart_flow_ctrl_irq);
 	if (virq <= 0) {
-		drm_warn(&odsy->drm, "no HEART flow control interrupt (%d): low water poll\n", virq);
+		drm_warn(&odsy->drm, "no HEART flow control interrupt (%d): kernel port\n", virq);
 		return;
 	}
 	irq_set_affinity(virq, cpumask_of(odsy->fc_cpu));
 	ret = request_irq(virq, odsy_fc_hiwater, 0, "odyssey-fc", odsy);
 	if (ret) {
 		irq_domain_free_irqs(virq, 1);
-		drm_warn(&odsy->drm, "HEART flow control interrupt %d: %d, low water poll\n", virq, ret);
+		drm_warn(&odsy->drm, "HEART flow control interrupt %d: %d, kernel port\n", virq, ret);
 		return;
 	}
 	odsy->fc_virq = virq;
@@ -549,6 +549,14 @@ int odsy_hw_init(struct odsy_device *odsy)
 		odsy_fc_attach(odsy);
 		if (odsy_fc_irq_on)
 			odsy_fc_irq_init(odsy);
+		/*
+		 * attached without the high-water interrupt HEART lost user port
+		 * words (X glyph rows, then a stopped board): the kernel port
+		 */
+		if (!odsy->fc_virq) {
+			odsy_fc_detach(odsy);
+			odsy->fc = false;
+		}
 	}
 	return 0;
 }
