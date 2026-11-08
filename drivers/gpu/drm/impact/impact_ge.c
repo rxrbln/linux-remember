@@ -926,6 +926,14 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	r.sub[SQS_GE_N] = ge11->size / 12;
 	/* gfx_flow_credit_tnum_get: 0x18 + the pipe, CPU 0 [S] */
 	r.sub[SQS_TOKEN] = 0x18 << 3;
+	/*
+	 * MgrasInitialize: 0x40070 = 0x1000 | masterid << 8 | tnum << 3 [S];
+	 * masterid = HEART status & 0xf as heart_startup keeps it [S]: the
+	 * board's credit returns go to that widget (the stub's 0 lost them)
+	 */
+	r.sub[SQS_FCINIT] = 0x1000 | (impact_heart_rd(0x80) & 0xf) << 8 | r.sub[SQS_TOKEN];
+	drm_info(&p->drm, "flow control credit returns to widget %llu (0x40070 = %#llx)\n",
+		 (r.sub[SQS_FCINIT] >> 8) & 0xf, r.sub[SQS_FCINIT]);
 	if (impact_sq_check(&r)) {
 		drm_err(&p->drm, "IRIX table %s (ref %s) does not fit the microcode files; 3D disabled\n",
 			r.tab->config, r.tab->ref);

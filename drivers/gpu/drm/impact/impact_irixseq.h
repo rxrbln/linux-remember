@@ -50,6 +50,7 @@ enum impact_sq_sub {
 	SQS_TOKEN,
 	SQS_CREDIT,
 	SQS_COUNT,
+	SQS_FCINIT,
 	SQS_NR
 };
 
@@ -377,7 +378,7 @@ static const struct impact_sq impact_irixseq_octane_mxi_hw[] = {
 	{ SQ_HRMW, 8, SQS_NONE, 0, 0x40, 0x100ull, 0xffffffffffffffffull, -1, 0, "gfx_flow_pipe_head_init: FC mode & 0xfff | 0x100 for CPU 0 (model read 0x0)" },
 	{ SQ_W, 4, SQS_NONE, 0, 0x40068, 0x0ull, 0x0ull, -1, 0, NULL },
 	{ SQ_W, 4, SQS_NONE, 0, 0x40078, 0x64ull, 0x0ull, -1, 0, NULL },
-	{ SQ_W, 4, SQS_NONE, 0, 0x40070, 0x10c0ull, 0x0ull, -1, 0, NULL },
+	{ SQ_W, 4, SQS_FCINIT, 0, 0x40070, 0x10c0ull, 0x0ull, -1, 0, "MgrasInitialize: 0x1000 | HEART widget ID << 8 | tnum << 3 (model masterid 0: 0x10c0)" },
 	{ SQ_MARK, 0, SQS_NONE, 0, 0x0, 0x0ull, 0x0ull, -1, 0, "phase: GFX_DOWNLOAD hq3" },
 	{ SQ_HQ_IMAGE_W, 4, SQS_COUNT, 0, 0x50000, 0x1400ull, 0x0ull, -1, 0, "MgrasDownloadHQ3Ucode: 5120 words of hq3_revB_HQ4.bin" },
 	{ SQ_HQ_IMAGE_R, 4, SQS_COUNT, 0, 0x50000, 0x1400ull, 0x0ull, -1, 0, "MgrasDownloadHQ3Ucode: 5120 reads compared under 0xffffff (board answer; model: the written words)" },
@@ -836,7 +837,7 @@ static const struct impact_sq impact_irixseq_octane_esi_c3[] = {
 	{ SQ_HRMW, 8, SQS_NONE, 0, 0x40, 0x100ull, 0xffffffffffffffffull, -1, 0, "gfx_flow_pipe_head_init: FC mode & 0xfff | 0x100 for CPU 0 (model read 0x0)" },
 	{ SQ_W, 4, SQS_NONE, 0, 0x40068, 0x0ull, 0x0ull, -1, 0, NULL },
 	{ SQ_W, 4, SQS_NONE, 0, 0x40078, 0x64ull, 0x0ull, -1, 0, NULL },
-	{ SQ_W, 4, SQS_NONE, 0, 0x40070, 0x10c0ull, 0x0ull, -1, 0, NULL },
+	{ SQ_W, 4, SQS_FCINIT, 0, 0x40070, 0x10c0ull, 0x0ull, -1, 0, "MgrasInitialize: 0x1000 | HEART widget ID << 8 | tnum << 3 (model masterid 0: 0x10c0)" },
 	{ SQ_MARK, 0, SQS_NONE, 0, 0x0, 0x0ull, 0x0ull, -1, 0, "phase: GFX_DOWNLOAD hq3" },
 	{ SQ_HQ_IMAGE_W, 4, SQS_COUNT, 0, 0x50000, 0x1400ull, 0x0ull, -1, 0, "MgrasDownloadHQ3Ucode: 5120 words of hq3_revB_HQ4.bin" },
 	{ SQ_HQ_IMAGE_R, 4, SQS_COUNT, 0, 0x50000, 0x1400ull, 0x0ull, -1, 0, "MgrasDownloadHQ3Ucode: 5120 reads compared under 0xffffff (board answer; model: the written words)" },
