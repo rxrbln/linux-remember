@@ -620,6 +620,50 @@ static u32 odsy_put(u32 *w, u32 n, const u32 *src, u32 cnt)
 	return n + cnt;
 }
 
+/*
+ * odsyInitDefaultHW at Xsgi's start (variants §5a step 6; x-scene for
+ * 1280x1024, T): GE and raster state, the drawable bracket and screen clip,
+ * then odsyClearPlanes of the main layer (colour 0, plane mask 0x00ff0ff0,
+ * select 3, w2 0x20406d50) and of the whole overlay byte (mask 0xff << 12,
+ * select 0xf, w2 0x20080080), each one full-screen quad.  The 503 words
+ * equal both traces with the set's bases and size; for the set our
+ * ConfigFb made (depth code 3).
+ */
+static const u32 odsy_idhw_state[] = {
+	0x20008003, 0x21008010, 0x22008000, 0x23008002, 0x2400800c, 0x2500800e, 0x27008000, 0x28008000,
+	0x290080d6, 0x2a0080e0, 0x2c0080ea, 0x2e008380, 0x2f008000, 0x30008000, 0x31008000, 0x32008000,
+	0x33008000, 0x34008000, 0x35008000, 0x310081e0,
+	0x9080bda2, 0x3f800000, 0x3f000000, 0xbf800000, 0x00000000, 0x4e000000, 0x40400000, 0x4e000000,
+	0x4d000000, 0, 0, 0, 0, 0, 0, 0, 0,
+	0x34008000,
+	0x9080bdc8, 0x3f800000, 0, 0, 0x3f000000, 0, 0x3f800000, 0, 0x3f000000, 0, 0, 0x3f800000,
+	0, 0, 0, 0, 0x3f800000,
+	0x34008010,
+	0x908091df, 0, 0, 0, 0x3f800000,
+	0x34008000,
+	0x00010845, 0, 0x000076ff,
+	0x00010452, 0x01ffffff,
+	0x00010841, 0, 0,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+	0x00010840, 0, 0,
+	0x00011c16, 0, 0, 0, 0, 0x03000000, 0, 0,
+	0x0001141b, 1, 0, 0, 0, 0,
+	0x00010405, 0x2000,
+	0x00013c38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0x0001203b, 0x1000, 0, 0x1000, 0, 0x1000, 0, 0x1000, 0,
+	0x00010415, 0xa,
+	0x0001084a, 0x80, 0x80,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+	0x00010424, 3,
+	0x00010443, 0x96, 0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
+	0x00010046, 0x00010046,
+	0x00010451, 1,
+	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
+	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
+};
+
 static u32 odsy_put_drawable(struct odsy_device *odsy, u32 *w, u32 n, u32 w2)
 {
 	w[n++] = 0x00011017;
@@ -642,13 +686,26 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 		return 0;
 	if (nr > ODSY_MAX_RECTS)
 		return -E2BIG;
-	w = kvmalloc_array(200 + 15 * (size_t)nr + 3, sizeof(u32), GFP_KERNEL);
+	w = kvmalloc_array(ARRAY_SIZE(odsy_idhw_state) + 200 + 15 * (size_t)nr + 3, sizeof(u32),
+			   GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
-	n = clip ? odsy_clip_reset(odsy, NULL, w) : 0;
+	/*
+	 * X's default GE and raster state and the scissor off (texture ref, T)
+	 * first: IRIX paints in the X context, here the last client's state
+	 */
+	n = odsy_put(w, 0, odsy_idhw_state, ARRAY_SIZE(odsy_idhw_state));
+	w[n++] = 0x0001081d;
+	w[n++] = 0xfff;
+	w[n++] = 0xfff;
+	if (clip)
+		n += odsy_clip_reset(odsy, NULL, w + n);
 	n = odsy_put(w, n, short_pre, ARRAY_SIZE(short_pre));
 	w[n++] = 0x00010404;
 	w[n++] = 0x00080000;
+	/* the integer vertex format of X's context, as odsyInitDefaultHW's DID clear */
+	w[n++] = 0x22008001;
+	w[n++] = 0x23008003;
 	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
 	w[n++] = CMD_SELECT;
 	w[n++] = 3;
@@ -878,49 +935,6 @@ static u32 odsy_put_bracket(u32 *w, u32 n, u32 base, u32 pitch, u32 w2)
 	return n;
 }
 
-/*
- * odsyInitDefaultHW at Xsgi's start (variants §5a step 6; x-scene for
- * 1280x1024, T): GE and raster state, the drawable bracket and screen clip,
- * then odsyClearPlanes of the main layer (colour 0, plane mask 0x00ff0ff0,
- * select 3, w2 0x20406d50) and of the whole overlay byte (mask 0xff << 12,
- * select 0xf, w2 0x20080080), each one full-screen quad.  The 503 words
- * equal both traces with the set's bases and size; for the set our
- * ConfigFb made (depth code 3).
- */
-static const u32 odsy_idhw_state[] = {
-	0x20008003, 0x21008010, 0x22008000, 0x23008002, 0x2400800c, 0x2500800e, 0x27008000, 0x28008000,
-	0x290080d6, 0x2a0080e0, 0x2c0080ea, 0x2e008380, 0x2f008000, 0x30008000, 0x31008000, 0x32008000,
-	0x33008000, 0x34008000, 0x35008000, 0x310081e0,
-	0x9080bda2, 0x3f800000, 0x3f000000, 0xbf800000, 0x00000000, 0x4e000000, 0x40400000, 0x4e000000,
-	0x4d000000, 0, 0, 0, 0, 0, 0, 0, 0,
-	0x34008000,
-	0x9080bdc8, 0x3f800000, 0, 0, 0x3f000000, 0, 0x3f800000, 0, 0x3f000000, 0, 0, 0x3f800000,
-	0, 0, 0, 0, 0x3f800000,
-	0x34008010,
-	0x908091df, 0, 0, 0, 0x3f800000,
-	0x34008000,
-	0x00010845, 0, 0x000076ff,
-	0x00010452, 0x01ffffff,
-	0x00010841, 0, 0,
-	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
-	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
-	0x00010840, 0, 0,
-	0x00011c16, 0, 0, 0, 0, 0x03000000, 0, 0,
-	0x0001141b, 1, 0, 0, 0, 0,
-	0x00010405, 0x2000,
-	0x00013c38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-	0x0001203b, 0x1000, 0, 0x1000, 0, 0x1000, 0, 0x1000, 0,
-	0x00010415, 0xa,
-	0x0001084a, 0x80, 0x80,
-	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
-	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
-	0x00010424, 3,
-	0x00010443, 0x96, 0x00010046, 0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa,
-	0x00010046, 0x00010046,
-	0x00010451, 1,
-	0x00010443, 0xfa, 0x00010046, 0x00010046, 0x00010019, 0x00010443, 0x96, 0x00010046,
-	0x00010046, 0x00010046, 0x00010046, 0x00010443, 0xfa, 0x00010046, 0x00010046,
-};
 
 /* a kernel batch on the user port with its token; the next client batch restores and selects */
 static int odsy_kernel_uport_batch(struct odsy_device *odsy, u32 *w, u32 n)
