@@ -921,8 +921,13 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	mutex_unlock(&odsy->submit_lock);
 	if (ret)
 		return ret;
+	/*
+	 * The DMA is queued: an interrupted wait would be restarted by the
+	 * caller and queue it again (X's SIGALRM every few ms on large
+	 * transfers spun forever); the hang watchdog bounds this wait.
+	 */
 	if (x->flags & ODYSSEY_XFER_FLAG_WAIT) {
-		ret = odsy_fence_wait(odsy, ODSY_PORT_KERNEL, x->fence >> 1, -1);
+		ret = odsy_fence_wait_kernel(odsy, ODSY_PORT_KERNEL, x->fence >> 1, -1);
 		if (!ret && dirn == ODYSSEY_XFER_TO_HOST)
 			dma_sync_sgtable_for_cpu(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
 	}
