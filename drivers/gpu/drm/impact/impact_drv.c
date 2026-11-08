@@ -565,6 +565,7 @@ static int impact_probe_hw(struct device *dev, const struct impact_chip *chip,
 	p->mmio = devm_ioremap(dev, phys, IMPACT_MMIO_SIZE);
 	if (!p->mmio)
 		return -ENOMEM;
+	impact_xio_setup(p);
 	impact_widget_save(p);
 	mutex_init(&p->hw_lock);
 	/*

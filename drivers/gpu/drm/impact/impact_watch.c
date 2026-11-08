@@ -74,6 +74,9 @@ static void impact_watch_state(void)
 			 READ_ONCE(b->op) ? READ_ONCE(b->op) : '-', 8 * READ_ONCE(b->size),
 			 READ_ONCE(b->off), w ? w : "no driver entry");
 	}
+	if (p && p->xio_be)
+		pr_emerg("impact-drm: watch: HEART widget error type %llx (bit 3 PIO read, 2 PIO write timeout)\n",
+			 impact_xio_err_type(p));
 	impact_mtrace_tail(24);
 }
 

@@ -231,6 +231,7 @@ struct impact_device {
 	bool fc_on;		/* HEART flow control attached for the user port */
 	bool flow_active;	/* after GFX_START: the FIFO writer's CPU stays attached */
 	int fc_cpu;		/* CPU the flow is attached for */
+	bool xio_be;		/* xio_timeout: the bus error report is installed */
 	u32 fc_credit;		/* credit count saved at detach (gfx_flow +0x1c) */
 	u32 fc_st32, fc_st64;	/* user port stores since the last fc_check */
 	u32 fc_kp;		/* kernel port stores since the last fc_check */
@@ -650,6 +651,8 @@ void impact_fc_attach(struct impact_device *p, int cpu);
 void impact_fc_detach(struct impact_device *p);
 void impact_fc_check(struct impact_device *p);
 void impact_fc_report(struct impact_device *p);
+void impact_xio_setup(struct impact_device *p);
+u64 impact_xio_err_type(struct impact_device *p);
 void impact_fc_resync(struct impact_device *p);
 void impact_flow_handover(struct impact_device *p, int cpu);
 extern bool impact_swap_token;

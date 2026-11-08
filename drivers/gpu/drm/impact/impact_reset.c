@@ -21,6 +21,7 @@
 
 #ifdef CONFIG_SGI_IP30
 #include <asm/sgi/heart.h>
+#include <asm/traps.h>
 #endif
 
 bool impact_ge_reset;
@@ -879,6 +880,86 @@ void impact_fc_resync(struct impact_device *p)
 }
 
 /*
+ * xio_timeout: HEART's XIO request timeout as IRIX heart_startup sets it
+ * (40000; 128 with kdebug) [S, heart.o 0x5dc..0x608 / 0x7bc..0x7c0]; Linux
+ * leaves the PROM's value.  A PIO read the widget does not answer then ends
+ * in a bus error (HEART returns an error response) instead of a stalled
+ * CPU.  xio_errmask adds heart_mlreset's widget error set-up [S, heart.o
+ * 0x4c8..0x568]: error mask 0, error type cleared (read, written back),
+ * error command word 0, error mask 0x3ff62c07 (PIO write timeout, LLP and
+ * crossbar errors; PIO read timeout is not in IRIX's mask): HEART's error
+ * interrupt then reports them (Linux: "HEART ATTACK", panic).
+ */
+static bool xio_timeout;
+module_param(xio_timeout, bool, 0444);
+MODULE_PARM_DESC(xio_timeout, "HEART XIO request timeout 40000 as IRIX heart_startup, so an unanswered PIO read is a bus error, not a stalled CPU; bus errors report the driver's last board access (default off)");
+static bool xio_errmask;
+module_param(xio_errmask, bool, 0444);
+MODULE_PARM_DESC(xio_errmask, "With xio_timeout: HEART widget error mask 0x3ff62c07 as IRIX heart_mlreset (PIO write timeouts, LLP and crossbar errors raise HEART's error interrupt) (default off)");
+
+#define HEART_WID_BASE		(IO_BASE | 0x18000000UL)
+#define HEART_WID_ERR_CMDWORD	0x44
+#define HEART_WID_REQ_TIMEOUT	0x2c
+#define HEART_WID_ERR_TYPE	0x60
+#define HEART_WID_ERR_MASK	0x68
+
+static void __iomem *impact_heart_wid(u32 off)
+{
+	return (void __iomem *)(HEART_WID_BASE + off);
+}
+
+static int impact_xio_be(struct pt_regs *regs, int is_fixup)
+{
+	unsigned int i;
+
+	pr_emerg("impact-drm: bus error at epc %pS, HEART widget error type %llx\n",
+		 (void *)regs->cp0_epc, heart_read(impact_heart_wid(HEART_WID_ERR_TYPE)));
+	for (i = 0; i < IMPACT_BC_CPUS && i < nr_cpu_ids; i++)
+		pr_emerg("impact-drm: cpu %u last board access %c%u 0x%06x in %s\n", i,
+			 impact_bc[i].op ? impact_bc[i].op : '-', 8 * impact_bc[i].size,
+			 impact_bc[i].off, impact_bc[i].where ? impact_bc[i].where : "no driver entry");
+	return is_fixup ? MIPS_BE_FIXUP : MIPS_BE_FATAL;
+}
+
+/* the bus error report goes with the device (probe failure, unbind) */
+static void impact_xio_release(void *data)
+{
+	struct impact_device *p = data;
+
+	if (p->xio_be)
+		mips_set_be_handler(NULL);
+	p->xio_be = false;
+}
+
+void impact_xio_setup(struct impact_device *p)
+{
+	u64 et;
+
+	if (!xio_timeout || !p->chip->xio)
+		return;
+	if (xio_errmask) {
+		heart_write(0, impact_heart_wid(HEART_WID_ERR_MASK));
+		et = heart_read(impact_heart_wid(HEART_WID_ERR_TYPE));
+		heart_write(et, impact_heart_wid(HEART_WID_ERR_TYPE));
+		__raw_writel(0, impact_heart_wid(HEART_WID_ERR_CMDWORD));
+		heart_write(0x3ff62c07, impact_heart_wid(HEART_WID_ERR_MASK));
+		dev_info(p->dev, "HEART widget error type %llx cleared, error mask 0x3ff62c07\n", et);
+	}
+	__raw_writel(40000, impact_heart_wid(HEART_WID_REQ_TIMEOUT));
+	dev_info(p->dev, "HEART XIO request timeout 40000 (IRIX heart_startup)\n");
+	if (devm_add_action_or_reset(p->dev, impact_xio_release, p))
+		return;
+	mips_set_be_handler(impact_xio_be);
+	p->xio_be = true;
+}
+
+/* the lock-up watch: HEART's widget error type (read by IRIX heart_mlreset) */
+u64 impact_xio_err_type(struct impact_device *p)
+{
+	return p->xio_be ? heart_read(impact_heart_wid(HEART_WID_ERR_TYPE)) : 0;
+}
+
+/*
  * Lock-up report: HEART status bits 12 + pipe = credits out (polled by
  * mgras_hq4_hiwater_intr [S]) and both CPUs' credit counts; HEART reads only
  */
@@ -912,6 +993,15 @@ void impact_fc_detach(struct impact_device *p)
 #else
 void impact_fc_resync(struct impact_device *p)
 {
+}
+
+void impact_xio_setup(struct impact_device *p)
+{
+}
+
+u64 impact_xio_err_type(struct impact_device *p)
+{
+	return 0;
 }
 
 void impact_fc_report(struct impact_device *p)
