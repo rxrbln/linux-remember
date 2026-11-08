@@ -484,7 +484,7 @@ static int odsy_dma_contig(struct odsy_device *odsy, const struct odsy_xfer_desc
 		odsy_dma_op_free(odsy, op);
 		return ret;
 	}
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	ret = odsy_dma_queue(odsy, op);
 	if (!ret)
 		*seq = op->seq;
@@ -886,7 +886,11 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	op->host = hobj;
 	op->board = bobj;
 	dma_sync_sgtable_for_device(drm->dev, h.sgt, DMA_BIDIRECTIONAL);
-	mutex_lock(&odsy->submit_lock);
+	ret = odsy_board_lock(odsy, file);
+	if (ret) {
+		odsy_dma_op_free(odsy, op);
+		return ret;
+	}
 	odsy_dma_retire(odsy);
 	/*
 	 * The ports run independently: the user batches using the object

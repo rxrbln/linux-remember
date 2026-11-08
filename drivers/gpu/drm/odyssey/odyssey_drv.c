@@ -82,6 +82,9 @@ static int odsy_ioctl_getparam(struct drm_device *drm, void *data, struct drm_fi
 	case ODYSSEY_PARAM_FC_CPU:
 		a->value = odsy->fc ? odsy->fc_cpu : ~0ull;
 		break;
+	case ODYSSEY_PARAM_SUBMIT_FLAGS:
+		a->value = ODYSSEY_SUBMIT_FLAG_RESTORE | ODYSSEY_SUBMIT_FLAG_MARK | ODYSSEY_SUBMIT_FLAG_HOLD;
+		break;
 	case ODYSSEY_PARAM_DUAL_CHANNEL:
 		/* the DCD option board is not supported */
 		a->value = 0;
@@ -133,6 +136,9 @@ static void odsy_postclose(struct drm_device *drm, struct drm_file *file)
 	struct odsy_device *odsy = to_odsy(drm);
 
 	odsy_swaps_cancel(odsy, file);
+	mutex_lock(&odsy->submit_lock);
+	odsy_hold_release(odsy, file);
+	mutex_unlock(&odsy->submit_lock);
 	odsy_dma_kick(odsy);
 	odsy_file_ctx_fini(odsy, of);
 	mutex_destroy(&of->lock);

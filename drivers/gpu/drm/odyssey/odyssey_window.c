@@ -207,7 +207,7 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 	bo->base.funcs = &odsy_board_funcs;
 	drm_gem_private_object_init(&odsy->drm, &bo->base, PAGE_SIZE);
 	/* its DID over the window rectangle until X sends the visible part */
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	list_add_tail(&win->node, &odsy->windows);
 	if (win->did != ODSY_ROOT_DID) {
 		struct drm_odyssey_rect tmp;
@@ -255,7 +255,7 @@ static void odsy_window_work(struct work_struct *work)
 	list_splice_init(&odsy->windows_dead, &dead);
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
 	list_for_each_entry_safe(win, tmp, &dead, dead) {
-		mutex_lock(&odsy->submit_lock);
+		odsy_board_lock(odsy, NULL);
 		list_del(&win->node);
 		if (win->did != ODSY_ROOT_DID) {
 			rc = odsy_win_rects(win, &r, &nr);
@@ -310,7 +310,7 @@ int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file
 			goto out;
 		}
 	}
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	{
 		struct drm_odyssey_rect otmp;
 		const struct drm_odyssey_rect *old;
@@ -1010,7 +1010,7 @@ void odsy_init_default_hw(struct odsy_device *odsy)
 	n = odsy_put(w, n, odsy_flush, ARRAY_SIZE(odsy_flush));
 	n = odsy_put_bracket(w, n, odsy->ovl_base, odsy->scan_pitch16, 0x20080080);
 	n = odsy_put_quad(w, n, wd, ht);
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	ret = n + 3 <= IDHW_WORDS ? odsy_kernel_uport_batch(odsy, w, n) : -E2BIG;
 	mutex_unlock(&odsy->submit_lock);
 	kvfree(w);
@@ -1024,7 +1024,7 @@ void odsy_did_clear_screen(struct odsy_device *odsy)
 {
 	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
 
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID, true))
 		drm_warn(&odsy->drm, "DID plane clear failed\n");
 	mutex_unlock(&odsy->submit_lock);
@@ -1035,7 +1035,7 @@ void odsy_root_did_clear(struct odsy_device *odsy)
 {
 	struct drm_odyssey_rect all = { 0, 0, odsy->prom_w, odsy->prom_h };
 
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	if (odsy_did_paint(odsy, &all, 1, ODSY_ROOT_DID, false))
 		drm_warn(&odsy->drm, "root DID clear failed\n");
 	mutex_unlock(&odsy->submit_lock);
@@ -1174,7 +1174,7 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 		goto err_event;
 
 	/* the toggle waits for this token: it follows the window's last batch */
-	mutex_lock(&odsy->submit_lock);
+	odsy_board_lock(odsy, NULL);
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	ret = win->swap ? -EBUSY : 0;
 	if (!ret)

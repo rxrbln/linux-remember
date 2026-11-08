@@ -311,7 +311,8 @@ struct odsy_device {
 	int virq[ODSY_NIRQ];
 	u32 int34, int1044;		/* shadows for odsyDisableInterrupts */
 	atomic_t retraces;
-	wait_queue_head_t fence_wq;
+	wait_queue_head_t fence_wq;	/* fences, board stop, pixel transfer close */
+	struct drm_file *pix_hold;	/* SUBMIT_FLAG_HOLD: this file's pixel transfer is open */
 
 	struct mutex hw_lock;		/* DBE port, kernel port */
 	struct mutex submit_lock;	/* user port, fences, contexts */
@@ -521,6 +522,8 @@ void odsy_window_fini(struct odsy_device *odsy);
 int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 		       struct drm_odyssey_gem_create *a);
 void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo);
+int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file);
+void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file);
 int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
 		u32 m, bool force);
 void odsy_select_invalidate(struct odsy_device *odsy);

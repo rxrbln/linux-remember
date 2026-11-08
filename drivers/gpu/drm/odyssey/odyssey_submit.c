@@ -193,6 +193,48 @@ static int odsy_lookup_drawable(struct drm_file *file, u32 handle, struct odsy_b
  * One user port submission: after the kernel port work before it (port
  * order unknown), followed by its fence token; buf has 3 spare words.
  */
+/*
+ * submit_lock for a writer of command streams: a pixel transfer of another
+ * file (SUBMIT_FLAG_HOLD up to its closing SUBMIT) runs as one unit, its
+ * pixel program state, DMA and end without other contexts' batches or
+ * kernel streams between (they hung the board: piglit fbo-nodepth-test,
+ * an X fill between texture upload state and end).  file NULL: kernel
+ * work, which waits uninterruptibly.  A hold open for 2 s is broken.
+ */
+int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file)
+{
+	long t;
+
+	mutex_lock(&odsy->submit_lock);
+	while (odsy->pix_hold && odsy->pix_hold != file && !READ_ONCE(odsy->dead)) {
+		mutex_unlock(&odsy->submit_lock);
+		if (file)
+			t = wait_event_interruptible_timeout(odsy->fence_wq,
+				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead), 2 * HZ);
+		else
+			t = wait_event_timeout(odsy->fence_wq,
+				!READ_ONCE(odsy->pix_hold) || READ_ONCE(odsy->dead), 2 * HZ);
+		if (t < 0)
+			return t;
+		mutex_lock(&odsy->submit_lock);
+		if (!t && odsy->pix_hold && odsy->pix_hold != file) {
+			drm_err_ratelimited(&odsy->drm, "pixel transfer of client %llu open for 2 s: released\n",
+					    odsy->pix_hold->client_id);
+			odsy->pix_hold = NULL;
+		}
+	}
+	return 0;
+}
+
+/* the holder's transfer is closed (or the file gone): the others continue */
+void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file)
+{
+	if (odsy->pix_hold == file) {
+		odsy->pix_hold = NULL;
+		wake_up_all(&odsy->fence_wq);
+	}
+}
+
 static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seqp)
 {
 	u64 seq;
@@ -241,7 +283,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		return odsy_trace_mark(odsy, file, a->cmds, a->ndw);
 	}
 	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
-	    a->flags & ~ODYSSEY_SUBMIT_FLAG_RESTORE || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
+	    a->flags & ~(ODYSSEY_SUBMIT_FLAG_RESTORE | ODYSSEY_SUBMIT_FLAG_HOLD) || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
 	    a->buffers & ~0xfu)
 		return -EINVAL;
 	ret = odsy_lookup_drawable(file, a->draw_window, &draw);
@@ -305,7 +347,11 @@ retry:
 		}
 	}
 
-	mutex_lock(&odsy->submit_lock);
+	ret = odsy_board_lock(odsy, file);
+	if (ret) {
+		mutex_unlock(&of->lock);
+		goto out;
+	}
 	odsy->trace_ctx = ctx ? ctx->id : 0;
 	odsy->trace_client = file->client_id;
 	ctx_switch = odsy->cur_ctx != (ctx ? ctx->id : 0);
@@ -373,6 +419,11 @@ retry:
 	odsy_stat(odsy, ODSY_ST_SUBMIT, 1);
 	odsy_stat(odsy, ODSY_ST_SUBMIT_DW, a->ndw);
 out_unlock:
+	/* a failed batch opens no transfer */
+	if (!ret && a->flags & ODYSSEY_SUBMIT_FLAG_HOLD)
+		odsy->pix_hold = file;
+	else
+		odsy_hold_release(odsy, file);
 	odsy->trace_ctx = 0;
 	odsy->trace_client = 0;
 	mutex_unlock(&odsy->submit_lock);

@@ -62,6 +62,8 @@ extern "C" {
  * control.
  */
 #define ODYSSEY_PARAM_FC_CPU		0x08
+/* the ODYSSEY_SUBMIT_FLAG_* the kernel takes (no parameter: RESTORE, MARK) */
+#define ODYSSEY_PARAM_SUBMIT_FLAGS	0x09
 
 struct drm_odyssey_getparam {
 	__u32 param;
@@ -166,6 +168,13 @@ struct drm_odyssey_ctx_destroy {
  * Rejected unless the trace is on.
  */
 #define ODYSSEY_SUBMIT_FLAG_MARK	0x2
+/*
+ * The batch ends inside a pixel transfer (pixel program state before a
+ * TO_BOARD/TO_HOST XFER): until this file's next SUBMIT without the flag
+ * no other client's batches, transfers or kernel streams run (another
+ * context inside the pixel program hangs the board).
+ */
+#define ODYSSEY_SUBMIT_FLAG_HOLD	0x4
 
 /*
  * Logical draw buffers (SetDrawBuffer request m); the kernel maps them to
