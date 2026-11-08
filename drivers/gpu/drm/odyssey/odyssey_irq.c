@@ -32,7 +32,7 @@ static void odsy_irq_disable(struct odsy_device *odsy)
 	odsy_wr(odsy, ODSY_FLAGS_DIS, 0xffffffff);
 }
 
-static void odsy_stop(struct odsy_device *odsy, const char *why, u32 a, u32 b)
+void odsy_board_stop(struct odsy_device *odsy, const char *why, u32 a, u32 b)
 {
 	if (!READ_ONCE(odsy->dead))
 		drm_err(&odsy->drm, "%s (%08x %08x): board stopped\n", why, a, b);
@@ -49,7 +49,7 @@ static irqreturn_t odsy_irq_error(int irq, void *arg)
 	if (st & 0x100)
 		drm_err_ratelimited(&odsy->drm, "Xtalk response time-out (status %08x cmd %08x)\n", st, cmd);
 	else if (st & 0x80)
-		odsy_stop(odsy, "Xtalk address error", st, cmd);
+		odsy_board_stop(odsy, "Xtalk address error", st, cmd);
 	else if (st & 0x40)
 		drm_err_ratelimited(&odsy->drm, "Xtalk packet format error (status %08x cmd %08x)\n", st, cmd);
 	else
@@ -65,7 +65,7 @@ static irqreturn_t odsy_irq_flag(int irq, void *arg)
 	u32 st = odsy_rd(odsy, ODSY_FLAGS), en = odsy_rd(odsy, ODSY_FLAGS_MASK);
 
 	if (st & ODSY_FLAGS_FATAL) {
-		odsy_stop(odsy, "fatal board flag", st, en);
+		odsy_board_stop(odsy, "fatal board flag", st, en);
 		disable_irq_nosync(irq);
 		return IRQ_HANDLED;
 	}
@@ -180,6 +180,13 @@ err:
 	return ret;
 }
 #else
+void odsy_board_stop(struct odsy_device *odsy, const char *why, u32 a, u32 b)
+{
+	if (!READ_ONCE(odsy->dead))
+		drm_err(&odsy->drm, "%s (%08x %08x): board stopped\n", why, a, b);
+	WRITE_ONCE(odsy->dead, true);
+}
+
 int odsy_irq_init(struct odsy_device *odsy)
 {
 	return -ENODEV;

@@ -275,9 +275,36 @@ bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq)
 	return READ_ONCE(odsy->retired[port]) >= seq;
 }
 
+static unsigned int odsy_hang_timeout = 15;
+module_param_named(hang_timeout, odsy_hang_timeout, uint, 0644);
+MODULE_PARM_DESC(hang_timeout, "Seconds a fence may stay unreached before the board counts as hung and every waiter fails (default 15, 0: wait forever)");
+
+static void odsy_fc_detach(struct odsy_device *odsy);
+
 /*
- * timeout_ns < 0 waits without a limit (a warning every 5 s), interruptible
- * unless intr is false; the KMS upload waits uninterruptibly with a limit.
+ * A hung pipe as IRIX's FIFO watchdog sees it (odsyFifoTimeout, 0x5dc
+ * ticks): the board is stopped (odsy_teardown: no further work, interrupts
+ * and flow control off) and every waiter fails, so no client stays blocked;
+ * a new X server and module load re-initialize it (3D reference 12l).
+ */
+static void odsy_board_hung(struct odsy_device *odsy, enum odsy_port port, u64 seq)
+{
+	if (!READ_ONCE(odsy->dead)) {
+		drm_err(&odsy->drm, "%s port fence %llu not reached for %u s: flags %08x status0 %08x +0x106c %08x\n",
+			port == ODSY_PORT_KERNEL ? "kernel" : "user", seq, odsy_hang_timeout,
+			odsy_rd(odsy, ODSY_FLAGS), odsy_rd(odsy, ODSY_STATUS0), odsy_rd(odsy, ODSY_STRAP));
+		if (odsy->fc)
+			odsy_fc_detach(odsy);
+	}
+	odsy_board_stop(odsy, "board hung", seq, odsy_hang_timeout);
+	wake_up_all(&odsy->fence_wq);
+	wake_up_all(&odsy->swap_wq);
+}
+
+/*
+ * timeout_ns < 0 waits without a limit (a warning every 5 s, the board
+ * counts as hung after hang_timeout), interruptible unless intr is false;
+ * the KMS upload waits uninterruptibly with a limit.
  */
 static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 seq,
 			     s64 timeout_ns, bool intr)
@@ -293,6 +320,11 @@ static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 
 			return -EIO;
 		if (timeout_ns >= 0 && ktime_after(ktime_get(), end))
 			return -ETIMEDOUT;
+		if (timeout_ns < 0 && odsy_hang_timeout &&
+		    ktime_ms_delta(ktime_get(), start) >= odsy_hang_timeout * 1000LL) {
+			odsy_board_hung(odsy, port, seq);
+			return -EIO;
+		}
 		if (timeout_ns < 0 && ktime_after(ktime_get(), warn)) {
 			drm_warn(&odsy->drm, "%s port fence %llu not reached for %lld s (slot %04x)\n",
 				 port == ODSY_PORT_KERNEL ? "kernel" : "user", seq,

@@ -479,6 +479,7 @@ void odsy_load_gamma(struct odsy_device *odsy, struct drm_property_blob *blob);
 /* odyssey_irq.c */
 int odsy_irq_init(struct odsy_device *odsy);
 void odsy_irq_fini(struct odsy_device *odsy);
+void odsy_board_stop(struct odsy_device *odsy, const char *why, u32 a, u32 b);
 
 /* odyssey_gem.c */
 extern const struct drm_gem_object_funcs odsy_board_funcs;
