@@ -564,6 +564,10 @@ static int impact_restore_window(struct impact_device *p)
 	return impact_fifo_write(p, w, ARRAY_SIZE(w));
 }
 
+static bool ctx_window_always;
+module_param(ctx_window_always, bool, 0644);
+MODULE_PARM_DESC(ctx_window_always, "Send a GL context's window record and window state at every switch-in, also between unchanged windows (IRIX: only after a change) (default off)");
+
 /* Key and bank not shown of a pane: a window bank pair of a DID or a pbuffer pair */
 static u32 impact_pane(struct impact_device *p, const struct impact_bo *bo, struct impact_pane_key *k)
 {
@@ -611,6 +615,24 @@ static void impact_ge_window_words(struct impact_device *p, struct impact_ctx *c
 		impact_did_window_words(p, k[0].did, win);
 	if (rbo != bo)
 		impact_pane_read_words(p, rbo, &win[13], &win[14]);
+}
+
+/*
+ * The context's panes are those of its last window load (no DID change or
+ * swap since): IRIX validates clip and banks only after a change, so a
+ * switch-in between unchanged windows carries flag 0 and no window words
+ * (GL <-> GL, scene-ext context*-again) or only the X registers after the X
+ * server (0x08000000, xgl-1ge) [T]
+ */
+static bool impact_ge_panes_loaded(struct impact_device *p, struct impact_ctx *ctx)
+{
+	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
+	struct impact_bo *rbo = ctx->bound_read ? to_impact_bo(ctx->bound_read) : bo;
+	struct impact_pane_key k[2];
+
+	impact_pane(p, bo, &k[0]);
+	impact_pane(p, rbo, &k[1]);
+	return impact_pane_same(&ctx->win[0], &k[0]) && impact_pane_same(&ctx->win[1], &k[1]);
 }
 
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
@@ -701,7 +723,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	struct impact_ctx *ctx = NULL;
 	struct impact_job *job = NULL;
 	u32 *buf = NULL, i;
-	bool switched;
+	bool switched, fresh = false;
 	int ret;
 
 	if (!args->ndw || args->ndw > IMPACT_SUBMIT_MAX_DW || args->nr_bos > IMPACT_MAX_BOS ||
@@ -799,8 +821,11 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	switched = false;
 	if (ctx && ps.ge) {
 		switched = !impact_ge_is_current(p, ctx->slot);
+		/* panes unchanged since the context's last window load: its GE context holds them */
+		fresh = switched && (ctx_window_always || !test_bit(ctx->slot, &p->ge.started) ||
+				     !impact_ge_panes_loaded(p, ctx));
 		/* MgrasValidateClip / MgrasValidateBanks: a GL context's record words before its switch-in */
-		if (switched && p->chip->xio && !test_bit(ctx->slot, &p->ge.x_slots)) {
+		if (fresh && p->chip->xio && !test_bit(ctx->slot, &p->ge.x_slots)) {
 			struct impact_pane_key k[2];
 			u32 win[15], back[2];
 
@@ -825,7 +850,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 					 ps.sel[i].flags & IMPACT_SUBMIT_BO_WRITE);
 	}
 	if (!ret && !ps.master)
-		ret = ctx && ps.ge ? impact_ge_window(p, ctx, switched) : impact_restore_window(p);
+		ret = ctx && ps.ge ? impact_ge_window(p, ctx, fresh) : impact_restore_window(p);
 	ps.ctx = ctx && ps.ge ? ctx : NULL;
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
