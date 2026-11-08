@@ -263,11 +263,12 @@ int impact_wait_dma_done(struct impact_device *p)
 	 * IRIX's bounds: RE sync 2 s, RSS idle 3 s (display ref §6.3 [S]).  The RE sync
 	 * (bit 0) poll is the fbdev one; IRIX has it only in its GL read-DMA set-up and
 	 * nothing sets it after a board reset: skipped then (3D §3.3.2.1 [S]).
+	 * No RE status (RSS 0x578) read: MgrasWaitForRSSIdle uses status 0x20000 only [S];
+	 * an RSS read beside running GE work stalled the CPU's PIO (board 2026-11-08).
 	 */
 	return imp_poll(p, c->dmabusy, IMPACT_DMA_IDLE_MASK(p), 0, "DMA busy") ?:
 	       (p->was_reset ? 0 : imp_poll_us(p, c->status, 1, 1, 2000000, "status bit 0")) ?:
-	       imp_poll_us(p, c->status, 2, 2, 3000000, "RSS idle") ?:
-	       imp_poll(p, c->rss + RSS_RESTATUS, 0x100, 0x100, "RE status");
+	       imp_poll_us(p, c->status, 2, 2, 3000000, "RSS idle");
 }
 
 /* fbdev impact_wait_dma_ready */
@@ -294,8 +295,7 @@ static bool __impact_is_idle(struct impact_device *p, u32 (*rd)(struct impact_de
 
 	return !(rd(p, c->fifostatus) & c->cnt_mask) &&
 	       !(rd(p, c->dmabusy) & IMPACT_DMA_IDLE_MASK(p)) &&
-	       (rd(p, c->status) & sync) == sync &&
-	       (rd(p, c->rss + RSS_RESTATUS) & 0x100);
+	       (rd(p, c->status) & sync) == sync;
 }
 
 bool impact_is_idle(struct impact_device *p)
@@ -440,9 +440,8 @@ static bool impact_idle_poll(struct impact_device *p)
 	if (done && !stuck)
 		impact_fc_check(p);
 	if (stuck) {
-		drm_err(&p->drm, "fence %llu: board busy for 3 s (status %08x RE %08x fifo %08x dma %08x)\n",
+		drm_err(&p->drm, "fence %llu: board busy for 3 s (status %08x fifo %08x dma %08x)\n",
 			p->seq_retired, imp_rd32_untraced(p, p->chip->status),
-			imp_rd32_untraced(p, p->chip->rss + RSS_RESTATUS),
 			imp_rd32_untraced(p, p->chip->fifostatus), imp_rd32_untraced(p, p->chip->dmabusy));
 		p->hung = true;
 	}
