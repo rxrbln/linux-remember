@@ -50,6 +50,20 @@ struct impact_did_ev {
 
 static void impact_did_set_mode(struct impact_device *p, u32 did, u32 mode);
 
+/* MgrasInitXMAP's form [S]: DCB credits, index, mode word, no readiness poll */
+static void impact_did_init_mode(struct impact_device *p, u32 did, u32 mode)
+{
+	const struct impact_chip *c = p->chip;
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	if (!impact_dcb_wait(p, 6)) {
+		imp_wr8(p, c->xmap + IMP_XMAP_INDEX, (did & 0x1f) << 2);
+		imp_wr32(p, c->xmap + (did < 32 ? IMP_XMAP_MAIN_MODE : IMP_XMAP_OVL_MODE), mode & ~BIT(30));
+	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+}
+
 void impact_did_init(struct impact_device *p)
 {
 	/* traced on HQ4 only; the Indigo2 keeps the screen DID */
@@ -57,7 +71,7 @@ void impact_did_init(struct impact_device *p)
 	p->did_frame[0] = 0x500;
 	p->did_frame[1] = 0x93e;
 	if (p->chip->xmap_mode && screen_mode) {
-		impact_did_set_mode(p, 0, screen_mode);
+		impact_did_init_mode(p, 0, screen_mode);
 		p->did0_mode = screen_mode;
 	}
 	/* the PROM's screen mode is taken to be the fbdev value [I] */
@@ -386,16 +400,16 @@ int impact_did_update(struct impact_device *p)
 	}
 	frame[p->height] = 0xffff;
 
-	impact_vc3_load(p, base, lists, used);
-	impact_vc3_load(p, p->did_frame[0], frame, p->height + 1);
-	p->did_half = half;
-
+	/* IRIX order: RRM_LoadDisplayMode before vc3LoadDIDTable, a DID shows only with its mode [S] */
 	for (d = 1; d <= p->num_dids; d++) {
 		if (p->did[d].nr_rects && !(p->did_moded & BIT(d))) {
 			impact_did_set_mode(p, d, p->did[d].mode ? p->did[d].mode : p->did_mode);
 			p->did_moded |= BIT(d);
 		}
 	}
+	impact_vc3_load(p, base, lists, used);
+	impact_vc3_load(p, p->did_frame[0], frame, p->height + 1);
+	p->did_half = half;
 out:
 	if (ret == -ENOSPC)
 		dev_warn_ratelimited(p->dev, "DID line tables: %u rectangles exceed VC3 SRAM\n", nrect);
