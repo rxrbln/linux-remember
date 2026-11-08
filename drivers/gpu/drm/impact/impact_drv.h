@@ -338,6 +338,8 @@ struct impact_ctx {
 	struct drm_gem_object *bound;		/* drawn object */
 	struct drm_gem_object *bound_read;	/* read object, NULL: the drawn one */
 	struct impact_pane_key win[2];		/* draw, read pane loaded */
+	u32 win_sent[18];			/* its register list values and 0xe43c words */
+	bool win_sent_ok;
 	struct impact_eram eram[IMPACT_ERAM_RES];
 };
 

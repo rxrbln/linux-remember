@@ -683,6 +683,17 @@ static bool impact_ge_panes_loaded(struct impact_device *p, struct impact_ctx *c
 	return impact_pane_same(&ctx->win[0], &k[0]) && impact_pane_same(&ctx->win[1], &k[1]);
 }
 
+/*
+ * IRIX sends MakeCurrent's register list (RSS 0x112 = 4 among it) and the
+ * clip token only when the window changed; a swap of an unchanged window
+ * only revalidates the banks (MgrasValidateBanks 0x9808 [S]).  Resending the
+ * list per swap reset the GE's blend state (texfmt on the board: blending
+ * only in frame 0).  win_full_always=1 keeps the full window stream.
+ */
+static bool win_full_always;
+module_param(win_full_always, bool, 0644);
+MODULE_PARM_DESC(win_full_always, "Send the whole window state after every swap, not only the banks of an unchanged window (default off)");
+
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched)
 {
 	struct impact_bo *bo = ctx->bound ? to_impact_bo(ctx->bound) : NULL;
@@ -729,12 +740,25 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	if (rbo != bo)
 		impact_pane_read_words(p, rbo, &s[n + 13], &s[n + 14]);
 	n += 15;
-	ret = impact_fifo_stream(p, s, n);
-	if (ret)
-		return ret;
-	/* glFlush (3D §4.7): the HQ4 flags register; the HQ3 table has none */
-	if (p->chip->flags)
-		imp_wr32(p, p->chip->flags, 0x00100000);
+	/* the window words: register list values (w, h) and the 0xe43c block */
+	{
+		u32 cur[18] = { max(w, 1u) - 1, max(h, 1u) - 1, s[13] };
+		bool same;
+
+		memcpy(&cur[3], &s[n - 15], 15 * sizeof(u32));
+		same = !switched && !win_full_always && ctx->win_sent_ok &&
+		       !memcmp(cur, ctx->win_sent, sizeof(cur));
+		memcpy(ctx->win_sent, cur, sizeof(cur));
+		ctx->win_sent_ok = true;
+		if (!same) {
+			ret = impact_fifo_stream(p, s, n);
+			if (ret)
+				return ret;
+			/* glFlush (3D §4.7): the HQ4 flags register; the HQ3 table has none */
+			if (p->chip->flags)
+				imp_wr32(p, p->chip->flags, 0x00100000);
+		}
+	}
 
 	i = 0;
 	s[i++] = 0x00009808;
