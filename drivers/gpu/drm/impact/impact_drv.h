@@ -661,6 +661,7 @@ u64 impact_xio_err_type(struct impact_device *p);
 void impact_fc_resync(struct impact_device *p);
 void impact_flow_handover(struct impact_device *p, int cpu);
 extern bool impact_swap_token;
+extern bool impact_ctx_free_idle;
 void impact_swap_token_done(struct impact_device *p);
 void impact_swap_token_init(struct impact_device *p);
 int impact_raster_init(struct impact_device *p, bool board);

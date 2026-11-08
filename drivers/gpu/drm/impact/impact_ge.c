@@ -1625,11 +1625,27 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 	return 0;
 }
 
+/*
+ * MgrasDestroyDDRN 0x2f50..0x30d4 [S]: a dying context the board still holds
+ * (board+0x1a8) is switched out first: flow attach, 0x40070 tnum, 0x40068 =
+ * 0, MgrasCtxsw(board, idle context board+0x1b8, dying) [S: a1 restored,
+ * a2 saved, 0x7b00..0x7f20], flow detach; only then MgrasGlContextFree
+ * returns the slot.  Off: the slot stays loaded (current_stale) and the next
+ * context may get it.
+ */
+bool impact_ctx_free_idle;
+module_param_named(ctx_free_idle, impact_ctx_free_idle, bool, 0644);
+MODULE_PARM_DESC(ctx_free_idle, "A destroyed GE context the board still holds is switched out to the idle context before its slot is freed, as IRIX MgrasDestroyDDRN (default off)");
+
 static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 {
 	int i;
 
 	impact_hw_lock(p);
+	if (impact_ctx_free_idle && p->chip->xio && p->ge.ge_loaded && ctx->slot &&
+	    p->ge.current_slot == ctx->slot && !p->ge.current_stale && !p->hung && !p->board_dead &&
+	    impact_ge_switch_flag(p, 0, 0))
+		drm_dbg_driver(&p->drm, "context %u: switch to the idle context failed\n", ctx->slot);
 	for (i = 0; i < IMPACT_ERAM_RES; i++)
 		if (drm_mm_node_allocated(&ctx->eram[i].node))
 			drm_mm_remove_node(&ctx->eram[i].node);
