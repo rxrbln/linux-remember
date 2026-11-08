@@ -890,9 +890,9 @@ void impact_fc_resync(struct impact_device *p)
  * crossbar errors; PIO read timeout is not in IRIX's mask): HEART's error
  * interrupt then reports them (Linux: "HEART ATTACK", panic).
  */
-static bool xio_timeout;
+static bool xio_timeout = true;
 module_param(xio_timeout, bool, 0444);
-MODULE_PARM_DESC(xio_timeout, "HEART XIO request timeout 40000 as IRIX heart_startup, so an unanswered PIO read is a bus error, not a stalled CPU; bus errors report the driver's last board access (default off)");
+MODULE_PARM_DESC(xio_timeout, "HEART XIO request timeout 40000 as IRIX heart_startup, so an unanswered PIO read is a bus error, not a stalled CPU; bus errors report the driver's last board access (default on: IRIX sets it at every boot)");
 static bool xio_errmask;
 module_param(xio_errmask, bool, 0444);
 MODULE_PARM_DESC(xio_errmask, "With xio_timeout: HEART widget error mask 0x3ff62c07 as IRIX heart_mlreset (PIO write timeouts, LLP and crossbar errors raise HEART's error interrupt) (default off)");
