@@ -979,6 +979,11 @@ out:
  * the VC3 DID line tables show the DID's buffer in those rectangles and
  * the screen (DID 0) everywhere else (RE-PHASE2 §1).
  */
+/* diagnostic: VC3 DID table rebuilds only on an idle board (no GE work in flight) */
+static bool did_wait_idle;
+module_param(did_wait_idle, bool, 0644);
+MODULE_PARM_DESC(did_wait_idle, "DID_SET waits for an idle board before it rewrites the VC3 DID tables, as IRIX's X owns the board then (default off)");
+
 int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct impact_device *p = to_impact(drm);
@@ -1025,7 +1030,10 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 		p->did_moded &= ~BIT(args->did);
 	}
 	atomic64_inc(&d->gen);
-	ret = impact_did_update(p);
+	/* IRIX's X writes DID tables owning the board: the outgoing context drained first [S order, I site] */
+	ret = did_wait_idle && !p->hung ? impact_wait_idle(p) : 0;
+	if (!ret)
+		ret = impact_did_update(p);
 	impact_hw_unlock(p);
 	impact_mtrace_mark("did_set done");
 	kfree(rects);
