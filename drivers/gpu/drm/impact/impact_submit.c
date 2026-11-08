@@ -838,6 +838,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 
 	impact_hw_lock(p);
 	impact_hw_recover(p);
+	/* a hung board gets no further word: its FIFO would fill and stall the bus */
+	ret = p->hung || p->board_dead ? -EIO : 0;
 	for (i = 0; i < job->nr_objs; i++)
 		if (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE)
 			impact_bo_spec_unmap(p, job->objs[i].obj);
@@ -847,7 +849,9 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	 * (mgrasDmaUtil under RRM_CheckValidFault [S]), then the window.
 	 */
 	switched = false;
-	if (ctx && ps.ge) {
+	if (ret) {
+		/* nothing to switch on a hung board */
+	} else if (ctx && ps.ge) {
 		switched = !impact_ge_is_current(p, ctx->slot);
 		/* panes unchanged since the context's last window load: its GE context holds them */
 		fresh = switched && (ctx_window_always || !test_bit(ctx->slot, &p->ge.started) ||

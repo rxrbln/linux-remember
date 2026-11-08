@@ -74,10 +74,19 @@ int impact_wait_reg(struct impact_device *p, u32 off, u32 mask, u32 want, const 
 	return imp_poll(p, off, mask, want, what);
 }
 
-/* a transient timeout marked the board hung: usable again once it is idle; hw_lock held */
+/*
+ * A board that stopped answering stays hung by default: every later
+ * submission went on writing into its FIFO until a store stalled the
+ * XIO bus and the machine locked (2026-11-08 read DMA stalls).
+ */
+static bool hw_recover;
+module_param(hw_recover, bool, 0644);
+MODULE_PARM_DESC(hw_recover, "Use a hung board again once it reads idle (default off: hung until reload)");
+
+/* a transient timeout marked the board hung: with hw_recover usable again once idle; hw_lock held */
 void impact_hw_recover(struct impact_device *p)
 {
-	if (p->hung && !p->board_dead && impact_is_idle(p))
+	if (hw_recover && p->hung && !p->board_dead && impact_is_idle(p))
 		p->hung = false;
 }
 

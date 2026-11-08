@@ -182,7 +182,7 @@ void __impact_did_show(struct impact_device *p, u32 slots)
 	const struct impact_chip *c = p->chip;
 	u32 mask = 0, i;
 
-	if (did_show_skip)
+	if (did_show_skip || p->hung)
 		return;
 	for (i = 0; i < IMPACT_HW_DIDS; i++)
 		mask |= (p->did[i].bank & 1) << i;
