@@ -83,7 +83,8 @@ struct impact_parse {
 	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
 	int pending;		/* SYNC_WAIT_* to place, -1 none */
 	enum impact_parse_state state;
-	u32 left, hdr, hdr_pos, npl, pl[2];
+	u32 left, hdr, hdr_pos, npl, pl[4];
+	u32 fast_bytes;		/* GE bytes of a pending 0x9d10 fast send, 0: none */
 	u32 list_op, list_n, list_words, list_pos;
 	bool in_list;
 	u32 hold;		/* first word not yet released to the FIFO */
@@ -142,6 +143,21 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 		pr_warn_ratelimited("impact-drm: host->RSS DMA start 0x%x+%u pitch %u: not 8-byte aligned, refused\n",
 				    ps->start, ps->off, ps->pitch);
 		return -EINVAL;
+	}
+	/*
+	 * a fast send's GE count is the DMA's rows padded to doublewords, as the
+	 * HQ delivers them [T: stencil 123x123 {7, 0x160}]; any other count
+	 * leaves bytes in the GE input and hung the board (HQ4 error 0xaa6)
+	 */
+	if (base == 0xa1 && ps->fast_bytes) {
+		u64 want = (u64)ps->rows * ALIGN(ps->bpr, 8);
+
+		if (want != ps->fast_bytes) {
+			pr_warn_ratelimited("impact-drm: fast send of %u GE bytes, DMA %u rows of %u: refused\n",
+					    ps->fast_bytes, ps->rows, ps->bpr);
+			return -EINVAL;
+		}
+		ps->fast_bytes = 0;
 	}
 	/* 0x00080504: byte offset 0..7 inside the first doubleword (X GetImage chunks [T]) */
 	end = ps->start + ps->off + (u64)(ps->rows - 1) * ps->pitch + ps->bpr;
@@ -206,6 +222,9 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 		/* register lists 0x7c08 / 0x7f08 {n, words} (3D §4.6) */
 		if (!ps->master && (op == 0x7c || op == 0x7f))
 			return bytes == 8 ? 1 : -EINVAL;
+		/* __glMgrFastSendPixels 0x9d10 {0, bytes / 2048, bytes % 2048 / 4, entry} [T] */
+		if (op == 0x9d)
+			return bytes == 16 ? 1 : -EINVAL;
 		return 0;
 	case IMP_UNIT_DMA:
 		if (bytes != 4 || (op != 0x00 && (op < 0x04 || op > 0x08) && op != 0x0b))
@@ -244,6 +263,10 @@ static int impact_check_payload(struct impact_parse *ps)
 {
 	u32 unit = IMP_HDR_UNIT(ps->hdr), op = IMP_HDR_OP(ps->hdr), v = ps->pl[0];
 
+	if (unit == IMP_UNIT_GE && op == 0x9d) {
+		ps->fast_bytes = ps->pl[1] * 2048 + ps->pl[2] * 4;
+		return ps->fast_bytes ? 0 : -EINVAL;
+	}
 	if (unit == IMP_UNIT_GE) {
 		/* 0x7c08: 3n words rounded up to even, 0x7f08: 2n (T n = 1, 2, 3, 5, 33 / 1..4) */
 		u32 want = op == 0x7c ? (3 * v + 1) & ~1u : 2 * v;
