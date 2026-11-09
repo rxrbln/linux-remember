@@ -237,7 +237,16 @@ void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file)
 	}
 }
 
-/* the hold ends without the holder's closing SUBMIT: its end words first */
+/* an interrupted ioctl wrote nothing and is restarted: a closing batch still to come */
+static bool odsy_restarts(int ret)
+{
+	return ret == -ERESTARTSYS || ret == -EINTR || ret == -EAGAIN;
+}
+
+/*
+ * the hold ends without the holder's closing SUBMIT: its end words first,
+ * waited for uninterruptibly (a pending signal skipped them)
+ */
 void odsy_hold_break(struct odsy_device *odsy, const char *why)
 {
 	u64 seq;
@@ -248,7 +257,9 @@ void odsy_hold_break(struct odsy_device *odsy, const char *why)
 	drm_err_ratelimited(&odsy->drm, "pixel transfer of client %llu %s: ended by the kernel\n",
 			    odsy->pix_hold->client_id, why);
 	if (odsy->pix_close && !READ_ONCE(odsy->dead) &&
-	    odsy_uport_submit(odsy, odsy->pix_close, odsy->pix_close_ndw, &seq))
+	    (odsy_fence_wait_kernel(odsy, ODSY_PORT_KERNEL, odsy->emitted[ODSY_PORT_KERNEL], -1) ||
+	     odsy_fence_wait_kernel(odsy, ODSY_PORT_USER, odsy->emitted[ODSY_PORT_USER], -1) ||
+	     odsy_uport_submit(odsy, odsy->pix_close, odsy->pix_close_ndw, &seq)))
 		drm_err_ratelimited(&odsy->drm, "end words of the pixel transfer not written\n");
 	odsy_hold_release(odsy, odsy->pix_hold);
 }
@@ -475,9 +486,12 @@ out_unlock:
 		odsy->pix_close = close;
 		odsy->pix_close_ndw = close ? a->close_ndw : 0;
 		close = NULL;
-	} else if (ret && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) && odsy->pix_hold == file) {
+	} else if (ret && !odsy_restarts(ret) && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) &&
+		   odsy->pix_hold == file) {
 		/* the closing batch did not run: the end words of the transfer */
 		odsy_hold_break(odsy, "closing batch failed");
+	} else if (odsy_restarts(ret) && odsy->pix_hold == file) {
+		/* restarted: the hold stays for the retried batch */
 	} else {
 		/* a failed HOLD batch opens no transfer */
 		odsy_hold_release(odsy, file);
@@ -488,7 +502,8 @@ out_unlock:
 	mutex_unlock(&of->lock);
 out:
 	/* a closing batch refused before submit_lock (its window gone) */
-	if (ret && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) && READ_ONCE(odsy->pix_hold) == file) {
+	if (ret && !odsy_restarts(ret) && !(a->flags & ODYSSEY_SUBMIT_FLAG_HOLD) &&
+	    READ_ONCE(odsy->pix_hold) == file) {
 		mutex_lock(&odsy->submit_lock);
 		if (odsy->pix_hold == file)
 			odsy_hold_break(odsy, "closing batch failed");
