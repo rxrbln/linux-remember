@@ -636,7 +636,7 @@ static int impact_connector_get_modes(struct drm_connector *connector)
 		drm_mode_probed_add(connector, m);
 		count++;
 	}
-	return count;
+	return count + impact_mode_presets(p, connector);
 }
 
 static enum drm_mode_status impact_connector_mode_valid(struct drm_connector *connector,

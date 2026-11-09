@@ -176,10 +176,94 @@ static void impact_pcd_write(struct impact_device *p, u32 mhz)
 	}
 }
 
+/*
+ * Shipped MGRAS formats (usr/gfx/ucode/MGRAS/vof[/2RSS], IRIX 6.5.22) whose tables the
+ * generator reproduces byte for byte for 1 and 2 RSS (vfc-verify [T]); the pixel clock
+ * in Hz of the format, as the DRM mode's kHz loses it.
+ */
+static const struct impact_preset {
+	u32 pixclk;
+	u16 h[4], v[4];		/* active, front porch, sync, back porch */
+} impact_presets[] = {
+	{ 25163040, { 640, 16, 96, 48 }, { 480, 10, 2, 33 } },	/* 640x480_60 */
+};
+
+static void impact_preset_mode(const struct impact_preset *t, struct drm_display_mode *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->clock = DIV_ROUND_CLOSEST(t->pixclk, 1000);
+	m->hdisplay = t->h[0];
+	m->hsync_start = t->h[0] + t->h[1];
+	m->hsync_end = m->hsync_start + t->h[2];
+	m->htotal = m->hsync_end + t->h[3];
+	m->vdisplay = t->v[0];
+	m->vsync_start = t->v[0] + t->v[1];
+	m->vsync_end = m->vsync_start + t->v[2];
+	m->vtotal = m->vsync_end + t->v[3];
+	/* the mgras.def rules drive both syncs active low [S] */
+	m->flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC;
+	m->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(m);
+}
+
+/* the preset of a DRM mode with its timing, NULL for any other mode */
+static const struct impact_preset *impact_mode_find_preset(const struct drm_display_mode *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(impact_presets); i++) {
+		struct drm_display_mode t;
+
+		impact_preset_mode(&impact_presets[i], &t);
+		if (m->hdisplay == t.hdisplay && m->hsync_start == t.hsync_start &&
+		    m->hsync_end == t.hsync_end && m->htotal == t.htotal &&
+		    m->vdisplay == t.vdisplay && m->vsync_start == t.vsync_start &&
+		    m->vsync_end == t.vsync_end && m->vtotal == t.vtotal && m->clock == t.clock)
+			return &impact_presets[i];
+	}
+	return NULL;
+}
+
+/* modeset=1: the presets other than the PROM size, for connector get_modes */
+int impact_mode_presets(struct impact_device *p, struct drm_connector *connector)
+{
+	unsigned int i;
+	int n = 0;
+
+	if (!impact_modeset || !p->chip->timing)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(impact_presets); i++) {
+		struct drm_display_mode *m = drm_mode_create(connector->dev);
+
+		if (!m)
+			break;
+		impact_preset_mode(&impact_presets[i], m);
+		drm_mode_probed_add(connector, m);
+		n++;
+	}
+	return n;
+}
+
+/* the preset of size w x h (harness, tests) */
+int impact_mode_preset(struct impact_device *p, int w, int h, struct drm_display_mode *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(impact_presets); i++) {
+		if (impact_presets[i].h[0] == w && impact_presets[i].v[0] == h) {
+			impact_preset_mode(&impact_presets[i], m);
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
 static void impact_mode_to_vfc(const struct drm_display_mode *m, struct impact_vfc_mode *v,
 			       u32 rss)
 {
-	v->pixclk = m->clock * 1000;
+	const struct impact_preset *t = impact_mode_find_preset(m);
+
+	v->pixclk = t ? t->pixclk : m->clock * 1000;
 	v->hactive = m->hdisplay;
 	v->hfp = m->hsync_start - m->hdisplay;
 	v->hsync = m->hsync_end - m->hsync_start;
@@ -343,6 +427,13 @@ static int impact_set_timing(struct impact_device *p, const struct impact_mode_t
 		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBSIZE), o->drb_size);
 		impact_rss_set(p, IMP_HDR_RSS(RSS_DRBPOINTERS), o->drb_main);
 		impact_vc3_dctl_write(p);
+		/* the GE screen height next, before the XMAP timing (IRIX 640x480_60 trace [T]) */
+		if (!full) {
+			p->height = t->height;
+			ret = impact_ge_screenres(p);
+			if (ret)
+				return ret;
+		}
 	}
 
 	impact_dcb_wait(p, 8);
@@ -433,7 +524,6 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	kfree(t);
 	t = p->mode_tables;
 	impact_rss_init(p);
-	impact_ge_screenres(p);
 	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words\n",
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
 		 t->o.nline, t->o.nframe);

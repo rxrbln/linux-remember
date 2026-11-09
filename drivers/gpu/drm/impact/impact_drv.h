@@ -705,6 +705,9 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 int impact_ioctl_eram_free(struct drm_device *drm, void *data, struct drm_file *file);
 
 extern bool impact_modeset;
+struct drm_connector;
+int impact_mode_presets(struct impact_device *p, struct drm_connector *connector);
+int impact_mode_preset(struct impact_device *p, int w, int h, struct drm_display_mode *m);
 
 extern bool impact_probe_trace;
 void impact_trace(struct impact_device *p, const char *s, bool regs);
