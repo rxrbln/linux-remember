@@ -368,8 +368,12 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		}
 	}
 
-	/* the restore stream only runs on a context switch: copied for that only */
-	copy_restore = a->restore_ndw && a->flags & ODYSSEY_SUBMIT_FLAG_RESTORE;
+	/*
+	 * a new restore stream replaces the stored one, which is stale: kept
+	 * also without a switch now, else the next switch has none to replay
+	 * and the client draws with the other context's state
+	 */
+	copy_restore = a->restore_ndw != 0;
 retry:
 	if (copy_restore && !restore) {
 		restore = odsy_copy_stream(a->restore, a->restore_ndw, 0);

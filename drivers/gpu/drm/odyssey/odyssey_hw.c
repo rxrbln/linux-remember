@@ -51,24 +51,41 @@ static void odsy_fc_sample_credits(struct odsy_device *odsy)
 		odsy_stat(odsy, ODSY_ST_FC_CR_OUT, 1);
 }
 
-/* odsy_poll_dfifo_level: while level > n, 5 us, 10000 tries (S + T) */
+static unsigned int odsy_hang_timeout = 15;
+module_param_named(hang_timeout, odsy_hang_timeout, uint, 0644);
+MODULE_PARM_DESC(hang_timeout, "Seconds a fence may stay unreached before the board counts as hung and every waiter fails (default 15, 0: wait forever)");
+
+/*
+ * odsy_poll_dfifo_level: while level > n, 5 us, 10000 tries (S + T); past
+ * those the wait sleeps on until hang_timeout, a failure would cut the
+ * caller's burst on a board that still drains
+ */
 int odsy_poll_level(struct odsy_device *odsy, u32 n)
 {
+	u64 start = 0;
 	int i;
 
-	for (i = 0; i < 10000; i++) {
+	for (i = 0; ; i++) {
 		if (ODSY_STRAP_LEVEL(odsy_rd(odsy, ODSY_STRAP)) <= n)
 			return 0;
-		udelay(5);
+		if (READ_ONCE(odsy->gone) || READ_ONCE(odsy->dead))
+			return -EIO;
+		if (i < 10000) {
+			udelay(5);
+			continue;
+		}
+		if (!start)
+			start = ktime_get_ns();
+		else if (odsy_hang_timeout &&
+			 ktime_get_ns() - start > odsy_hang_timeout * (u64)NSEC_PER_SEC)
+			break;
+		usleep_range(50, 100);
 	}
 	drm_err_once(&odsy->drm, "FIFO level stays above %u (+0x106c %08x)\n", n,
 		     odsy_rd(odsy, ODSY_STRAP));
 	return -ETIMEDOUT;
 }
 
-static unsigned int odsy_hang_timeout = 15;
-module_param_named(hang_timeout, odsy_hang_timeout, uint, 0644);
-MODULE_PARM_DESC(hang_timeout, "Seconds a fence may stay unreached before the board counts as hung and every waiter fails (default 15, 0: wait forever)");
 
 /*
  * Above low water the board still works through queued batches (500x500
