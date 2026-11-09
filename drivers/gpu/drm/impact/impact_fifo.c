@@ -366,16 +366,27 @@ void impact_fifo_cmd(struct impact_device *p, u64 w)
 	impact_fifo_pair(p, w);
 }
 
+/*
+ * Kernel port stores match HEART's FC address too (mask bits 20, 16 [S]):
+ * IRIX attaches the flow before every kernel-port stream [S], so they come
+ * from the attached CPU and their credit returns land on its channel.
+ */
 void impact_kport_cmd(struct impact_device *p, u64 w)
 {
+	preempt_disable();
+	impact_flow_own(p);
 	p->fc_kp++;
 	imp_wr64(p, p->chip->cfifop, w);
+	preempt_enable();
 }
 
 void impact_kport_w32(struct impact_device *p, u32 lo, u32 v)
 {
+	preempt_disable();
+	impact_flow_own(p);
 	p->fc_kp++;
 	imp_wr32(p, p->chip->cfifop + lo, v);
+	preempt_enable();
 }
 
 /* Kernel command words (header << 32 | payload) with flow control */
