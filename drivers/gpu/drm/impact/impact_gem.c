@@ -324,6 +324,38 @@ int impact_ioctl_tex_alloc(struct drm_device *drm, void *data, struct drm_file *
 	/* lowest fit first: client slot encodings reach low offsets only */
 	ret = drm_mm_insert_node_in_range(&p->tex_mm, &t->node, args->size, align, 0,
 					  0, p->tex_mem, DRM_MM_INSERT_LOW);
+	/*
+	 * Ranges a client freed to make room stay deferred until the board ran its
+	 * submissions: wait for the newest of them, then reclaim and retry [I]
+	 */
+	if (ret == -ENOSPC && !list_empty(&p->tex_deferred)) {
+		struct impact_tex *d;
+		u64 tag = 0;
+
+		list_for_each_entry(d, &p->tex_deferred, link)
+			tag = max(tag, d->tag);
+		mutex_unlock(&p->tex_lock);
+		impact_fence_wait(p, tag, NSEC_PER_SEC, false);
+		mutex_lock(&p->tex_lock);
+		impact_tex_reclaim(p, false);
+		ret = drm_mm_insert_node_in_range(&p->tex_mm, &t->node, args->size, align, 0,
+						  0, p->tex_mem, DRM_MM_INSERT_LOW);
+	}
+	if (ret) {
+		struct impact_tex *d;
+		u64 own = 0, def = 0, tag = U64_MAX;
+		unsigned int ndef = 0;
+
+		list_for_each_entry(d, &f->tex, link)
+			own += d->node.size;
+		list_for_each_entry(d, &p->tex_deferred, link) {
+			def += d->node.size;
+			tag = min(tag, d->tag);
+			ndef++;
+		}
+		drm_dbg_driver(drm, "TEX_ALLOC %u failed: %u bytes, this file %llu, deferred %u / %llu (oldest seq %llu, retired %llu)\n",
+			       args->size, p->tex_mem, own, ndef, def, tag, p->seq_retired);
+	}
 	if (!ret)
 		list_add_tail(&t->link, &f->tex);
 	mutex_unlock(&p->tex_lock);
