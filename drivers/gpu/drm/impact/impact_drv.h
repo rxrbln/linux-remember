@@ -128,6 +128,7 @@ struct impact_bo {
 	bool board;
 	u16 x, y, width, height;
 	u32 bank, did;
+	struct list_head zombie;	/* freed while a DMA table still names it */
 };
 
 struct impact_job_obj {
@@ -257,6 +258,10 @@ struct impact_device {
 	bool alpha_primed;	/* mgrasDrawPixels' 33 ALPHA writes done since the last readback */
 	ktime_t busy_since;	/* fence poll: first non-idle look, 0 idle */
 	struct work_struct retire_work;
+	/* freed host objects whose DMA tables come off the board before their pages go */
+	spinlock_t zombie_lock;
+	struct list_head zombies;
+	struct work_struct zombie_work;
 	struct work_struct idle_work;	/* the idle poll under hw_lock (idle_poll_locked) */
 	struct work_struct retrace_work;	/* retrace_locked: flips under hw_lock */
 	struct drm_file *pix_hold;	/* IMPACT_SUBMIT_HOLD: this file keeps the board */
@@ -549,6 +554,9 @@ void impact_dma_forget(struct impact_device *p);
 int impact_kpool_install(struct impact_device *p);
 void impact_dma_fini(struct impact_device *p);
 void impact_dma_teardown(struct impact_device *p, u32 s);
+bool impact_dma_owner_installed(struct impact_device *p, u64 id);
+void impact_dma_release_owner(struct impact_device *p, u64 id);
+void impact_gem_zombie_work(struct work_struct *work);
 int impact_dma_install(struct impact_device *p, u32 sel, struct sg_table *sgt,
 		       size_t size, u64 owner, bool board_writes);
 int impact_upload_rect(struct impact_device *p, const void *src, u32 pitch,

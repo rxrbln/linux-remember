@@ -626,6 +626,9 @@ int impact_fence_init(struct impact_device *p)
 	init_waitqueue_head(&p->lowater_wq);
 	spin_lock_init(&p->lowater_lock);
 	INIT_WORK(&p->retire_work, impact_retire_work);
+	spin_lock_init(&p->zombie_lock);
+	INIT_LIST_HEAD(&p->zombies);
+	INIT_WORK(&p->zombie_work, impact_gem_zombie_work);
 	INIT_WORK(&p->idle_work, impact_idle_work);
 	hrtimer_setup(&p->idle_timer, impact_idle_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);

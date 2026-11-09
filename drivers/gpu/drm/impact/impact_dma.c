@@ -109,6 +109,40 @@ void impact_dma_teardown(struct impact_device *p, u32 s)
 	p->tbl[s].owner_id = 0;
 }
 
+/* a table naming the object (its id): the object's pages must outlive it */
+bool impact_dma_owner_installed(struct impact_device *p, u64 id)
+{
+	u32 s;
+
+	for (s = 0; s < IMP_MAX_POOLS; s++)
+		if (READ_ONCE(p->tbl[s].owner_id) == id && READ_ONCE(p->tbl[s].entries))
+			return true;
+	return false;
+}
+
+/*
+ * The tables of a freed object off the board before its pages are reused:
+ * IRIX's mgrasTeardown after each transfer [S]; here when the object goes.
+ * hw_lock held.
+ */
+void impact_dma_release_owner(struct impact_device *p, u64 id)
+{
+	u32 s;
+
+	for (s = 0; s < IMP_MAX_POOLS; s++) {
+		if (p->tbl[s].owner_id != id || !p->tbl[s].entries)
+			continue;
+		if (!p->hung && !p->board_dead &&
+		    !(p->flow_active && !impact_ge_in_x(p) ? impact_ge_fence(p) : impact_wait_idle(p))) {
+			impact_dma_teardown(p, s);
+			continue;
+		}
+		/* a hung board runs no further transfer */
+		p->tbl[s].entries = 0;
+		p->tbl[s].owner_id = 0;
+	}
+}
+
 static int impact_table_reserve(struct impact_device *p, u32 s, u32 n)
 {
 	struct impact_dma_table *t = &p->tbl[s];
@@ -423,6 +457,7 @@ void impact_dma_fini(struct impact_device *p)
 {
 	u32 s;
 
+	flush_work(&p->zombie_work);
 	impact_hw_lock(p);
 	if (!p->board_dead && !impact_wait_idle(p))
 		for (s = 0; s < IMP_MAX_POOLS; s++)

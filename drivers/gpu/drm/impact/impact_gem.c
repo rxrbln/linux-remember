@@ -61,8 +61,57 @@ static vm_fault_t impact_spec_fault(struct vm_fault *vmf)
 	return drm_gem_shmem_vm_ops.fault(vmf);
 }
 
+/* a freed host object a DMA table still names waits for the table's teardown */
+static void impact_host_bo_free(struct drm_gem_object *obj)
+{
+	struct impact_device *p = to_impact(obj->dev);
+	struct impact_bo *bo = to_impact_bo(obj);
+
+	if (impact_dma_owner_installed(p, bo->id)) {
+		spin_lock(&p->zombie_lock);
+		list_add_tail(&bo->zombie, &p->zombies);
+		spin_unlock(&p->zombie_lock);
+		schedule_work(&p->zombie_work);
+		return;
+	}
+	drm_gem_shmem_object_free(obj);
+}
+
+void impact_gem_zombie_work(struct work_struct *work)
+{
+	struct impact_device *p = container_of(work, struct impact_device, zombie_work);
+	struct impact_bo *bo, *tmp;
+	LIST_HEAD(list);
+
+	spin_lock(&p->zombie_lock);
+	list_splice_init(&p->zombies, &list);
+	spin_unlock(&p->zombie_lock);
+	if (list_empty(&list))
+		return;
+	impact_hw_lock(p);
+	list_for_each_entry(bo, &list, zombie)
+		impact_dma_release_owner(p, bo->id);
+	impact_hw_unlock(p);
+	list_for_each_entry_safe(bo, tmp, &list, zombie) {
+		list_del(&bo->zombie);
+		drm_gem_shmem_object_free(&bo->base.base);
+	}
+}
+
+static const struct drm_gem_object_funcs impact_host_funcs = {
+	.free = impact_host_bo_free,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = drm_gem_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = drm_gem_shmem_object_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
 static const struct drm_gem_object_funcs impact_spec_funcs = {
-	.free = drm_gem_shmem_object_free,
+	.free = impact_host_bo_free,
 	.print_info = drm_gem_shmem_object_print_info,
 	.pin = drm_gem_shmem_object_pin,
 	.unpin = drm_gem_shmem_object_unpin,
@@ -96,8 +145,7 @@ struct drm_gem_object *impact_gem_create_object(struct drm_device *drm, size_t s
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
 	bo->id = atomic64_inc_return(&p->bo_ids);
-	if (p->spec_unmap)
-		bo->base.base.funcs = &impact_spec_funcs;
+	bo->base.base.funcs = p->spec_unmap ? &impact_spec_funcs : &impact_host_funcs;
 	return &bo->base.base;
 }
 
