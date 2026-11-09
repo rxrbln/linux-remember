@@ -362,8 +362,9 @@ static void odsy_fc_detach(struct odsy_device *odsy);
 static void odsy_board_hung(struct odsy_device *odsy, enum odsy_port port, u64 seq)
 {
 	if (!READ_ONCE(odsy->dead)) {
-		drm_err(&odsy->drm, "%s port fence %llu not reached for %u s: flags %08x status0 %08x +0x106c %08x\n",
+		drm_err(&odsy->drm, "%s port fence %llu not reached for %u s (board wrote %04x): flags %08x status0 %08x +0x106c %08x\n",
 			port == ODSY_PORT_KERNEL ? "kernel" : "user", seq, odsy_hang_timeout,
+			((u16 *)odsy->hwr)[odsy_slot[port]],
 			odsy_rd(odsy, ODSY_FLAGS), odsy_rd(odsy, ODSY_STATUS0), odsy_rd(odsy, ODSY_STRAP));
 		odsy_sublog_dump(odsy);
 		if (odsy->fc)
@@ -409,6 +410,14 @@ static int __odsy_fence_wait(struct odsy_device *odsy, enum odsy_port port, u64 
 		}
 		if (intr && signal_pending(current))
 			return -ERESTARTSYS;
+		/*
+		 * a read from the board pushes its posted fence write to host
+		 * memory, as libGLcore reads +0x120004 after a token (3D 12i, T):
+		 * the last token before an idle pipe stayed unseen for 15 s
+		 */
+		odsy_rd(odsy, ODSY_STATUS0);
+		if (odsy_fence_passed(odsy, port, seq))
+			break;
 		/* Ssync wakes the waiters; the poll stays as the fallback */
 		if (odsy->irq && intr)
 			wait_event_interruptible_timeout(odsy->fence_wq,
