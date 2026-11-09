@@ -264,6 +264,11 @@ static int odsy_stats_show(struct seq_file *m, void *unused)
 
 	for (i = 0; i < ODSY_ST_N; i++)
 		seq_printf(m, "%s %lld\n", odsy_stat_names[i], atomic64_read(&odsy->stats[i]));
+	/* a fence the board has not written while idle: words held before the board */
+	for (i = 0; i < ODSY_NPORTS; i++)
+		seq_printf(m, "fence%d emitted %llu retired %llu board %u\n", i,
+			   READ_ONCE(odsy->emitted[i]), READ_ONCE(odsy->retired[i]),
+			   READ_ONCE(((u16 *)odsy->hwr)[i == ODSY_PORT_USER ? ODSY_SLOT_USER : ODSY_SLOT_KERNEL]));
 	return 0;
 }
 
