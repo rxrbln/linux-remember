@@ -468,6 +468,20 @@ int odsy_fence_room(struct odsy_device *odsy, enum odsy_port port)
 }
 
 /* caller holds submit_lock; the token goes out on its own port, nothing without room */
+/*
+ * Every fence emitted: an idle port's first one starts the hang clock (else
+ * a client computing for longer than hang_timeout, e.g. piglit tex3d-maxsize
+ * in software, found the clock run out at its next fence and the watchdog
+ * stopped a working board)
+ */
+void odsy_fence_advance(struct odsy_device *odsy, enum odsy_port port, u64 seq)
+{
+	odsy_fence_update(odsy, port);
+	if (READ_ONCE(odsy->retired[port]) >= odsy->emitted[port])
+		WRITE_ONCE(odsy->progress_ns[port], ktime_get_ns());
+	WRITE_ONCE(odsy->emitted[port], seq);
+}
+
 int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 {
 	u64 seq = odsy->emitted[port] + 1;
@@ -476,11 +490,7 @@ int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *out)
 
 	if (ret)
 		return ret;
-	/* an idle port's first fence starts the hang clock */
-	odsy_fence_update(odsy, port);
-	if (READ_ONCE(odsy->retired[port]) >= odsy->emitted[port])
-		WRITE_ONCE(odsy->progress_ns[port], ktime_get_ns());
-	WRITE_ONCE(odsy->emitted[port], seq);
+	odsy_fence_advance(odsy, port, seq);
 	if (port == ODSY_PORT_KERNEL)
 		ret = odsy_kport_write(odsy, w, 3);
 	else

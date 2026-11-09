@@ -762,7 +762,7 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 		w[n++] = CMD_TOKEN;
 		w[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
 		w[n++] = seq & 0xffff;
-		WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+		odsy_fence_advance(odsy, ODSY_PORT_USER, seq);
 		ret = odsy_uport_write(odsy, w, n);
 	}
 	kvfree(w);
@@ -950,7 +950,7 @@ static int odsy_kernel_uport_batch(struct odsy_device *odsy, u32 *w, u32 n)
 		w[n++] = CMD_TOKEN;
 		w[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
 		w[n++] = seq & 0xffff;
-		WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+		odsy_fence_advance(odsy, ODSY_PORT_USER, seq);
 		ret = odsy_uport_write(odsy, w, n);
 	}
 	odsy->cur_ctx = 0;

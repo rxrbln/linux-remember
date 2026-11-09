@@ -464,6 +464,7 @@ static inline bool odsy_buzz_a2(const struct odsy_device *odsy)
 	return odsy->buzz_major == 0 && odsy->buzz_minor == 2;
 }
 int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
+void odsy_fence_advance(struct odsy_device *odsy, enum odsy_port port, u64 seq);
 void odsy_sublog_add(struct odsy_device *odsy, u32 port, u64 seq, const u32 *w, u32 n);
 int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
 u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);

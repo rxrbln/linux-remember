@@ -208,7 +208,7 @@ static int odsy_uport_submit(struct odsy_device *odsy, u32 *buf, u32 n, u64 *seq
 	buf[n++] = CMD_TOKEN;
 	buf[n++] = odsy_slot_word(odsy, ODSY_PORT_USER);
 	buf[n++] = seq & 0xffff;
-	WRITE_ONCE(odsy->emitted[ODSY_PORT_USER], seq);
+	odsy_fence_advance(odsy, ODSY_PORT_USER, seq);
 	ret = odsy_uport_write(odsy, buf, n);
 	if (ret) {
 		drm_err_ratelimited(&odsy->drm, "command FIFO write failed (%d)\n", ret);
