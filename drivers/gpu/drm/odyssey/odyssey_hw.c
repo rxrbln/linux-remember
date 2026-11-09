@@ -66,14 +66,33 @@ int odsy_poll_level(struct odsy_device *odsy, u32 n)
 	return -ETIMEDOUT;
 }
 
+static unsigned int odsy_hang_timeout = 15;
+module_param_named(hang_timeout, odsy_hang_timeout, uint, 0644);
+MODULE_PARM_DESC(hang_timeout, "Seconds a fence may stay unreached before the board counts as hung and every waiter fails (default 15, 0: wait forever)");
+
+/*
+ * Above low water the board still works through queued batches (500x500
+ * fills take 1 ms each): giving up after 50 ms cut the writer's batch in the
+ * middle and stopped the board.  Only a board stopped or above low water
+ * for hang_timeout fails the write.
+ */
 static int odsy_wait_lowater(struct odsy_device *odsy)
 {
+	u64 start = ktime_get_ns();
 	int i;
 
-	for (i = 0; i < 10000; i++) {
+	for (i = 0; ; i++) {
 		if (odsy_rd(odsy, ODSY_STATUS0) & ODSY_STATUS0_CFIFO_LW)
 			return 0;
-		udelay(5);
+		if (READ_ONCE(odsy->gone) || READ_ONCE(odsy->dead))
+			return -EIO;
+		if (odsy_hang_timeout &&
+		    ktime_get_ns() - start > odsy_hang_timeout * (u64)NSEC_PER_SEC)
+			break;
+		if (i < 200)
+			udelay(5);
+		else
+			usleep_range(50, 100);
 	}
 	drm_err_once(&odsy->drm, "command FIFO stays above low water (+0x1064 %08x)\n",
 		     odsy_rd(odsy, ODSY_STATUS0));
@@ -277,9 +296,6 @@ bool odsy_fence_passed(struct odsy_device *odsy, enum odsy_port port, u64 seq)
 	return READ_ONCE(odsy->retired[port]) >= seq;
 }
 
-static unsigned int odsy_hang_timeout = 15;
-module_param_named(hang_timeout, odsy_hang_timeout, uint, 0644);
-MODULE_PARM_DESC(hang_timeout, "Seconds a fence may stay unreached before the board counts as hung and every waiter fails (default 15, 0: wait forever)");
 
 static void odsy_fc_detach(struct odsy_device *odsy);
 
