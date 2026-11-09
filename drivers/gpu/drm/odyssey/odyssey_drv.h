@@ -327,6 +327,12 @@ struct odsy_device {
 	void *hwr;			/* host write region */
 	dma_addr_t hwr_bus;
 	u64 emitted[ODSY_NPORTS];
+	/* last submissions for the hang report: port, context, fence, words */
+	struct odsy_sublog {
+		u64 ts, seq;
+		u32 port, ctx, n, head[4], tail[4];
+	} sublog[64];
+	atomic_t sublog_pos;
 	u64 retired[ODSY_NPORTS];
 	u64 progress_ns[ODSY_NPORTS];	/* last retirement, or a fence emitted when idle */
 	struct list_head dma_ops;	/* under submit_lock */
@@ -458,6 +464,7 @@ static inline bool odsy_buzz_a2(const struct odsy_device *odsy)
 	return odsy->buzz_major == 0 && odsy->buzz_minor == 2;
 }
 int odsy_dbe_op7(struct odsy_device *odsy, u32 reg, u32 val);
+void odsy_sublog_add(struct odsy_device *odsy, u32 port, u64 seq, const u32 *w, u32 n);
 int odsy_dbe_stream(struct odsy_device *odsy, const u32 *w, u32 n);
 u32 odsy_dbe_read(struct odsy_device *odsy, u32 reg);
 int odsy_fence_emit(struct odsy_device *odsy, enum odsy_port port, u64 *seq);

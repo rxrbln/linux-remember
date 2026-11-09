@@ -177,10 +177,46 @@ static int odsy_port_burst(struct odsy_device *odsy, u32 port, const u32 *w, u32
 	return 0;
 }
 
+void odsy_sublog_add(struct odsy_device *odsy, u32 port, u64 seq, const u32 *w, u32 n)
+{
+	struct odsy_sublog *l = &odsy->sublog[(u32)atomic_inc_return(&odsy->sublog_pos) %
+					       ARRAY_SIZE(odsy->sublog)];
+	u32 i;
+
+	l->ts = ktime_get_ns();
+	l->port = port;
+	l->ctx = odsy->trace_ctx;
+	l->seq = seq;
+	l->n = n;
+	for (i = 0; i < 4; i++) {
+		l->head[i] = i < n ? w[i] : 0;
+		l->tail[i] = n >= 4 ? w[n - 4 + i] : 0;
+	}
+}
+
+static void odsy_sublog_dump(struct odsy_device *odsy)
+{
+	u32 pos = atomic_read(&odsy->sublog_pos), i;
+
+	for (i = 23; i != ~0u; i--) {
+		const struct odsy_sublog *l = &odsy->sublog[(pos - i) % ARRAY_SIZE(odsy->sublog)];
+
+		if (!l->n)
+			continue;
+		drm_err(&odsy->drm, "submit -%u: %s ctx %u seq %llu n %u %08x %08x %08x %08x .. %08x %08x %08x %08x +%llu us\n",
+			i, l->port ? "user" : "kernel", l->ctx, l->seq, l->n,
+			l->head[0], l->head[1], l->head[2], l->head[3],
+			l->tail[0], l->tail[1], l->tail[2], l->tail[3],
+			(ktime_get_ns() - l->ts) / 1000);
+	}
+}
+
 /* kernel port bursts with the level poll IRIX does (odsyInitCfifo, odsyDMAOp) */
 int odsy_kport_write(struct odsy_device *odsy, const u32 *w, u32 n)
 {
 	int ret;
+
+	odsy_sublog_add(odsy, 0, odsy->emitted[ODSY_PORT_KERNEL], w, n);
 
 	mutex_lock(&odsy->hw_lock);
 	ret = odsy_port_burst(odsy, ODSY_KERNEL_PORT, w, n, true);
@@ -210,6 +246,7 @@ int odsy_uport_write(struct odsy_device *odsy, const u32 *w, u32 n)
 {
 	struct uport_work uw = { odsy, w, n };
 
+	odsy_sublog_add(odsy, 1, odsy->emitted[ODSY_PORT_USER], w, n);
 	if (!odsy->fc)
 		return odsy_kport_write(odsy, w, n);
 	/* a writer on the flow control CPU stays there for the burst (no sleep in it) */
@@ -328,6 +365,7 @@ static void odsy_board_hung(struct odsy_device *odsy, enum odsy_port port, u64 s
 		drm_err(&odsy->drm, "%s port fence %llu not reached for %u s: flags %08x status0 %08x +0x106c %08x\n",
 			port == ODSY_PORT_KERNEL ? "kernel" : "user", seq, odsy_hang_timeout,
 			odsy_rd(odsy, ODSY_FLAGS), odsy_rd(odsy, ODSY_STATUS0), odsy_rd(odsy, ODSY_STRAP));
+		odsy_sublog_dump(odsy);
 		if (odsy->fc)
 			odsy_fc_detach(odsy);
 	}
