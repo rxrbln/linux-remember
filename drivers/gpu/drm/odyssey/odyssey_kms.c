@@ -919,8 +919,9 @@ int odsy_kms_init(struct odsy_device *odsy)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	drm->mode_config.min_width = 640;
-	drm->mode_config.min_height = 480;
+	/* also bounds every framebuffer: the 32x32 cursor images; the primary plane covers the CRTC */
+	drm->mode_config.min_width = 1;
+	drm->mode_config.min_height = 1;
 	drm->mode_config.max_width = 4096;
 	drm->mode_config.max_height = 2048;
 	drm->mode_config.preferred_depth = 24;
