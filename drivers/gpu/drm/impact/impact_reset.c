@@ -948,6 +948,13 @@ void impact_xio_setup(struct impact_device *p)
 	/* the PROM's value: a 32-bit read as IRIX giobr_attach does [S] */
 	dev_info(p->dev, "HEART XIO request timeout %u (PROM)\n",
 		 __raw_readl(impact_heart_wid(HEART_WID_REQ_TIMEOUT)));
+	/* error latches before any board work: a later lock-up report compares against these */
+	dev_info(p->dev, "HEART at load: memerr %llx/%llx berr %llx/%llx cause %llx\n",
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x98)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0xa0)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x88)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x90)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x10040)));
 	if (!xio_timeout)
 		return;
 	if (xio_errmask) {
@@ -989,6 +996,17 @@ void impact_fc_report(struct impact_device *p)
 		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_FC0_CREDIT)),
 		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + HEART_FC0_CREDIT + 8)),
 		 p->fc_on ? "on" : "off", p->fc_cpu);
+	/* HEART-local reads: pending and masked interrupts, cause and error latches */
+	pr_emerg("impact-drm: watch: HEART isr %llx imr0 %llx imr1 %llx cause %llx berr %llx/%llx memerr %llx/%llx piur %llx\n",
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x10030)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x10000)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x10008)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x10040)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x88)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x90)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0x98)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0xa0)),
+		 heart_read((u64 __iomem *)(HEART_XKPHYS_BASE + 0xa8)));
 }
 
 /* gfx_flow_detach_me (0x620 [S]): pipe field 3, enable off, the credit count kept */

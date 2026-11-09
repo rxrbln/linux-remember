@@ -25,6 +25,11 @@
 #define IMPACT_HOLD		(3 * IMPACT_MAX_LIST + 16)
 #define IMPACT_NSYNC		1024
 
+/* diagnostic: one netconsole line per X server submission (lock-up hunting at GL window set-up) */
+static bool submit_log;
+module_param(submit_log, bool, 0644);
+MODULE_PARM_DESC(submit_log, "Diagnostic: log each X server submission (words, objects, DMA direction, wait kinds) (default off)");
+
 /* opt-in until board-verified: the first board run with it locked at the first readback */
 static bool read_prologue;
 module_param(read_prologue, bool, 0644);
@@ -87,6 +92,7 @@ struct impact_parse {
 	u32 finish_pos;		/* position of a client query's selector word, 0: none */
 	struct impact_sync *sync;
 	u32 nsync;
+	u32 sync_kinds;		/* BIT(kind) of every wait placed, for submit_log */
 };
 
 static void impact_parse_sync(struct impact_parse *ps, u32 pos, u32 kind)
@@ -94,6 +100,7 @@ static void impact_parse_sync(struct impact_parse *ps, u32 pos, u32 kind)
 	ps->sync[ps->nsync].pos = pos;
 	ps->sync[ps->nsync].kind = kind;
 	ps->nsync++;
+	ps->sync_kinds |= BIT(kind);
 }
 
 /* Words that belong to a DMA start and come before the kernel's wait */
@@ -937,6 +944,17 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
 
+	if (submit_log && ps.master) {
+		u32 objw = 0, objb = 0;
+
+		for (i = 0; i < job->nr_objs; i++) {
+			objb += job->objs[i].obj->size;
+			if (job->objs[i].flags & IMPACT_SUBMIT_BO_WRITE)
+				objw++;
+		}
+		pr_info("impact-drm: X submit seq %llu: %u words, %u objects (%u written by the board, %u bytes), waits %#x, ret %d\n",
+			p->seq_emitted + 1, args->ndw, job->nr_objs, objw, objb, ps.sync_kinds, ret);
+	}
 	if (!ret && (args->flags & IMPACT_SUBMIT_FLUSH) && p->chip->flags)
 		imp_wr32(p, p->chip->flags, 0x00100000);	/* glFlush (3D §4.7) */
 
