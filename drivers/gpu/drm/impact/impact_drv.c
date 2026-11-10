@@ -260,6 +260,9 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 	case IMPACT_PARAM_NUM_CIDS:
 		args->value = p->num_dids ? IMPACT_NUM_CIDS : 0;
 		break;
+	case IMPACT_PARAM_CMD_LISTS:
+		args->value = p->list_size != 0;
+		break;
 	case IMPACT_PARAM_GE_UCODE_SET:
 		args->value = p->ge.ge_loaded ? p->ge.set : IMPACT_UCODE_NONE;
 		break;
@@ -278,6 +281,7 @@ static int impact_open(struct drm_device *drm, struct drm_file *file)
 	mutex_init(&f->lock);
 	xa_init_flags(&f->ctxs, XA_FLAGS_ALLOC1);
 	INIT_LIST_HEAD(&f->tex);
+	xa_init_flags(&f->lists, XA_FLAGS_ALLOC1);
 	file->driver_priv = f;
 	return 0;
 }
@@ -293,6 +297,7 @@ static void impact_postclose(struct drm_device *drm, struct drm_file *file)
 	mutex_unlock(&p->hw_lock);
 	impact_ge_file_close(to_impact(drm), f);
 	impact_tex_file_close(to_impact(drm), f);
+	impact_list_file_close(to_impact(drm), f);
 	kfree(f);
 }
 
@@ -333,6 +338,8 @@ IMPACT_GATED(impact_ioctl_ctx_destroy, true)
 IMPACT_GATED(impact_ioctl_ctx_bind, true)
 IMPACT_GATED(impact_ioctl_swap, true)
 IMPACT_GATED(impact_ioctl_eram_alloc, true)
+IMPACT_GATED(impact_ioctl_list_create, true)
+IMPACT_GATED(impact_ioctl_list_destroy, true)
 IMPACT_GATED(impact_ioctl_eram_free, true)
 
 static const struct drm_ioctl_desc impact_ioctls[] = {
@@ -352,6 +359,8 @@ static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free_gated, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_CMAP_LOAD, impact_ioctl_cmap_load_gated, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(IMPACT_BO_WINDOW, impact_ioctl_bo_window, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_LIST_CREATE, impact_ioctl_list_create_gated, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(IMPACT_LIST_DESTROY, impact_ioctl_list_destroy_gated, DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(impact_fops);

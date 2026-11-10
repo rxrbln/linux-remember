@@ -268,6 +268,8 @@ struct impact_device {
 	u32 *ring;
 	dma_addr_t ring_dma;
 	u32 ring_size, ring_head;	/* bytes */
+	u32 list_size;			/* command list zone after the ring, bytes */
+	struct drm_mm list_mm;		/* its blocks, under hw_lock */
 	bool ring_pending;		/* segments executed since the last pool barrier */
 	bool ring_order;		/* a segment since the last order point before PIO words */
 	atomic64_t bo_ids;
@@ -377,6 +379,7 @@ struct impact_file {
 	struct mutex lock;		/* contexts and their bindings: lookup to last use */
 	struct xarray ctxs;
 	struct list_head tex;		/* texture memory ranges, under tex_lock */
+	struct xarray lists;		/* command lists (impact_list.c) */
 	atomic64_t last_seq;		/* last submission of this file */
 };
 
@@ -585,6 +588,14 @@ extern bool impact_cmd_dma;
 int impact_ring_attach(struct impact_device *p);
 int impact_ring_sync(struct impact_device *p);
 int impact_ring_exec(struct impact_device *p, const u32 *w, u32 n);
+void impact_ring_flush(struct impact_device *p, u32 off, u32 bytes);
+void impact_ring_mark(struct impact_device *p, u32 words);
+bool impact_packet_poolable(u32 h);
+#define IMPACT_LIST_MAX_DW	(1u << 18)
+int impact_list_exec(struct impact_device *p, struct impact_file *f, u32 handle);
+void impact_list_file_close(struct impact_device *p, struct impact_file *f);
+int impact_ioctl_list_create(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_list_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 
 struct impact_fifo_stats {
 	u64 batches, words, full, level[4];

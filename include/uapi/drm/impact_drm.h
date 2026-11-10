@@ -36,6 +36,8 @@ extern "C" {
 #define DRM_IMPACT_ERAM_FREE		0x0d
 #define DRM_IMPACT_CMAP_LOAD		0x0e
 #define DRM_IMPACT_BO_WINDOW		0x0f
+#define DRM_IMPACT_LIST_CREATE		0x10
+#define DRM_IMPACT_LIST_DESTROY		0x11
 
 /* GETPARAM */
 #define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
@@ -53,6 +55,7 @@ extern "C" {
 #define IMPACT_PARAM_ERAM_FREE		0x0d	/* GE ERAM words above the context slots, 0 without GE11 */
 #define IMPACT_PARAM_GE_UCODE_SET	0x0e	/* IMPACT_UCODE_*: microcode set loaded */
 #define IMPACT_PARAM_NUM_CIDS		0x0f	/* clip IDs 1..n for DID_SET; 0 is the screen */
+#define IMPACT_PARAM_CMD_LISTS		0x10	/* 1: LIST_CREATE / LIST_DESTROY and their exec packet */
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 /* bank display ID n shows now (0 or 1), n <= NUM_DIDS */
@@ -217,6 +220,25 @@ struct drm_impact_ctx_bind {
 };
 
 /*
+ * LIST_CREATE: a run of whole GE immediate token packets (the families the
+ * command pool takes: vertex/attribute tokens, Begin/End, matrix, material,
+ * light, blend/depth/line/shade state), validated once and kept in kernel
+ * memory; a render client's stream executes it with the packet
+ * 0x00080c08 {handle, 0} (the GE sees the list's words in its place).
+ * LIST_DESTROY frees it once the board has read it.
+ */
+struct drm_impact_list_create {
+	__u64 words;		/* user pointer to ndw 32-bit words */
+	__u32 ndw;
+	__u32 handle;		/* out, per file */
+};
+
+struct drm_impact_list_destroy {
+	__u32 handle;
+	__u32 pad;
+};
+
+/*
  * SWAP: show the other bank of a display ID at a retrace after all
  * rendering submitted so far; completion arrives as a DRM event
  * (struct drm_impact_event_swap) on the file.
@@ -328,6 +350,8 @@ struct drm_impact_event_swap {
 #define DRM_IOCTL_IMPACT_ERAM_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_FREE, struct drm_impact_eram_free)
 #define DRM_IOCTL_IMPACT_CMAP_LOAD	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CMAP_LOAD, struct drm_impact_cmap)
 #define DRM_IOCTL_IMPACT_BO_WINDOW	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_BO_WINDOW, struct drm_impact_bo_window)
+#define DRM_IOCTL_IMPACT_LIST_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_LIST_CREATE, struct drm_impact_list_create)
+#define DRM_IOCTL_IMPACT_LIST_DESTROY	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_LIST_DESTROY, struct drm_impact_list_destroy)
 
 #if defined(__cplusplus)
 }

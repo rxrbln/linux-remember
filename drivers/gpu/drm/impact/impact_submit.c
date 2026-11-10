@@ -51,6 +51,7 @@ enum impact_sync_kind {
 	SYNC_READ_PROLOGUE,	/* before the X server's readback CONFIG: DMA, RSS and RE idle */
 	SYNC_READ_ACK,		/* a client's board->host start: 0x20018 = 0x10000 after its header */
 	SYNC_GE_FINISH,		/* after a client's 0xa20c {enables A}: RSS idle, __glMgrim_Finish */
+	SYNC_LIST_EXEC,		/* a client's 0x00080c08 {handle, 0} at pos: its command list instead */
 };
 
 enum impact_parse_state {
@@ -84,6 +85,7 @@ struct impact_parse {
 	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
 	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
 	struct impact_ctx *ctx;	/* the GE context of the submission, NULL: none */
+	struct impact_file *file;	/* its command lists, NULL: no exec packets */
 	u32 *x_rss;		/* the X shadow when the master draws in an X-role context, else NULL */
 	u32 rss_reg;		/* register + 1 of the RSS write whose payload follows, 0: none */
 	bool dma_armed;		/* a checked transfer selector word: one DMA start allowed */
@@ -236,8 +238,11 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 			return bytes == 16 ? 1 : -EINVAL;
 		return 0;
 	case IMP_UNIT_DMA:
+		/* 0x0c display-list execute: selector 4 is the kernel's; a client's {handle, 0} names a command list */
+		if (op == 0x0c && bytes == 8 && ps->file && ps->ctx && !ps->master)
+			return 1;
 		if (bytes != 4 || (op != 0x00 && (op < 0x04 || op > 0x08) && op != 0x0b))
-			return -EINVAL;	/* 0x0c display-list execute: selector 4 is the kernel's */
+			return -EINVAL;
 		return 1;
 	case IMP_UNIT_PIX:
 		return bytes == 4 && op >= 0x02 && op <= 0x07 ? 1 : -EINVAL;
@@ -305,6 +310,12 @@ static int impact_check_payload(struct impact_parse *ps)
 			ps->pix_bpr = v;
 		else if (op == 0x03)
 			ps->pix_rows = v >> 16;
+		return 0;
+	}
+	if (op == 0x0c) {
+		if (ps->pl[1])
+			return -EINVAL;
+		impact_parse_sync(ps, ps->hdr_pos, SYNC_LIST_EXEC);
 		return 0;
 	}
 	if (op <= 0x08)
@@ -554,6 +565,12 @@ static int impact_pio_out(struct impact_device *p, const u32 *w, u32 n)
 		p->ring_order = false;
 	}
 	return ret ?: impact_fifo_batch(p, w, n);
+}
+
+/* one whole packet a command list or pool segment may hold */
+bool impact_packet_poolable(u32 h)
+{
+	return !(h & IMP_RAW_BLOCK) && impact_ge_plain(h) && impact_ge_poolable(h);
 }
 
 static void impact_pool_close(struct impact_parse *ps, u32 g, u32 rs, u32 re)
@@ -861,6 +878,15 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
 		ret = impact_stream_out(p, ps, buf, bufg, *written, ps->sync[i].pos);
 		*written = ps->sync[i].pos;
+		if (!ret && ps->sync[i].kind == SYNC_LIST_EXEC) {
+			ret = impact_list_exec(p, ps->file, buf[*written + 1 - bufg]);
+			*written += 3;
+			if (ret) {
+				impact_stall_dump(p, ps->sync[i].kind, ps->sync[i].pos, buf, bufg, ret);
+				return ret;
+			}
+			continue;
+		}
 		if (!ret && ps->sync[i].kind == SYNC_DMA_SELECT) {
 			ret = impact_wait_fifo(p, 2);
 			if (!ret)
@@ -1302,6 +1328,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (!ret && !ps.master)
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, fresh) : impact_restore_window(p);
 	ps.ctx = ctx && ps.ge ? ctx : NULL;
+	ps.file = p->list_size ? f : NULL;
 	ps.finish_sel = ps.ctx ? p->ge.symbols[IMPACT_SYM(0x184)] : ~0u;
 	/* cmd_dma: render clients' token runs; without the pool they go by PIO */
 	if (!ret && pool && ps.ctx && !ps.master && !ctx->ge.x && !impact_ring_attach(p))

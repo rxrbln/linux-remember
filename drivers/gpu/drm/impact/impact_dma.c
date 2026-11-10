@@ -36,6 +36,10 @@ static unsigned int cmd_dma_kb = 2048;
 module_param(cmd_dma_kb, uint, 0444);
 MODULE_PARM_DESC(cmd_dma_kb, "cmd_dma pool size in KiB (default 2048, libGLcore's 512 blocks of 4 KiB)");
 
+static unsigned int cmd_dma_list_kb = 1024;
+module_param(cmd_dma_list_kb, uint, 0444);
+MODULE_PARM_DESC(cmd_dma_list_kb, "Command list zone after the cmd_dma pool in KiB, 0: no LIST_CREATE (default 1024)");
+
 unsigned int impact_cmd_dma_min = 64;
 module_param_named(cmd_dma_min, impact_cmd_dma_min, uint, 0644);
 MODULE_PARM_DESC(cmd_dma_min, "Shortest GE token run in words sent as a cmd_dma segment, 32..1022 (default 64)");
@@ -458,7 +462,7 @@ int impact_dma_restart(struct impact_device *p)
 int impact_ring_attach(struct impact_device *p)
 {
 	struct impact_dma_table *t = &p->tbl[IMP_RING_SEL];
-	u32 n = p->ring_size >> IMP_DMA_PAGE_SHIFT, i;
+	u32 n = (p->ring_size + p->list_size) >> IMP_DMA_PAGE_SHIFT, i;
 	int ret;
 
 	if (!p->ring)
@@ -482,6 +486,23 @@ int impact_ring_attach(struct impact_device *p)
 	t->owner_id = IMP_RING_OWNER;
 	p->ring_head = 0;
 	return 0;
+}
+
+/* CPU writes of pool bytes [off, off + bytes) before the board reads them */
+void impact_ring_flush(struct impact_device *p, u32 off, u32 bytes)
+{
+	impact_dma_flush(p, p->ring_dma + off, bytes);
+	wmb();
+}
+
+/* a segment executed from the FIFO: the pool is read until the next barrier */
+void impact_ring_mark(struct impact_device *p, u32 words)
+{
+	p->ring_pending = p->ring_order = true;
+	if (impact_fifo_stats_on) {
+		impact_fs.segs++;
+		impact_fs.seg_words += words;
+	}
 }
 
 /* __glMgrDLDMASync (0x0d96f2d8 [S, T]): 0x000e0100, then 0x20200 & 0xf == 0; hw_lock held */
@@ -562,9 +583,15 @@ int impact_dma_init(struct impact_device *p)
 	impact_cmd_dma_min = clamp(impact_cmd_dma_min, 32u, (u32)IMPACT_SEG_MAX);
 	if (impact_cmd_dma && p->chip->xio && p->chip->pools > IMP_RING_SEL) {
 		p->ring_size = clamp(cmd_dma_kb, 16u, 8192u) * 1024 & ~(IMP_DMA_PAGE_SIZE - 1);
-		p->ring = impact_dma_alloc(p, p->ring_size, &p->ring_dma);
-		if (!p->ring)
-			drm_warn(&p->drm, "cmd_dma: no %u KiB command pool, PIO only\n", p->ring_size >> 10);
+		p->list_size = min(cmd_dma_list_kb, 8192u) * 1024 & ~(IMP_DMA_PAGE_SIZE - 1);
+		p->ring = impact_dma_alloc(p, p->ring_size + p->list_size, &p->ring_dma);
+		if (!p->ring) {
+			drm_warn(&p->drm, "cmd_dma: no %u KiB command pool, PIO only\n",
+				 (p->ring_size + p->list_size) >> 10);
+			p->list_size = 0;
+		} else if (p->list_size) {
+			drm_mm_init(&p->list_mm, p->ring_size, p->list_size);
+		}
 	}
 
 	impact_hw_lock(p);
@@ -594,8 +621,10 @@ void impact_dma_fini(struct impact_device *p)
 					p->tbl[s].vaddr, p->tbl[s].dma);
 	if (p->kpool)
 		impact_dma_free(p, p->kpool_size, p->kpool, p->kpool_dma);
+	if (p->ring && p->list_size)
+		drm_mm_takedown(&p->list_mm);
 	if (p->ring)
-		impact_dma_free(p, p->ring_size, p->ring, p->ring_dma);
+		impact_dma_free(p, p->ring_size + p->list_size, p->ring, p->ring_dma);
 }
 
 /* Host->board DMA completion: clear the bit-16 flag before the start, poll after (NOTES) */
