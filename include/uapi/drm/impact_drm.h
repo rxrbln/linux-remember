@@ -222,6 +222,7 @@ struct drm_impact_ctx_bind {
  * (struct drm_impact_event_swap) on the file.
  */
 #define IMPACT_SWAP_ASYNC		0x1	/* at the next retrace without waiting for msc */
+#define IMPACT_SWAP_IMMEDIATE		0x2	/* once the rendering retired, not at a retrace (tears) */
 
 struct drm_impact_swap {
 	__u32 did;

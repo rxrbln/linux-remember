@@ -542,6 +542,7 @@ static bool impact_idle_poll(struct impact_device *p)
 		p->hung = true;
 	}
 	if (done) {
+		impact_swap_immediate(p);
 		wake_up_all(&p->fence_wq);
 		schedule_work(&p->retire_work);
 	}

@@ -160,6 +160,7 @@ struct impact_did {
 	u64 swap_seq;		/* rendering submitted before the swap */
 	bool swap_tok;		/* swap_token: 0x3700 sent, HQ status bit 10 not yet seen */
 	bool swap_ref;		/* the swap holds a vblank reference of its own */
+	bool swap_imm;		/* IMPACT_SWAP_IMMEDIATE: flipped once swap_seq retired */
 	struct impact_swap_event *swap_event;
 	u64 stack;		/* p->did_stack at the last DID_SET */
 	u32 mode;		/* XMAP mode word from DID_SET, 0: did_mode */
@@ -691,6 +692,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file);
 void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now);
+void impact_swap_immediate(struct impact_device *p);
 
 /* impact_reset.c: Octane board reset and raster back end (ge_reset=1) */
 extern bool impact_ge_reset;

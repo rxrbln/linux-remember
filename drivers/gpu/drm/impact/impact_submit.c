@@ -1541,11 +1541,11 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	struct impact_swap_event *e;
 	struct impact_did *d;
 	unsigned long flags;
-	bool tok, ref;
+	bool tok, ref, imm;
 	u64 cur;
 	int ret;
 
-	if (args->did > p->num_dids || args->flags & ~IMPACT_SWAP_ASYNC)
+	if (args->did > p->num_dids || args->flags & ~(IMPACT_SWAP_ASYNC | IMPACT_SWAP_IMMEDIATE))
 		return -EINVAL;
 	if (!drm_is_current_master(file)) {
 		int own = impact_file_owns_did(file->driver_priv, args->did);
@@ -1569,13 +1569,14 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 		kfree(e);
 		return ret;
 	}
-	tok = impact_swap_token_usable(p);
+	imm = args->flags & IMPACT_SWAP_IMMEDIATE;
+	tok = !imm && impact_swap_token_usable(p);
 	/* one token in flight, as MgrasSchedSwapBuf's psema(board+0x770) */
 	if (tok && wait_event_interruptible_timeout(p->swap_wq, !READ_ONCE(p->swap_tok_busy),
 						    msecs_to_jiffies(1000)) <= 0)
 		tok = false;
-	/* the token path keeps vblank on: no disable/enable per swap */
-	ref = !tok || !test_bit(0, &p->swap_vref);
+	/* the token path keeps vblank on: no disable/enable per swap; an immediate swap needs no retrace */
+	ref = !imm && (!tok || !test_bit(0, &p->swap_vref));
 	if (ref) {
 		ret = drm_crtc_vblank_get(&p->crtc);
 		if (ret) {
@@ -1602,6 +1603,7 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	d->swap_seq = READ_ONCE(p->seq_emitted);
 	d->swap_tok = tok;
 	d->swap_ref = ref;
+	d->swap_imm = imm;
 	d->swap_event = e;
 	d->swap_pending = true;
 	if (tok) {
@@ -1618,7 +1620,56 @@ int impact_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 			impact_swap_token_finish(p, true);
 		}
 	}
+	/* rendering retired already: flip now; else when the idle poll retires its fence */
+	if (imm)
+		impact_swap_immediate(p);
 	return 0;
+}
+
+static void impact_swap_send(struct impact_device *p, struct impact_did *d, u64 msc, ktime_t now)
+{
+	struct impact_swap_event *e = d->swap_event;
+
+	d->bank ^= 1;
+	atomic64_inc(&d->gen);
+	e->event.msc = msc;
+	e->event.ust = ktime_to_ns(now);
+	e->event.bank = d->bank;
+	spin_lock(&p->drm.event_lock);
+	drm_send_event_timestamp_locked(&p->drm, &e->base, now);
+	spin_unlock(&p->drm.event_lock);
+	d->swap_event = NULL;
+	d->swap_pending = false;
+	d->swap_imm = false;
+}
+
+/*
+ * IMPACT_SWAP_IMMEDIATE: DIDs whose rendering retired flip at once, the
+ * buffer mask outside the retrace as MgrasRetraceHandler's immediate change
+ * (7 FIFO slots [S]); the scanout tears.
+ */
+void impact_swap_immediate(struct impact_device *p)
+{
+	unsigned long flags;
+	ktime_t now = ktime_get();
+	u64 msc = drm_crtc_vblank_count(&p->crtc);
+	u32 i, flips = 0;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	for (i = 0; i <= p->num_dids; i++) {
+		struct impact_did *d = &p->did[i];
+
+		if (!d->swap_pending || !d->swap_imm ||
+		    (d->swap_seq && !impact_seq_retired(p, d->swap_seq)))
+			continue;
+		impact_swap_send(p, d, msc, now);
+		flips++;
+	}
+	if (flips)
+		__impact_did_show(p, 7);
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	if (flips)
+		wake_up_all(&p->swap_wq);
 }
 
 /* Retrace (vblank timer): flip DIDs whose rendering retired (MgrasRetraceHandler) */
@@ -1630,22 +1681,12 @@ void impact_swap_retrace(struct impact_device *p, u64 msc, ktime_t now)
 	spin_lock_irqsave(&p->swap_lock, flags);
 	for (i = 0; i <= p->num_dids; i++) {
 		struct impact_did *d = &p->did[i];
-		struct impact_swap_event *e = d->swap_event;
 
 		/* swap_token: the board's bit 10 orders the swap, the fence only after a timeout */
 		if (!d->swap_pending || d->swap_tok || msc < d->swap_msc ||
 		    (d->swap_seq && !impact_seq_retired(p, d->swap_seq)))
 			continue;
-		d->bank ^= 1;
-		atomic64_inc(&d->gen);
-		e->event.msc = msc;
-		e->event.ust = ktime_to_ns(now);
-		e->event.bank = d->bank;
-		spin_lock(&p->drm.event_lock);
-		drm_send_event_timestamp_locked(&p->drm, &e->base, now);
-		spin_unlock(&p->drm.event_lock);
-		d->swap_event = NULL;
-		d->swap_pending = false;
+		impact_swap_send(p, d, msc, now);
 		flips++;
 		puts += d->swap_ref;
 		d->swap_ref = false;
