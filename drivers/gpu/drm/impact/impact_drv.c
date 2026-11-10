@@ -351,6 +351,7 @@ static const struct drm_ioctl_desc impact_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_ALLOC, impact_ioctl_eram_alloc_gated, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_ERAM_FREE, impact_ioctl_eram_free_gated, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(IMPACT_CMAP_LOAD, impact_ioctl_cmap_load_gated, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(IMPACT_BO_WINDOW, impact_ioctl_bo_window, DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(impact_fops);

@@ -178,7 +178,14 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 	if (!args->did && args->bank < 2 && !drm_is_current_master(file))
 		return -EACCES;
 	if (!args->width || !args->height || args->did > p->num_dids ||
-	    (args->bank >= 2 && (args->did || (args->bank | 1) >= impact_mode_banks(p))) ||
+	    (args->bank >= 2 && (args->did || (args->bank | 1) >= impact_mode_banks(p))))
+		return -EINVAL;
+	/*
+	 * A display ID's object is its window, which may reach past the screen
+	 * (IRIX: XYWIN keeps the window origin, the clip rectangle is the screen
+	 * part [T MgrasValidateClip]); fixed regions and pbuffers lie in a bank
+	 */
+	if (args->did ? args->x + args->width > IMPACT_RSS_SPAN || args->y + args->height > IMPACT_RSS_SPAN :
 	    args->x + args->width > p->width || args->y + args->height > p->height)
 		return -EINVAL;
 
@@ -225,6 +232,43 @@ int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file 
 	if (!ret)
 		args->size = shmem->base.size;
 	return ret;
+}
+
+int impact_ioctl_bo_window(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct impact_device *p = to_impact(drm);
+	struct drm_impact_bo_window *args = data;
+	struct drm_gem_object *obj;
+	struct impact_bo *bo;
+
+	if (args->pad || args->pad2)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	if (!impact_bo_is_board(obj)) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	bo = to_impact_bo(obj);
+	/* DID_SET changes the window under hw_lock */
+	mutex_lock(&p->hw_lock);
+	if (bo->did) {
+		args->x = p->did[bo->did].x;
+		args->y = p->did[bo->did].y;
+		args->width = p->did[bo->did].width;
+		args->height = p->did[bo->did].height;
+	} else {
+		args->x = bo->x;
+		args->y = bo->y;
+		args->width = bo->width;
+		args->height = bo->height;
+	}
+	args->screen_width = p->width;
+	args->screen_height = p->height;
+	mutex_unlock(&p->hw_lock);
+	drm_gem_object_put(obj);
+	return 0;
 }
 
 int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file)

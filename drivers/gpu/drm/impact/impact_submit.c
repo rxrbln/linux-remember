@@ -325,12 +325,16 @@ static int impact_check_payload(struct impact_parse *ps)
 	}
 }
 
-/* RSS indices of the window state a render client's GE list may not name */
+/*
+ * RSS indices of the window state a render client's GE list may not name:
+ * window size and origin, the clip rectangles 0..3 (0 keeps writes on the
+ * screen), WINMODE, DRB pointers, the clip-ID word 0x17b
+ */
 static bool impact_list_index_ok(u32 idx)
 {
 	switch (idx & 0xfff) {
 	case 0x112: case 0x113: case 0x114: case 0x115:
-	case 0x147: case 0x148: case 0x14f: case 0x161: case 0x16d:
+	case 0x147 ... 0x14f: case 0x161: case 0x16d: case 0x17b:
 		return false;
 	}
 	return true;

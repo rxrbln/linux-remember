@@ -35,6 +35,7 @@ extern "C" {
 #define DRM_IMPACT_ERAM_ALLOC		0x0c
 #define DRM_IMPACT_ERAM_FREE		0x0d
 #define DRM_IMPACT_CMAP_LOAD		0x0e
+#define DRM_IMPACT_BO_WINDOW		0x0f
 
 /* GETPARAM */
 #define IMPACT_PARAM_CHIP		0x01	/* IMPACT_CHIP_* */
@@ -87,11 +88,16 @@ struct drm_impact_gem_create {
 	__u32 handle;		/* out */
 	__u64 size;		/* host: bytes (rounded up to pages); board: ignored */
 	/* board objects: a rectangle of one bank; with a display ID the
-	 * rectangle follows that window (DID_SET) */
+	 * rectangle follows that window (DID_SET) and may extend past the
+	 * screen up to IMPACT_RSS_SPAN: pixels outside the screen do not
+	 * exist, the board clips rendering to the screen part */
 	__u16 x, y, width, height;
 	__u32 bank;		/* 0 front, 1 back, 2.. further banks */
 	__u32 did;		/* 0: fixed region (e.g. the scanout) */
 };
+
+/* RSS pixel coordinate range (libGLcore clips reads to 0..0x7ff) */
+#define IMPACT_RSS_SPAN			2048
 
 struct drm_impact_gem_mmap_offset {
 	__u32 handle;
@@ -276,6 +282,24 @@ struct drm_impact_cmap {
 	__u64 entries;		/* user pointer to __u32[count] */
 };
 
+/*
+ * BO_WINDOW: where a board object is on the screen now: for an object of a
+ * display ID the window of its last DID_SET (origin negative or size past
+ * the screen for windows partly outside it), else the object's rectangle;
+ * and the screen size.  Readbacks of pixels outside the screen are
+ * undefined: libGLcore asks the GE for the window origin and skips them
+ * (__glMgrDoReadPixels), clients use this for the same.
+ */
+struct drm_impact_bo_window {
+	__u32 handle;
+	__u32 pad;
+	__s16 x, y;		/* out: origin on the screen, rows from the top */
+	__u16 width, height;	/* out */
+	__u16 screen_width;	/* out */
+	__u16 screen_height;	/* out */
+	__u32 pad2;
+};
+
 #define DRM_IMPACT_EVENT_SWAP		0x80000000
 
 struct drm_impact_event_swap {
@@ -302,6 +326,7 @@ struct drm_impact_event_swap {
 #define DRM_IOCTL_IMPACT_ERAM_ALLOC	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_ALLOC, struct drm_impact_eram_alloc)
 #define DRM_IOCTL_IMPACT_ERAM_FREE	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_ERAM_FREE, struct drm_impact_eram_free)
 #define DRM_IOCTL_IMPACT_CMAP_LOAD	DRM_IOW(DRM_COMMAND_BASE + DRM_IMPACT_CMAP_LOAD, struct drm_impact_cmap)
+#define DRM_IOCTL_IMPACT_BO_WINDOW	DRM_IOWR(DRM_COMMAND_BASE + DRM_IMPACT_BO_WINDOW, struct drm_impact_bo_window)
 
 #if defined(__cplusplus)
 }

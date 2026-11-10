@@ -573,6 +573,7 @@ void impact_gem_module_init(void);
 void impact_bo_spec_unmap(struct impact_device *p, struct drm_gem_object *obj);
 bool impact_bo_is_board(struct drm_gem_object *obj);
 int impact_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
+int impact_ioctl_bo_window(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_gem_mmap_offset(struct drm_device *drm, void *data, struct drm_file *file);
 void impact_tex_init(struct impact_device *p);
 void impact_tex_fini(struct impact_device *p);
