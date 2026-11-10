@@ -359,6 +359,48 @@ void impact_fifo_pair(struct impact_device *p, u64 w)
 	preempt_enable();
 }
 
+/*
+ * Stream words as pairs, as many per FIFO level read as fit: one flow attach,
+ * preemption and breadcrumb per batch instead of per store (the MMIO trace
+ * keeps the traced store per pair).
+ */
+int impact_fifo_batch(struct impact_device *p, const u32 *w, u32 n)
+{
+	const struct impact_chip *c = p->chip;
+	u32 max = impact_fifo_max(c), i = 0;
+	int ret;
+
+	while (i + 1 < n) {
+		u32 lvl, room, end;
+
+		ret = impact_wait_fifo_sleep(p, 32);
+		if (ret)
+			return ret;
+		lvl = imp_rd32(p, c->fifostatus) & c->cnt_mask;
+		room = lvl < max ? (max - lvl) & ~1u : 0;
+		end = min(n & ~1u, i + max(room, 32u));
+		preempt_disable();
+		impact_flow_own(p);
+		if (unlikely(READ_ONCE(impact_mt_on))) {
+			for (; i < end; i += 2)
+				imp_wr64(p, p->cfifo, (u64)w[i] << 32 | w[i + 1]);
+		} else {
+			IMP_BC('W', 8, p->cfifo);
+			p->fc_st64 += (end - i) / 2;
+			for (; i < end; i += 2)
+				__raw_writeq((u64)w[i] << 32 | w[i + 1], p->mmio + p->cfifo);
+		}
+		preempt_enable();
+	}
+	if (i < n) {
+		ret = impact_wait_fifo_sleep(p, 2);
+		if (ret)
+			return ret;
+		impact_fifo_w32(p, 0, w[i]);
+	}
+	return 0;
+}
+
 /* a kernel command: an RSS write of the X role also goes into the X shadow */
 void impact_fifo_cmd(struct impact_device *p, u64 w)
 {

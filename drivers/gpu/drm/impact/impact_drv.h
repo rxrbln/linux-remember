@@ -554,6 +554,7 @@ void impact_fifo_cmd(struct impact_device *p, u64 w);
 void impact_fifo_pair(struct impact_device *p, u64 w);
 void impact_fifo_w32(struct impact_device *p, u32 lo, u32 v);
 void impact_fifo_tok(struct impact_device *p, u32 v);
+int impact_fifo_batch(struct impact_device *p, const u32 *w, u32 n);
 void impact_kport_cmd(struct impact_device *p, u64 w);
 void impact_kport_w32(struct impact_device *p, u32 lo, u32 v);
 void impact_hw_fault(struct impact_device *p, const char *what);

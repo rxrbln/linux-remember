@@ -452,24 +452,7 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 /* 64-bit stores for word pairs (the DMA selector header comes alone through SYNC_DMA_SELECT) */
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
-	u32 i = 0, k = 0;
-	int ret;
-
-	while (i < n) {
-		if (!(k++ % 16)) {
-			ret = impact_wait_fifo_sleep(p, 32);
-			if (ret)
-				return ret;
-		}
-		if (i + 1 < n) {
-			impact_fifo_pair(p, (u64)w[i] << 32 | w[i + 1]);
-			i += 2;
-		} else {
-			impact_fifo_w32(p, 0, w[i]);
-			i++;
-		}
-	}
-	return 0;
+	return impact_fifo_batch(p, w, n);
 }
 
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched);
