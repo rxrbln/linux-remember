@@ -951,6 +951,18 @@ static int impact_restore_window(struct impact_device *p)
 	return impact_fifo_write(p, w, ARRAY_SIZE(w));
 }
 
+static bool win_log;
+module_param(win_log, bool, 0644);
+MODULE_PARM_DESC(win_log, "Diagnostic: log DID_SET, CTX_BIND and every window state a GL context gets (default off)");
+
+/* win_log: the window words of a context, rectangle 0 first */
+static void impact_win_log(const char *how, const struct impact_ctx *ctx, u32 did, const u32 *w)
+{
+	pr_info("impact-drm: %s ctx %p%s DID %u: XYWIN 0x%x WINMODE 0x%x 0x17b 0x%x rects 0x%x/0x%x 0x%x/0x%x 0x%x/0x%x 0x%x/0x%x DRB 0x%x\n",
+		how, ctx, ctx->ge.x ? " (master)" : "", did, w[0], w[1], w[2], w[9], w[10], w[7], w[8], w[5], w[6],
+		w[3], w[4], w[11]);
+}
+
 static bool ctx_window_always;
 module_param(ctx_window_always, bool, 0644);
 MODULE_PARM_DESC(ctx_window_always, "Send a GL context's window record and window state at every switch-in, also between unchanged windows (IRIX: only after a change) (default off)");
@@ -1090,6 +1102,8 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 		memcpy(ctx->win_sent, cur, sizeof(cur));
 		ctx->win_sent_ok = true;
 		if (!same) {
+			if (win_log)
+				impact_win_log("0xe43c", ctx, k[0].did, &s[n - 15]);
 			ret = impact_fifo_stream(p, s, n);
 			if (ret)
 				return ret;
@@ -1249,6 +1263,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 
 			impact_ge_window_words(p, ctx, win, back, k);
 			impact_ge_record_window(p, &ctx->ge, win, back);
+			if (win_log)
+				impact_win_log("record", ctx, k[0].did, win);
 		}
 		if (switched)
 			ret = impact_ge_switch(p, &ctx->ge);
@@ -1392,6 +1408,9 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	if (!ret && !did_board_skip)
 		ret = impact_did_update(p);
 	impact_hw_unlock(p);
+	if (win_log)
+		pr_info("impact-drm: DID_SET %u: %d,%d %ux%u, %u rects, flags 0x%x cid %u, ret %d\n", args->did,
+			args->x, args->y, args->width, args->height, args->nr_rects, args->flags, args->cid, ret);
 	impact_mtrace_mark("did_set done");
 	kfree(rects);
 	return ret;
@@ -1428,6 +1447,12 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 	}
 	swap(ctx->bound, obj);
 	swap(ctx->bound_read, robj);
+	if (win_log && ctx->bound) {
+		struct impact_bo *b = to_impact_bo(ctx->bound);
+
+		pr_info("impact-drm: CTX_BIND ctx %p%s: DID %u bank %u %ux%u%s\n", ctx, ctx->ge.x ? " (master)" : "",
+			b->did, b->bank, b->width, b->height, ctx->bound_read ? ", own read object" : "");
+	}
 	ret = 0;
 err:
 	if (obj)
