@@ -160,6 +160,9 @@ static u32 odsy_window_mode(struct odsy_device *odsy, u32 flags)
 {
 	if (flags & ODYSSEY_WINDOW_RGBA4)
 		return ODSY_DPY_MODE_RGBA4;
+	/* a single-buffered window shows as the root (its word of odsy_root_flip_mode or the modeset) */
+	if (!(flags & ODYSSEY_WINDOW_DOUBLE) && !odsy->root_db_mode)
+		return ODSY_DPY_MODE_TC;
 	return odsy->scan_depth == 2 ? ODSY_DPY_MODE_TC : ODSY_DPY_MODE_TC_DB16;
 }
 
@@ -207,23 +210,30 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 		kfree(bo);
 		return -ENOMEM;
 	}
-	win->did = ODSY_ROOT_DID;
 	INIT_LIST_HEAD(&win->queue);
-	if (a->flags & ODYSSEY_WINDOW_DOUBLE) {
+	/*
+	 * Every GL window its own DID: the DID compare of a window with more
+	 * than four visible rectangles separates it from the windows over it
+	 * only so (on the root DID it drew over X's windows).  The display
+	 * mode word is the same for single and double buffering (variants §5);
+	 * a single-buffered window takes the root DID when none is free.
+	 */
+	win->did = odsy_did_alloc(odsy);
+	/* the DIDs of destroyed windows come back from the window work */
+	if (win->did == -ENOSPC) {
+		flush_work(&odsy->window_work);
 		win->did = odsy_did_alloc(odsy);
-		/* the DIDs of destroyed windows come back from the window work */
-		if (win->did == -ENOSPC) {
-			flush_work(&odsy->window_work);
-			win->did = odsy_did_alloc(odsy);
-		}
-		if (win->did < 0) {
-			ret = win->did;
-			kfree(win);
-			kfree(bo);
-			return ret;
-		}
-		odsy_did_setup(odsy, win->did, odsy_window_mode(odsy, a->flags));
 	}
+	if (win->did < 0 && !(a->flags & ODYSSEY_WINDOW_DOUBLE))
+		win->did = ODSY_ROOT_DID;
+	if (win->did < 0) {
+		ret = win->did;
+		kfree(win);
+		kfree(bo);
+		return ret;
+	}
+	if (win->did != ODSY_ROOT_DID)
+		odsy_did_setup(odsy, win->did, odsy_window_mode(odsy, a->flags));
 	win->flags = a->flags;
 	win->x = a->x;
 	win->y = a->y;
@@ -1347,7 +1357,7 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	if (!obj)
 		return -ENOENT;
 	win = odsy_is_board(obj) ? to_odsy_bo(obj)->win : NULL;
-	if (!win || win->did == ODSY_ROOT_DID) {
+	if (!win || win->did == ODSY_ROOT_DID || !(win->flags & ODYSSEY_WINDOW_DOUBLE)) {
 		ret = -EINVAL;
 		goto err_obj;
 	}
