@@ -10,6 +10,7 @@
 #include <linux/ktime.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -359,6 +360,35 @@ void impact_fifo_pair(struct impact_device *p, u64 w)
 	preempt_enable();
 }
 
+/* diagnostic: CFIFO level at the batch reads, in quarters of the depth */
+static struct {
+	u64 batches, words, full, level[4];
+} impact_fs;
+static bool fifo_stats;
+
+static int fifo_stats_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		memset(&impact_fs, 0, sizeof(impact_fs));
+	return ret;
+}
+
+static int fifo_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d batches %llu words %llu full %llu level %llu %llu %llu %llu\n",
+			  fifo_stats, impact_fs.batches, impact_fs.words, impact_fs.full,
+			  impact_fs.level[0], impact_fs.level[1], impact_fs.level[2], impact_fs.level[3]);
+}
+
+static const struct kernel_param_ops fifo_stats_ops = {
+	.set = fifo_stats_set,
+	.get = fifo_stats_get,
+};
+module_param_cb(fifo_stats, &fifo_stats_ops, &fifo_stats, 0644);
+MODULE_PARM_DESC(fifo_stats, "Diagnostic: count submission batches, their words, full-FIFO waits and the CFIFO level at each batch read in quarters of the depth (write resets) (default off)");
+
 /*
  * Stream words as pairs, as many per FIFO level read as fit: one flow attach,
  * preemption and breadcrumb per batch instead of per store (the MMIO trace
@@ -367,18 +397,32 @@ void impact_fifo_pair(struct impact_device *p, u64 w)
 int impact_fifo_batch(struct impact_device *p, const u32 *w, u32 n)
 {
 	const struct impact_chip *c = p->chip;
-	u32 max = impact_fifo_max(c), i = 0;
+	u32 max = impact_fifo_max(c), need = min(32u, max), i = 0;
+	bool st = READ_ONCE(fifo_stats);
 	int ret;
 
 	while (i + 1 < n) {
 		u32 lvl, room, end;
 
-		ret = impact_wait_fifo_sleep(p, 32);
-		if (ret)
-			return ret;
+		if (p->hung)
+			return -EIO;
+		/* one level read per batch while it has room */
 		lvl = imp_rd32(p, c->fifostatus) & c->cnt_mask;
+		if (lvl > max - need) {
+			if (st)
+				impact_fs.full++;
+			ret = impact_wait_fifo_sleep(p, need);
+			if (ret)
+				return ret;
+			lvl = imp_rd32(p, c->fifostatus) & c->cnt_mask;
+		}
 		room = lvl < max ? (max - lvl) & ~1u : 0;
-		end = min(n & ~1u, i + max(room, 32u));
+		end = min(n & ~1u, i + max(room, need & ~1u));
+		if (st) {
+			impact_fs.batches++;
+			impact_fs.words += end - i;
+			impact_fs.level[min(4 * lvl / max, 3u)]++;
+		}
 		preempt_disable();
 		impact_flow_own(p);
 		if (unlikely(READ_ONCE(impact_mt_on))) {
