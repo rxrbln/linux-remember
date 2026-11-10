@@ -749,6 +749,19 @@ void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15])
 }
 
 /*
+ * A context without a window: MgrasSetNullClip's request (x = y = w = h = 0)
+ * through MgrasValidateClip [S 0x3944, 0x390c]: two screen rectangles,
+ * WINMODE 0x23, no pixel drawn [T(hw) 2026-11-10, a fully covered window]
+ */
+void impact_null_window_words(struct impact_device *p, u32 w[15])
+{
+	struct impact_clip c = { .n = 2, .winmode = 0x23 };
+
+	c.r[0] = c.r[1] = (struct impact_box){ 0, 0, p->width, p->height };
+	impact_window_words(p, 0, 0, 0, &c, p->drb_draw, w);
+}
+
+/*
  * Pbuffer bank pair P = {first, first + 1}: DRBPOINTERS = DRB_banks[first + 1]
  * | DRB_banks[first] << 10 (compute_drb_pointers, DIR §1.6 [T]); origin and
  * the one clip rectangle are the object's rectangle.

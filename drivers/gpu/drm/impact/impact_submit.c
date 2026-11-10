@@ -967,6 +967,26 @@ static bool ctx_window_always;
 module_param(ctx_window_always, bool, 0644);
 MODULE_PARM_DESC(ctx_window_always, "Send a GL context's window record and window state at every switch-in, also between unchanged windows (IRIX: only after a change) (default off)");
 
+/*
+ * A render client's GL context bound to no board object (no drawable, or a
+ * window whose buffers never arrived) gets IRIX's clip of a node without a
+ * window: nothing drawn.  Off: the screen of DID 0 (drawn over every window).
+ */
+static bool unbound_null_clip = true;
+module_param(unbound_null_clip, bool, 0644);
+MODULE_PARM_DESC(unbound_null_clip, "A GL context without a bound board object draws no pixel (MgrasSetNullClip), else over the whole screen (default on)");
+
+/* the 0xe43c words of a context's draw pane */
+static void impact_draw_window_words(struct impact_device *p, const struct impact_bo *bo, u32 did, u32 w[15])
+{
+	if (bo && bo->bank >= 2)
+		impact_pbuf_window_words(p, bo, w);
+	else if (!bo && unbound_null_clip)
+		impact_null_window_words(p, w);
+	else
+		impact_did_window_words(p, did, w);
+}
+
 /* Key and bank not shown of a pane: a window bank pair of a DID or a pbuffer pair */
 static u32 impact_pane(struct impact_device *p, const struct impact_bo *bo, struct impact_pane_key *k)
 {
@@ -1008,10 +1028,7 @@ static void impact_ge_window_words(struct impact_device *p, struct impact_ctx *c
 
 	back[0] = impact_pane(p, bo, &k[0]);
 	back[1] = impact_pane(p, rbo, &k[1]);
-	if (bo && bo->bank >= 2)
-		impact_pbuf_window_words(p, bo, win);
-	else
-		impact_did_window_words(p, k[0].did, win);
+	impact_draw_window_words(p, bo, k[0].did, win);
 	if (rbo != bo)
 		impact_pane_read_words(p, rbo, &win[13], &win[14]);
 }
@@ -1063,6 +1080,8 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	if (pbuf) {
 		w = bo->width;
 		h = bo->height;
+	} else if (!bo && unbound_null_clip) {
+		w = h = 0;
 	} else {
 		w = k[0].did ? p->did[k[0].did].width : p->width;
 		h = k[0].did ? p->did[k[0].did].height : p->height;
@@ -1084,10 +1103,7 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	s[n++] = 0x114; s[n++] = max(h, 1u) - 1; s[n++] = sym[IMPACT_SYM(0x38)];
 	s[n++] = 0xc000161; s[n++] = 0xc002203; s[n++] = sym[IMPACT_SYM(0x184)];
 	s[n++] = 0x0000e43c;
-	if (pbuf)
-		impact_pbuf_window_words(p, bo, s + n);
-	else
-		impact_did_window_words(p, k[0].did, s + n);
+	impact_draw_window_words(p, bo, k[0].did, s + n);
 	if (rbo != bo)
 		impact_pane_read_words(p, rbo, &s[n + 13], &s[n + 14]);
 	n += 15;

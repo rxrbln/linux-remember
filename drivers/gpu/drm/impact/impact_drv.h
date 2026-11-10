@@ -633,6 +633,7 @@ void impact_did_layout(struct impact_device *p, u32 h);
 int impact_did_update(struct impact_device *p);
 void __impact_did_show(struct impact_device *p, u32 slots);
 void impact_did_window_words(struct impact_device *p, u32 did, u32 w[15]);
+void impact_null_window_words(struct impact_device *p, u32 w[15]);
 void impact_pbuf_window_words(struct impact_device *p, const struct impact_bo *bo, u32 w[15]);
 void impact_pane_read_words(struct impact_device *p, const struct impact_bo *bo, u32 *xywin, u32 *drb);
 void impact_did_fini(struct impact_device *p);
