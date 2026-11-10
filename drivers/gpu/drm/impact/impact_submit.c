@@ -998,9 +998,9 @@ MODULE_PARM_DESC(ctx_window_always, "Send a GL context's window record and windo
  * window whose buffers never arrived) gets IRIX's clip of a node without a
  * window: nothing drawn.  Off: the screen of DID 0 (drawn over every window).
  */
-static bool unbound_null_clip;
+static bool unbound_null_clip = true;
 module_param(unbound_null_clip, bool, 0644);
-MODULE_PARM_DESC(unbound_null_clip, "A GL context without a bound board object draws no pixel (MgrasSetNullClip), else over the whole screen (default off until Mesa binds a single-buffered window's front)");
+MODULE_PARM_DESC(unbound_null_clip, "A GL context without a bound board object draws no pixel (MgrasSetNullClip), else over the whole screen (default on)");
 
 /* the 0xe43c words of a context's draw pane */
 static void impact_draw_window_words(struct impact_device *p, const struct impact_bo *bo, u32 did, u32 w[15])
@@ -1159,6 +1159,9 @@ static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, boo
 	s[i++] = 0x00009808;
 	s[i++] = back[0];
 	s[i++] = back[1];
+	if (win_log)
+		pr_info("impact-drm: 0x9808 ctx %p DID %u: banks %u/%u, the DID shows bank %u\n", ctx, k[0].did,
+			back[0], back[1], p->did[k[0].did].bank);
 	ret = impact_fifo_stream(p, s, i);
 	if (ret)
 		return ret;
@@ -1493,8 +1496,9 @@ int impact_ioctl_ctx_bind(struct drm_device *drm, void *data, struct drm_file *f
 	if (win_log && ctx->bound) {
 		struct impact_bo *b = to_impact_bo(ctx->bound);
 
-		pr_info("impact-drm: CTX_BIND ctx %p%s: DID %u bank %u %ux%u%s\n", ctx, ctx->ge.x ? " (master)" : "",
-			b->did, b->bank, b->width, b->height, ctx->bound_read ? ", own read object" : "");
+		pr_info("impact-drm: CTX_BIND ctx %p%s: DID %u bank %u %ux%u%s, the DID shows bank %u\n", ctx,
+			ctx->ge.x ? " (master)" : "", b->did, b->bank, b->width, b->height,
+			ctx->bound_read ? ", own read object" : "", to_impact(drm)->did[b->did].bank);
 	}
 	ret = 0;
 err:
