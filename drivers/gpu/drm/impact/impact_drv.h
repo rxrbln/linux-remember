@@ -268,6 +268,7 @@ struct impact_device {
 	dma_addr_t ring_dma;
 	u32 ring_size, ring_head;	/* bytes */
 	bool ring_pending;		/* segments executed since the last pool barrier */
+	bool ring_order;		/* a segment since the last order point before PIO words */
 	atomic64_t bo_ids;
 
 	spinlock_t fence_lock;
@@ -579,6 +580,7 @@ int impact_kpool_install(struct impact_device *p);
 /* longest segment payload: 1024 words with the 2-word header in one 4 KiB pool page */
 #define IMPACT_SEG_MAX		1022
 extern unsigned int impact_cmd_dma_min;
+extern bool impact_cmd_dma;
 int impact_ring_attach(struct impact_device *p);
 int impact_ring_sync(struct impact_device *p);
 int impact_ring_exec(struct impact_device *p, const u32 *w, u32 n);

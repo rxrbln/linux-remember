@@ -28,9 +28,9 @@ static bool dma_flag = true;
 module_param(dma_flag, bool, 0444);
 MODULE_PARM_DESC(dma_flag, "Wait for the host->board DMA done flag 0x20010 bit 16 [T emu] (default on)");
 
-static bool cmd_dma;
-module_param(cmd_dma, bool, 0444);
-MODULE_PARM_DESC(cmd_dma, "Render clients' GE token runs as command DMA segments from a kernel selector-4 pool, executed with 0x00080c08 as libGLcore's display lists (3D §5.11), instead of PIO stores (Octane; default off)");
+bool impact_cmd_dma;
+module_param_named(cmd_dma, impact_cmd_dma, bool, 0644);
+MODULE_PARM_DESC(cmd_dma, "Render clients' GE token runs as command DMA segments from a kernel selector-4 pool, executed with 0x00080c08 as libGLcore's display lists (3D §5.11), instead of PIO stores; the pool is allocated when set at load, later changes switch between both (Octane; default off)");
 
 static unsigned int cmd_dma_kb = 2048;
 module_param(cmd_dma_kb, uint, 0444);
@@ -497,7 +497,7 @@ int impact_ring_sync(struct impact_device *p)
 	impact_fifo_w32(p, 0, IMP_HQ_DMA_READY);
 	ret = impact_wait_reg(p, p->chip->dmabusy, 0xf, 0, "command DMA");
 	if (!ret)
-		p->ring_pending = false;
+		p->ring_pending = p->ring_order = false;
 	return ret;
 }
 
@@ -541,7 +541,7 @@ int impact_ring_exec(struct impact_device *p, const u32 *w, u32 n)
 	impact_fifo_w32(p, 0, IMP_HQ_DL_EXEC);
 	impact_fifo_w32(p, 0, off);
 	impact_fifo_w32(p, 0, len);
-	p->ring_pending = true;
+	p->ring_pending = p->ring_order = true;
 	if (impact_fifo_stats_on) {
 		impact_fs.segs++;
 		impact_fs.seg_words += n;
@@ -560,7 +560,7 @@ int impact_dma_init(struct impact_device *p)
 	if (!p->kpool)
 		return -ENOMEM;
 	impact_cmd_dma_min = clamp(impact_cmd_dma_min, 32u, (u32)IMPACT_SEG_MAX);
-	if (cmd_dma && p->chip->xio && p->chip->pools > IMP_RING_SEL) {
+	if (impact_cmd_dma && p->chip->xio && p->chip->pools > IMP_RING_SEL) {
 		p->ring_size = clamp(cmd_dma_kb, 16u, 8192u) * 1024 & ~(IMP_DMA_PAGE_SIZE - 1);
 		p->ring = impact_dma_alloc(p, p->ring_size, &p->ring_dma);
 		if (!p->ring)

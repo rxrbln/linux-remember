@@ -499,17 +499,54 @@ static int impact_parse_list(struct impact_parse *ps, const u32 *w, u32 k)
 }
 
 /*
- * GE packets from w[0] at stream position g that impact_parse_word takes
- * without a sync point or a payload check: typed tokens and plain GE ops with
- * their payload, and a render client's register list header 0x7c08 / 0x7f08
- * with its {n, words} and raw block header.  Returns the words taken.
+ * GE ops of the families libGLcore pools (irixemu dlpool capture [T]: Normal4,
+ * Material, LightDiffuse, Begin/End, matrix ops, BlendFunc, DepthFunc,
+ * LineWidth, ShadeModel): attributes 0x00/0x02/0x07/0x08, Material/Light
+ * 0x11-0x14, Begin/End 0x16-0x29, matrices 0x2a-0x32.  Clears, pixel path,
+ * queries, enables and memory writes stay PIO (a pooled 0x9600 / clear run
+ * stopped the GE, board 2026-11-10).
  */
-/* GE immediate tokens as libGLcore pools them; the ERAM / CRAM writes 0xcd / 0x80 stay PIO (3D §5.11) */
+static const u64 impact_ge_pool[8] = {
+	[0] = BIT_ULL(0x00) | BIT_ULL(0x02) | BIT_ULL(0x07) | BIT_ULL(0x08) |
+	      GENMASK_ULL(0x14, 0x11) | GENMASK_ULL(0x32, 0x16) | BIT_ULL(0x3f),
+	[1] = BIT_ULL(0x43 - 64) | BIT_ULL(0x45 - 64) | BIT_ULL(0x47 - 64),
+};
+
+/* diagnostics (board 2026-11-10: gl-prims-test stopped the GE after pooled points) */
+static bool cmd_dma_attr = true;
+module_param(cmd_dma_attr, bool, 0644);
+MODULE_PARM_DESC(cmd_dma_attr, "cmd_dma: the untyped attribute ops 0x00/0x02/0x07/0x08 (Color4f, Vertex4f, ...) in segments too (default on)");
+
+/* without an order point a pooled run then PIO words raised HQ4 error bit 13 (0xaa7, DMA address range [I]) */
+static unsigned int cmd_dma_pio_sync = 1;
+module_param(cmd_dma_pio_sync, uint, 0644);
+MODULE_PARM_DESC(cmd_dma_pio_sync, "cmd_dma: before PIO words that follow a segment 0: nothing, 1: the pool barrier (0x000e0100, 0x20200 & 0xf == 0), 2: the 0x000e0100 word only (default 1)");
+
 static inline bool impact_ge_poolable(u32 h)
 {
 	u32 op = IMP_HDR_OP(h);
 
-	return IMP_HDR_PREFIX(h) || (op != 0xcd && op != 0x80);
+	if (IMP_HDR_PREFIX(h))
+		return true;
+	if (op <= 0x08 && !READ_ONCE(cmd_dma_attr))
+		return false;
+	return impact_ge_pool[op >> 6] >> (op & 63) & 1;
+}
+
+static int impact_pio_out(struct impact_device *p, const u32 *w, u32 n)
+{
+	u32 mode = READ_ONCE(cmd_dma_pio_sync);
+	int ret = 0;
+
+	if (mode == 1) {
+		ret = impact_ring_sync(p);
+	} else if (mode == 2 && p->ring_order) {
+		ret = impact_wait_fifo(p, 2);
+		if (!ret)
+			impact_fifo_w32(p, 0, IMP_HQ_DMA_READY);
+		p->ring_order = false;
+	}
+	return ret ?: impact_fifo_batch(p, w, n);
 }
 
 static void impact_pool_close(struct impact_parse *ps, u32 g, u32 rs, u32 re)
@@ -521,6 +558,12 @@ static void impact_pool_close(struct impact_parse *ps, u32 g, u32 rs, u32 re)
 	ps->npool++;
 }
 
+/*
+ * GE packets from w[0] at stream position g that impact_parse_word takes
+ * without a sync point or a payload check: typed tokens and plain GE ops with
+ * their payload, and a render client's register list header 0x7c08 / 0x7f08
+ * with its {n, words} and raw block header.  Returns the words taken.
+ */
 static u32 impact_parse_fast(struct impact_parse *ps, u32 g, const u32 *w, u32 n)
 {
 	u32 i = 0, last = ~0u, lim = ps->ndw - g - 1, k, rs = ~0u, re = 0;
@@ -698,10 +741,10 @@ static int impact_stream_out(struct impact_device *p, struct impact_parse *ps, c
 		while (ps->pool_cur < ps->npool && ps->pool[ps->pool_cur].end <= from)
 			ps->pool_cur++;
 		if (ps->pool_cur >= ps->npool || ps->pool[ps->pool_cur].start >= to)
-			return impact_fifo_stream(p, buf + (from - bufg), to - from);
+			return impact_pio_out(p, buf + (from - bufg), to - from);
 		r = &ps->pool[ps->pool_cur];
 		if (r->start > from) {
-			ret = impact_fifo_stream(p, buf + (from - bufg), r->start - from);
+			ret = impact_pio_out(p, buf + (from - bufg), r->start - from);
 			from = r->start;
 			continue;
 		}
@@ -710,7 +753,7 @@ static int impact_stream_out(struct impact_device *p, struct impact_parse *ps, c
 		if (from == r->start && e == r->end)
 			ret = impact_ring_exec(p, buf + (from - bufg), e - from);
 		else
-			ret = impact_fifo_stream(p, buf + (from - bufg), e - from);
+			ret = impact_pio_out(p, buf + (from - bufg), e - from);
 		from = e;
 	}
 	return ret;
@@ -1103,7 +1146,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 
 	buf = kvmalloc_array(IMPACT_CHUNK + IMPACT_HOLD, sizeof(u32), GFP_KERNEL);
 	ps.sync = kvmalloc_array(IMPACT_NSYNC, sizeof(*ps.sync), GFP_KERNEL);
-	if (p->ring && ctx && !ctx->ge.x && !ps.master)
+	if (p->ring && READ_ONCE(impact_cmd_dma) && ctx && !ctx->ge.x && !ps.master)
 		pool = kmalloc_array(IMPACT_NPOOL, sizeof(*pool), GFP_KERNEL);
 	job = kzalloc_flex(*job, objs, args->nr_bos);
 	if (!buf || !ps.sync || !job) {
