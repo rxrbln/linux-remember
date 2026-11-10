@@ -199,6 +199,7 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 
 	switch (unit) {
 	case IMP_UNIT_GE:
+		/* each op with a case here is in impact_ge_special */
 		if (!ps->ge)
 			return -EINVAL;
 		/*
@@ -449,6 +450,193 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 	return -EINVAL;
 }
 
+/*
+ * GE ops impact_check_header has a case for (either role), 0xf2: the status
+ * wait of 0xf200; every other GE op and typed token of a GE submission it
+ * passes without payload checks.  Keep both lists in step.
+ */
+#define IMPACT_GE_BIT(op)	(1ull << ((op) & 63))
+static const u64 impact_ge_special[8] = {
+	[0] = IMPACT_GE_BIT(0x06),
+	[1] = IMPACT_GE_BIT(0x7c) | IMPACT_GE_BIT(0x7f),
+	[2] = IMPACT_GE_BIT(0x98) | IMPACT_GE_BIT(0x9d) | IMPACT_GE_BIT(0xa2),
+	[3] = IMPACT_GE_BIT(0xe4) | IMPACT_GE_BIT(0xf2) | IMPACT_GE_BIT(0xf4) | IMPACT_GE_BIT(0xfa) |
+	      IMPACT_GE_BIT(0xfb) | IMPACT_GE_BIT(0xfd) | IMPACT_GE_BIT(0xff),
+};
+
+static inline bool impact_ge_plain(u32 h)
+{
+	u32 op = IMP_HDR_OP(h);
+
+	if (IMP_HDR_PREFIX(h))
+		return !((h >> 16) & 0x7f);
+	return IMP_HDR_UNIT(h) == IMP_UNIT_GE && !(impact_ge_special[op >> 6] >> (op & 63) & 1);
+}
+
+/* k (<= left) words of a GE register list block from list_pos: impact_parse_word's checks, -(bad word + 1) */
+static int impact_parse_list(struct impact_parse *ps, const u32 *w, u32 k)
+{
+	u32 i0 = ps->list_pos, step = ps->list_op == 0x7c ? 3 : 2, i;
+	u32 lim = min(i0 + k, ps->list_op == 0x7c ? 3 * ps->list_n : ps->list_words);
+
+	for (i = roundup(i0, step); i < lim; i += step) {
+		if (unlikely(!impact_list_index_ok(w[i - i0]))) {
+			ps->list_pos = i + 1;
+			ps->left -= i - i0;
+			return -(int)(i - i0 + 1);
+		}
+	}
+	ps->list_pos = i0 + k;
+	return 0;
+}
+
+/*
+ * GE packets from w[0] at stream position g that impact_parse_word takes
+ * without a sync point or a payload check: typed tokens and plain GE ops with
+ * their payload, and a render client's register list header 0x7c08 / 0x7f08
+ * with its {n, words} and raw block header.  Returns the words taken.
+ */
+static u32 impact_parse_fast(struct impact_parse *ps, u32 g, const u32 *w, u32 n)
+{
+	u32 i = 0, last = ~0u, lim = ps->ndw - g - 1, k;
+
+	if (ps->pending >= 0 || ps->list_words || !ps->ge || ps->finish_pos)
+		return 0;
+	while (i < n) {
+		u32 h = w[i];
+
+		if (likely(!(h & IMP_RAW_BLOCK)) && impact_ge_plain(h)) {
+			k = DIV_ROUND_UP(IMP_HDR_BYTES(h), 4);
+			if (unlikely(k > lim - i))
+				break;
+			last = i;
+			/* a payload past this chunk: the run goes on in the next */
+			if (k >= n - i) {
+				ps->left = k - (n - i - 1);
+				ps->state = ST_DATA;
+				i = n;
+				break;
+			}
+			i += 1 + k;
+			continue;
+		}
+		if ((h == 0x00007c08 || h == 0x00007f08) && !ps->master && n - i > 3) {
+			u32 v = w[i + 1], want, nw;
+
+			if (!v || v > IMPACT_MAX_LIST)
+				break;
+			want = h == 0x00007c08 ? (3 * v + 1) & ~1u : 2 * v;
+			nw = DIV_ROUND_UP(IMP_RAW_BYTES(w[i + 3]), 4);
+			k = nw + (nw & 1);
+			if (w[i + 2] != want || !(w[i + 3] & IMP_RAW_BLOCK) || nw != want || k > lim - i - 3)
+				break;
+			if (last != ~0u) {
+				ps->rss_reg = 0;
+				ps->hold = g + i;
+			}
+			ps->hdr = h;
+			ps->hdr_pos = g + i;
+			ps->npl = 2;
+			ps->pl[0] = v;
+			ps->pl[1] = want;
+			ps->list_op = IMP_HDR_OP(h);
+			ps->list_n = v;
+			ps->list_words = want;
+			ps->in_list = true;
+			ps->list_pos = 0;
+			ps->left = k;
+			ps->state = ST_RAW;
+			return i + 4;
+		}
+		break;
+	}
+	if (last != ~0u) {
+		ps->hdr = w[last];
+		ps->hdr_pos = g + last;
+		ps->rss_reg = 0;
+		ps->hold = g + i;
+		if (ps->state == ST_HDR)
+			ps->left = 0;
+	}
+	return i;
+}
+
+/*
+ * Words w[0..n) at stream positions g..: impact_parse_word for each, payload
+ * runs (ST_DATA, raw blocks, register lists) and the packets of
+ * impact_parse_fast in one step.  Stops after a word that leaves the sync
+ * list near full, *done: words parsed (on an error, the position of the
+ * refused word).
+ */
+static int impact_parse_words(struct impact_parse *ps, u32 g, const u32 *w, u32 n, u32 *done)
+{
+	u32 i = 0, k;
+	int ret;
+
+	/* the caller flushes after each word while the list stays near full */
+	if (unlikely(ps->nsync >= IMPACT_NSYNC - 4)) {
+		ret = impact_parse_word(ps, g, w[0]);
+		*done = !ret;
+		return ret;
+	}
+	while (i < n) {
+		if (ps->state == ST_HDR) {
+			k = impact_parse_fast(ps, g + i, w + i, n - i);
+			i += k;
+			if (k)
+				continue;
+		} else if (ps->state == ST_CHECK) {
+			/* payload words before the last, which impact_check_payload takes */
+			if (ps->left > 1) {
+				ps->pl[ps->npl++] = w[i++];
+				ps->left--;
+				continue;
+			}
+		} else {
+			/* a run adds no sync point, nsync stays below the caller's flush */
+			k = min(n - i, ps->left);
+			if (ps->state == ST_DATA) {
+				/* the query word of a client's glFinish and the X shadow word go one by one */
+				if (ps->finish_pos >= g + i && ps->finish_pos < g + i + k)
+					k = ps->finish_pos - (g + i);
+				if (ps->rss_reg)
+					k = 0;
+			} else if (ps->in_list) {
+				ret = impact_parse_list(ps, w + i, k);
+				if (unlikely(ret)) {
+					*done = i - ret - 1;
+					return -EINVAL;
+				}
+			}
+			if (k) {
+				i += k;
+				ps->left -= k;
+				if (!ps->in_list)
+					ps->hold = g + i;
+				if (!ps->left) {
+					if (ps->state == ST_RAW) {
+						ps->in_list = false;
+						ps->list_words = 0;
+						ps->hold = g + i;
+					}
+					ps->state = ST_HDR;
+				}
+				continue;
+			}
+		}
+		ret = impact_parse_word(ps, g + i, w[i]);
+		if (unlikely(ret)) {
+			*done = i;
+			return ret;
+		}
+		i++;
+		if (unlikely(ps->nsync >= IMPACT_NSYNC - 4))
+			break;
+	}
+	*done = i;
+	return 0;
+}
+
 /* 64-bit stores for word pairs (the DMA selector header comes alone through SYNC_DMA_SELECT) */
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
@@ -577,7 +765,7 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 static int impact_submit_stream(struct impact_device *p, struct impact_parse *ps,
 				const u32 __user *ucmds, u32 ndw, u32 *buf)
 {
-	u32 bufg = 0, nbuf = 0, written = 0, g = 0;
+	u32 bufg = 0, nbuf = 0, written = 0, g = 0, k;
 	int ret = 0;
 
 	ps->pending = -1;
@@ -592,8 +780,8 @@ static int impact_submit_stream(struct impact_device *p, struct impact_parse *ps
 			return -EFAULT;
 		nbuf = carry + n;
 
-		for (i = 0; i < n; i++, g++) {
-			ret = impact_parse_word(ps, g, buf[carry + i]);
+		for (i = 0; i < n; i += k, g += k) {
+			ret = impact_parse_words(ps, g, buf + carry + i, n - i, &k);
 			if (ret)
 				break;
 			if (ps->nsync >= IMPACT_NSYNC - 4) {
