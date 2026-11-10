@@ -28,9 +28,9 @@ static bool dma_flag = true;
 module_param(dma_flag, bool, 0444);
 MODULE_PARM_DESC(dma_flag, "Wait for the host->board DMA done flag 0x20010 bit 16 [T emu] (default on)");
 
-bool impact_cmd_dma;
+bool impact_cmd_dma = true;
 module_param_named(cmd_dma, impact_cmd_dma, bool, 0644);
-MODULE_PARM_DESC(cmd_dma, "Render clients' GE token runs as command DMA segments from a kernel selector-4 pool, executed with 0x00080c08 as libGLcore's display lists (3D §5.11), instead of PIO stores; the pool is allocated when set at load, later changes switch between both (Octane; default off)");
+MODULE_PARM_DESC(cmd_dma, "Render clients' GE token runs as command DMA segments from a kernel selector-4 pool, executed with 0x00080c08 as libGLcore's display lists (3D §5.11), instead of PIO stores; the pool is allocated when set at load, later changes switch between both (Octane; default on)");
 
 static unsigned int cmd_dma_kb = 2048;
 module_param(cmd_dma_kb, uint, 0444);
