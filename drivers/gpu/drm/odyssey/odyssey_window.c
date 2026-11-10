@@ -211,29 +211,23 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 		return -ENOMEM;
 	}
 	INIT_LIST_HEAD(&win->queue);
-	/*
-	 * Every GL window its own DID: the DID compare of a window with more
-	 * than four visible rectangles separates it from the windows over it
-	 * only so (on the root DID it drew over X's windows).  The display
-	 * mode word is the same for single and double buffering (variants §5);
-	 * a single-buffered window takes the root DID when none is free.
-	 */
-	win->did = odsy_did_alloc(odsy);
-	/* the DIDs of destroyed windows come back from the window work */
-	if (win->did == -ENOSPC) {
-		flush_work(&odsy->window_work);
+	/* single-buffered windows: the root DID until their clip needs the DID compare (window update) */
+	win->did = ODSY_ROOT_DID;
+	if (a->flags & ODYSSEY_WINDOW_DOUBLE) {
 		win->did = odsy_did_alloc(odsy);
-	}
-	if (win->did < 0 && !(a->flags & ODYSSEY_WINDOW_DOUBLE))
-		win->did = ODSY_ROOT_DID;
-	if (win->did < 0) {
-		ret = win->did;
-		kfree(win);
-		kfree(bo);
-		return ret;
-	}
-	if (win->did != ODSY_ROOT_DID)
+		/* the DIDs of destroyed windows come back from the window work */
+		if (win->did == -ENOSPC) {
+			flush_work(&odsy->window_work);
+			win->did = odsy_did_alloc(odsy);
+		}
+		if (win->did < 0) {
+			ret = win->did;
+			kfree(win);
+			kfree(bo);
+			return ret;
+		}
 		odsy_did_setup(odsy, win->did, odsy_window_mode(odsy, a->flags));
+	}
 	win->flags = a->flags;
 	win->x = a->x;
 	win->y = a->y;
@@ -376,6 +370,20 @@ int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file
 		to_odsy_bo(obj)->width = a->width;
 		to_odsy_bo(obj)->height = a->height;
 		win->serial++;
+		/*
+		 * A single-buffered window whose visible part needs the DID
+		 * compare (more than four rectangles) gets a DID of its own: on
+		 * the root DID it drew over the X windows on top of it
+		 * (gl-fastclear-clip-probe); it keeps it afterwards.
+		 */
+		if (win->did == ODSY_ROOT_DID && a->nclips > 4) {
+			int d = odsy_did_alloc(odsy);
+
+			if (d >= 0) {
+				win->did = d;
+				odsy_did_setup(odsy, d, odsy_window_mode(odsy, win->flags));
+			}
+		}
 		/* the new visible part takes the window's DID, the rest goes back */
 		if (win->did != ODSY_ROOT_DID) {
 			if (old_copy)
