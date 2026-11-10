@@ -24,6 +24,7 @@
 #define IMPACT_MAX_LIST		1024	/* GE register list entries held until checked */
 #define IMPACT_HOLD		(3 * IMPACT_MAX_LIST + 16)
 #define IMPACT_NSYNC		1024
+#define IMPACT_NPOOL		192	/* cmd_dma segments per chunk: 4096 / 32 + carry */
 
 /* diagnostic: one netconsole line per X server submission (lock-up hunting at GL window set-up) */
 static bool submit_log;
@@ -64,6 +65,11 @@ struct impact_sync {
 	u32 kind;
 };
 
+/* stream words [start, end): whole GE token packets for one command pool segment */
+struct impact_prange {
+	u32 start, end;
+};
+
 struct impact_sel {
 	struct drm_gem_object *obj;
 	u32 flags;
@@ -93,6 +99,8 @@ struct impact_parse {
 	u32 finish_pos;		/* position of a client query's selector word, 0: none */
 	struct impact_sync *sync;
 	u32 nsync;
+	struct impact_prange *pool;	/* cmd_dma segments, NULL: PIO only */
+	u32 npool, pool_cur;
 	u32 sync_kinds;		/* BIT(kind) of every wait placed, for submit_log */
 };
 
@@ -496,9 +504,26 @@ static int impact_parse_list(struct impact_parse *ps, const u32 *w, u32 k)
  * their payload, and a render client's register list header 0x7c08 / 0x7f08
  * with its {n, words} and raw block header.  Returns the words taken.
  */
+/* GE immediate tokens as libGLcore pools them; the ERAM / CRAM writes 0xcd / 0x80 stay PIO (3D §5.11) */
+static inline bool impact_ge_poolable(u32 h)
+{
+	u32 op = IMP_HDR_OP(h);
+
+	return IMP_HDR_PREFIX(h) || (op != 0xcd && op != 0x80);
+}
+
+static void impact_pool_close(struct impact_parse *ps, u32 g, u32 rs, u32 re)
+{
+	if (rs == ~0u || re - rs < READ_ONCE(impact_cmd_dma_min) || ps->npool >= IMPACT_NPOOL)
+		return;
+	ps->pool[ps->npool].start = g + rs;
+	ps->pool[ps->npool].end = g + re;
+	ps->npool++;
+}
+
 static u32 impact_parse_fast(struct impact_parse *ps, u32 g, const u32 *w, u32 n)
 {
-	u32 i = 0, last = ~0u, lim = ps->ndw - g - 1, k;
+	u32 i = 0, last = ~0u, lim = ps->ndw - g - 1, k, rs = ~0u, re = 0;
 
 	if (ps->pending >= 0 || ps->list_words || !ps->ge || ps->finish_pos)
 		return 0;
@@ -516,6 +541,19 @@ static u32 impact_parse_fast(struct impact_parse *ps, u32 g, const u32 *w, u32 n
 				ps->state = ST_DATA;
 				i = n;
 				break;
+			}
+			/* segments end at packet boundaries, at most IMPACT_SEG_MAX words */
+			if (ps->pool) {
+				if (!impact_ge_poolable(h) || 1 + k > IMPACT_SEG_MAX) {
+					impact_pool_close(ps, g, rs, re);
+					rs = ~0u;
+				} else {
+					if (rs == ~0u || i + 1 + k - rs > IMPACT_SEG_MAX) {
+						impact_pool_close(ps, g, rs, re);
+						rs = i;
+					}
+					re = i + 1 + k;
+				}
 			}
 			i += 1 + k;
 			continue;
@@ -546,10 +584,14 @@ static u32 impact_parse_fast(struct impact_parse *ps, u32 g, const u32 *w, u32 n
 			ps->list_pos = 0;
 			ps->left = k;
 			ps->state = ST_RAW;
+			if (ps->pool)
+				impact_pool_close(ps, g, rs, re);
 			return i + 4;
 		}
 		break;
 	}
+	if (ps->pool)
+		impact_pool_close(ps, g, rs, re);
 	if (last != ~0u) {
 		ps->hdr = w[last];
 		ps->hdr_pos = g + last;
@@ -641,6 +683,37 @@ static int impact_parse_words(struct impact_parse *ps, u32 g, const u32 *w, u32 
 static int impact_fifo_stream(struct impact_device *p, const u32 *w, u32 n)
 {
 	return impact_fifo_batch(p, w, n);
+}
+
+/* stream words [from, to) of buf (from bufg): the recorded segments by command DMA, the rest by PIO */
+static int impact_stream_out(struct impact_device *p, struct impact_parse *ps, const u32 *buf,
+			     u32 bufg, u32 from, u32 to)
+{
+	int ret = 0;
+
+	while (from < to && !ret) {
+		const struct impact_prange *r;
+		u32 e;
+
+		while (ps->pool_cur < ps->npool && ps->pool[ps->pool_cur].end <= from)
+			ps->pool_cur++;
+		if (ps->pool_cur >= ps->npool || ps->pool[ps->pool_cur].start >= to)
+			return impact_fifo_stream(p, buf + (from - bufg), to - from);
+		r = &ps->pool[ps->pool_cur];
+		if (r->start > from) {
+			ret = impact_fifo_stream(p, buf + (from - bufg), r->start - from);
+			from = r->start;
+			continue;
+		}
+		e = min(r->end, to);
+		/* a segment cut by a flush boundary goes by PIO */
+		if (from == r->start && e == r->end)
+			ret = impact_ring_exec(p, buf + (from - bufg), e - from);
+		else
+			ret = impact_fifo_stream(p, buf + (from - bufg), e - from);
+		from = e;
+	}
+	return ret;
 }
 
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched);
@@ -736,7 +809,7 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	int ret;
 
 	for (i = 0; i < ps->nsync && ps->sync[i].pos <= ps->hold; i++) {
-		ret = impact_fifo_stream(p, buf + (*written - bufg), ps->sync[i].pos - *written);
+		ret = impact_stream_out(p, ps, buf, bufg, *written, ps->sync[i].pos);
 		*written = ps->sync[i].pos;
 		if (!ret && ps->sync[i].kind == SYNC_DMA_SELECT) {
 			ret = impact_wait_fifo(p, 2);
@@ -757,8 +830,14 @@ static int impact_stream_flush(struct impact_device *p, struct impact_parse *ps,
 	for (; i < ps->nsync; i++)
 		ps->sync[k++] = ps->sync[i];
 	ps->nsync = k;
-	ret = impact_fifo_stream(p, buf + (*written - bufg), ps->hold - *written);
+	ret = impact_stream_out(p, ps, buf, bufg, *written, ps->hold);
 	*written = ps->hold;
+	/* keep the segments not yet written */
+	for (i = ps->pool_cur, k = 0; i < ps->npool; i++)
+		if (ps->pool[i].end > *written)
+			ps->pool[k++] = ps->pool[i];
+	ps->npool = k;
+	ps->pool_cur = 0;
 	return ret;
 }
 
@@ -1004,6 +1083,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	struct impact_parse ps = { };
 	struct impact_ctx *ctx = NULL;
 	struct impact_job *job = NULL;
+	struct impact_prange *pool = NULL;
 	u32 *buf = NULL, i;
 	bool switched, fresh = false;
 	int ret;
@@ -1023,6 +1103,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 
 	buf = kvmalloc_array(IMPACT_CHUNK + IMPACT_HOLD, sizeof(u32), GFP_KERNEL);
 	ps.sync = kvmalloc_array(IMPACT_NSYNC, sizeof(*ps.sync), GFP_KERNEL);
+	if (p->ring && ctx && !ctx->ge.x && !ps.master)
+		pool = kmalloc_array(IMPACT_NPOOL, sizeof(*pool), GFP_KERNEL);
 	job = kzalloc_flex(*job, objs, args->nr_bos);
 	if (!buf || !ps.sync || !job) {
 		ret = -ENOMEM;
@@ -1139,6 +1221,9 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 		ret = ctx && ps.ge ? impact_ge_window(p, ctx, fresh) : impact_restore_window(p);
 	ps.ctx = ctx && ps.ge ? ctx : NULL;
 	ps.finish_sel = ps.ctx ? p->ge.symbols[IMPACT_SYM(0x184)] : ~0u;
+	/* cmd_dma: render clients' token runs; without the pool they go by PIO */
+	if (!ret && pool && ps.ctx && !ps.master && !ctx->ge.x && !impact_ring_attach(p))
+		ps.pool = pool;
 	if (!ret)
 		ret = impact_submit_stream(p, &ps, u64_to_user_ptr(args->cmds), args->ndw, buf);
 
@@ -1186,6 +1271,7 @@ out:
 	}
 	kvfree(ubos);
 	kvfree(ps.sync);
+	kfree(pool);
 	kvfree(buf);
 	return ret;
 }

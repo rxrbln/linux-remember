@@ -361,10 +361,8 @@ void impact_fifo_pair(struct impact_device *p, u64 w)
 }
 
 /* diagnostic: CFIFO level at the batch reads, in quarters of the depth */
-static struct {
-	u64 batches, words, full, level[4];
-} impact_fs;
-static bool fifo_stats;
+struct impact_fifo_stats impact_fs;
+bool impact_fifo_stats_on;
 
 static int fifo_stats_set(const char *val, const struct kernel_param *kp)
 {
@@ -377,17 +375,18 @@ static int fifo_stats_set(const char *val, const struct kernel_param *kp)
 
 static int fifo_stats_get(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "%d batches %llu words %llu full %llu level %llu %llu %llu %llu\n",
-			  fifo_stats, impact_fs.batches, impact_fs.words, impact_fs.full,
-			  impact_fs.level[0], impact_fs.level[1], impact_fs.level[2], impact_fs.level[3]);
+	return sysfs_emit(buf, "%d batches %llu words %llu full %llu level %llu %llu %llu %llu segments %llu words %llu wraps %llu\n",
+			  impact_fifo_stats_on, impact_fs.batches, impact_fs.words, impact_fs.full,
+			  impact_fs.level[0], impact_fs.level[1], impact_fs.level[2], impact_fs.level[3],
+			  impact_fs.segs, impact_fs.seg_words, impact_fs.wraps);
 }
 
 static const struct kernel_param_ops fifo_stats_ops = {
 	.set = fifo_stats_set,
 	.get = fifo_stats_get,
 };
-module_param_cb(fifo_stats, &fifo_stats_ops, &fifo_stats, 0644);
-MODULE_PARM_DESC(fifo_stats, "Diagnostic: count submission batches, their words, full-FIFO waits and the CFIFO level at each batch read in quarters of the depth (write resets) (default off)");
+module_param_cb(fifo_stats, &fifo_stats_ops, &impact_fifo_stats_on, 0644);
+MODULE_PARM_DESC(fifo_stats, "Diagnostic: count submission batches, their words, full-FIFO waits, the CFIFO level at each batch read in quarters of the depth and the cmd_dma segments (write resets) (default off)");
 
 /*
  * Stream words as pairs, as many per FIFO level read as fit: one flow attach,
@@ -398,7 +397,7 @@ int impact_fifo_batch(struct impact_device *p, const u32 *w, u32 n)
 {
 	const struct impact_chip *c = p->chip;
 	u32 max = impact_fifo_max(c), need = min(32u, max), i = 0;
-	bool st = READ_ONCE(fifo_stats);
+	bool st = READ_ONCE(impact_fifo_stats_on);
 	int ret;
 
 	while (i + 1 < n) {

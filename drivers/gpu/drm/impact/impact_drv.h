@@ -263,6 +263,11 @@ struct impact_device {
 	void *kpool;		/* selector 0: bounce buffer for uploads */
 	dma_addr_t kpool_dma;
 	size_t kpool_size;
+	/* cmd_dma: selector-4 command pool of GE token segments (3D §5.11) */
+	u32 *ring;
+	dma_addr_t ring_dma;
+	u32 ring_size, ring_head;	/* bytes */
+	bool ring_pending;		/* segments executed since the last pool barrier */
 	atomic64_t bo_ids;
 
 	spinlock_t fence_lock;
@@ -571,6 +576,19 @@ int impact_dma_restart(struct impact_device *p);
 void impact_dma_reset_irix(struct impact_device *p);
 void impact_dma_forget(struct impact_device *p);
 int impact_kpool_install(struct impact_device *p);
+/* longest segment payload: 1024 words with the 2-word header in one 4 KiB pool page */
+#define IMPACT_SEG_MAX		1022
+extern unsigned int impact_cmd_dma_min;
+int impact_ring_attach(struct impact_device *p);
+int impact_ring_sync(struct impact_device *p);
+int impact_ring_exec(struct impact_device *p, const u32 *w, u32 n);
+
+struct impact_fifo_stats {
+	u64 batches, words, full, level[4];
+	u64 segs, seg_words, wraps;
+};
+extern struct impact_fifo_stats impact_fs;
+extern bool impact_fifo_stats_on;
 void impact_dma_fini(struct impact_device *p);
 void impact_dma_teardown(struct impact_device *p, u32 s);
 bool impact_dma_owner_installed(struct impact_device *p, u64 id);

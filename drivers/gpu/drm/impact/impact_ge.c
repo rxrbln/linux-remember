@@ -1526,6 +1526,10 @@ static int impact_ge_switch_flag(struct impact_device *p, struct impact_gectx *i
 
 	if (!g->ge_loaded)
 		return 0;
+	/* no command pool segment of the outgoing context left in the HQ at its save */
+	ret = impact_ring_sync(p);
+	if (ret)
+		return ret;
 	/* the incoming context's first words: its ERAM slot (idle: the .u base, 0xb27 [T]), flag */
 	w[0] = g->ctx_base + in->slot * g->ctx_size;
 	w[1] = flag;

@@ -28,6 +28,23 @@ static bool dma_flag = true;
 module_param(dma_flag, bool, 0444);
 MODULE_PARM_DESC(dma_flag, "Wait for the host->board DMA done flag 0x20010 bit 16 [T emu] (default on)");
 
+static bool cmd_dma;
+module_param(cmd_dma, bool, 0444);
+MODULE_PARM_DESC(cmd_dma, "Render clients' GE token runs as command DMA segments from a kernel selector-4 pool, executed with 0x00080c08 as libGLcore's display lists (3D §5.11), instead of PIO stores (Octane; default off)");
+
+static unsigned int cmd_dma_kb = 2048;
+module_param(cmd_dma_kb, uint, 0444);
+MODULE_PARM_DESC(cmd_dma_kb, "cmd_dma pool size in KiB (default 2048, libGLcore's 512 blocks of 4 KiB)");
+
+unsigned int impact_cmd_dma_min = 64;
+module_param_named(cmd_dma_min, impact_cmd_dma_min, uint, 0644);
+MODULE_PARM_DESC(cmd_dma_min, "Shortest GE token run in words sent as a cmd_dma segment, 32..1022 (default 64)");
+
+#define IMP_RING_SEL		4
+#define IMP_RING_OWNER		U64_MAX
+#define IMP_HQ_DL_EXEC		0x00080c08u
+#define IMP_HQ_DL_LAST		0x00083904u
+
 static void *impact_dma_alloc(struct impact_device *p, size_t size, dma_addr_t *dma)
 {
 	if (p->noncoherent)
@@ -182,7 +199,8 @@ static int impact_table_load(struct impact_device *p, u32 s, u32 n, bool board_w
 	 * (mgrasCopyPixels' one selector-3 install serves 0xbf and 0xb7 [T]);
 	 * IRIX sets it only for read-only pools (PutImage) and never flips it
 	 */
-	impact_kport_cmd(p, (u64)t->dma | (p->flow_active ? 0 : !board_writes));
+	/* libGLcore's command pool (displaylist-call): base | 1 [T] */
+	impact_kport_cmd(p, (u64)t->dma | (p->flow_active ? s == IMP_RING_SEL : !board_writes));
 	t->board_writes = board_writes;
 	/* TXMAX: 1 << PGBITS for selectors 0..2, the page count for 3 and 4 (mgras_dma.o 0x1028 / 0x1094 [S]) */
 	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(s), p->flow_active && s <= 2 ? t->capacity : n));
@@ -381,6 +399,8 @@ void impact_dma_forget(struct impact_device *p)
 {
 	u32 s;
 
+	p->ring_pending = false;
+
 	for (s = 0; s < IMP_MAX_POOLS; s++) {
 		p->tbl[s].entries = 0;
 		p->tbl[s].owner_id = 0;
@@ -434,6 +454,101 @@ int impact_dma_restart(struct impact_device *p)
 	return impact_dma_reset(p) ?: impact_kpool_install(p);
 }
 
+/* the pool on selector 4 while a render client submits (tables need its context in, mgrasDmaUtil [S]) */
+int impact_ring_attach(struct impact_device *p)
+{
+	struct impact_dma_table *t = &p->tbl[IMP_RING_SEL];
+	u32 n = p->ring_size >> IMP_DMA_PAGE_SHIFT, i;
+	int ret;
+
+	if (!p->ring)
+		return -ENODEV;
+	if (t->owner_id == IMP_RING_OWNER && t->entries == n)
+		return 0;
+	ret = !impact_ge_in_x(p) ? impact_ge_fence(p) : impact_wait_idle(p);
+	if (ret)
+		return ret;
+	p->ring_pending = false;
+	if (t->entries)
+		impact_dma_teardown(p, IMP_RING_SEL);
+	ret = impact_table_reserve(p, IMP_RING_SEL, n);
+	if (ret)
+		return ret;
+	for (i = 0; i < t->capacity; i++)
+		t->vaddr[i] = (p->ring_dma >> IMP_DMA_PAGE_SHIFT) + (i < n ? i : 0);
+	ret = impact_table_load(p, IMP_RING_SEL, n, false);
+	if (ret)
+		return ret;
+	t->owner_id = IMP_RING_OWNER;
+	p->ring_head = 0;
+	return 0;
+}
+
+/* __glMgrDLDMASync (0x0d96f2d8 [S, T]): 0x000e0100, then 0x20200 & 0xf == 0; hw_lock held */
+int impact_ring_sync(struct impact_device *p)
+{
+	int ret;
+
+	if (!p->ring_pending)
+		return 0;
+	ret = impact_wait_fifo(p, 2);
+	if (ret)
+		return ret;
+	impact_fifo_w32(p, 0, IMP_HQ_DMA_READY);
+	ret = impact_wait_reg(p, p->chip->dmabusy, 0xf, 0, "command DMA");
+	if (!ret)
+		p->ring_pending = false;
+	return ret;
+}
+
+/*
+ * One final segment as __glMgrSegToPool mode 0 (3D §5.11 [S, T]): 0x00083904 0,
+ * the n token words, 0x000e0100 filler up to 32 words; in a power-of-two block
+ * of its own size (inside one 4 KiB page), executed by 0x00080c08 {byte offset,
+ * words}.  The pool is reused only after the barrier.
+ */
+int impact_ring_exec(struct impact_device *p, const u32 *w, u32 n)
+{
+	u32 len = 2 + n + (n < 30 ? 30 - n : 0), blk, off, i;
+	u32 *d;
+	int ret;
+
+	if (WARN_ON_ONCE(!n || n > IMPACT_SEG_MAX))
+		return -EINVAL;
+	blk = roundup_pow_of_two(len) * 4;
+	off = ALIGN(p->ring_head, blk);
+	if (off + blk > p->ring_size) {
+		ret = impact_ring_sync(p);
+		if (ret)
+			return ret;
+		off = 0;
+		if (impact_fifo_stats_on)
+			impact_fs.wraps++;
+	}
+	d = p->ring + off / 4;
+	d[0] = IMP_HQ_DL_LAST;
+	d[1] = 0;
+	memcpy(d + 2, w, n * sizeof(u32));
+	for (i = 2 + n; i < len; i++)
+		d[i] = IMP_HQ_DMA_READY;
+	impact_dma_flush(p, p->ring_dma + off, len * sizeof(u32));
+	p->ring_head = off + blk;
+	/* the pool words reach memory before the HQ reads them */
+	wmb();
+	ret = impact_wait_fifo(p, 4);
+	if (ret)
+		return ret;
+	impact_fifo_w32(p, 0, IMP_HQ_DL_EXEC);
+	impact_fifo_w32(p, 0, off);
+	impact_fifo_w32(p, 0, len);
+	p->ring_pending = true;
+	if (impact_fifo_stats_on) {
+		impact_fs.segs++;
+		impact_fs.seg_words += n;
+	}
+	return 0;
+}
+
 int impact_dma_init(struct impact_device *p)
 {
 	int ret;
@@ -444,6 +559,13 @@ int impact_dma_init(struct impact_device *p)
 	p->kpool = impact_dma_alloc(p, p->kpool_size, &p->kpool_dma);
 	if (!p->kpool)
 		return -ENOMEM;
+	impact_cmd_dma_min = clamp(impact_cmd_dma_min, 32u, (u32)IMPACT_SEG_MAX);
+	if (cmd_dma && p->chip->xio && p->chip->pools > IMP_RING_SEL) {
+		p->ring_size = clamp(cmd_dma_kb, 16u, 8192u) * 1024 & ~(IMP_DMA_PAGE_SIZE - 1);
+		p->ring = impact_dma_alloc(p, p->ring_size, &p->ring_dma);
+		if (!p->ring)
+			drm_warn(&p->drm, "cmd_dma: no %u KiB command pool, PIO only\n", p->ring_size >> 10);
+	}
 
 	impact_hw_lock(p);
 	impact_trace(p, "dma: reset", true);
@@ -472,6 +594,8 @@ void impact_dma_fini(struct impact_device *p)
 					p->tbl[s].vaddr, p->tbl[s].dma);
 	if (p->kpool)
 		impact_dma_free(p, p->kpool_size, p->kpool, p->kpool_dma);
+	if (p->ring)
+		impact_dma_free(p, p->ring_size, p->ring, p->ring_dma);
 }
 
 /* Host->board DMA completion: clear the bit-16 flag before the start, poll after (NOTES) */
