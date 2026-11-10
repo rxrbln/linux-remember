@@ -175,6 +175,14 @@ struct drm_odyssey_ctx_destroy {
  * context inside the pixel program hangs the board).
  */
 #define ODYSSEY_SUBMIT_FLAG_HOLD	0x4
+/*
+ * The batch ends a frame of draw_window before the client's DRI2 swap: the
+ * window's next swap toggles after this batch, also when the swap request
+ * reaches the kernel first, and this file's later batches and transfers on
+ * the window wait until that swap completed.  The client need not wait for
+ * its batches to reach the kernel before it asks for the swap.
+ */
+#define ODYSSEY_SUBMIT_FLAG_FRAME_END	0x8
 #define ODYSSEY_MAX_CLOSE_DW		64
 
 /*

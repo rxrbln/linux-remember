@@ -306,7 +306,7 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	u32 *cmds = NULL, *restore = NULL, *handles = NULL, *close = NULL;
 	struct odsy_bo *draw = NULL, *read = NULL;
 	struct odsy_ctx *ctx = NULL;
-	u32 i, n = 0, nb = 0, m;
+	u32 i, n = 0, nb = 0, m, ndw = a->ndw;
 	bool run_restore, ctx_switch, copy_restore, clip = false, clip_restore = false;
 	u64 seq;
 	int ret;
@@ -320,16 +320,17 @@ int odsy_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		return odsy_trace_mark(odsy, file, a->cmds, a->ndw);
 	}
 	if (a->ndw > ODSY_MAX_SUBMIT_DW || a->restore_ndw > ODSY_MAX_SUBMIT_DW ||
-	    a->flags & ~(ODYSSEY_SUBMIT_FLAG_RESTORE | ODYSSEY_SUBMIT_FLAG_HOLD) || a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
+	    a->flags & ~(ODYSSEY_SUBMIT_FLAG_RESTORE | ODYSSEY_SUBMIT_FLAG_HOLD | ODYSSEY_SUBMIT_FLAG_FRAME_END) ||
+	    a->nbos > 4096 || (!a->ndw && !a->restore_ndw) ||
 	    a->buffers & ~0xfu)
 		return -EINVAL;
 	ret = odsy_lookup_drawable(file, a->draw_window, &draw);
 	if (!ret)
 		ret = odsy_lookup_drawable(file, a->read_window, &read);
 	if (!ret)
-		ret = odsy_window_wait_swap(odsy, draw);
+		ret = odsy_window_wait_swap(odsy, draw, file);
 	if (!ret && read != draw)
-		ret = odsy_window_wait_swap(odsy, read);
+		ret = odsy_window_wait_swap(odsy, read, file);
 	if (ret)
 		goto out;
 	/* the stream after room for the restart words: no second copy */
@@ -449,6 +450,19 @@ retry:
 	ret = odsy_select(odsy, draw, read, m, ctx_switch);
 	if (ret)
 		goto out_unlock;
+	/* fast clear strips per visible rectangle of a DID compare clip */
+	{
+		u32 *split = odsy_fast_clear_clip(odsy, draw, cmds, 3, &ndw);
+
+		if (!split) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		if (split != cmds) {
+			kvfree(cmds);
+			cmds = split;
+		}
+	}
 	/*
 	 * odsyRestartContext last, after the select as in IRIX's switch-in:
 	 * 0x10850 (id << 12) | mode, 0, mode 0xf = no interrupted primitive
@@ -461,7 +475,7 @@ retry:
 		cmds[2] = 0;
 		n = 0;
 	}
-	ret = odsy_uport_submit(odsy, cmds + n, 3 - n + a->ndw, &seq);
+	ret = odsy_uport_submit(odsy, cmds + n, 3 - n + ndw, &seq);
 	if (ret)
 		goto out_unlock;
 	odsy->cur_ctx = ctx ? ctx->id : 0;
@@ -475,6 +489,8 @@ retry:
 		draw->last_use[ODSY_PORT_USER] = seq;
 	if (read)
 		read->last_use[ODSY_PORT_USER] = seq;
+	if (a->flags & ODYSSEY_SUBMIT_FLAG_FRAME_END)
+		odsy_window_frame_end(odsy, draw, file, seq);
 	a->fence = seq << 1 | ODSY_PORT_USER;
 	odsy_stat(odsy, ODSY_ST_SUBMIT, 1);
 	odsy_stat(odsy, ODSY_ST_SUBMIT_DW, a->ndw);

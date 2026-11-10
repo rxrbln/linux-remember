@@ -22,6 +22,16 @@
 
 #include "odyssey_drv.h"
 
+/* sw leaves its window's queue, the next swap becomes the one that toggles (flip_lock held) */
+static void odsy_swap_dequeue(struct odsy_swap *sw)
+{
+	struct odsy_window *win = sw->bo->win;
+
+	list_del_init(&sw->wnode);
+	win->nqueued--;
+	WRITE_ONCE(win->swap, list_first_entry_or_null(&win->queue, struct odsy_swap, wnode));
+}
+
 /*
  * Swaps not toggled yet of a closing file (file NULL: all, at removal) are
  * dropped with their event and references; toggled ones run to completion
@@ -30,9 +40,25 @@
 void odsy_swaps_cancel(struct odsy_device *odsy, struct drm_file *file)
 {
 	struct odsy_swap *sw, *tmp;
+	struct odsy_window *w;
 	unsigned long flags;
 	LIST_HEAD(drop);
 
+	/* a closing frame-ending client: its windows' swaps no longer wait for it */
+	if (file) {
+		mutex_lock(&odsy->submit_lock);
+		list_for_each_entry(w, &odsy->windows, node) {
+			spin_lock_irqsave(&odsy->flip_lock, flags);
+			if (w->fe_file == file) {
+				w->fe_file = NULL;
+				w->fe_pending = 0;
+				list_for_each_entry(sw, &w->queue, wnode)
+					sw->wait_fe = false;
+			}
+			spin_unlock_irqrestore(&odsy->flip_lock, flags);
+		}
+		mutex_unlock(&odsy->submit_lock);
+	}
 	spin_lock_irqsave(&odsy->flip_lock, flags);
 	list_for_each_entry_safe(sw, tmp, &odsy->swaps, node) {
 		if (file && sw->file != file)
@@ -41,7 +67,7 @@ void odsy_swaps_cancel(struct odsy_device *odsy, struct drm_file *file)
 			sw->file = NULL;
 			continue;
 		}
-		WRITE_ONCE(sw->bo->win->swap, NULL);
+		odsy_swap_dequeue(sw);
 		list_move_tail(&sw->node, &drop);
 	}
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
@@ -182,6 +208,7 @@ int odsy_window_create(struct odsy_device *odsy, struct drm_file *file,
 		return -ENOMEM;
 	}
 	win->did = ODSY_ROOT_DID;
+	INIT_LIST_HEAD(&win->queue);
 	if (a->flags & ODYSSEY_WINDOW_DOUBLE) {
 		win->did = odsy_did_alloc(odsy);
 		/* the DIDs of destroyed windows come back from the window work */
@@ -773,6 +800,102 @@ static int odsy_did_paint(struct odsy_device *odsy, const struct drm_odyssey_rec
 	return ret;
 }
 
+/* an IEEE single holding a pixel coordinate as integer (no FPU use in the kernel) */
+static s32 odsy_f2i(u32 b)
+{
+	s32 e = (s32)((b >> 23) & 0xff) - 150, v;
+	u32 m = (b & 0x7fffff) | 0x800000;
+
+	if (((b >> 23) & 0xff) < 127)
+		return 0;
+	v = e >= 0 ? (s32)(e > 7 ? 0x7fffffff : m << e) : (s32)(m >> -e);
+	return b >> 31 ? -v : v;
+}
+
+static u32 odsy_i2f(s32 v)
+{
+	u32 a = v < 0 ? -v : v, p;
+
+	if (!a)
+		return 0;
+	p = fls(a) - 1;
+	a = p > 23 ? a >> (p - 23) : a << (23 - p);
+	return (v < 0 ? BIT(31) : 0) | (127 + p) << 23 | (a & 0x7fffff);
+}
+
+/* Begin 0x0a, the fast clear rectangle, End at w[i] */
+static bool odsy_fast_clear_at(const u32 *w, u32 i, u32 n)
+{
+	return i + 14 <= n && w[i] == CMD_BEGIN && w[i + 1] == 0x0a &&
+	       w[i + 2] == CMD_FAST_CLEAR && w[i + 13] == CMD_END;
+}
+
+/*
+ * Fast clear strips (Begin 0x0a, 0x8f80a92f) ignore the DID compare of a
+ * window with more than four visible rectangles (only the 0x1204b slots
+ * clip them): each strip goes again per visible rectangle it meets, a
+ * flush between them as between the strips.  Returns the stream to submit
+ * (w, or a new one with the same pre words in front; ndw updated), NULL
+ * when out of memory; the caller holds submit_lock.
+ */
+u32 *odsy_fast_clear_clip(struct odsy_device *odsy, struct odsy_bo *draw, u32 *w, u32 pre,
+			  u32 *ndw)
+{
+	const u32 *s = w + pre, n = *ndw;
+	const struct drm_odyssey_rect *rc;
+	struct drm_odyssey_rect tmp;
+	u32 nr, i, j, k, o, nf = 0, *out;
+
+	if (!draw || !draw->win)
+		return w;
+	rc = odsy_win_rects(draw->win, &tmp, &nr);
+	if (nr <= 4)
+		return w;
+	for (i = 0; i < n; i += 1 + CMD_COUNT(s[i]))
+		nf += odsy_fast_clear_at(s, i, n);
+	if (!nf)
+		return w;
+	out = kvmalloc_array(pre + n + (size_t)nf * nr * (14 + ARRAY_SIZE(odsy_flush)) + 3,
+			     sizeof(u32), GFP_KERNEL);
+	if (!out)
+		return NULL;
+	o = pre;
+	for (i = 0; i < n;) {
+		const u32 len = 1 + CMD_COUNT(s[i]);
+		bool first = true;
+
+		if (!odsy_fast_clear_at(s, i, n)) {
+			for (j = 0; j < len && i + j < n; j++)
+				out[o++] = s[i + j];
+			i += len;
+			continue;
+		}
+		/* strips are window relative (origin 0x10841), the rectangles absolute */
+		for (k = 0; k < nr; k++) {
+			const s32 wx = draw->win->x, wy = draw->win->y;
+			s32 x0 = max_t(s32, odsy_f2i(s[i + 7]), rc[k].x1 - wx);
+			s32 y0 = max_t(s32, odsy_f2i(s[i + 8]), rc[k].y1 - wy);
+			s32 x1 = min_t(s32, odsy_f2i(s[i + 10]), rc[k].x2 - wx);
+			s32 y1 = min_t(s32, odsy_f2i(s[i + 11]), rc[k].y2 - wy);
+
+			if (x1 <= x0 || y1 <= y0)
+				continue;
+			if (!first)
+				o = odsy_put(out, o, odsy_flush, ARRAY_SIZE(odsy_flush));
+			first = false;
+			for (j = 0; j < 14; j++)
+				out[o++] = s[i + j];
+			out[o - 14 + 7] = odsy_i2f(x0);
+			out[o - 14 + 8] = odsy_i2f(y0);
+			out[o - 14 + 10] = odsy_i2f(x1);
+			out[o - 14 + 11] = odsy_i2f(y1);
+		}
+		i += 14;
+	}
+	*ndw = o - pre;
+	return out;
+}
+
 /* a - b as up to four rectangles appended to out */
 static u32 odsy_rect_sub(const struct drm_odyssey_rect *a, const struct drm_odyssey_rect *b,
 			 struct drm_odyssey_rect *out)
@@ -1130,17 +1253,78 @@ void odsy_root_flip_mode(struct odsy_device *odsy)
 	odsy->root_db_mode = true;
 }
 
-/* the vendor keeps a client unmapped until its swap completed */
-int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo)
+/*
+ * A swap pending, or a frame of file's ended that no swap took yet.  A
+ * swap that waits for file's next frame end does not hold file (it toggles
+ * after that frame: the one before is not shown).
+ */
+static bool odsy_window_held(struct odsy_window *win, struct drm_file *file)
 {
+	const struct odsy_swap *sw = READ_ONCE(win->swap);
+	const bool own = READ_ONCE(win->fe_file) == file;
+
+	return (sw && !(own && READ_ONCE(sw->wait_fe))) || (own && READ_ONCE(win->fe_pending));
+}
+
+/*
+ * The vendor keeps a client unmapped until its swap completed.  After a
+ * FRAME_END the client waits for the swap X asks for; a frame end that no
+ * swap takes within 250 ms (blit swap, failed request) is dropped.
+ */
+int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo, struct drm_file *file)
+{
+	struct odsy_window *win;
+	unsigned long flags;
+	ktime_t t0;
 	long t;
 
-	if (!bo || !bo->win)
+	if (!bo || !(win = bo->win) || !odsy_window_held(win, file))
 		return 0;
-	t = wait_event_interruptible_timeout(odsy->swap_wq, !READ_ONCE(bo->win->swap), HZ);
+	t0 = ktime_get();
+	t = wait_event_interruptible_timeout(odsy->swap_wq, !odsy_window_held(win, file), HZ / 4);
+	if (!t) {
+		spin_lock_irqsave(&odsy->flip_lock, flags);
+		if (!win->swap && win->fe_file == file && win->fe_pending) {
+			win->fe_pending = 0;
+			odsy_stat(odsy, ODSY_ST_FE_DROPPED, 1);
+		}
+		spin_unlock_irqrestore(&odsy->flip_lock, flags);
+		t = wait_event_interruptible_timeout(odsy->swap_wq, !READ_ONCE(win->swap), HZ);
+	}
+	odsy_stat(odsy, ODSY_ST_WIN_WAITS, 1);
+	odsy_stat(odsy, ODSY_ST_WIN_WAIT_US, ktime_us_delta(ktime_get(), t0));
 	if (t < 0)
 		return t;
 	return t ? 0 : -EBUSY;
+}
+
+/*
+ * A FRAME_END batch of file into bo's window passed the port with token
+ * seq: a swap already asked for toggles after it, else the next one takes
+ * the frame without waiting.
+ */
+void odsy_window_frame_end(struct odsy_device *odsy, struct odsy_bo *bo, struct drm_file *file, u64 seq)
+{
+	struct odsy_window *win = bo ? bo->win : NULL;
+	struct odsy_swap *sw;
+	unsigned long flags;
+
+	if (!win)
+		return;
+	spin_lock_irqsave(&odsy->flip_lock, flags);
+	win->fe_file = file;
+	/* the oldest swap asked for before its frame ended */
+	list_for_each_entry(sw, &win->queue, wnode) {
+		if (sw->wait_fe) {
+			sw->seq = seq;
+			sw->wait_fe = false;
+			odsy_stat(odsy, ODSY_ST_FE_BEFORE, 1);
+			spin_unlock_irqrestore(&odsy->flip_lock, flags);
+			return;
+		}
+	}
+	win->fe_pending++;
+	spin_unlock_irqrestore(&odsy->flip_lock, flags);
 }
 
 int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
@@ -1176,8 +1360,10 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 		goto err_obj;
 	}
 	sw->bo = to_odsy_bo(obj);
+	INIT_LIST_HEAD(&sw->wnode);
 	sw->file = file;
 	sw->target_msc = a->target_msc;
+	sw->t_queue = ktime_get();
 	ev->event.base.type = DRM_ODYSSEY_EVENT_SWAP;
 	ev->event.base.length = sizeof(ev->event);
 	ev->event.user_data = a->user_data;
@@ -1195,15 +1381,27 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	/* the toggle waits for this token: it follows the window's last batch */
 	odsy_board_lock(odsy, NULL);
 	spin_lock_irqsave(&odsy->flip_lock, flags);
-	ret = win->swap ? -EBUSY : 0;
-	if (!ret)
-		win->swap = sw;
+	/* queued behind the pending ones: a client ending frames asks before its last one showed */
+	ret = win->nqueued >= 3 || (win->swap && !win->fe_file) ? -EBUSY : 0;
+	if (!ret) {
+		list_add_tail(&sw->wnode, &win->queue);
+		win->nqueued++;
+		if (!win->swap)
+			win->swap = sw;
+		/* a client ending its frames: this swap is for its last frame end, or its next one */
+		if (win->fe_file && win->fe_pending) {
+			win->fe_pending--;
+			odsy_stat(odsy, ODSY_ST_FE_AFTER, 1);
+		} else if (win->fe_file) {
+			sw->wait_fe = true;
+		}
+	}
 	spin_unlock_irqrestore(&odsy->flip_lock, flags);
 	if (!ret) {
 		ret = odsy_fence_emit(odsy, ODSY_PORT_USER, &sw->seq);
 		if (ret) {
 			spin_lock_irqsave(&odsy->flip_lock, flags);
-			win->swap = NULL;
+			odsy_swap_dequeue(sw);
 			spin_unlock_irqrestore(&odsy->flip_lock, flags);
 		}
 	}
@@ -1252,12 +1450,22 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 		bool done;
 
 		if (!sw->toggled) {
-			if (msc < sw->target_msc || !odsy_fence_passed(odsy, ODSY_PORT_USER, sw->seq))
+			/* one toggle in flight per window, in request order */
+			if (sw != win->swap)
+				continue;
+			/* the frame end did not come within 250 ms: the batches so far */
+			if (sw->wait_fe && ktime_us_delta(ktime_get(), sw->t_queue) > 250000) {
+				sw->wait_fe = false;
+				odsy_stat(odsy, ODSY_ST_FE_DROPPED, 1);
+			}
+			if (sw->wait_fe || msc < sw->target_msc ||
+			    !odsy_fence_passed(odsy, ODSY_PORT_USER, sw->seq))
 				continue;
 			sw->expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
 			odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
 			sw->toggled = true;
 			sw->t_toggle = ktime_get();
+			odsy_stat(odsy, ODSY_ST_SWAP_QUEUE_US, ktime_us_delta(sw->t_toggle, sw->t_queue));
 			continue;
 		}
 		state = odsy_rd(odsy, ODSY_SWAP_STATE) & bit;
@@ -1290,7 +1498,7 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 		drm_send_event_timestamp_locked(drm, &sw->ev->base, now);
 		spin_unlock(&drm->event_lock);
 		sw->ev = NULL;
-		WRITE_ONCE(win->swap, NULL);
+		odsy_swap_dequeue(sw);
 		list_move_tail(&sw->node, &odsy->swaps_done);
 		done_any = true;
 	}

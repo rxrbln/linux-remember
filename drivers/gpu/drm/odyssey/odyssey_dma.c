@@ -853,7 +853,7 @@ int odsy_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 
 	if (bo->win) {
-		ret = odsy_window_wait_swap(odsy, bo);
+		ret = odsy_window_wait_swap(odsy, bo, file);
 		if (ret)
 			goto out_board;
 	}

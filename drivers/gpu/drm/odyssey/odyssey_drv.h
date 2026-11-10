@@ -139,6 +139,7 @@
 #define CMD_TOKEN		0x00010a5a	/* slot, token (T) */
 #define CMD_BEGIN		0x00014400
 #define CMD_END			0x00014001
+#define CMD_FAST_CLEAR		0x8f80a92f	/* in Begin 0x0a: RGBA, x0 y0 z, x1 y1 z (3D 9) */
 #define CMD_RESTART		0x00010850	/* (hw id << 12) | mode, 0 (MEM §4.2, T) */
 #define CMD_SELECT		0x00010424	/* buffer write enables (MEM §2a.1) */
 #define CMD_DRAW_BASE		0x00000608	/* draw base | (A shown) << 31 */
@@ -244,7 +245,12 @@ struct odsy_window {
 	bool clip_set;			/* a WINDOW_UPDATE came: else the window rectangle */
 	u32 serial;			/* changes with origin, size, clips */
 	u32 parity;			/* 1: B shown (pairs exchanged) */
-	struct odsy_swap *swap;		/* pending, under flip_lock */
+	struct odsy_swap *swap;		/* oldest pending, under flip_lock */
+	struct list_head queue;		/* pending swaps in request order (odsy_swap.wnode) */
+	u32 nqueued;
+	/* SUBMIT_FLAG_FRAME_END (under flip_lock): its client, frames no swap took yet */
+	struct drm_file *fe_file;
+	u32 fe_pending;
 };
 
 /* allocated on its own: drm_read() and drm_event_cancel_free() kfree it */
@@ -255,6 +261,7 @@ struct odsy_swap_event {
 
 struct odsy_swap {
 	struct list_head node;
+	struct list_head wnode;		/* odsy_window.queue */
 	struct odsy_swap_event *ev;	/* NULL once sent */
 	struct drm_file *file;		/* submitter, NULL after its close */
 	struct odsy_bo *bo;		/* reference held */
@@ -263,7 +270,9 @@ struct odsy_swap {
 	u32 expect;			/* +0x10d4 bit after the toggle */
 	u32 waited;			/* vblanks since the toggle */
 	bool toggled;
+	bool wait_fe;			/* until fe_file's frame-end batch (its seq) */
 	ktime_t t_toggle;		/* stats: time of the toggle */
+	ktime_t t_queue;		/* stats: time of the swap ioctl */
 };
 
 struct odsy_file {
@@ -284,6 +293,10 @@ enum odsy_stat {
 	/* window swaps: time from the +0x10b4 toggle to the +0x10d4 change */
 	ODSY_ST_SWAPS, ODSY_ST_SWAP_US, ODSY_ST_SWAP_LT1MS, ODSY_ST_SWAP_LT5MS, ODSY_ST_SWAP_LT17MS,
 	ODSY_ST_SWAP_FORCED,
+	/* swap ioctl to toggle (the window's batches done), submissions held by a pending swap */
+	ODSY_ST_SWAP_QUEUE_US, ODSY_ST_WIN_WAITS, ODSY_ST_WIN_WAIT_US,
+	/* frame ends: matched by a swap after them, before them, dropped */
+	ODSY_ST_FE_AFTER, ODSY_ST_FE_BEFORE, ODSY_ST_FE_DROPPED,
 	ODSY_ST_N
 };
 
@@ -537,10 +550,13 @@ void odsy_window_free(struct odsy_device *odsy, struct odsy_bo *bo);
 int odsy_board_lock(struct odsy_device *odsy, struct drm_file *file);
 void odsy_hold_release(struct odsy_device *odsy, struct drm_file *file);
 void odsy_hold_break(struct odsy_device *odsy, const char *why);
+u32 *odsy_fast_clear_clip(struct odsy_device *odsy, struct odsy_bo *draw, u32 *w, u32 pre,
+			  u32 *ndw);
 int odsy_select(struct odsy_device *odsy, struct odsy_bo *draw, struct odsy_bo *read,
 		u32 m, bool force);
 void odsy_select_invalidate(struct odsy_device *odsy);
-int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo);
+int odsy_window_wait_swap(struct odsy_device *odsy, struct odsy_bo *bo, struct drm_file *file);
+void odsy_window_frame_end(struct odsy_device *odsy, struct odsy_bo *bo, struct drm_file *file, u64 seq);
 void odsy_window_vblank(struct odsy_device *odsy);
 void odsy_swaps_cancel(struct odsy_device *odsy, struct drm_file *file);
 int odsy_ioctl_window_update(struct drm_device *drm, void *data, struct drm_file *file);

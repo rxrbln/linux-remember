@@ -254,7 +254,8 @@ static const char * const odsy_stat_names[ODSY_ST_N] = {
 	"uport_xcpu", "fc_samples", "fc_credit_sum", "fc_credits_lt69", "fc_credits_lt128",
 	"fc_credits_lt256", "fc_credits_full", "fc_credits_over", "fc_credits_out",
 	"fc_hiwater", "fc_stalls", "swaps", "swap_toggle_us", "swaps_lt1ms", "swaps_lt5ms",
-	"swaps_lt17ms", "swaps_forced",
+	"swaps_lt17ms", "swaps_forced", "swap_queue_us", "win_waits", "win_wait_us",
+	"frame_end_after", "frame_end_before", "frame_end_dropped",
 };
 
 static int odsy_stats_show(struct seq_file *m, void *unused)
