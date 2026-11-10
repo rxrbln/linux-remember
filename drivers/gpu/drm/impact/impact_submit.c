@@ -521,6 +521,11 @@ static unsigned int cmd_dma_pio_sync;
 module_param(cmd_dma_pio_sync, uint, 0644);
 MODULE_PARM_DESC(cmd_dma_pio_sync, "Diagnostic, cmd_dma: before PIO words that follow a segment 0: nothing, 1: the pool barrier (0x000e0100, 0x20200 & 0xf == 0), 2: the 0x000e0100 word only (default 0)");
 
+/* texture binds (0x0b, 0x5f, 0xec, ERAM/CRAM 0xcd/0x80) in segments too: libGLcore pools them only as PULLABLE_BINDTEX records */
+static bool cmd_dma_tex = true;
+module_param(cmd_dma_tex, bool, 0644);
+MODULE_PARM_DESC(cmd_dma_tex, "cmd_dma: texture bind tokens (0x0b, 0x5f, 0xec, 0xcd, 0x80) in segments too (default on)");
+
 static inline bool impact_ge_poolable(u32 h)
 {
 	u32 op = IMP_HDR_OP(h);
@@ -529,6 +534,9 @@ static inline bool impact_ge_poolable(u32 h)
 		return true;
 	if (op <= 0x08 && !READ_ONCE(cmd_dma_attr))
 		return false;
+	if (READ_ONCE(cmd_dma_tex) &&
+	    (op == 0x0b || op == 0x5f || op == 0xec || op == 0xcd || op == 0x80))
+		return true;
 	return impact_ge_pool[op >> 6] >> (op & 63) & 1;
 }
 
