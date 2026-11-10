@@ -503,8 +503,7 @@ static int impact_parse_list(struct impact_parse *ps, const u32 *w, u32 k)
  * Material, LightDiffuse, Begin/End, matrix ops, BlendFunc, DepthFunc,
  * LineWidth, ShadeModel): attributes 0x00/0x02/0x07/0x08, Material/Light
  * 0x11-0x14, Begin/End 0x16-0x29, matrices 0x2a-0x32.  Clears, pixel path,
- * queries, enables and memory writes stay PIO (a pooled 0x9600 / clear run
- * stopped the GE, board 2026-11-10).
+ * queries, enables and memory writes stay PIO.
  */
 static const u64 impact_ge_pool[8] = {
 	[0] = BIT_ULL(0x00) | BIT_ULL(0x02) | BIT_ULL(0x07) | BIT_ULL(0x08) |
@@ -512,15 +511,15 @@ static const u64 impact_ge_pool[8] = {
 	[1] = BIT_ULL(0x43 - 64) | BIT_ULL(0x45 - 64) | BIT_ULL(0x47 - 64),
 };
 
-/* diagnostics (board 2026-11-10: gl-prims-test stopped the GE after pooled points) */
+/* diagnostic: the pool families without the untyped attribute ops */
 static bool cmd_dma_attr = true;
 module_param(cmd_dma_attr, bool, 0644);
 MODULE_PARM_DESC(cmd_dma_attr, "cmd_dma: the untyped attribute ops 0x00/0x02/0x07/0x08 (Color4f, Vertex4f, ...) in segments too (default on)");
 
-/* without an order point a pooled run then PIO words raised HQ4 error bit 13 (0xaa7, DMA address range [I]) */
-static unsigned int cmd_dma_pio_sync = 1;
+/* diagnostic: the HQ runs a segment before the FIFO words after it (validate 3-9 clean without, board 2026-11-10) */
+static unsigned int cmd_dma_pio_sync;
 module_param(cmd_dma_pio_sync, uint, 0644);
-MODULE_PARM_DESC(cmd_dma_pio_sync, "cmd_dma: before PIO words that follow a segment 0: nothing, 1: the pool barrier (0x000e0100, 0x20200 & 0xf == 0), 2: the 0x000e0100 word only (default 1)");
+MODULE_PARM_DESC(cmd_dma_pio_sync, "Diagnostic, cmd_dma: before PIO words that follow a segment 0: nothing, 1: the pool barrier (0x000e0100, 0x20200 & 0xf == 0), 2: the 0x000e0100 word only (default 0)");
 
 static inline bool impact_ge_poolable(u32 h)
 {

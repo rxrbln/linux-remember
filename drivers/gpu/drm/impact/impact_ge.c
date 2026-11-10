@@ -1567,6 +1567,9 @@ static int impact_ge_switch_flag(struct impact_device *p, struct impact_gectx *i
 	in->started = true;
 	g->cur = in;
 	g->cur_slot = in->slot;
+	/* the command pool table is HQ context state: install it again into the incoming context */
+	p->tbl[4].owner_id = 0;
+	p->tbl[4].entries = 0;
 	/* MgrasPcxSwap +0x1060: the manager's first switch-in sends the texmode1 list [S] */
 	if (in == &g->x)
 		return impact_ge_manager_texmode(p);
