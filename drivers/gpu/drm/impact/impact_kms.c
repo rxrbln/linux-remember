@@ -416,10 +416,14 @@ static void impact_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_
 static void impact_retrace_flips(struct impact_device *p)
 {
 	int bank = atomic_xchg(&p->flip_bank, -1);
+	ktime_t t;
+	u64 msc;
 
 	if (bank >= 0)
 		impact_show_bank(p, 0, bank, true);
-	impact_swap_retrace(p, drm_crtc_vblank_count(&p->crtc), ktime_get());
+	/* the vblank's own timestamp, as GetMSC / WaitMSC report it (OML UST) */
+	msc = drm_crtc_vblank_count_and_time(&p->crtc, &t);
+	impact_swap_retrace(p, msc, t);
 }
 
 static void impact_swap_token_release(struct drm_device *drm, void *arg)
