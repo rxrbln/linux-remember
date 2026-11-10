@@ -11,6 +11,7 @@
 
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
@@ -30,6 +31,11 @@
 #define GE11_BIN_SIZE	712704
 #define HQ3_U_MIN	0x82c
 
+/* context backing: IRIX 16 KiB pages; selector 2 map blocks of 0x400 entries in a u32 space [S] */
+#define IMPACT_BACK_PAGE	0x4000
+#define IMPACT_TX_BLOCK		0x400u
+#define IMPACT_TX_ENTRIES	(1u << (32 - IMP_DMA_PAGE_SHIFT))
+
 static bool ge;
 module_param(ge, bool, 0444);
 MODULE_PARM_DESC(ge, "Load the IRIX HQ3/GE11 microcode and .u from sgi/mgras/ (set chosen as gfxinit does) and enable GE contexts; on the Octane from the IRIX table and only with irq on [T downloads, S start word] (default off)");
@@ -45,6 +51,10 @@ MODULE_PARM_DESC(ge_probe, "Run MgrasGatherInfo's GE-alive program sgi/mgras/ge1
 static bool ge_start = true;
 module_param(ge_start, bool, 0444);
 MODULE_PARM_DESC(ge_start, "Start each GE after its GE11 download as MgrasDownloadGE11Ucode does and run GFX_START; 0 loads (and verifies) only, for bisecting (default on)");
+
+static bool impact_ctx_virt = true;
+module_param_named(ctx_virt, impact_ctx_virt, bool, 0444);
+MODULE_PARM_DESC(ctx_virt, "Octane: GL contexts take a GE context slot at switch-in; with none free the least recently used one is evicted to host memory and restored at its next switch-in, as IRIX MgrasPcxSwap (EramRead/EramWrite [T irixemu, S]); 0: a slot per context from its creation, EBUSY when none is free (default on)");
 
 MODULE_FIRMWARE("sgi/mgras/hq3.bin");
 MODULE_FIRMWARE("sgi/mgras/ge11.bin");
@@ -79,6 +89,13 @@ static const char * const impact_ge_set_name[] = {
  * count/base/size, then blockxy start/end, xfrsize, re_fillmode, crambackup,
  * texmode1, emh_offset, em_screenres; HQ4 .u: every GE address +0x8c (§6.5).
  */
+static void impact_tx_mm_release(struct drm_device *drm, void *arg)
+{
+	struct impact_device *p = arg;
+
+	drm_mm_takedown(&p->ge.tx_mm);
+}
+
 static int impact_ge_config(struct impact_device *p, const struct firmware *u)
 {
 	static const u16 off[8] = { 0x94, 0x98, 0x80, 0x180, 0x430, 0x100, 0x42c, 0x49c };
@@ -100,11 +117,29 @@ static int impact_ge_config(struct impact_device *p, const struct firmware *u)
 		g->cfg[4 + i] = get_unaligned_be32(u->data + off[i]);
 	/* slot 0 is the idle context (GFX_START) */
 	g->slot_mask = GENMASK(g->ctx_count - 1, 1);
+	g->virt = impact_ctx_virt && p->chip->xio;
+	INIT_LIST_HEAD(&g->lru);
+	g->x.x = true;
+	/* MgrasStart 0x2380..0x23b8: entries 1 + 0x400k.. (k + 1) * 0x400 of the u32 translation space [S] */
+	drm_mm_init(&g->tx_mm, 0, IMPACT_TX_ENTRIES);
+	if (drmm_add_action(&p->drm, impact_tx_mm_release, p))
+		drm_warn(&p->drm, "context backing allocator not released at device release\n");
 	/* free ERAM above the slots: (0x10000 - (base + size * count)) & ~0xff (3D §3.5) */
 	g->eram_free = (0x10000 - (g->ctx_base + g->ctx_size * g->ctx_count)) & ~0xffu;
 	if (g->ctx_base + g->ctx_size * g->ctx_count > 0x10000)
 		g->eram_free = 0;
 	return 0;
+}
+
+/* the 2D context: the first free slot, kept for good */
+void impact_ge_x_slot(struct impact_device *p)
+{
+	struct impact_ge *g = &p->ge;
+	u32 s = find_first_bit(&g->slot_mask, BITS_PER_LONG);
+
+	g->x.slot = s < BITS_PER_LONG ? s : 0;
+	if (g->x.slot)
+		clear_bit(s, &g->slot_mask);
 }
 
 /*
@@ -115,7 +150,8 @@ static int impact_ge_config(struct impact_device *p, const struct firmware *u)
  */
 enum { SZ_NONE, SZ_W1, SZ_H1, SZ_WH1, SZ_TRAM };
 
-static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag);
+static int impact_ge_switch_flag(struct impact_device *p, struct impact_gectx *in, u32 flag);
+static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx);
 
 static const struct {
 	u32 hdr, val;
@@ -219,7 +255,7 @@ static int impact_ge_start_tail(struct impact_device *p)
 	p->ge.manager_texmode = false;
 	/* MgrasStart +0x294..0x2b0: the idle context's record flag after its switch-in [S, T irixemu] */
 	if (p->chip->xio)
-		p->ge.rec_flag[0] = 0x90000000;
+		p->ge.idle.flag = 0x90000000;
 	return ret;
 }
 
@@ -241,7 +277,7 @@ static int impact_ge_start(struct impact_device *p)
 	impact_fifo_cmd(p, imp_cmd(0x00008c04, p->num_rss >> 1));
 	imp_wr32(p, c->hq_cfg0, (0x7e8c | (p->num_ge & 3)) & ~8);
 	imp_wr32(p, IMP3_FLAGS, 0x10000);
-	ret = impact_ge_switch_flag(p, 0, 0) ?: impact_wait_fifo(p, 4);
+	ret = impact_ge_switch_flag(p, &p->ge.idle, 0) ?: impact_wait_fifo(p, 4);
 	if (ret)
 		return ret;
 	impact_fifo_cmd(p, imp_cmd(0x0000ff04, p->num_ge));
@@ -964,7 +1000,7 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 
 		for (i = 0; i < 5; i++)
 			impact_sq_read_of(&r, off[i], &v[i]);
-		p->ge.hq[0] = (struct impact_ctx_hq){ v[0], v[1], v[2], v[3], v[4] };
+		p->ge.idle.hq = (struct impact_ctx_hq){ v[0], v[1], v[2], v[3], v[4] };
 	}
 	kfree(r.val);
 	drm_info(&p->drm, "IRIX table %s (ref %s): %d at entry %u, HQ3 mismatches %u, GE11 %u/%u\n",
@@ -976,21 +1012,16 @@ static int impact_ge_irix(struct impact_device *p, const struct firmware *hq, co
 	}
 	if (!ret && ge_start) {
 		p->ge.hq_loaded = p->ge.ge_loaded = true;
-		set_bit(0, &p->ge.started);
-		p->ge.current_slot = 0;
+		p->ge.idle.started = true;
+		p->ge.cur = &p->ge.idle;
+		p->ge.cur_slot = 0;
 		p->flow_active = true;
 		/* IRIX writes the user port at +0x120400 from GFX_INITIALIZE on [T] */
 		if (p->chip->cfifo_vendor)
 			p->cfifo = p->chip->cfifo_vendor;
 		ret = impact_ge_start_tail(p);
 		/* the 2D context: the first free slot, like the X server's node the first client of the board */
-		p->ge.x_slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
-		if (p->ge.x_slot < BITS_PER_LONG) {
-			clear_bit(p->ge.x_slot, &p->ge.slot_mask);
-			set_bit(p->ge.x_slot, &p->ge.x_slots);
-		} else {
-			p->ge.x_slot = 0;
-		}
+		impact_ge_x_slot(p);
 		/* tables only while a client context is in (mgrasDmaUtil's RRM_CheckValidFault [S]) */
 		if (!ret)
 			ret = impact_ge_x_ctx(p);
@@ -1208,6 +1239,10 @@ void impact_ge_fini(struct impact_device *p)
 	p->ge.ge_loaded = false;
 	kfree(p->ge.symbols);
 	p->ge.symbols = NULL;
+	if (p->ge.tx_tbl)
+		dma_free_coherent(p->dev, (size_t)p->ge.tx_cap * sizeof(u32), p->ge.tx_tbl, p->ge.tx_dma);
+	p->ge.tx_tbl = NULL;
+	p->ge.tx_cap = 0;
 }
 
 /*
@@ -1352,7 +1387,7 @@ static int impact_ge_hq4_wait(struct impact_device *p, u32 bit, const char *what
  * preemption, as IRIX switches at splhi: the flow is not moved inside.
  * hw_lock held.
  */
-static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[63])
+static int impact_ge_switch_xio(struct impact_device *p, struct impact_gectx *ic, const u32 w[63])
 {
 	const struct impact_chip *c = p->chip;
 	struct impact_ge *g = &p->ge;
@@ -1373,11 +1408,11 @@ static int impact_ge_switch_xio(struct impact_device *p, u32 slot, const u32 w[6
 	cur.en = imp_rd32(p, c->intr_mask);
 	cur.r30 = imp_rd32(p, c->r11030);
 	cur.r50 = imp_rd32(p, IMP4_HQ_FC_ENABLE);
-	if (!g->current_stale)
-		g->hq[g->current_slot] = cur;
-	in = test_bit(slot, &g->started) ? g->hq[slot] : g->hq[0];
+	if (g->cur)
+		g->cur->hq = cur;
+	in = ic->started ? ic->hq : g->idle.hq;
 	imp_wr32(p, c->hq_cfg0, cur.cfg0 & ~0x88);
-	if (!g->current_slot) {
+	if (!g->cur_slot) {
 		ret = impact_wait_reg(p, c->dmabusy, BIT(9), 0, "DMA bit 9");
 		if (ret)
 			goto restore;
@@ -1411,7 +1446,7 @@ restore:
 	imp_wr32(p, IMP4_HQ_FC_ENABLE, (in.r50 & ~0x1f8u) | (cur.r50 & 0x1e8u));
 	imp_wr32(p, c->r11038, 0xffffffff);
 	imp_wr32(p, c->r11030, in.r30);
-	if (!slot && !ret)
+	if (ic == &g->idle && !ret)
 		impact_fifo_w32(p, 0, 0xf400);
 	preempt_enable();
 	impact_irq_hold(p, false, false);
@@ -1438,7 +1473,7 @@ bool impact_ge_in_x(struct impact_device *p)
 {
 	struct impact_ge *g = &p->ge;
 
-	return !g->ge_loaded || (!g->current_stale && test_bit(g->current_slot, &g->x_slots));
+	return !g->ge_loaded || (g->cur && g->cur->x);
 }
 
 /* an RSS register write of the X role (kernel or X server) into the X shadow */
@@ -1454,37 +1489,36 @@ void impact_ge_xshadow(struct impact_device *p, u64 w)
 }
 
 /* MgrasValidateClip / MgrasValidateBanks for a GL context: its window words (0xe43c form) and banks */
-void impact_ge_record_window(struct impact_device *p, u32 slot, const u32 win[15], const u32 back[2])
+void impact_ge_record_window(struct impact_device *p, struct impact_gectx *c, const u32 win[15], const u32 back[2])
 {
-	struct impact_ge *g = &p->ge;
-	u32 *r = g->rec[slot], i;
+	u32 *r = c->rec, i;
 
 	/* 0xe43c words 0..11, 13, 14 (word 12 is the token's own) */
 	for (i = 0; i < 12; i++)
 		r[i] = win[i];
 	r[12] = win[13];
 	r[13] = win[14];
-	g->rec_flag[slot] |= 0x20000000;
+	c->flag |= 0x20000000;
 	r[14] = back[0];
 	r[15] = back[1];
-	g->rec_flag[slot] |= 0x04000000;
+	c->flag |= 0x04000000;
 }
 
 /* MgrasThrowManagerRssShadow: the X role switches out to the incoming context */
-static void impact_ge_throw_x(struct impact_device *p, u32 out, u32 in)
+static void impact_ge_throw_x(struct impact_device *p, struct impact_gectx *out, struct impact_gectx *in)
 {
 	struct impact_ge *g = &p->ge;
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(impact_rec_win); i++)
-		g->rec[out][i] = g->x_rss[impact_rec_win[i]];
-	g->rec_flag[out] |= 0x20000000;
+		out->rec[i] = g->x_rss[impact_rec_win[i]];
+	out->flag |= 0x20000000;
 	for (i = 0; i < ARRAY_SIZE(impact_rec_xregs); i++)
-		g->rec[in][16 + i] = g->x_rss[impact_rec_xregs[i]];
-	g->rec_flag[in] |= 0x08000000;
+		in->rec[16 + i] = g->x_rss[impact_rec_xregs[i]];
+	in->flag |= 0x08000000;
 }
 
-static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
+static int impact_ge_switch_flag(struct impact_device *p, struct impact_gectx *in, u32 flag)
 {
 	struct impact_ge *g = &p->ge;
 	u32 w[63] = { 0 };
@@ -1493,44 +1527,44 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
 	if (!g->ge_loaded)
 		return 0;
 	/* the incoming context's first words: its ERAM slot (idle: the .u base, 0xb27 [T]), flag */
-	w[0] = g->ctx_base + slot * g->ctx_size;
+	w[0] = g->ctx_base + in->slot * g->ctx_size;
 	w[1] = flag;
 	if (p->chip->xio) {
 		/* the idle context's MgrasStart switch-in sends 0 (later its 0x90000000) [T] */
-		if (slot && !test_bit(slot, &g->started))
-			g->rec_flag[slot] |= 0xc0000000;
-		w[1] = g->rec_flag[slot];
-		memcpy(&w[2], g->rec[slot], sizeof(g->rec[slot]));
+		if (in != &g->idle && !in->started)
+			in->flag |= 0xc0000000;
+		w[1] = in->flag;
+		memcpy(&w[2], in->rec, sizeof(in->rec));
 	}
 	if (!p->chip->xio) {
-		ret = impact_ge_switch_gio(p, slot, w);
+		ret = impact_ge_switch_gio(p, in->slot, w);
 		if (ret)
 			return ret;
-		if (slot && !test_bit(slot, &g->started)) {
+		if (in != &g->idle && !in->started) {
 			ret = impact_wait_fifo(p, 2);
 			if (ret)
 				return ret;
 			impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
 		}
-		set_bit(slot, &g->started);
-		g->current_slot = slot;
-		g->current_stale = false;
+		in->started = true;
+		g->cur = in;
+		g->cur_slot = in->slot;
 		return 0;
 	}
-	ret = impact_ge_switch_xio(p, slot, w);
+	ret = impact_ge_switch_xio(p, in, w);
 	if (ret)
 		return ret;
 	/* MgrasCtxsw +0x264..0x2b8: one-shot flag bits, of the idle context only 0x08000000 [S] */
-	g->rec_flag[slot] &= slot ? ~0xec000000u : ~0x08000000u;
+	in->flag &= in != &g->idle ? ~0xec000000u : ~0x08000000u;
 	/* MgrasAddTexSpace: texture base slot 0 for a new GL context (3D §5.3 step 1); X takes none [T] */
-	if (slot && !test_bit(slot, &g->started) && !test_bit(slot, &g->x_slots) && !impact_wait_fifo(p, 2))
+	if (in != &g->idle && !in->started && !in->x && !impact_wait_fifo(p, 2))
 		impact_fifo_cmd(p, imp_cmd(0x0000eb04, 0));
 
-	set_bit(slot, &g->started);
-	g->current_slot = slot;
-	g->current_stale = false;
+	in->started = true;
+	g->cur = in;
+	g->cur_slot = in->slot;
 	/* MgrasPcxSwap +0x1060: the manager's first switch-in sends the texmode1 list [S] */
-	if (slot == g->x_slot)
+	if (in == &g->x)
 		return impact_ge_manager_texmode(p);
 	return 0;
 }
@@ -1544,15 +1578,15 @@ static int impact_ge_switch_flag(struct impact_device *p, u32 slot, u32 flag)
  */
 int impact_ge_x_ctx(struct impact_device *p)
 {
-	if (!p->ge.ge_loaded || !p->ge.x_slot || impact_ge_is_current(p, p->ge.x_slot))
+	if (!p->ge.ge_loaded || !p->ge.x.slot || impact_ge_is_current(p, &p->ge.x))
 		return 0;
-	return impact_ge_switch(p, p->ge.x_slot);
+	return impact_ge_switch(p, &p->ge.x);
 }
 
-/* slot is the context in the board (a freed one is not) */
-bool impact_ge_is_current(struct impact_device *p, u32 slot)
+/* c is the context in the board (a freed one is not) */
+bool impact_ge_is_current(struct impact_device *p, struct impact_gectx *c)
 {
-	return slot == p->ge.current_slot && !p->ge.current_stale;
+	return c == p->ge.cur;
 }
 
 /* MgrasResetTxTbl_Kern(selector) [S mgras_dma.o 0x290, T irix_seq_rrm x-fill-after-a] */
@@ -1570,56 +1604,364 @@ static void impact_ge_reset_txtbl(struct impact_device *p, u32 s)
 }
 
 /*
- * MgrasPcxSwap before its MgrasCtxsw [S mgras.o 0x3f88..0x4048, 0x4764..0x4790,
- * T irix_seq_rrm]: out of the manager (X) MgrasFlushHQ3 poll (0x20200 & 0x17)
- * and MgrasThrowManagerRssShadow; out of any context but idle a pending
- * glFlush (0x20010 bit 20) acknowledged and the FIFO empty (MgrasFlushHQ3
- * level 0); out of idle MgrasResetTxTbl_Kern(2) and the 0x20200 & 0x17 poll.
+ * MgrasInstallTxTbl_Kern(B, 2, board+0x6a8, board+0x6b0) [S mgras_dma.o 0x1a8, T irixemu
+ * ctx8]: TXBASE, the table, TXMAX entries, PGBITS 10, 0x84b + 2 0x180000, five 0x000e0100.
  */
-static int impact_ge_pcx_pre(struct impact_device *p, u32 slot)
+static void impact_ge_tx_install(struct impact_device *p)
+{
+	struct impact_ge *g = &p->ge;
+	u32 i;
+
+	dma_wmb();
+	impact_kport_w32(p, 0, IMP_KP_TXBASE(2));
+	impact_kport_cmd(p, g->tx_dma);
+	impact_kport_cmd(p, imp_cmd(IMP_KP_TXMAX(2), g->tx_cap));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_PGBITS(2), 10));
+	impact_kport_cmd(p, imp_cmd(IMP_KP_484B(2), 0x00180000));
+	for (i = 0; i < 5; i++)
+		impact_kport_w32(p, 0, IMP_HQ_DMA_READY);
+}
+
+/* PG_LIST_0 of selector 2 offset v: (0x8000 + (v >> 22)) << 16 [S] */
+static u32 impact_ge_tx_list(u32 v)
+{
+	return (0x8000u + (u32)((s32)v >> 22)) << 16;
+}
+
+/*
+ * MgrasEramRead(board, U, V, W) [S mgras.o 0xf18, T irixemu ctx8 octane-mxi-hw]: per GE the
+ * page set-up of selector 2 offset V (width 0x20000, offset V & 0xfff, start V & ~0xfff, one
+ * line of W words), DMACTRL 0xbd, then 0xfc08 {index, count} 0x100 chunks of up to 0x3ffe
+ * words, 0xf900 after each full one; index U, count W + 1 to even, from U - 1 when V is 4
+ * mod 8; V advances by W words per GE.  No completion wait.
+ */
+static int impact_ge_eram_read(struct impact_device *p, u32 u, u32 v, u32 w)
+{
+	u32 i, idx, n, k;
+	bool full;
+	int ret;
+
+	impact_ge_tx_install(p);
+	for (i = 0; i < p->num_ge; i++) {
+		ret = impact_wait_fifo(p, 14);
+		if (ret)
+			return ret;
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_LIST_0, impact_ge_tx_list(v)));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_WIDTH, 0x20000));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_OFFSET, v & 0xfff));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_STARTADDR, v & 0xfffff000));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_LINECNT, 1));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_WIDTHA, w << 2));
+		impact_fifo_cmd(p, imp_cmd(IMP_HQ_DMACTRL, 0xbd));
+		idx = v & 4 ? u - 1 : u;
+		n = (v & 4 ? w + 2 : w + 1) & ~1u;
+		v += w << 2;
+		for (; n; n -= k, idx += k) {
+			full = n >= 0x3fff;
+			k = full ? 0x3ffe : n;
+			ret = impact_wait_fifo(p, 5);
+			if (ret)
+				return ret;
+			impact_fifo_cmd(p, imp_cmd(0x0000fc08, idx));
+			impact_fifo_cmd(p, imp_cmd(k, 0x100));
+			if (full)
+				impact_fifo_w32(p, 0, 0xf900);
+		}
+	}
+	p->ge.tx_busy = true;
+	return 0;
+}
+
+/*
+ * MgrasEramWrite(board, V, U, W) [S mgras.o 0x11f0, T irixemu ctx8 octane-mxi-hw]: PIXELFORMAT
+ * 0xe00; per GE chunks of up to 0x384 words: PG_LIST_0 as the read, width 0x20000, start V,
+ * one line, offset (bytes so far, on over the GEs), 0xfd04 {chunk}, WIDTHA chunk * 4,
+ * DMACTRL 0xa5, 0xfb08 {address, chunk}; 0xfa00 after each GE.
+ */
+static int impact_ge_eram_write(struct impact_device *p, u32 v, u32 u, u32 w)
+{
+	u32 i, left, at, k, off = 0;
+	int ret;
+
+	impact_ge_tx_install(p);
+	ret = impact_wait_fifo(p, 2);
+	if (ret)
+		return ret;
+	impact_fifo_cmd(p, imp_cmd(IMP_HQ_PIXELFORMAT, 0xe00));
+	for (i = 0; i < p->num_ge; i++) {
+		for (left = w, at = u; left; left -= k, at += k, off += k << 2) {
+			k = min(left, 0x384u);
+			ret = impact_wait_fifo(p, 19);
+			if (ret)
+				return ret;
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_LIST_0, impact_ge_tx_list(v)));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_WIDTH, 0x20000));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_STARTADDR, v));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_LINECNT, 1));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_OFFSET, off));
+			impact_fifo_cmd(p, imp_cmd(0x0000fd04, k));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_PG_WIDTHA, k << 2));
+			impact_fifo_cmd(p, imp_cmd(IMP_HQ_DMACTRL, 0xa5));
+			impact_fifo_cmd(p, imp_cmd(0x0000fb08, at));
+			impact_fifo_w32(p, 0, k);
+		}
+		ret = impact_wait_fifo(p, 1);
+		if (ret)
+			return ret;
+		impact_fifo_w32(p, 0, 0xfa00);
+	}
+	p->ge.tx_busy = true;
+	return 0;
+}
+
+/* the board done with earlier ERAM transfers before their table or backing change [I: the table edit rule] */
+static int impact_ge_tx_quiet(struct impact_device *p)
+{
+	int ret;
+
+	if (!p->ge.tx_busy || !p->ge.ge_loaded || p->hung || p->board_dead)
+		return 0;
+	ret = p->flow_active && !impact_ge_in_x(p) ? impact_ge_fence(p) : impact_wait_idle(p);
+	if (!ret)
+		p->ge.tx_busy = false;
+	return ret;
+}
+
+/* the selector 2 table for at least need entries; hw_lock held */
+static int impact_ge_tx_reserve(struct impact_device *p, u32 need)
+{
+	struct impact_ge *g = &p->ge;
+	u32 cap = max(g->tx_cap, IMPACT_TX_BLOCK), *t;
+	dma_addr_t dma;
+	int ret;
+
+	if (need <= g->tx_cap)
+		return 0;
+	while (cap < need)
+		cap *= 2;
+	t = dma_alloc_coherent(p->dev, (size_t)cap * sizeof(u32), &dma, GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	if (g->tx_tbl) {
+		ret = impact_ge_tx_quiet(p);
+		if (ret) {
+			dma_free_coherent(p->dev, (size_t)cap * sizeof(u32), t, dma);
+			return ret;
+		}
+		memcpy(t, g->tx_tbl, (size_t)g->tx_cap * sizeof(u32));
+		dma_free_coherent(p->dev, (size_t)g->tx_cap * sizeof(u32), g->tx_tbl, g->tx_dma);
+	}
+	g->tx_tbl = t;
+	g->tx_dma = dma;
+	g->tx_cap = cap;
+	return 0;
+}
+
+/*
+ * MgrasCreateDDRN 0x29ec..0x2a98 [S]: host backing of ctx_size words per GE in 16 KiB pages,
+ * four selector 2 entries (4 KiB frames) per page from the translation map; its blocks of
+ * 0x3ff entries never cross a 0x400 boundary.  hw_lock held.
+ */
+static int impact_ge_back_alloc(struct impact_device *p, struct impact_gectx *gc)
+{
+	struct impact_ge *g = &p->ge;
+	u32 n, k, i;
+	int ret;
+
+	gc->back_size = ALIGN((size_t)g->ctx_size * p->num_ge * 4, IMPACT_BACK_PAGE);
+	n = gc->back_size >> IMP_DMA_PAGE_SHIFT;
+	if (n >= IMPACT_TX_BLOCK)
+		return -E2BIG;
+	gc->back = dma_alloc_coherent(p->dev, gc->back_size, &gc->back_dma, GFP_KERNEL);
+	if (!gc->back)
+		return -ENOMEM;
+	for (k = 0; k < IMPACT_TX_ENTRIES / IMPACT_TX_BLOCK; k++)
+		if (!drm_mm_insert_node_in_range(&g->tx_mm, &gc->tx, n, 0, 0, k * IMPACT_TX_BLOCK + 1,
+						 (k + 1) * IMPACT_TX_BLOCK, DRM_MM_INSERT_LOW))
+			break;
+	ret = k < IMPACT_TX_ENTRIES / IMPACT_TX_BLOCK ? impact_ge_tx_reserve(p, (k + 1) * IMPACT_TX_BLOCK) : -ENOSPC;
+	if (ret) {
+		if (drm_mm_node_allocated(&gc->tx))
+			drm_mm_remove_node(&gc->tx);
+		dma_free_coherent(p->dev, gc->back_size, gc->back, gc->back_dma);
+		gc->back = NULL;
+		return ret;
+	}
+	for (i = 0; i < n; i++)
+		g->tx_tbl[gc->tx.start + i] = (u32)(gc->back_dma >> IMP_DMA_PAGE_SHIFT) + i;
+	return 0;
+}
+
+/* MgrasDestroyDDRN 0x2d58..0x2da0 [S]: the backing freed, its table entries zeroed; hw_lock held */
+static void impact_ge_back_free(struct impact_device *p, struct impact_gectx *gc)
+{
+	struct impact_ge *g = &p->ge;
+
+	if (!gc->back)
+		return;
+	if (g->tx_tbl)
+		memset(&g->tx_tbl[gc->tx.start], 0, gc->tx.size * sizeof(u32));
+	drm_mm_remove_node(&gc->tx);
+	/* a transfer the board may still run keeps its memory */
+	if (impact_ge_tx_quiet(p))
+		drm_warn(&p->drm, "GE context backing kept: earlier ERAM transfers not done\n");
+	else
+		dma_free_coherent(p->dev, gc->back_size, gc->back, gc->back_dma);
+	gc->back = NULL;
+}
+
+/* diagnostic: a new context avoids the freed slot the board still holds (stale) */
+static bool ctx_avoid_stale;
+module_param(ctx_avoid_stale, bool, 0644);
+MODULE_PARM_DESC(ctx_avoid_stale, "Diagnostic: a new GE context takes another free slot than the freed one still loaded on the board (default off)");
+
+/* MgrasGlContextAlloc [S mgras.o 0xd74]: the lowest free slot, 0: none */
+static u32 impact_ge_slot_alloc(struct impact_device *p)
+{
+	struct impact_ge *g = &p->ge;
+	u32 s = find_first_bit(&g->slot_mask, BITS_PER_LONG);
+
+	if (ctx_avoid_stale && !g->cur && s == g->cur_slot) {
+		u32 next = find_next_bit(&g->slot_mask, BITS_PER_LONG, s + 1);
+
+		if (next < BITS_PER_LONG)
+			s = next;
+	}
+	if (s >= BITS_PER_LONG)
+		return 0;
+	clear_bit(s, &g->slot_mask);
+	return s;
+}
+
+/*
+ * MgrasPcxSwap 0x4b08..0x4b80, 0x4de8..0x4e1c [S, T irixemu ctx8]: the board to the idle
+ * context before an ERAM transfer; the incoming context's X register words (0x08000000,
+ * record words 18..39) move to the idle record.
+ */
+static int impact_ge_idle_in(struct impact_device *p, struct impact_gectx *in)
+{
+	struct impact_ge *g = &p->ge;
+
+	if (g->cur == &g->idle)
+		return 0;
+	if (in->flag & 0x08000000) {
+		g->idle.flag |= 0x08000000;
+		memcpy(&g->idle.rec[16], &in->rec[16], ARRAY_SIZE(impact_rec_xregs) * sizeof(u32));
+		in->flag &= ~0x08000000u;
+	}
+	return impact_ge_switch_flag(p, &g->idle, 0);
+}
+
+/*
+ * MgrasPcxSwap, a context without a GL ID [S 0x4264..0x4f30, T irixemu ctx8 octane-mxi-hw]:
+ * GlContextAlloc; none free: idle in, the first context of the board list with an ID that
+ * is not the manager's (+0x440) has its slot read to its backing (EramRead) and loses the
+ * ID, until one is free; a context that ran before (flag bit 30 clear) is written back from
+ * its backing (idle in, EramWrite).  hw_lock held.
+ */
+static int impact_ge_slot_in(struct impact_device *p, struct impact_gectx *in)
+{
+	struct impact_ge *g = &p->ge;
+	struct impact_gectx *v;
+	u32 s;
+	int ret;
+
+	while (!(s = impact_ge_slot_alloc(p))) {
+		ret = impact_ge_idle_in(p, in);
+		if (ret)
+			return ret;
+		ret = -EBUSY;
+		list_for_each_entry(v, &g->lru, lru) {
+			if (!v->slot || v->x)
+				continue;
+			ret = impact_ge_eram_read(p, g->ctx_base + v->slot * g->ctx_size,
+						  v->tx.start << IMP_DMA_PAGE_SHIFT, g->ctx_size);
+			if (!ret) {
+				drm_dbg_driver(&p->drm, "GE context slot %u evicted\n", v->slot);
+				set_bit(v->slot, &g->slot_mask);
+				v->slot = 0;
+			}
+			break;
+		}
+		if (ret == -EBUSY)
+			drm_warn_once(&p->drm, "no GE context slot to evict: the X role holds them all\n");
+		if (ret)
+			return ret;
+	}
+	if (in->started) {
+		ret = impact_ge_idle_in(p, in) ?:
+		      impact_ge_eram_write(p, in->tx.start << IMP_DMA_PAGE_SHIFT, g->ctx_base + s * g->ctx_size,
+					   g->ctx_size);
+		if (ret) {
+			set_bit(s, &g->slot_mask);
+			return ret;
+		}
+		drm_dbg_driver(&p->drm, "GE context restored to slot %u\n", s);
+	}
+	in->slot = s;
+	return 0;
+}
+
+/*
+ * MgrasPcxSwap before its MgrasCtxsw [S mgras.o 0x3f88..0x4048, 0x4764..0x4790,
+ * T irix_seq_rrm, irixemu ctx8]: out of the manager (X) MgrasFlushHQ3 poll (0x20200 &
+ * 0x17) and MgrasThrowManagerRssShadow; out of any context but idle a pending glFlush
+ * (0x20010 bit 20) acknowledged and the FIFO empty (MgrasFlushHQ3 level 0); the GL ID
+ * (impact_ge_slot_in); then with the idle context in the board MgrasResetTxTbl_Kern(2)
+ * and the 0x20200 & 0x17 poll.
+ */
+static int impact_ge_pcx_pre(struct impact_device *p, struct impact_gectx *in)
 {
 	const struct impact_chip *c = p->chip;
 	struct impact_ge *g = &p->ge;
-	u32 out = g->current_slot;
+	struct impact_gectx *out = g->cur;
 	int ret = 0;
 
-	if (!c->xio || !g->ge_loaded || p->hung || p->board_dead)
+	if (!c->xio || !g->ge_loaded)
 		return 0;
+	if (p->hung || p->board_dead)
+		return in->slot ? 0 : -EIO;
+	if (out != &g->idle) {
+		preempt_disable();
+		impact_flow_own(p);
+		if (out && out->x) {
+			ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "manager shadow");
+			if (!ret && !in->x)
+				impact_ge_throw_x(p, out, in);
+		}
+		if (!ret && (imp_rd32(p, c->flags) & BIT(20))) {
+			imp_wr32(p, c->flags_clr, 0x00100000);
+			ret = impact_wait_fifo_empty(p);
+		}
+		preempt_enable();
+	}
+	if (!ret && !in->slot)
+		ret = impact_ge_slot_in(p, in);
+	if (ret || g->cur != &g->idle)
+		return ret;
 	preempt_disable();
 	impact_flow_own(p);
-	if (!out) {
-		impact_ge_reset_txtbl(p, 2);
-		ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "TX table 2 reset");
-		goto done;
-	}
-	if (!g->current_stale && test_bit(out, &g->x_slots)) {
-		ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "manager shadow");
-		if (ret)
-			goto done;
-		if (!test_bit(slot, &g->x_slots))
-			impact_ge_throw_x(p, out, slot);
-	}
-	if (imp_rd32(p, c->flags) & BIT(20)) {
-		imp_wr32(p, c->flags_clr, 0x00100000);
-		ret = impact_wait_fifo_empty(p);
-	}
-done:
+	impact_ge_reset_txtbl(p, 2);
+	ret = impact_wait_reg(p, c->dmabusy, 0x17, 0, "TX table 2 reset");
 	preempt_enable();
 	return ret;
 }
 
-int impact_ge_switch(struct impact_device *p, u32 slot)
+int impact_ge_switch(struct impact_device *p, struct impact_gectx *in)
 {
-	if (!slot)
-		return 0;
-	return impact_ge_pcx_pre(p, slot) ?:
-	       impact_ge_switch_flag(p, slot, test_bit(slot, &p->ge.started) ? 0 : 0xc0000000);
-}
+	struct impact_ge *g = &p->ge;
+	int ret;
 
-/* diagnostic: a new context avoids the freed slot the board still holds (current_stale) */
-static bool ctx_avoid_stale;
-module_param(ctx_avoid_stale, bool, 0644);
-MODULE_PARM_DESC(ctx_avoid_stale, "Diagnostic: a new GE context takes another free slot than the freed one still loaded on the board (default off)");
+	if (in == &g->idle)
+		return 0;
+	ret = impact_ge_pcx_pre(p, in);
+	if (ret)
+		return ret;
+	/* MgrasPcxSwap 0x47a4..0x47dc: the incoming node to the board list's tail [S] */
+	if (in != &g->x)
+		list_move_tail(&in->lru, &g->lru);
+	return impact_ge_switch_flag(p, in, in->started ? 0 : 0xc0000000);
+}
 
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file)
 {
@@ -1638,39 +1980,36 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
 	if (!ctx)
 		return -ENOMEM;
 	ctx->win[0].gen = -1;
+	/* the master's GE contexts are the X server's: X/GL switch flag words, never evicted */
+	ctx->ge.x = drm_is_current_master(file);
 
 	impact_hw_lock(p);
-	ctx->slot = find_first_bit(&p->ge.slot_mask, BITS_PER_LONG);
-	if (ctx_avoid_stale && p->ge.current_stale && ctx->slot == p->ge.current_slot) {
-		u32 next = find_next_bit(&p->ge.slot_mask, BITS_PER_LONG, ctx->slot + 1);
-
-		if (next < BITS_PER_LONG)
-			ctx->slot = next;
+	/* virt: the slot at switch-in (MgrasPcxSwap), the backing now (MgrasCreateDDRN) */
+	ret = p->ge.virt ? impact_ge_back_alloc(p, &ctx->ge) : 0;
+	if (!ret && !p->ge.virt) {
+		ctx->ge.slot = impact_ge_slot_alloc(p);
+		if (!ctx->ge.slot)
+			ret = -EBUSY;
 	}
-	if (ctx->slot < BITS_PER_LONG) {
-		clear_bit(ctx->slot, &p->ge.slot_mask);
-		/* the master's GE contexts are the X server's: X/GL switch flag words */
-		assign_bit(ctx->slot, &p->ge.x_slots, drm_is_current_master(file));
-	}
+	/* MgrasCreateDDRN 0x2ab8..0x2acc: a new node at the board list's head [S] */
+	if (!ret)
+		list_add(&ctx->ge.lru, &p->ge.lru);
 	impact_hw_unlock(p);
-	if (ctx->slot >= BITS_PER_LONG) {
-		kfree(ctx);
-		return -EBUSY;
-	}
-#ifdef MODULE
-	/* which process takes which slot (an X server GL context is marked an X context) */
-	dev_info_ratelimited(p->dev, "GE context slot %u for %s %d%s\n", ctx->slot, current->comm,
-			     task_pid_nr(current), drm_is_current_master(file) ? " (master: X context)" : "");
-#endif
-
-	ret = xa_alloc(&f->ctxs, &id, ctx, xa_limit_31b, GFP_KERNEL);
 	if (ret) {
-		impact_hw_lock(p);
-		set_bit(ctx->slot, &p->ge.slot_mask);
-		impact_hw_unlock(p);
 		kfree(ctx);
 		return ret;
 	}
+
+	ret = xa_alloc(&f->ctxs, &id, ctx, xa_limit_31b, GFP_KERNEL);
+	if (ret) {
+		impact_ctx_free(p, ctx);
+		return ret;
+	}
+#ifdef MODULE
+	/* which process takes which context (an X server GL context is marked an X context) */
+	dev_info_ratelimited(p->dev, "GE context %u%s for %s %d%s\n", id, p->ge.virt ? "" : " (fixed slot)",
+			     current->comm, task_pid_nr(current), ctx->ge.x ? " (master: X context)" : "");
+#endif
 	args->ctx = id;
 	return 0;
 }
@@ -1680,7 +2019,7 @@ int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file 
  * (board+0x1a8) is switched out first: flow attach, 0x40070 tnum, 0x40068 =
  * 0, MgrasCtxsw(board, idle context board+0x1b8, dying) [S: a1 restored,
  * a2 saved, 0x7b00..0x7f20], flow detach; only then MgrasGlContextFree
- * returns the slot.  Off: the slot stays loaded (current_stale) and the next
+ * returns the slot.  Off: the slot stays loaded (stale) and the next
  * context may get it.
  */
 bool impact_ctx_free_idle = true;
@@ -1689,24 +2028,24 @@ MODULE_PARM_DESC(ctx_free_idle, "A destroyed GE context the board still holds is
 
 static void impact_ctx_free(struct impact_device *p, struct impact_ctx *ctx)
 {
+	struct impact_ge *g = &p->ge;
+	struct impact_gectx *gc = &ctx->ge;
 	int i;
 
 	impact_hw_lock(p);
-	if (impact_ctx_free_idle && p->chip->xio && p->ge.ge_loaded && ctx->slot &&
-	    p->ge.current_slot == ctx->slot && !p->ge.current_stale && !p->hung && !p->board_dead &&
-	    impact_ge_switch_flag(p, 0, 0))
-		drm_dbg_driver(&p->drm, "context %u: switch to the idle context failed\n", ctx->slot);
+	if (impact_ctx_free_idle && p->chip->xio && g->ge_loaded && gc->slot && g->cur == gc &&
+	    !p->hung && !p->board_dead && impact_ge_switch_flag(p, &g->idle, 0))
+		drm_dbg_driver(&p->drm, "context %u: switch to the idle context failed\n", gc->slot);
 	for (i = 0; i < IMPACT_ERAM_RES; i++)
 		if (drm_mm_node_allocated(&ctx->eram[i].node))
 			drm_mm_remove_node(&ctx->eram[i].node);
-	clear_bit(ctx->slot, &p->ge.started);
-	memset(p->ge.rec[ctx->slot], 0, sizeof(p->ge.rec[ctx->slot]));
-	p->ge.rec_flag[ctx->slot] = 0;
-	clear_bit(ctx->slot, &p->ge.x_slots);
 	/* the board keeps that context until the next switch: no save into it, no "already in" */
-	if (p->ge.current_slot == ctx->slot)
-		p->ge.current_stale = true;
-	set_bit(ctx->slot, &p->ge.slot_mask);
+	if (g->cur == gc)
+		g->cur = NULL;
+	if (gc->slot)
+		set_bit(gc->slot, &g->slot_mask);
+	list_del(&gc->lru);
+	impact_ge_back_free(p, gc);
 	impact_hw_unlock(p);
 	if (ctx->bound)
 		drm_gem_object_put(ctx->bound);
@@ -1788,13 +2127,13 @@ int impact_ioctl_eram_alloc(struct drm_device *drm, void *data, struct drm_file 
 		ret = -ENOSPC;
 		goto out;
 	}
-	if (!impact_ge_is_current(p, ctx->slot)) {
-		ret = impact_ge_switch(p, ctx->slot);
+	if (!impact_ge_is_current(p, &ctx->ge)) {
+		ret = impact_ge_switch(p, &ctx->ge);
 		if (ret)
 			goto err;
 		ctx->win[0].gen = -1;
 	}
-	var = g->ctx_base + ctx->slot * g->ctx_size + g->cfg[10] + res;
+	var = g->ctx_base + ctx->ge.slot * g->ctx_size + g->cfg[10] + res;
 	for (i = 0; i < p->num_ge; i++) {
 		ret = impact_wait_fifo(p, 8);
 		if (ret)

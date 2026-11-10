@@ -847,7 +847,7 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	}
 	ps.master = drm_is_current_master(file);
 	ps.ge = ctx && p->ge.ge_loaded;
-	if (ps.master && p->chip->xio && (!ps.ge || test_bit(ctx->slot, &p->ge.x_slots)))
+	if (ps.master && p->chip->xio && (!ps.ge || ctx->ge.x))
 		ps.x_rss = p->ge.x_rss;
 
 	buf = kvmalloc_array(IMPACT_CHUNK + IMPACT_HOLD, sizeof(u32), GFP_KERNEL);
@@ -935,20 +935,20 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (ret) {
 		/* nothing to switch on a hung board */
 	} else if (ctx && ps.ge) {
-		switched = !impact_ge_is_current(p, ctx->slot);
+		switched = !impact_ge_is_current(p, &ctx->ge);
 		/* panes unchanged since the context's last window load: its GE context holds them */
-		fresh = switched && (ctx_window_always || !test_bit(ctx->slot, &p->ge.started) ||
+		fresh = switched && (ctx_window_always || !ctx->ge.started ||
 				     !impact_ge_panes_loaded(p, ctx));
 		/* MgrasValidateClip / MgrasValidateBanks: a GL context's record words before its switch-in */
-		if (fresh && p->chip->xio && !test_bit(ctx->slot, &p->ge.x_slots)) {
+		if (fresh && p->chip->xio && !ctx->ge.x) {
 			struct impact_pane_key k[2];
 			u32 win[15], back[2];
 
 			impact_ge_window_words(p, ctx, win, back, k);
-			impact_ge_record_window(p, ctx->slot, win, back);
+			impact_ge_record_window(p, &ctx->ge, win, back);
 		}
 		if (switched)
-			ret = impact_ge_switch(p, ctx->slot);
+			ret = impact_ge_switch(p, &ctx->ge);
 	} else {
 		ret = impact_ge_x_ctx(p);
 	}

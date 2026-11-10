@@ -173,20 +173,38 @@ struct impact_ctx_hq {
 	u32 cfg0, cfg1, en, r30, r50;
 };
 
+/* a GE context (IRIX: the node's payload, MgrasCreateDDRN) */
+struct impact_gectx {
+	struct list_head lru;		/* board list, least recently switched in first (board+0x820) */
+	u32 slot;			/* GE context slot (IRIX GL ID), 0: none (the idle context's is 0) */
+	bool x;				/* X role (the 2D context, the master's GE contexts): never evicted */
+	bool started;			/* switched in at least once (flag bit 30 clear) */
+	struct impact_ctx_hq hq;	/* saved at switch-out; new: the idle's */
+	u32 flag;			/* MgrasCtxsw record flag (payload +0x3c) */
+	u32 rec[61];			/* record words 2..62 */
+	void *back;			/* host backing of its slot image (payload +0x278) */
+	dma_addr_t back_dma;
+	size_t back_size;
+	struct drm_mm_node tx;		/* selector 2 entries, translation offset start << 12 (+0x280) */
+};
+
 struct impact_ge {
 	bool hq_loaded, ge_loaded;
 	u32 cfg[12];		/* config_args from the .u (3D §3.5, DIR §6.5) */
 	u32 ctx_count, ctx_base, ctx_size;
 	unsigned long slot_mask;	/* free slots, slot 0 reserved */
-	u32 current_slot;	/* GE context in the board, 0: none */
-	bool current_stale;	/* current_slot's context was freed: no longer anyone's */
-	u32 x_slot;		/* 2D context of the kernel and X (IRIX: the X server's node), 0: none */
-	unsigned long started;	/* slots switched in at least once */
-	unsigned long x_slots;	/* slots of the X role (the 2D context, the master's GE contexts) */
-	struct impact_ctx_hq hq[IMPACT_MAX_CTX];	/* saved at switch-out; new slots: the idle's (MgrasCreateDDRN) */
-	/* MgrasCtxsw record per slot: the 61 words after slot and flag, and the flag (record +0x38) */
-	u32 rec[IMPACT_MAX_CTX][61];
-	u32 rec_flag[IMPACT_MAX_CTX];
+	bool virt;		/* GL contexts take a slot at switch-in, evicted to host backing (ctx_virt) */
+	struct impact_gectx idle;	/* slot 0 */
+	struct impact_gectx x;	/* 2D context of the kernel and X (IRIX: the X server's node), slot 0: none */
+	struct impact_gectx *cur;	/* in the board, NULL: a freed one still in cur_slot */
+	u32 cur_slot;
+	struct list_head lru;	/* the GL contexts (board+0x820) */
+	/* selector 2 table of the context backings (board+0x6a8, entries board+0x6b0) */
+	u32 *tx_tbl;
+	dma_addr_t tx_dma;
+	u32 tx_cap;
+	struct drm_mm tx_mm;
+	bool tx_busy;		/* an ERAM transfer was sent since the last wait */
 	/* the X role's RSS registers as last written (IRIX: the X server's shadow region, 4 * reg) */
 	u32 x_rss[IMPACT_RSS_REGS];
 	u32 eram_free;		/* words above the context slots (3D §3.5) */
@@ -339,7 +357,7 @@ struct impact_pane_key {
 };
 
 struct impact_ctx {
-	u32 slot;
+	struct impact_gectx ge;
 	struct drm_gem_object *bound;		/* drawn object */
 	struct drm_gem_object *bound_read;	/* read object, NULL: the drawn one */
 	struct impact_pane_key win[2];		/* draw, read pane loaded */
@@ -686,16 +704,17 @@ int impact_ge_init(struct impact_device *p);
 void impact_ge_fini(struct impact_device *p);
 int impact_ioctl_ctx_create(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_ctx_destroy(struct drm_device *drm, void *data, struct drm_file *file);
-int impact_ge_switch(struct impact_device *p, u32 slot);
+int impact_ge_switch(struct impact_device *p, struct impact_gectx *in);
 void impact_ge_xshadow(struct impact_device *p, u64 w);
 bool impact_ge_in_x(struct impact_device *p);
 int impact_ge_fence(struct impact_device *p);
 void impact_ge_fence_clear(struct impact_device *p);
 int impact_ge_fence_wait(struct impact_device *p);
-void impact_ge_record_window(struct impact_device *p, u32 slot, const u32 win[15], const u32 back[2]);
+void impact_ge_record_window(struct impact_device *p, struct impact_gectx *c, const u32 win[15], const u32 back[2]);
 int impact_ge_screenres(struct impact_device *p);
 int impact_ge_x_ctx(struct impact_device *p);
-bool impact_ge_is_current(struct impact_device *p, u32 slot);
+void impact_ge_x_slot(struct impact_device *p);
+bool impact_ge_is_current(struct impact_device *p, struct impact_gectx *c);
 void impact_ge_flow_release(struct impact_device *p);
 void impact_irq_hold(struct impact_device *p, bool all, bool hold);
 void impact_hw_recover(struct impact_device *p);
