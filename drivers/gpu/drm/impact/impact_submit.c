@@ -104,6 +104,8 @@ struct impact_parse {
 	struct impact_prange *pool;	/* cmd_dma segments, NULL: PIO only */
 	u32 npool, pool_cur;
 	u32 sync_kinds;		/* BIT(kind) of every wait placed, for submit_log */
+	u32 ack_pos;		/* a client's board->host selector: SYNC_READ_ACK here unless a GE read follows */
+	u32 ge_read;		/* 1: the GE read command may come at ack_pos, 2: it did */
 };
 
 static void impact_parse_sync(struct impact_parse *ps, u32 pos, u32 kind)
@@ -114,6 +116,10 @@ static void impact_parse_sync(struct impact_parse *ps, u32 pos, u32 kind)
 	ps->sync_kinds |= BIT(kind);
 }
 
+/* GE memory readback to the host after a board->host selector: 0x8a0c {var, 0, words} ERAM, 0xf308 {addr, words} CRAM */
+#define IMP_GE_ERAM_READ	0x00008a0cu
+#define IMP_GE_CRAM_READ	0x0000f308u
+
 /* Words that belong to a DMA start and come before the kernel's wait */
 static bool impact_dma_trailer(struct impact_parse *ps, u32 hdr)
 {
@@ -121,6 +127,9 @@ static bool impact_dma_trailer(struct impact_parse *ps, u32 hdr)
 		return true;
 	if (ps->pending != SYNC_WAIT_READ)
 		return false;
+	/* the GE read, 0x00000100, 0x000e0100 and the client's 0x000c0004 0xe00 before the wait [T: hist-32, mm] */
+	if (ps->ge_read == 2 && (hdr == IMP_GE_ERAM_READ || hdr == IMP_GE_CRAM_READ || hdr == 0x00000100u))
+		return true;
 	/* a client's 0x000a0704 0, 0x000c0004 0xe00 come before GetPixelsDMA's RSS idle poll [T] */
 	return hdr == IMP_HDR_RSS(RSS_XFRCONTROL) || hdr == 0x000a0504u ||
 	       hdr == IMP_HQ_DMA_READY || (!ps->master && (hdr == 0x000a0704u || hdr == 0x000c0004u));
@@ -187,9 +196,15 @@ static int impact_check_dma(struct impact_parse *ps, u32 pos, u32 v)
 	impact_parse_sync(ps, pos, rd ? SYNC_BEFORE_READ : SYNC_FLAG_CLEAR);
 	/* IRIX X: sw 0x00080b04, then sd {selector, 0x000e0400 / next} (mgrasReadPixels +0x644 [S]) */
 	impact_parse_sync(ps, pos, SYNC_DMA_SELECT);
-	/* __glMgr_ReadDMAHQSetup +0x1e0: W 0x20018 = 0x10000 between the header and the selector [T]; IRIX X does not */
-	if (rd && !ps->master)
-		impact_parse_sync(ps, pos + 1, SYNC_READ_ACK);
+	/*
+	 * __glMgr_ReadDMAHQSetup +0x1e0: W 0x20018 = 0x10000 between the header and the selector [T]; IRIX X does not.
+	 * Decided at the next word: __glMgr_ReadEramDMAHQSetup (GetHistogram 0x8a0c, GetMinmax 0xf308 right after
+	 * the selector) has no such write [T: imgscene hist-32, mm]
+	 */
+	if (rd && !ps->master) {
+		ps->ack_pos = pos + 1;
+		ps->ge_read = 1;
+	}
 	/* host->GE: the GE may need the words after the start before the RSS goes idle */
 	ps->pending = rd ? SYNC_WAIT_READ : base == 0xa1 ? SYNC_WAIT_WRITE_GE : SYNC_WAIT_WRITE;
 	return 0;
@@ -236,6 +251,15 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 		/* __glMgrFastSendPixels 0x9d10 {0, bytes / 2048, bytes % 2048 / 4, entry} [T] */
 		if (op == 0x9d)
 			return bytes == 16 ? 1 : -EINVAL;
+		/* GE readback: only as the first word after a client's board->host selector [T] */
+		if (op == 0x8a || op == 0xf3) {
+			if (ps->master || ps->ge_read != 2 || (hdr != IMP_GE_ERAM_READ && hdr != IMP_GE_CRAM_READ))
+				return -EINVAL;
+			return 1;
+		}
+		/* CRAM writes of 0x100 bytes and more: 0x8000 + bytes, op 0x81 [T: imgscene combo-noconv 0x8110] */
+		if (op == 0x81)
+			return bytes & 3 ? -EINVAL : 0;
 		return 0;
 	case IMP_UNIT_DMA:
 		/* 0x0c display-list execute: selector 4 is the kernel's; a client's {handle, 0} names a command list */
@@ -280,6 +304,12 @@ static int impact_check_payload(struct impact_parse *ps)
 	if (unit == IMP_UNIT_GE && op == 0x9d) {
 		ps->fast_bytes = ps->pl[1] * 2048 + ps->pl[2] * 4;
 		return ps->fast_bytes ? 0 : -EINVAL;
+	}
+	/* the words the GE sends must fit the transfer the selector armed */
+	if (unit == IMP_UNIT_GE && (op == 0x8a || op == 0xf3)) {
+		u32 n = op == 0x8a ? ps->pl[2] : ps->pl[1];
+
+		return n && (u64)n * 4 <= (u64)ps->rows * ps->bpr ? 0 : -EINVAL;
 	}
 	if (unit == IMP_UNIT_GE) {
 		/* 0x7c08: 3n words rounded up to even, 0x7f08: 2n (T n = 1, 2, 3, 5, 33 / 1..4) */
@@ -368,9 +398,20 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 
 	switch (ps->state) {
 	case ST_HDR:
+		if (ps->ack_pos) {
+			/* ack_pos is the selector word: the GE read is the word after it */
+			if (g == ps->ack_pos + 1 && (w == IMP_GE_ERAM_READ || w == IMP_GE_CRAM_READ)) {
+				ps->ge_read = 2;
+			} else {
+				impact_parse_sync(ps, ps->ack_pos, SYNC_READ_ACK);
+				ps->ge_read = 0;
+			}
+			ps->ack_pos = 0;
+		}
 		if (ps->pending >= 0 && !impact_dma_trailer(ps, w)) {
 			impact_parse_sync(ps, g, ps->pending);
 			ps->pending = -1;
+			ps->ge_read = 0;
 		}
 		if (w & IMP_RAW_BLOCK) {
 			n = DIV_ROUND_UP(IMP_RAW_BYTES(w), 4);
@@ -400,6 +441,8 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 		ps->hdr = w;
 		ps->hdr_pos = g;
 		ps->left = DIV_ROUND_UP(IMP_HDR_BYTES(w), 4);
+		if (!IMP_HDR_PREFIX(w) && IMP_HDR_UNIT(w) == IMP_UNIT_GE && IMP_HDR_OP(w) == 0x81)
+			ps->left += 0x40;
 		if (ps->left > ps->ndw - g - 1)
 			return -EINVAL;
 		if (ret) {
@@ -478,8 +521,9 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 static const u64 impact_ge_special[8] = {
 	[0] = IMPACT_GE_BIT(0x06),
 	[1] = IMPACT_GE_BIT(0x7c) | IMPACT_GE_BIT(0x7f),
-	[2] = IMPACT_GE_BIT(0x98) | IMPACT_GE_BIT(0x9d) | IMPACT_GE_BIT(0xa2),
-	[3] = IMPACT_GE_BIT(0xe4) | IMPACT_GE_BIT(0xf2) | IMPACT_GE_BIT(0xf4) | IMPACT_GE_BIT(0xfa) |
+	[2] = IMPACT_GE_BIT(0x81) | IMPACT_GE_BIT(0x8a) | IMPACT_GE_BIT(0x98) | IMPACT_GE_BIT(0x9d) |
+	      IMPACT_GE_BIT(0xa2),
+	[3] = IMPACT_GE_BIT(0xe4) | IMPACT_GE_BIT(0xf2) | IMPACT_GE_BIT(0xf3) | IMPACT_GE_BIT(0xf4) | IMPACT_GE_BIT(0xfa) |
 	      IMPACT_GE_BIT(0xfb) | IMPACT_GE_BIT(0xfd) | IMPACT_GE_BIT(0xff),
 };
 
@@ -955,6 +999,8 @@ static int impact_submit_stream(struct impact_device *p, struct impact_parse *ps
 	}
 	if (ps->state != ST_HDR || ps->list_words)
 		return -EINVAL;	/* truncated packet: held words are dropped */
+	if (ps->ack_pos)
+		impact_parse_sync(ps, ps->ack_pos, SYNC_READ_ACK);
 	if (ps->pending >= 0)
 		impact_parse_sync(ps, ndw, ps->pending);
 	ps->hold = ndw;
