@@ -998,9 +998,9 @@ MODULE_PARM_DESC(ctx_window_always, "Send a GL context's window record and windo
  * window whose buffers never arrived) gets IRIX's clip of a node without a
  * window: nothing drawn.  Off: the screen of DID 0 (drawn over every window).
  */
-static bool unbound_null_clip = true;
+static bool unbound_null_clip;
 module_param(unbound_null_clip, bool, 0644);
-MODULE_PARM_DESC(unbound_null_clip, "A GL context without a bound board object draws no pixel (MgrasSetNullClip), else over the whole screen (default on)");
+MODULE_PARM_DESC(unbound_null_clip, "A GL context without a bound board object draws no pixel (MgrasSetNullClip), else over the whole screen (default off until Mesa binds a single-buffered window's front)");
 
 /* the 0xe43c words of a context's draw pane */
 static void impact_draw_window_words(struct impact_device *p, const struct impact_bo *bo, u32 did, u32 w[15])
