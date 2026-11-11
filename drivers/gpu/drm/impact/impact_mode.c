@@ -245,6 +245,23 @@ int impact_mode_presets(struct impact_device *p, struct drm_connector *connector
 }
 
 /* the preset of size w x h (harness, tests) */
+/* the largest screen a mode set can lay RDRAM out for: the PROM mode, the presets (modeset=1) */
+void impact_mode_max_size(struct impact_device *p, u32 *w, u32 *h)
+{
+	struct drm_display_mode prom;
+	unsigned int i;
+
+	impact_prom_mode(p, &prom);
+	*w = max_t(u32, p->width, prom.hdisplay);
+	*h = max_t(u32, p->height, prom.vdisplay);
+	if (!impact_modeset || !p->chip->timing)
+		return;
+	for (i = 0; i < ARRAY_SIZE(impact_presets); i++) {
+		*w = max_t(u32, *w, impact_presets[i].h[0]);
+		*h = max_t(u32, *h, impact_presets[i].v[0]);
+	}
+}
+
 int impact_mode_preset(struct impact_device *p, int w, int h, struct drm_display_mode *m)
 {
 	unsigned int i;

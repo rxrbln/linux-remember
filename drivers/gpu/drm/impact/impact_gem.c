@@ -171,6 +171,7 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 {
 	struct impact_bo *bo;
 	size_t size;
+	u32 w = p->width, h = p->height;
 	int ret;
 
 	/* banks >= 2: pbuffer pairs {2 + 2k, 3 + 2k} of the screen (RE-PHASE2 §1.5) */
@@ -185,8 +186,11 @@ static int impact_board_bo_create(struct impact_device *p, struct drm_file *file
 	 * (IRIX: XYWIN keeps the window origin, the clip rectangle is the screen
 	 * part [T MgrasValidateClip]); fixed regions and pbuffers lie in a bank
 	 */
+	/* the screen's banks grow before the mode set that lays RDRAM out for them (X resize) */
+	if (!args->did && args->bank < 2)
+		impact_mode_max_size(p, &w, &h);
 	if (args->did ? args->x + args->width > IMPACT_RSS_SPAN || args->y + args->height > IMPACT_RSS_SPAN :
-	    args->x + args->width > p->width || args->y + args->height > p->height)
+	    args->x + args->width > w || args->y + args->height > h)
 		return -EINVAL;
 
 	bo = kzalloc_obj(*bo);
