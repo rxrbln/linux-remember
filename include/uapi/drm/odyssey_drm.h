@@ -386,11 +386,15 @@ struct drm_odyssey_window_update {
  * DRM_ODYSSEY_SWAP: exchange front and back of a double-buffered WINDOW
  * object after the submissions before it, at the retrace with msc >=
  * target_msc (0: the next one).  Completion is a DRM_ODYSSEY_EVENT_SWAP
- * event on the fd.
+ * event on the fd.  ODYSSEY_SWAP_IMMEDIATE: once the submissions retired,
+ * without waiting for a retrace (libGLcore's DECOUPLE_SWAPBUF; it tears),
+ * target_msc ignored.
  */
+#define ODYSSEY_SWAP_IMMEDIATE		0x1
+
 struct drm_odyssey_swap {
 	__u32 handle;
-	__u32 flags;		/* 0 */
+	__u32 flags;		/* ODYSSEY_SWAP_* */
 	__u64 target_msc;
 	__u64 user_data;	/* returned in the event */
 };

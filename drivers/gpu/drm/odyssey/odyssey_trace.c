@@ -256,6 +256,7 @@ static const char * const odsy_stat_names[ODSY_ST_N] = {
 	"fc_hiwater", "fc_stalls", "swaps", "swap_toggle_us", "swaps_lt1ms", "swaps_lt5ms",
 	"swaps_lt17ms", "swaps_forced", "swap_queue_us", "win_waits", "win_wait_us",
 	"frame_end_after", "frame_end_before", "frame_end_dropped",
+	"swaps_immediate", "swaps_immediate_at_once",
 };
 
 static int odsy_stats_show(struct seq_file *m, void *unused)

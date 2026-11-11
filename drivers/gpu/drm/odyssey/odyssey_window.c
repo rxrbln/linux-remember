@@ -1356,8 +1356,10 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	unsigned long flags;
 	int ret;
 
-	if (a->flags)
+	if (a->flags & ~ODYSSEY_SWAP_IMMEDIATE)
 		return -EINVAL;
+	if (a->flags & ODYSSEY_SWAP_IMMEDIATE)
+		a->target_msc = 0;
 	/* a swap far in the future would pin its window and the vblank */
 	if (a->target_msc > drm_crtc_vblank_count(&odsy->crtc) + (1ull << 20))
 		return -EINVAL;
@@ -1381,6 +1383,7 @@ int odsy_ioctl_swap(struct drm_device *drm, void *data, struct drm_file *file)
 	INIT_LIST_HEAD(&sw->wnode);
 	sw->file = file;
 	sw->target_msc = a->target_msc;
+	sw->immediate = a->flags & ODYSSEY_SWAP_IMMEDIATE;
 	sw->t_queue = ktime_get();
 	ev->event.base.type = DRM_ODYSSEY_EVENT_SWAP;
 	ev->event.base.length = sizeof(ev->event);
@@ -1480,6 +1483,24 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 			    !odsy_fence_passed(odsy, ODSY_PORT_USER, sw->seq))
 				continue;
 			sw->expect = (odsy_rd(odsy, ODSY_SWAP_STATE) & bit) ^ bit;
+			/*
+			 * decoupled swap (odsySwapBuffer with the slot's immediate
+			 * bit, cursor reference 3h, T): +0x10c4 shows B, +0x10cc A,
+			 * complete at the write, no +0x10b4 toggle
+			 */
+			if (sw->immediate) {
+				odsy_wr(odsy, sw->expect ? ODSY_SWAP_SET : ODSY_SWAP_CLR, bit);
+				odsy_stat(odsy, ODSY_ST_SWAP_IMM, 1);
+				/* when the board applies it is open (3h item 7) */
+				if ((odsy_rd(odsy, ODSY_SWAP_STATE) & bit) == sw->expect)
+					odsy_stat(odsy, ODSY_ST_SWAP_IMM_AT_ONCE, 1);
+				sw->t_toggle = ktime_get();
+				odsy_stat(odsy, ODSY_ST_SWAP_QUEUE_US,
+					  ktime_us_delta(sw->t_toggle, sw->t_queue));
+				state = sw->expect;
+				done = true;
+				goto complete;
+			}
 			odsy_wr(odsy, ODSY_SWAP_TOGGLE, bit);
 			sw->toggled = true;
 			sw->t_toggle = ktime_get();
@@ -1508,6 +1529,7 @@ static bool odsy_window_swaps(struct odsy_device *odsy, bool tick)
 			odsy_stat(odsy, us < 1000 ? ODSY_ST_SWAP_LT1MS : us < 5000 ? ODSY_ST_SWAP_LT5MS :
 					us < 17000 ? ODSY_ST_SWAP_LT17MS : ODSY_ST_SWAPS, us < 17000);
 		}
+complete:
 		WRITE_ONCE(win->parity, !!state);
 		sw->ev->event.msc = msc;
 		sw->ev->event.ust = ktime_to_us(now);

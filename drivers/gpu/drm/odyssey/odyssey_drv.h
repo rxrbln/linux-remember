@@ -267,6 +267,7 @@ struct odsy_swap {
 	struct odsy_bo *bo;		/* reference held */
 	u64 seq;			/* user port token before the toggle */
 	u64 target_msc;
+	bool immediate;			/* ODYSSEY_SWAP_IMMEDIATE: +0x10c4 / +0x10cc, no retrace */
 	u32 expect;			/* +0x10d4 bit after the toggle */
 	u32 waited;			/* vblanks since the toggle */
 	bool toggled;
@@ -297,6 +298,8 @@ enum odsy_stat {
 	ODSY_ST_SWAP_QUEUE_US, ODSY_ST_WIN_WAITS, ODSY_ST_WIN_WAIT_US,
 	/* frame ends: matched by a swap after them, before them, dropped */
 	ODSY_ST_FE_AFTER, ODSY_ST_FE_BEFORE, ODSY_ST_FE_DROPPED,
+	/* immediate swaps, those whose +0x10d4 bit followed the +0x10c4/+0x10cc write at once */
+	ODSY_ST_SWAP_IMM, ODSY_ST_SWAP_IMM_AT_ONCE,
 	ODSY_ST_N
 };
 
