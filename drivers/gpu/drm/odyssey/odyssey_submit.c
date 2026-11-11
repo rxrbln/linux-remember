@@ -17,11 +17,20 @@
 
 #define ODSY_FILE_CTX_MAX	16	/* contexts per open file */
 
-/* the kernel owns the buffer select (MEM §2a): 0x10424 S, 0x608 D, 0x609 R */
-static bool odsy_kernel_reg(u32 reg)
+/*
+ * The kernel owns the buffer select (MEM §2a): 0x10424 S, 0x608 D, 0x609 R.
+ * The DMA descriptor address 0x0e01/0x0e03 and the bases 0x608/0x609 are
+ * traced with header bit 16 clear only; with bit 16 set the same indices
+ * are colour-table LUT blocks 0x13e01, 0x13e03, 0x13e08, 0x13e09 that
+ * libGLcore writes from the user port (irixemu c-colortable-draw, T).
+ */
+static bool odsy_kernel_reg(u32 h)
 {
-	return reg == 0x201 || reg == 0x203 || reg == 0x25a ||
-	       reg == 0x024 || reg == 0x208 || reg == 0x209;
+	const u32 reg = CMD_REG(h);
+
+	if (reg == 0x201 || reg == 0x203 || reg == 0x208 || reg == 0x209)
+		return !(h & 0x10000);
+	return reg == 0x25a || reg == 0x024;
 }
 
 /*
@@ -46,7 +55,7 @@ int odsy_validate(const u32 *w, u32 n, bool *clip)
 		u32 h = w[i], reg = CMD_REG(h), cnt = CMD_COUNT(h);
 
 		if (!(h & CMD_ATTR)) {
-			if (odsy_kernel_reg(reg))
+			if (odsy_kernel_reg(h))
 				return -EACCES;
 			if (reg == 0x040 || reg == 0x041 || reg == 0x04b)
 				*clip = true;
