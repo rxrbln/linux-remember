@@ -257,9 +257,12 @@ static int impact_check_header(struct impact_parse *ps, u32 hdr)
 				return -EINVAL;
 			return 1;
 		}
-		/* CRAM writes of 0x100 bytes and more: 0x8000 + bytes, op 0x81 [T: imgscene combo-noconv 0x8110] */
+		/*
+		 * libGLcore's 14+ pair chain 0x8000 + bytes (0x8110 [T: imgscene combo-noconv]) hung the MXI
+		 * (HQ4 0xaa6): how the HQ counts it is unknown, so its words cannot be checked
+		 */
 		if (op == 0x81)
-			return bytes & 3 ? -EINVAL : 0;
+			return -EINVAL;
 		return 0;
 	case IMP_UNIT_DMA:
 		/* 0x0c display-list execute: selector 4 is the kernel's; a client's {handle, 0} names a command list */
@@ -441,8 +444,6 @@ static int impact_parse_word(struct impact_parse *ps, u32 g, u32 w)
 		ps->hdr = w;
 		ps->hdr_pos = g;
 		ps->left = DIV_ROUND_UP(IMP_HDR_BYTES(w), 4);
-		if (!IMP_HDR_PREFIX(w) && IMP_HDR_UNIT(w) == IMP_UNIT_GE && IMP_HDR_OP(w) == 0x81)
-			ps->left += 0x40;
 		if (ps->left > ps->ndw - g - 1)
 			return -EINVAL;
 		if (ret) {
