@@ -375,10 +375,18 @@ static int fifo_stats_set(const char *val, const struct kernel_param *kp)
 
 static int fifo_stats_get(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "%d batches %llu words %llu full %llu level %llu %llu %llu %llu segments %llu words %llu wraps %llu\n",
-			  impact_fifo_stats_on, impact_fs.batches, impact_fs.words, impact_fs.full,
-			  impact_fs.level[0], impact_fs.level[1], impact_fs.level[2], impact_fs.level[3],
-			  impact_fs.segs, impact_fs.seg_words, impact_fs.wraps);
+	int n = sysfs_emit(buf, "%d batches %llu words %llu full %llu level %llu %llu %llu %llu segments %llu words %llu wraps %llu",
+			   impact_fifo_stats_on, impact_fs.batches, impact_fs.words, impact_fs.full,
+			   impact_fs.level[0], impact_fs.level[1], impact_fs.level[2], impact_fs.level[3],
+			   impact_fs.segs, impact_fs.seg_words, impact_fs.wraps);
+	int k;
+
+	/* stream waits: kind:count/microseconds */
+	for (k = 0; k < IMPACT_FS_SYNC_KINDS; k++)
+		if (impact_fs.sync_n[k])
+			n += sysfs_emit_at(buf, n, " sync%d %llu/%llu", k, impact_fs.sync_n[k],
+					   div_u64(impact_fs.sync_ns[k], 1000));
+	return n + sysfs_emit_at(buf, n, "\n");
 }
 
 static const struct kernel_param_ops fifo_stats_ops = {

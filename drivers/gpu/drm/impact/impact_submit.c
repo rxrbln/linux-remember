@@ -830,7 +830,7 @@ static int impact_stream_out(struct impact_device *p, struct impact_parse *ps, c
 
 static int impact_ge_window(struct impact_device *p, struct impact_ctx *ctx, bool switched);
 
-static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32 kind)
+static int impact_run_sync_kind(struct impact_device *p, struct impact_parse *ps, u32 kind)
 {
 	const struct impact_chip *c = p->chip;
 
@@ -891,6 +891,21 @@ static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32
 	default:
 		return impact_wait_read_dma(p);
 	}
+}
+
+/* fifo_stats: the count and time of each wait kind */
+static int impact_run_sync(struct impact_device *p, struct impact_parse *ps, u32 kind)
+{
+	ktime_t t0;
+	int ret;
+
+	if (!impact_fifo_stats_on || kind >= IMPACT_FS_SYNC_KINDS)
+		return impact_run_sync_kind(p, ps, kind);
+	t0 = ktime_get();
+	ret = impact_run_sync_kind(p, ps, kind);
+	impact_fs.sync_n[kind]++;
+	impact_fs.sync_ns[kind] += ktime_to_ns(ktime_sub(ktime_get(), t0));
+	return ret;
 }
 
 /* Write buf (stream words from bufg) up to the parser's hold, running the waits in order */

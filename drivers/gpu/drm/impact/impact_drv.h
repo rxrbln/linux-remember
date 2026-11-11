@@ -597,9 +597,12 @@ void impact_list_file_close(struct impact_device *p, struct impact_file *f);
 int impact_ioctl_list_create(struct drm_device *drm, void *data, struct drm_file *file);
 int impact_ioctl_list_destroy(struct drm_device *drm, void *data, struct drm_file *file);
 
+#define IMPACT_FS_SYNC_KINDS	16
+
 struct impact_fifo_stats {
 	u64 batches, words, full, level[4];
 	u64 segs, seg_words, wraps;
+	u64 sync_n[IMPACT_FS_SYNC_KINDS], sync_ns[IMPACT_FS_SYNC_KINDS];	/* stream waits per kind */
 };
 extern struct impact_fifo_stats impact_fs;
 extern bool impact_fifo_stats_on;
