@@ -506,6 +506,7 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 {
 	struct impact_mode_tables *t;
 	unsigned long flags;
+	u32 i;
 	int ret;
 
 	if (impact_is_prom_mode(p, m) && !p->mode_tables)
@@ -540,6 +541,9 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	spin_unlock_irqrestore(&p->swap_lock, flags);
 	kfree(t);
 	t = p->mode_tables;
+	/* the window words of every DID follow the new screen: GE contexts load them again */
+	for (i = 0; i < IMPACT_HW_DIDS; i++)
+		atomic64_inc(&p->did[i].gen);
 	impact_rss_init(p);
 	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words\n",
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
