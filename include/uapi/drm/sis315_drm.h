@@ -26,6 +26,7 @@ extern "C" {
 #define DRM_SIS315_WAIT		0x05
 #define DRM_SIS315_FB_RESERVE	0x06
 #define DRM_SIS315_ENGINE	0x07
+#define DRM_SIS315_SCANOUT	0x08
 
 #define DRM_IOCTL_SIS315_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_SIS315_GETPARAM, struct drm_sis315_getparam)
 #define DRM_IOCTL_SIS315_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_SIS315_GEM_CREATE, struct drm_sis315_gem_create)
@@ -35,6 +36,7 @@ extern "C" {
 #define DRM_IOCTL_SIS315_WAIT       DRM_IOW(DRM_COMMAND_BASE + DRM_SIS315_WAIT, struct drm_sis315_wait)
 #define DRM_IOCTL_SIS315_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_SIS315_FB_RESERVE, struct drm_sis315_fb_reserve)
 #define DRM_IOCTL_SIS315_ENGINE     DRM_IOWR(DRM_COMMAND_BASE + DRM_SIS315_ENGINE, struct drm_sis315_engine)
+#define DRM_IOCTL_SIS315_SCANOUT    DRM_IOW(DRM_COMMAND_BASE + DRM_SIS315_SCANOUT, struct drm_sis315_scanout)
 
 /* Family codes of the vendor ICD (GetChipVer), SIS315_PARAM_FAMILY */
 #define SIS315_FAMILY_UNKNOWN	0x000	/* variant without vendor 3D table */
@@ -65,6 +67,7 @@ extern "C" {
 #define SIS315_PARAM_QUEUE_OFFSET	10	/* command queue, video memory offset */
 #define SIS315_PARAM_QUEUE_SIZE		11	/* command queue bytes */
 #define SIS315_PARAM_MAX_SUBMIT		12	/* max cmds_size of one submission */
+#define SIS315_PARAM_FLIP		13	/* 1: SIS315_KPKT_FLIP and SCANOUT available */
 
 struct drm_sis315_getparam {
 	__u32 param;
@@ -130,6 +133,7 @@ struct drm_sis315_gem_wait {
 
 #define SIS315_KPKT_FILL	0x1	/* struct drm_sis315_kpkt_fill */
 #define SIS315_KPKT_BLIT	0x2	/* struct drm_sis315_kpkt_blit */
+#define SIS315_KPKT_FLIP	0x3	/* struct drm_sis315_kpkt_flip, DRM master only */
 
 /*
  * 3D registers whose value is a video memory address.  Every write of one
@@ -230,6 +234,27 @@ struct drm_sis315_kpkt_blit {
 	__u32 pad;
 };
 
+/*
+ * Display flip (docs/sis315/D3D-NOTES.md "Display flip"), at most one per
+ * submission: once the engine reaches the packet, CRT1 shows the image at
+ * offset in bo, which has the display's pitch and format; pitch and
+ * height only bound it inside the bo (READ flag).  Vsync flips take effect
+ * at the vertical retrace.  Submissions and GEM_WAIT writing an image a
+ * flip moved away from wait until that flip took effect.  The kernel
+ * keeps flipped images in place; SIS315_SCANOUT_RESTORE shows the CRTC
+ * start address of the display driver again.
+ */
+#define SIS315_FLIP_NOVSYNC	0x1	/* switch at once, may tear */
+
+struct drm_sis315_kpkt_flip {
+	__u32 bo;
+	__u32 offset;		/* bytes, 16 byte aligned */
+	__u32 pitch;		/* bytes */
+	__u32 height;
+	__u32 flags;		/* SIS315_FLIP_* */
+	__u32 pad;
+};
+
 #define SIS315_SUBMIT_BO_READ	0x1
 #define SIS315_SUBMIT_BO_WRITE	0x2
 
@@ -291,6 +316,18 @@ struct drm_sis315_fb_reserve {
 struct drm_sis315_engine {
 	__u32 op;
 	__u32 wp;		/* ACQUIRE: out, RELEASE: in; byte offset in the queue */
+};
+
+/*
+ * DRM master only, not while holding the engine: RESTORE waits for the
+ * queued flips, then the CRTC start address is shown again (before mode
+ * sets, VT switches, server exit; also done when the flipping file closes).
+ */
+#define SIS315_SCANOUT_RESTORE		1
+
+struct drm_sis315_scanout {
+	__u32 op;
+	__u32 pad;
 };
 
 #if defined(__cplusplus)

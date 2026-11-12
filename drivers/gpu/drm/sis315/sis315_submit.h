@@ -34,6 +34,15 @@ struct sis315_qout {
 	u32 avail;		/* bytes known free at the write pointer */
 };
 
+/* The flip packet of a submission, sis315_flip.c */
+struct sis315_flip_req {
+	struct sis315_bo *bo;	/* NULL: no flip */
+	u32 addr;		/* video memory offset of the image */
+	u32 flags;		/* SIS315_FLIP_* */
+	u32 shown;		/* image on display before the flip */
+	void *entry;		/* tracking allocated by sis315_flip_prepare */
+};
+
 struct sis315_submit {
 	struct sis315_device *sdev;
 	struct sis315_submit_bo *bos;
@@ -50,6 +59,8 @@ struct sis315_submit {
 	struct sis315_qout q;
 	bool draw_ok;		/* draw state checked, unchanged since */
 	bool has_2d;
+	bool master;		/* DRM master: may flip */
+	struct sis315_flip_req flip;
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -99,5 +110,15 @@ void sis315_queue_publish(struct sis315_device *sdev, struct sis315_qout *q);
 void sis315_parse_init(struct sis315_submit *s, const struct sis315_hw_state *hw);
 int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw);
 int sis315_parse_finish(struct sis315_submit *s, u64 seqno);
+
+				/* sis315_flip.c, the host tests' own */
+int sis315_flip_prepare(struct sis315_device *sdev, struct sis315_flip_req *req,
+			u32 *val);
+
+				/* sis315_flip.c */
+int sis315_flip_wait_writes(struct sis315_device *sdev, struct sis315_submit *s);
+void sis315_flip_commit(struct sis315_device *sdev, struct sis315_flip_req *req,
+			struct dma_fence *fence, struct drm_file *file_priv);
+void sis315_flip_abort(struct sis315_device *sdev, struct sis315_flip_req *req);
 
 #endif

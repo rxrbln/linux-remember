@@ -15,6 +15,7 @@
  */
 
 #include "sis315_submit.h"
+#include "sis315_flip.h"
 
 /* ================================================================
  * Register shadow
@@ -447,6 +448,45 @@ static int sis315_kpkt_blit(struct sis315_submit *s, const u32 *data)
 	return 0;
 }
 
+/* The vendor's queued flip unit (sisdx32 sub_baa70490): two 2D NILs and
+ * 0x825c = slot select, processed after the preceding work
+ */
+static int sis315_kpkt_flip(struct sis315_submit *s, const u32 *data)
+{
+	const struct drm_sis315_kpkt_flip *f = (const void *)data;
+	struct sis315_submit_bo *sbo;
+	u32 val;
+	int ret;
+
+	if (!s->master)
+		return SIS315_REJECT(s, "flip without being DRM master");
+	if (s->flip.bo)
+		return SIS315_REJECT(s, "second flip in one submission");
+	if (f->pad || f->flags & ~SIS315_FLIP_NOVSYNC || f->bo >= s->nr_user ||
+	    f->offset % 16 || !f->pitch || f->pitch % 4 || !f->height)
+		return SIS315_REJECT(s, "flip bo %u offset 0x%x pitch %u height %u flags 0x%x",
+				     f->bo, f->offset, f->pitch, f->height, f->flags);
+	sbo = &s->bos[f->bo];
+	if (!(sbo->flags & SIS315_SUBMIT_BO_READ) ||
+	    (u64)f->offset + (u64)f->pitch * f->height > sbo->bo->tbo.base.size ||
+	    (sbo->addr + f->offset) % 16)
+		return SIS315_REJECT(s, "flip image outside bo %u", f->bo);
+
+	s->flip.bo = sbo->bo;
+	s->flip.addr = sbo->addr + f->offset;
+	s->flip.flags = f->flags;
+	ret = sis315_flip_prepare(s->sdev, &s->flip, &val);
+	if (ret)
+		return ret;
+
+	sis315_out_align(s);
+	sis315_q_put(&s->q, SIS315_NIL);
+	sis315_q_put(&s->q, SIS315_NIL);
+	sis315_out_2d(s, SIS315_2D_FLIP, val);
+	s->has_2d = true;
+	return 0;
+}
+
 static int sis315_kpkt(struct sis315_submit *s, u32 hdr, const u32 *data)
 {
 	u32 type = SIS315_KPKT_TYPE(hdr), ndw = SIS315_KPKT_NDW(hdr);
@@ -460,6 +500,10 @@ static int sis315_kpkt(struct sis315_submit *s, u32 hdr, const u32 *data)
 		if (ndw != sizeof(struct drm_sis315_kpkt_blit) / 4)
 			break;
 		return sis315_kpkt_blit(s, data);
+	case SIS315_KPKT_FLIP:
+		if (ndw != sizeof(struct drm_sis315_kpkt_flip) / 4)
+			break;
+		return sis315_kpkt_flip(s, data);
 	}
 	return SIS315_REJECT(s, "kernel packet 0x%08x", hdr);
 }
@@ -498,6 +542,7 @@ void sis315_parse_init(struct sis315_submit *s, const struct sis315_hw_state *hw
 	s->next_reloc = 0;
 	s->draw_ok = false;
 	s->has_2d = false;
+	memset(&s->flip, 0, sizeof(s->flip));
 }
 
 /* Register burst: one check when all registers are free ones */

@@ -463,6 +463,10 @@ int sis315_gem_wait_ioctl(struct drm_device *dev, void *data,
 		else if (ret > 0)
 			ret = 0;
 	}
+	/* CPU writes to an image a flip moves off the display */
+	if (!ret && !(args->flags & SIS315_GEM_WAIT_READ))
+		ret = sis315_flip_wait_write(to_sis315_device(dev), to_sis315_bo(gem),
+					     args->flags & SIS315_GEM_WAIT_NOWAIT);
 
 	drm_gem_object_put(gem);
 	return ret;

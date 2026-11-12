@@ -10,6 +10,7 @@
 #include <linux/log2.h>
 #include <linux/slab.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_exec.h>
 
 #include "sis315_submit.h"
@@ -168,6 +169,11 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 		s->nr_bos++;
 	}
 
+	/* Writes to an image a flip moves off the display wait for the retrace */
+	ret = sis315_flip_wait_writes(sdev, s);
+	if (ret)
+		goto out_put;
+
 	ret = sis315_engine_wait(sdev, file_priv);
 	if (ret)
 		goto out_put;
@@ -214,10 +220,13 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 	/* Validated into the queue behind the write pointer, published at the end */
 	seqno = sdev->seq_emitted + 1;
 	sis315_parse_init(s, &sdev->hw);
+	s->master = drm_is_current_master(file_priv);
 	sis315_queue_begin(sdev, &s->q);
 	ret = sis315_parse(s, sf->cmds, ndw) ?: sis315_parse_finish(s, seqno);
-	if (ret)
+	if (ret) {
+		sis315_flip_abort(sdev, &s->flip);
 		goto out_unlock;
+	}
 	sis315_queue_publish(sdev, &s->q);
 
 	sdev->hw = s->hw;
@@ -241,6 +250,8 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 		bo->submit_flags = 0;
 	}
+	if (s->flip.bo)
+		sis315_flip_commit(sdev, &s->flip, fence, file_priv);
 	dma_fence_put(fence);
 
 out_unlock:

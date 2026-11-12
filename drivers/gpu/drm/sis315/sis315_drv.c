@@ -73,6 +73,9 @@ static int sis315_getparam_ioctl(struct drm_device *dev, void *data,
 	case SIS315_PARAM_MAX_SUBMIT:
 		args->value = sdev->qsize / 4;
 		break;
+	case SIS315_PARAM_FLIP:
+		args->value = sdev->flip != NULL;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -88,6 +91,7 @@ static const struct drm_ioctl_desc sis315_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SIS315_WAIT, sis315_wait_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIS315_FB_RESERVE, sis315_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(SIS315_ENGINE, sis315_engine_ioctl, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(SIS315_SCANOUT, sis315_scanout_ioctl, DRM_MASTER),
 };
 
 static int sis315_open(struct drm_device *dev, struct drm_file *file_priv)
@@ -100,6 +104,7 @@ static void sis315_postclose(struct drm_device *dev, struct drm_file *file_priv)
 	struct sis315_device *sdev = to_sis315_device(dev);
 
 	sis315_engine_file_close(sdev, file_priv);
+	sis315_flip_file_close(sdev, file_priv);
 	sis315_reserve_file_close(sdev, file_priv);
 	sis315_submit_close(file_priv);
 }
@@ -266,6 +271,9 @@ static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	ret = sis315_family_init(sdev);
 	if (ret)
 		return ret;
+	ret = sis315_flip_init(sdev);
+	if (ret)
+		return ret;
 
 	ret = sis315_ttm_init(sdev);
 	if (ret)
@@ -322,8 +330,10 @@ static void sis315_pci_remove(struct pci_dev *pdev)
 	drm_dev_unplug(dev);
 	mutex_lock(&sdev->submit_lock);
 	sis315_wait_idle_locked(sdev);
+	sis315_flip_restore_locked(sdev);
 	sis315_reserve_release(sdev);
 	mutex_unlock(&sdev->submit_lock);
+	sis315_flip_fini(sdev);
 	sis315_queue_fini(sdev);
 	drm_gem_object_put(&sdev->scratch_bo->tbo.base);
 	sis315_bo_put(sdev->queue_bo);

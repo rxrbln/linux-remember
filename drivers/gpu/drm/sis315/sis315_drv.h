@@ -166,6 +166,8 @@ struct sis315_device {
 	u64 reserve_size;
 	u64 reserve_top;
 	bool reserve_lost;
+
+	struct sis315_flip *flip;	/* display flips, NULL without 3D */
 };
 
 struct sis315_bo {
@@ -275,6 +277,16 @@ int sis315_reserve_console(struct sis315_device *sdev);
 void sis315_reserve_release(struct sis315_device *sdev);
 void sis315_reserve_file_close(struct sis315_device *sdev,
 			       struct drm_file *file_priv);
+
+				/* sis315_flip.c */
+int sis315_flip_init(struct sis315_device *sdev);
+void sis315_flip_fini(struct sis315_device *sdev);
+int sis315_flip_restore_locked(struct sis315_device *sdev);
+int sis315_flip_wait_write(struct sis315_device *sdev, struct sis315_bo *bo,
+			   bool nowait);
+int sis315_scanout_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+void sis315_flip_file_close(struct sis315_device *sdev, struct drm_file *file_priv);
 
 				/* sis315_submit.c, sis315_parse.c */
 void sis315_hw_track(const struct sis315_family *f, struct sis315_hw_state *hw,
