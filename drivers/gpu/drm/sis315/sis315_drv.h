@@ -198,6 +198,7 @@ struct sis315_device {
 	struct sis315_flip *flip;	/* display flips, NULL without 3D */
 
 	struct list_head debugfs_node;	/* devices the debugfs files may name */
+	struct dentry *debugfs_recover, *debugfs_stall;
 };
 
 struct sis315_bo {

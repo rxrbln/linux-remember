@@ -13,6 +13,7 @@
 #include <linux/pci.h>
 #include <linux/seq_file.h>
 
+#include <drm/drm_debugfs.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
@@ -229,9 +230,10 @@ static void sis315_ttm_release(struct drm_device *dev, void *data)
 
 #ifdef CONFIG_DEBUG_FS
 /*
- * The files carry the device as i_private.  A file must never reach a
- * device that is gone: handlers only use a pointer found in this list,
- * with a device reference held.
+ * sis315_engine is a DRM managed file (drm_debugfs_add_file), the write
+ * files carry the device as debugfs aux and are removed before the
+ * unplug.  Handlers only use a device found in this list, with a device
+ * reference held.
  */
 static LIST_HEAD(sis315_debugfs_devices);
 static DEFINE_MUTEX(sis315_debugfs_mutex);
@@ -253,9 +255,11 @@ static struct sis315_device *sis315_debugfs_get(void *priv)
 	return NULL;
 }
 
+/* DRM managed show file: the entry names the device */
 static int sis315_engine_show(struct seq_file *m, void *unused)
 {
-	struct sis315_device *sdev = sis315_debugfs_get(m->private);
+	struct drm_debugfs_entry *entry = m->private;
+	struct sis315_device *sdev = sis315_debugfs_get(to_sis315_device(entry->dev));
 	struct drm_printer p = drm_seq_file_printer(m);
 	int idx, ret = -ENODEV;
 
@@ -269,7 +273,6 @@ static int sis315_engine_show(struct seq_file *m, void *unused)
 	drm_dev_put(&sdev->drm);
 	return ret;
 }
-DEFINE_SHOW_ATTRIBUTE(sis315_engine);
 
 /* submit_lock held on success, the X server does not own the queue */
 static int sis315_debugfs_lock(struct sis315_device *sdev)
@@ -301,7 +304,7 @@ static ssize_t sis315_recover_write(struct file *file, const char __user *ubuf,
 		return ret;
 	if (mode != 1 && mode != 2)
 		return -EINVAL;
-	sdev = sis315_debugfs_get(file_inode(file)->i_private);
+	sdev = sis315_debugfs_get(debugfs_get_aux(file));
 	if (!sdev)
 		return -ENODEV;
 	ret = -ENODEV;
@@ -336,7 +339,7 @@ static ssize_t sis315_stall_write(struct file *file, const char __user *ubuf,
 	ret = kstrtobool_from_user(ubuf, len, &on);
 	if (ret || !on)
 		return ret ?: len;
-	sdev = sis315_debugfs_get(file_inode(file)->i_private);
+	sdev = sis315_debugfs_get(debugfs_get_aux(file));
 	if (!sdev)
 		return -ENODEV;
 	ret = -ENODEV;
@@ -359,44 +362,66 @@ static const struct file_operations sis315_stall_fops = {
 	.llseek = noop_llseek,
 };
 
-static void sis315_debugfs_file(struct sis315_device *sdev, const char *name,
-				umode_t mode, const struct file_operations *fops)
+/* Write files carry the device as aux, read back with debugfs_get_aux() */
+static struct dentry *sis315_debugfs_file(struct sis315_device *sdev,
+					  const char *name,
+					  const struct file_operations *fops)
 {
-	struct dentry *d = debugfs_create_file(name, mode, sdev->drm.debugfs_root,
-					       sdev, fops);
+	struct dentry *d = debugfs_create_file_aux(name, 0200, sdev->drm.debugfs_root,
+						   NULL, sdev, fops);
 
-	if (IS_ERR(d))
+	if (IS_ERR(d)) {
 		drm_warn(&sdev->drm, "debugfs %s not created: %ld\n", name,
 			 PTR_ERR(d));
+		return NULL;
+	}
+	return d;
 }
 
+/* Before drm_dev_register, which creates the DRM managed files */
+static void sis315_debugfs_add(struct sis315_device *sdev)
+{
+	drm_debugfs_add_file(&sdev->drm, "sis315_engine", sis315_engine_show, NULL);
+}
+
+/* After drm_dev_register: the directory exists */
 static void sis315_debugfs_init(struct sis315_device *sdev)
 {
 	struct dentry *root = sdev->drm.debugfs_root;
 
+	mutex_lock(&sis315_debugfs_mutex);
+	list_add(&sdev->debugfs_node, &sis315_debugfs_devices);
+	mutex_unlock(&sis315_debugfs_mutex);
 	if (IS_ERR_OR_NULL(root)) {
 		drm_warn(&sdev->drm, "no debugfs directory: %ld\n", PTR_ERR(root));
 		return;
 	}
-	mutex_lock(&sis315_debugfs_mutex);
-	list_add(&sdev->debugfs_node, &sis315_debugfs_devices);
-	mutex_unlock(&sis315_debugfs_mutex);
 	drm_info(&sdev->drm, "debugfs %pd, device %px\n", root, sdev);
 
-	sis315_debugfs_file(sdev, "sis315_engine", 0444, &sis315_engine_fops);
-	sis315_debugfs_file(sdev, "sis315_recover", 0200, &sis315_recover_fops);
+	sdev->debugfs_recover = sis315_debugfs_file(sdev, "sis315_recover",
+						    &sis315_recover_fops);
 	if (debug_stall && sis315_has_3d(sdev))
-		sis315_debugfs_file(sdev, "sis315_stall", 0200, &sis315_stall_fops);
+		sdev->debugfs_stall = sis315_debugfs_file(sdev, "sis315_stall",
+							  &sis315_stall_fops);
 }
 
+/* Before drm_dev_unplug: no handler finds the device afterwards */
 static void sis315_debugfs_fini(struct sis315_device *sdev)
 {
 	mutex_lock(&sis315_debugfs_mutex);
 	if (!list_empty(&sdev->debugfs_node))
 		list_del_init(&sdev->debugfs_node);
 	mutex_unlock(&sis315_debugfs_mutex);
+	debugfs_remove(sdev->debugfs_stall);
+	debugfs_remove(sdev->debugfs_recover);
+	sdev->debugfs_stall = NULL;
+	sdev->debugfs_recover = NULL;
 }
 #else
+static void sis315_debugfs_add(struct sis315_device *sdev)
+{
+}
+
 static void sis315_debugfs_init(struct sis315_device *sdev)
 {
 }
@@ -497,6 +522,7 @@ static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (ret)
 		goto err_scratch;
 
+	sis315_debugfs_add(sdev);
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;
