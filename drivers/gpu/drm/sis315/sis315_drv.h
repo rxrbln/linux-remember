@@ -85,7 +85,7 @@ enum sis315_reg_class {
 };
 
 #define SIS315_REG_FIRST	0x8a00
-#define SIS315_REG_LAST		0x9bfc
+#define SIS315_REG_LAST		0x9efc
 #define SIS315_NR_REGS		((SIS315_REG_LAST - SIS315_REG_FIRST) / 4 + 1)
 
 /* Per family 3D description: init list, end of list, register classes */

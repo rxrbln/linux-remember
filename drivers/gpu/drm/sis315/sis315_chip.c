@@ -179,7 +179,8 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x9900, 0x9930, SIS315_R_FREE, FAM_BOTH },	/* lights */
 	{ 0x9940, 0x994c, SIS315_R_FREE, FAM_330 },
 	{ 0x9a00, 0x9aac, SIS315_R_FREE, FAM_BOTH },	/* materials */
-	{ 0x9b00, 0x9bd0, SIS315_R_FREE, FAM_325 },	/* lights */
+	{ 0x9b00, 0x9ef0, SIS315_R_FREE, FAM_325 },	/* 8 lights, 0x80 apart */
+	{ 0x9b00, 0x9dfc, SIS315_R_FREE, FAM_330 },	/* 8 lights, 0x60 apart */
 };
 
 /* Texture stage block: control, filter (AGP level bits refused), size,
