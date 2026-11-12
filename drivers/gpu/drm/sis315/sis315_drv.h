@@ -176,7 +176,7 @@ struct sis315_device {
 
 	/* Engine reset of a hung engine (vendor disable / enable) */
 	struct work_struct recover_work;
-	bool recover_auto;		/* lockups reset the engine */
+	u8 recover_auto;		/* lockups reset the engine, 2: SR20 retry */
 	bool recover_deferred;		/* after the X server releases the queue */
 	unsigned long recover_last;	/* jiffies of the last reset */
 	unsigned int recoveries, recover_failures;
@@ -196,6 +196,8 @@ struct sis315_device {
 	bool reserve_lost;
 
 	struct sis315_flip *flip;	/* display flips, NULL without 3D */
+
+	struct list_head debugfs_node;	/* devices the debugfs files may name */
 };
 
 struct sis315_bo {

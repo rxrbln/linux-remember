@@ -739,8 +739,10 @@ static void sis315_engine_return(struct sis315_device *sdev, u32 wp)
 /* A lockup found while the X server owned the queue resets it now */
 static void sis315_engine_returned(struct sis315_device *sdev)
 {
-	if (sdev->recover_deferred && !sdev->engine_owner && READ_ONCE(sdev->hung))
-		sis315_recover_locked(sdev, false, "lockup");
+	if (sdev->recover_deferred && !sdev->engine_owner && READ_ONCE(sdev->hung) &&
+	    sis315_recover_locked(sdev, false, "lockup") == -EIO &&
+	    READ_ONCE(sdev->recover_auto) == 2)
+		sis315_recover_locked(sdev, true, "lockup");
 	sdev->recover_deferred = false;
 }
 
@@ -1014,8 +1016,9 @@ static void sis315_recover_work(struct work_struct *work)
 	if (READ_ONCE(sdev->hung)) {
 		if (sdev->engine_owner)
 			sdev->recover_deferred = true;
-		else
-			sis315_recover_locked(sdev, false, "lockup");
+		else if (sis315_recover_locked(sdev, false, "lockup") == -EIO &&
+			 READ_ONCE(sdev->recover_auto) == 2)
+			sis315_recover_locked(sdev, true, "lockup");
 	}
 	mutex_unlock(&sdev->submit_lock);
 }
@@ -1075,6 +1078,11 @@ void sis315_engine_dump(struct sis315_device *sdev, struct drm_printer *p)
 {
 	struct sis315_engine_regs r;
 
+	if (!sdev->mmio || !sdev->relio || !sdev->chip) {
+		drm_err(&sdev->drm, "device %px: mmio %px relio %px chip %px\n",
+			sdev, sdev->mmio, sdev->relio, sdev->chip);
+		return;
+	}
 	sis315_engine_regs(sdev, &r);
 	sis315_engine_regs_print(p, "engine", &r);
 	drm_printf(p, "sw wp 0x%x, seq emitted %llu retired %llu, hung %d, owner %s\n",
@@ -1134,7 +1142,7 @@ int sis315_queue_init(struct sis315_device *sdev)
 
 void sis315_queue_fini(struct sis315_device *sdev)
 {
-	WRITE_ONCE(sdev->recover_auto, false);
+	WRITE_ONCE(sdev->recover_auto, 0);
 	timer_delete_sync(&sdev->fence_timer);
 	cancel_work_sync(&sdev->recover_work);
 	hrtimer_cancel(&sdev->poll_timer);
