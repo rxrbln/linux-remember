@@ -80,9 +80,17 @@ enum sis315_reg_class {
 	SIS315_R_ZERO,		/* 0 only */
 	SIS315_R_ENDLIST,	/* 8d60: the family's end of list value */
 	SIS315_R_PRIMEND,	/* 8d64: 2 */
-	SIS315_R_8A84,		/* coarse Z enables refused */
+	SIS315_R_8A84,		/* coarse Z mode bits: traced values only */
 	SIS315_R_TEXFILTER,	/* stage +0x04: AGP level bits refused */
+	SIS315_R_CZ_ADDR,	/* 8a90: coarse Z buffer */
+	SIS315_R_CZ_PITCH,	/* 8a98: pitch << 14 | pitch */
+	SIS315_R_CZ_CLEAR,	/* 8d5c: coarse Z clear with a checked grid */
 };
+
+/* Classes kept in struct sis315_hw_state */
+#define SIS315_REG_TRACKED(cls)	((cls) == SIS315_R_TRACK || \
+				 (cls) == SIS315_R_8A84 || \
+				 (cls) == SIS315_R_CZ_PITCH)
 
 #define SIS315_REG_FIRST	0x8a00
 #define SIS315_REG_LAST		0x9efc
@@ -102,6 +110,7 @@ struct sis315_family {
 	u32 cc_8b04_pulse;	/* ClearCache 8b04 pulse bits, 0: one plain write */
 	u32 cc_8b00_pulse;
 	u32 cc_8b00_n;
+	bool coarse_z;		/* 8a84 mode 1 and 8a90-8a9c, 8d5c accepted */
 	u16 regs[SIS315_NR_REGS];	/* class | slot << 8 */
 	u16 free_run[SIS315_NR_REGS];	/* SIS315_R_FREE registers from here on */
 };
@@ -111,9 +120,10 @@ struct sis315_hw_state {
 	union {
 		struct {
 			u32 r8ae0, r8b00, r8b08, r8b20, r8b64, r8b68;
+			u32 r8a84, r8a98, r8a9c;
 			u32 stage[SIS315_TEX_STAGES][24];
 		};
-		u32 dw[6 + SIS315_TEX_STAGES * 24];
+		u32 dw[9 + SIS315_TEX_STAGES * 24];
 	};
 };
 
@@ -370,7 +380,18 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_CLIP_MIN(v)	(((v) >> 13) & 0x1fff)
 #	define SIS315_CLIP_MAX(v)	((v) & 0x1fff)
 #define SIS315_3D_8A84		0x8a84
-#	define SIS315_8A84_REFUSED	0x58000000	/* coarse Z modes */
+#	define SIS315_8A84_CZ_MASK	0x58000000	/* coarse Z modes */
+#	define SIS315_8A84_CZ_MODE1	0x10000000	/* 8 byte entries */
+#	define SIS315_8A84_CZ_ZWRITE	0x08000000	/* with Z writes and clears */
+#define SIS315_3D_CZ_PITCH	0x8a98
+#	define SIS315_CZ_PITCH(v)	((v) & 0x3fff)
+#define SIS315_3D_CZ_GRID	0x8a9c	/* clear value << 16 | w / 4 << 8 | h / 4 */
+#	define SIS315_CZ_BLOCKS_W(v)	((((v) >> 8) & 0xff) * 4)
+#	define SIS315_CZ_BLOCKS_H(v)	(((v) & 0xff) * 4)
+#	define SIS315_CZ_BLOCK_W	8
+#	define SIS315_CZ_BLOCK_H	4
+#	define SIS315_CZ_ENTRY		8
+#define SIS315_CZ_CLEAR_VAL	0x40	/* 8d5c */
 #define SIS315_3D_ENDLIST	0x8d60
 #define SIS315_3D_PRIMEND	0x8d64
 #	define SIS315_PRIMEND_VAL	2

@@ -128,6 +128,7 @@ static const struct sis315_reg_write sis315_init_330[] = {
 #define FAM_325		0x1
 #define FAM_330		0x2
 #define FAM_BOTH	(FAM_325 | FAM_330)
+#define FAM_CZ		0x4	/* 315 class coarse Z, ICD family 0x400 */
 
 struct sis315_reg_range {
 	u16 first, last;
@@ -138,14 +139,19 @@ struct sis315_reg_range {
 /*
  * Registers the vendor ICD writes (TRACED), with a known role.  Refused:
  * everything else, among them the vertex buffer 0x8ac0-0x8ad0, the coarse
- * Z images 0x8a90-0x8a9c, the stereo targets 8b10/8b1c/8b2c-8b34 and
+ * Z images 0x8a90-0x8a9c and 8d5c outside the 315 class mode 1 coarse Z
+ * (3D-NOTES.md "Coarse Z"), the stereo targets 8b10/8b1c/8b2c-8b34 and
  * parameters 8aec-8af4 (address carrying), 8b60 other than 0 (D3D vertex
  * ring address) and the D3D 2D-through-3D-header writes.
  */
 static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8a84, 0x8a84, SIS315_R_8A84, FAM_BOTH },
 	{ 0x8a88, 0x8a8c, SIS315_R_FREE, FAM_BOTH },
-	{ 0x8aa4, 0x8aa4, SIS315_R_FREE, FAM_330 },
+	{ 0x8a90, 0x8a90, SIS315_R_CZ_ADDR, FAM_CZ },
+	{ 0x8a94, 0x8a94, SIS315_R_ZERO, FAM_CZ },	/* stereo coarse Z */
+	{ 0x8a98, 0x8a98, SIS315_R_CZ_PITCH, FAM_CZ },
+	{ 0x8a9c, 0x8a9c, SIS315_R_TRACK, FAM_CZ },
+	{ 0x8aa4, 0x8aa4, SIS315_R_FREE, FAM_BOTH },	/* coarse Z clear word */
 	{ 0x8aa8, 0x8ab4, SIS315_R_FREE, FAM_BOTH },	/* vertex format */
 	{ 0x8ab8, 0x8abc, SIS315_R_FREE, FAM_330 },	/* 660 slots */
 	{ 0x8ad4, 0x8ad8, SIS315_R_ZERO, FAM_330 },
@@ -169,6 +175,7 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8b90, 0x8b98, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b9c, 0x8b9c, SIS315_R_FREE, FAM_330 },
 	{ 0x8d30, 0x8d50, SIS315_R_FREE, FAM_BOTH },	/* combiners */
+	{ 0x8d5c, 0x8d5c, SIS315_R_CZ_CLEAR, FAM_CZ },
 	{ 0x8d60, 0x8d60, SIS315_R_ENDLIST, FAM_BOTH },
 	{ 0x8d64, 0x8d64, SIS315_R_PRIMEND, FAM_BOTH },
 	{ 0x8d68, 0x8d80, SIS315_R_FREE, FAM_330 },	/* 3D clip floats */
@@ -211,13 +218,19 @@ static u32 sis315_track_slot(u32 reg)
 		return offsetof(struct sis315_hw_state, r8b64) / 4;
 	case SIS315_3D_CLIP_X:
 		return offsetof(struct sis315_hw_state, r8b68) / 4;
+	case SIS315_3D_8A84:
+		return offsetof(struct sis315_hw_state, r8a84) / 4;
+	case SIS315_3D_CZ_PITCH:
+		return offsetof(struct sis315_hw_state, r8a98) / 4;
+	case SIS315_3D_CZ_GRID:
+		return offsetof(struct sis315_hw_state, r8a9c) / 4;
 	}
 	return offsetof(struct sis315_hw_state, stage) / 4 + off / 4;
 }
 
 static void sis315_set_class(struct sis315_family *f, u32 reg, u8 cls)
 {
-	u32 slot = cls == SIS315_R_TRACK ? sis315_track_slot(reg) : 0;
+	u32 slot = SIS315_REG_TRACKED(cls) ? sis315_track_slot(reg) : 0;
 
 	f->regs[(reg - SIS315_REG_FIRST) / 4] = cls | slot << 8;
 }
@@ -247,6 +260,10 @@ int sis315_family_init(struct sis315_device *sdev)
 		f->cc_8b04_pulse = 0x00208000;
 		f->cc_8b00_pulse = 0x40200040;
 		f->cc_8b00_n = 8;
+		/* The ICD maps the 661 to family 0x800 (D3D-NOTES.md chip codes) */
+		f->coarse_z = chip->chip != SIS315_CHIP_661;
+		if (f->coarse_z)
+			fam |= FAM_CZ;
 	} else {
 		fam = FAM_330;
 		f->endlist_val = 3;

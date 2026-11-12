@@ -26,8 +26,16 @@ void sis315_hw_track(const struct sis315_family *f, struct sis315_hw_state *hw,
 {
 	u32 e = sis315_reg_entry(f, reg);
 
-	if (SIS315_REG_CLASS(e) == SIS315_R_TRACK)
+	if (SIS315_REG_TRACKED(SIS315_REG_CLASS(e)))
 		hw->dw[SIS315_REG_SLOT(e)] = val;
+}
+
+static void sis315_track(struct sis315_submit *s, u32 e, u32 v)
+{
+	if (s->hw.dw[SIS315_REG_SLOT(e)] != v) {
+		s->hw.dw[SIS315_REG_SLOT(e)] = v;
+		s->draw_ok = false;
+	}
 }
 
 /* ================================================================
@@ -107,6 +115,39 @@ static int sis315_check_extent(struct sis315_submit *s, const char *what,
 }
 
 /* ================================================================
+ * Coarse Z (3D-NOTES.md "Coarse Z"): ICD mode 1 of the 315 class, one 8
+ * byte entry per 8x4 pixel block, modes 3 / 4 and the 330 path refused
+ */
+
+static bool sis315_cz_mode_ok(const struct sis315_family *f, u32 v)
+{
+	u32 cz = v & SIS315_8A84_CZ_MASK;
+
+	if (!cz)
+		return true;
+	return f->coarse_z && (cz == SIS315_8A84_CZ_MODE1 ||
+			       cz == (SIS315_8A84_CZ_MODE1 | SIS315_8A84_CZ_ZWRITE));
+}
+
+/* The 8a9c grid and the blocks up to x / y max in the coarse Z bo of this
+ * submission (the ICD's 3D clear clips one pixel beyond its grid)
+ */
+static int sis315_check_cz(struct sis315_submit *s, u32 xmax, u32 ymax)
+{
+	u32 grid = s->hw.r8a9c, pitch = SIS315_CZ_PITCH(s->hw.r8a98);
+	u32 bw = SIS315_CZ_BLOCKS_W(grid), bh = SIS315_CZ_BLOCKS_H(grid);
+	u64 extent;
+
+	if (!bw || !bh || pitch < bw * SIS315_CZ_ENTRY)
+		return SIS315_REJECT(s, "coarse Z grid 0x%x pitch %u", grid, pitch);
+	extent = max((u64)(bh - 1) * pitch + bw * SIS315_CZ_ENTRY,
+		     (u64)(ymax / SIS315_CZ_BLOCK_H) * pitch +
+		     (xmax / SIS315_CZ_BLOCK_W + 1) * SIS315_CZ_ENTRY);
+	return sis315_check_extent(s, "coarse Z", &s->cz, extent,
+				   SIS315_SUBMIT_BO_WRITE);
+}
+
+/* ================================================================
  * Register writes
  */
 
@@ -121,10 +162,7 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 	case SIS315_R_FREE:
 		return 0;
 	case SIS315_R_TRACK:
-		if (s->hw.dw[SIS315_REG_SLOT(e)] != v) {
-			s->hw.dw[SIS315_REG_SLOT(e)] = v;
-			s->draw_ok = false;
-		}
+		sis315_track(s, e, v);
 		return 0;
 	case SIS315_R_ZERO:
 		if (v)
@@ -139,9 +177,32 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 			return SIS315_REJECT(s, "primitive end 0x%x", v);
 		return 0;
 	case SIS315_R_8A84:
-		if (v & SIS315_8A84_REFUSED)
+		if (!sis315_cz_mode_ok(sdev->fam, v))
 			return SIS315_REJECT(s, "8a84 = 0x%x", v);
+		sis315_track(s, e, v);
 		return 0;
+	case SIS315_R_CZ_ADDR:
+		if (v)
+			return SIS315_REJECT(s, "coarse Z address flags 0x%x", v);
+		ret = sis315_reloc(s, idx, false, &s->cz, &addr);
+		if (ret)
+			return ret;
+		*val = addr;
+		s->draw_ok = false;
+		return 0;
+	case SIS315_R_CZ_PITCH:
+		if (!SIS315_CZ_PITCH(v) ||
+		    v != (SIS315_CZ_PITCH(v) << 14 | SIS315_CZ_PITCH(v)))
+			return SIS315_REJECT(s, "coarse Z pitch 0x%x", v);
+		sis315_track(s, e, v);
+		return 0;
+	case SIS315_R_CZ_CLEAR:
+		if (v != SIS315_CZ_CLEAR_VAL ||
+		    (s->hw.r8a84 & SIS315_8A84_CZ_MASK) !=
+		    (SIS315_8A84_CZ_MODE1 | SIS315_8A84_CZ_ZWRITE))
+			return SIS315_REJECT(s, "coarse Z clear 0x%x, 8a84 0x%x",
+					     v, s->hw.r8a84);
+		return sis315_check_cz(s, 0, 0);
 	case SIS315_R_TEXFILTER:
 		if (v & SIS315_TEX_AGP_LEVELS)
 			return SIS315_REJECT(s, "AGP texture level 0x%x", v);
@@ -295,6 +356,12 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
 				(u64)(xmax + 1 + chip->z_extra_px) * cpp,
 				(s->hw.r8b00 & SIS315_EN_Z_WRITES) ?
 				SIS315_SUBMIT_BO_WRITE : SIS315_SUBMIT_BO_READ);
+		if (ret)
+			return ret;
+	}
+
+	if (s->hw.r8a84 & SIS315_8A84_CZ_MASK) {
+		ret = sis315_check_cz(s, xmax, ymax);
 		if (ret)
 			return ret;
 	}
@@ -536,6 +603,7 @@ void sis315_parse_init(struct sis315_submit *s, const struct sis315_hw_state *hw
 	s->hw = *hw;
 	s->color.bo = SIS315_ADDR_UNSET;
 	s->z.bo = SIS315_ADDR_UNSET;
+	s->cz.bo = SIS315_ADDR_UNSET;
 	for (st = 0; st < SIS315_TEX_STAGES; st++)
 		for (l = 0; l < SIS315_TEX_LEVELS; l++)
 			s->tex[st][l].bo = SIS315_ADDR_UNSET;

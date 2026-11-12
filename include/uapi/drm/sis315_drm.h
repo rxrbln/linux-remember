@@ -68,6 +68,7 @@ extern "C" {
 #define SIS315_PARAM_QUEUE_SIZE		11	/* command queue bytes */
 #define SIS315_PARAM_MAX_SUBMIT		12	/* max cmds_size of one submission */
 #define SIS315_PARAM_FLIP		13	/* 1: SIS315_KPKT_FLIP and SCANOUT available */
+#define SIS315_PARAM_COARSE_Z		14	/* 1: coarse Z registers accepted (see below) */
 
 struct drm_sis315_getparam {
 	__u32 param;
@@ -177,12 +178,22 @@ struct drm_sis315_gem_wait {
  * pitch, 4 * level width) inside its buffer object (DXT: rows of 4x4
  * blocks).
  *
+ * Coarse Z (family 0x400 except the 661, vendor mode 1): 0x8a84 [30:27]
+ * 0, 0x2 or 0x3 (bit 28 mode 1, bit 27 with Z writes / clears); 0x8a90
+ * the coarse Z buffer (relocated, value 0), 0x8a94 0, 0x8a98 pitch << 14
+ * | pitch (bytes), 0x8a9c clear value << 16 | (blocks w / 4) << 8 |
+ * (blocks h / 4), one 8 byte entry per 8x4 pixel block.  With bit 28 at a
+ * draw, and for 0x8d5c = 0x40 (coarse Z clear, bits 28 and 27 set), the
+ * coarse Z address is written in the same submission and rows 0..h - 1
+ * of w entries plus the block of the clip maxima lie inside its writable
+ * buffer object.
+ *
  * Refused: 0x8b70-0x8b78 (kernel fences), 0x8ac0-0x8ad0 (vertex buffer),
- * 0x8a90-0x8a9c (coarse Z images), the stereo targets 0x8b10, 0x8b1c,
- * 0x8b2c-0x8b34 and parameters 0x8aec-0x8af4, 0x8a84 coarse Z bits
- * 0x58000000, 0x8b60 other than 0, 0x8d60 values other than the end of
- * list (2 on family 0x400, 3 on 0x800), registers of the other family and
- * anything not written by the vendor ICD.  0x8d64 takes 2 only,
+ * 0x8a90-0x8a9c and 0x8d5c outside the coarse Z rules, the stereo targets
+ * 0x8b10, 0x8b1c, 0x8b2c-0x8b34 and parameters 0x8aec-0x8af4, other 0x8a84
+ * coarse Z bits 0x58000000, 0x8b60 other than 0, 0x8d60 values other than
+ * the end of list (2 on family 0x400, 3 on 0x800), registers of the other
+ * family and anything not written by the vendor ICD.  0x8d64 takes 2 only,
  * 0x8ad4 / 0x8ad8 0 only.
  *
  * Hardware state is kept between submissions, but other clients may

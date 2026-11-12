@@ -76,6 +76,9 @@ static int sis315_getparam_ioctl(struct drm_device *dev, void *data,
 	case SIS315_PARAM_FLIP:
 		args->value = sdev->flip != NULL;
 		break;
+	case SIS315_PARAM_COARSE_Z:
+		args->value = sdev->fam && sdev->fam->coarse_z;
+		break;
 	default:
 		return -EINVAL;
 	}
