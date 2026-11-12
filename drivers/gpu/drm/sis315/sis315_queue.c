@@ -165,13 +165,16 @@ int sis315_emit(struct sis315_device *sdev, u32 *dw, u32 ndw)
 u32 sis315_fence_dwords(struct sis315_device *sdev, u32 *dw, u32 pos,
 			u64 seqno)
 {
+	/* D3D HAL batch end (sisdx32 0xbaa57d90): fence write and 3D NILs */
+	u32 nil = sis315_has_3d(sdev) ? SIS315_NIL_3D : SIS315_NIL;
+
 	while (pos % 4)
-		dw[pos++] = SIS315_NIL;
+		dw[pos++] = nil;
 	if (sis315_has_3d(sdev)) {
 		dw[pos++] = SIS315_REG(SIS315_FENCE_REG);
 		dw[pos++] = lower_32_bits(seqno);
-		dw[pos++] = SIS315_NIL;
-		dw[pos++] = SIS315_NIL;
+		dw[pos++] = SIS315_NIL_3D;
+		dw[pos++] = SIS315_NIL_3D;
 	}
 	return pos;
 }
@@ -220,7 +223,7 @@ static int sis315_emit_init(struct sis315_device *sdev)
 	OUT(SIS315_3D_ENABLE, 0);
 #undef OUT
 	while (n % 4)
-		dw[n++] = SIS315_NIL;
+		dw[n++] = SIS315_NIL_3D;
 
 	ret = sis315_emit(sdev, dw, n);
 	kfree(dw);
