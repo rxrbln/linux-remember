@@ -121,6 +121,11 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 		ret = -EIO;
 		goto out_put;
 	}
+	ret = sis315_engine_ready(sdev);
+	if (ret) {
+		mutex_unlock(&sdev->submit_lock);
+		goto out_put;
+	}
 
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
 		      DRM_EXEC_IGNORE_DUPLICATES, s->nr_bos);

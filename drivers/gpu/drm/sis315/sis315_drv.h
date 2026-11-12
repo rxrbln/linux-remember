@@ -141,6 +141,7 @@ struct sis315_device {
 	unsigned long last_progress;
 	u32 last_rp, last_fence, last_status;
 	bool hung;
+	bool init_pending;		/* 3D init list waits for an extended mode */
 
 	struct mutex submit_lock;
 
@@ -210,6 +211,7 @@ u8 sis315_reg_class(struct sis315_device *sdev, u32 reg);
 int sis315_queue_init(struct sis315_device *sdev);
 void sis315_queue_fini(struct sis315_device *sdev);
 int sis315_queue_setup(struct sis315_device *sdev);
+int sis315_engine_ready(struct sis315_device *sdev);
 int sis315_emit(struct sis315_device *sdev, u32 *dw, u32 ndw);
 int sis315_wait_idle_locked(struct sis315_device *sdev);
 void sis315_fence_process(struct sis315_device *sdev);
@@ -277,6 +279,8 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_SR26_VRAM		0x40
 #	define SIS315_SR26_MODE_MASK	0xf0	/* AGP, VRAM, MMIO, bypass */
 #	define SIS315_SR26_SIZE_MASK	0x0c
+#define SIS315_SR_MODE		0x06
+#	define SIS315_SR06_EXTENDED	0x02	/* extended mode: linear BAR0 aperture */
 #define SIS315_SR_QUEUE_THRESHOLD 0x27
 #	define SIS315_SR27_THRESHOLD	0x1f
 #define SIS315_CR_QUEUE_FLIP	0x55

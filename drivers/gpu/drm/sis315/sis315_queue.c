@@ -237,6 +237,7 @@ int sis315_queue_setup(struct sis315_device *sdev)
 {
 	u8 lock, cr55, sr26;
 	u32 rp;
+	int ret;
 
 	lock = sis315_unlock(sdev);
 	sis315_sr_write(sdev, SIS315_SR_PCI,
@@ -265,7 +266,37 @@ int sis315_queue_setup(struct sis315_device *sdev)
 	drm_dbg_driver(&sdev->drm, "queue %u KiB at 0x%x, SR26 0x%02x, wp 0x%x\n",
 		       sdev->qsize >> 10, sdev->qoffset, sr26, rp);
 
-	return sis315_has_3d(sdev) ? sis315_emit_init(sdev) : 0;
+	sdev->init_pending = sis315_has_3d(sdev);
+	ret = sis315_engine_ready(sdev);
+	return ret == -EAGAIN ? 0 : ret;
+}
+
+/* CPU access through the BAR0 aperture is linear only in an extended mode:
+ * in VGA text mode queue and buffer writes come out scrambled
+ */
+static bool sis315_linear(struct sis315_device *sdev)
+{
+	u8 lock = sis315_unlock(sdev), sr06 = sis315_sr_read(sdev, SIS315_SR_MODE);
+
+	sis315_relock(sdev, lock);
+	return sr06 & SIS315_SR06_EXTENDED;
+}
+
+/* Queue writes allowed: extended mode set, pending 3D init emitted */
+int sis315_engine_ready(struct sis315_device *sdev)
+{
+	int ret;
+
+	if (!sis315_linear(sdev)) {
+		drm_dbg_driver(&sdev->drm, "no extended mode, video memory not linear\n");
+		return -EAGAIN;
+	}
+	if (!sdev->init_pending)
+		return 0;
+	ret = sis315_emit_init(sdev);
+	if (!ret)
+		sdev->init_pending = false;
+	return ret;
 }
 
 /* Queue still enabled in VRAM mode with our size and base */
