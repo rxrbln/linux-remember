@@ -96,6 +96,10 @@ static void init_transmeta(struct cpuinfo_x86 *c)
 	/* All Transmeta CPUs have a constant TSC */
 	set_cpu_cap(c, X86_FEATURE_CONSTANT_TSC);
 
+	/* Crusoe: TSC keeps its rate in C1/C2 and across LongRun (TM5800) */
+	if (c->x86 == 5)
+		set_cpu_cap(c, X86_FEATURE_NONSTOP_TSC);
+
 #ifdef CONFIG_SYSCTL
 	/*
 	 * randomize_va_space slows us down enormously;
