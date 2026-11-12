@@ -144,8 +144,8 @@ struct sis315_reg_range {
  * everything else, among them the non-indexed buffer mode 0x8acc, the coarse
  * Z images 0x8a90-0x8a9c and 8d5c outside the 315 class mode 1 coarse Z
  * (3D-NOTES.md "Coarse Z"), the stereo targets 8b10/8b1c/8b2c-8b34 and
- * parameters 8aec-8af4 (address carrying), 8b60 other than 0 (D3D vertex
- * ring address) and the D3D 2D-through-3D-header writes.
+ * parameters 8aec-8af4 (address carrying) and the D3D 2D-through-3D-header
+ * writes.  8b60 takes any value: the ICD writes blend colours there.
  */
 static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8a84, 0x8a84, SIS315_R_8A84, FAM_BOTH },
@@ -177,7 +177,7 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8b38, 0x8b48, SIS315_R_FREE, FAM_BOTH },	/* fog */
 	{ 0x8b50, 0x8b54, SIS315_R_FREE, FAM_BOTH },	/* stencil */
 	{ 0x8b5c, 0x8b5c, SIS315_R_FREE, FAM_BOTH },	/* blend */
-	{ 0x8b60, 0x8b60, SIS315_R_ZERO, FAM_BOTH },	/* D3D ring address */
+	{ 0x8b60, 0x8b60, SIS315_R_FREE, FAM_BOTH },	/* ICD blend colour, D3D progress mark */
 	{ 0x8b64, 0x8b68, SIS315_R_TRACK, FAM_BOTH },	/* clip */
 	{ 0x8b90, 0x8b98, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b9c, 0x8b9c, SIS315_R_FREE, FAM_330 },
