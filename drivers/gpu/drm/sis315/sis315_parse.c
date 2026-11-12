@@ -258,6 +258,38 @@ static int sis315_clip(struct sis315_submit *s, u32 *xmax, u32 *ymax)
 	return 0;
 }
 
+/* ================================================================
+ * Memory layouts (TILING-NOTES.md): Morton textures, one 8a84 bit for all
+ * stages on the 315 class, bits 21 / 9 / 7 / 5 per stage on the 330 class
+ * (D3D HAL); Z swizzle (8a84 bit 12) with Z in whole 8x4 blocks
+ */
+#define SIS315_8A84_TEX_SWIZZLE	0x00200000
+#define SIS315_8A84_Z_SWIZZLE	0x00001000
+#define SIS315_ZSWZ_BLOCK_W	8
+#define SIS315_ZSWZ_BLOCK_H	4
+
+static bool sis315_tex_swizzled(const struct sis315_submit *s, u32 st)
+{
+	static const u32 bits_330[SIS315_TEX_STAGES] = {
+		0x00200000, 0x00000200, 0x00000080, 0x00000020 };
+
+	if (s->sdev->fam->family == SIS315_FAMILY_330)
+		return s->hw.r8a84 & bits_330[st];
+	return s->hw.r8a84 & SIS315_8A84_TEX_SWIZZLE;
+}
+
+/* Bytes of a Morton element: DXT 4x4 block, 16 bit formats, else at most 4 */
+static u32 sis315_tex_elem(u32 fmt)
+{
+	if (fmt == SIS315_TEX_FMT_DXT1)
+		return 8;
+	if (fmt > SIS315_TEX_FMT_DXT1 && fmt <= SIS315_TEX_FMT_DXT5)
+		return 16;
+	if (fmt >= 0x60 && fmt <= 0x63)
+		return 2;
+	return 4;
+}
+
 /* Level l pitch code e << 9 | m (pitch m << e), even levels in [31:16];
  * code 0 (ICD stipple texture) repeats one row.  -1 for reserved bits
  */
@@ -277,8 +309,9 @@ static s64 sis315_tex_pitch(const u32 *st, u32 l)
 static int sis315_check_textures(struct sis315_submit *s)
 {
 	u32 n = SIS315_EN_STAGES(s->hw.r8b00), st, l, levels, w, h, rows, fmt;
+	u64 extent, cols;
 	s64 pitch;
-	bool dxt;
+	bool dxt, swz;
 	int ret;
 
 	if (n > SIS315_TEX_STAGES)
@@ -295,6 +328,10 @@ static int sis315_check_textures(struct sis315_submit *s)
 		if (levels > SIS315_TEX_LEVELS || !h || r[0] & SIS315_TEX_TYPE_MASK)
 			return SIS315_REJECT(s, "stage %u: 0x%x, %u levels, height %u",
 					     st, r[0], levels, h);
+		/* The vendor swizzles power of two sizes only */
+		swz = sis315_tex_swizzled(s, st);
+		if (swz && (!w || (w & (w - 1)) || (h & (h - 1))))
+			return SIS315_REJECT(s, "stage %u: swizzled %ux%u", st, w, h);
 		for (l = 0; l < levels; l++) {
 			pitch = sis315_tex_pitch(r, l);
 			if (pitch < 0)
@@ -304,10 +341,18 @@ static int sis315_check_textures(struct sis315_submit *s)
 			if (dxt)
 				rows = DIV_ROUND_UP(rows, 4);
 			/* The last row up to 4 bytes per texel of the level width */
+			extent = (u64)(rows - 1) * pitch +
+				 max_t(u64, pitch, 4 * max(w >> l, 1u));
+			/* Morton: all elements of the level, no pitch */
+			if (swz) {
+				cols = max(w >> l, 1u);
+				if (dxt)
+					cols = DIV_ROUND_UP(cols, 4);
+				extent = max_t(u64, extent,
+					       cols * rows * sis315_tex_elem(fmt));
+			}
 			ret = sis315_check_extent(s, "texture", &s->tex[st][l],
-					(u64)(rows - 1) * pitch +
-					max_t(u64, pitch, 4 * max(w >> l, 1u)),
-					SIS315_SUBMIT_BO_READ);
+						  extent, SIS315_SUBMIT_BO_READ);
 			if (ret)
 				return ret;
 		}
@@ -319,7 +364,7 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
 {
 	const struct sis315_chip *chip = s->sdev->chip;
 	u32 stride = SIS315_VTX_DWORDS(s->hw.r8ae0);
-	u32 xmax, ymax, cpp, pitch, fmt;
+	u32 xmax, ymax, cpp, pitch, fmt, zx, zy;
 	int ret;
 
 	if (!stride || !n || n % stride)
@@ -352,8 +397,13 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
 		pitch = (s->hw.r8b08 & SIS315_PITCH_MASK) * 4;
 		if (!pitch)
 			return SIS315_REJECT(s, "Z pitch 0");
-		ret = sis315_check_extent(s, "Z", &s->z, (u64)ymax * pitch +
-				(u64)(xmax + 1 + chip->z_extra_px) * cpp,
+		zx = xmax + 1 + chip->z_extra_px;
+		zy = ymax;
+		if (s->hw.r8a84 & SIS315_8A84_Z_SWIZZLE) {
+			zx = (zx + SIS315_ZSWZ_BLOCK_W - 1) & ~(SIS315_ZSWZ_BLOCK_W - 1);
+			zy |= SIS315_ZSWZ_BLOCK_H - 1;
+		}
+		ret = sis315_check_extent(s, "Z", &s->z, (u64)zy * pitch + (u64)zx * cpp,
 				(s->hw.r8b00 & SIS315_EN_Z_WRITES) ?
 				SIS315_SUBMIT_BO_WRITE : SIS315_SUBMIT_BO_READ);
 		if (ret)
