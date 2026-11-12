@@ -164,6 +164,9 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 	case SIS315_R_TRACK:
 		sis315_track(s, e, v);
 		return 0;
+	case SIS315_R_SHADOW:
+		s->hw.dw[SIS315_REG_SLOT(e)] = v;
+		return 0;
 	case SIS315_R_ZERO:
 		if (v)
 			return SIS315_REJECT(s, "reg 0x%x = 0x%x, only 0", reg, v);
@@ -224,6 +227,24 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 			return ret;
 		*val = v | addr >> 2;
 		s->draw_ok = false;
+		return 0;
+	case SIS315_R_VB_ADDR:
+		if (v)
+			return SIS315_REJECT(s, "vertex buffer address flags 0x%x", v);
+		ret = sis315_reloc(s, idx, false, &s->vb, &addr);
+		if (ret)
+			return ret;
+		*val = addr;
+		return 0;
+	case SIS315_R_VB_CTL:
+		if (v != SIS315_VB_CTL_INDEXED)
+			return SIS315_REJECT(s, "8ac8 = 0x%x", v);
+		s->hw.dw[SIS315_REG_SLOT(e)] = v;
+		return 0;
+	case SIS315_R_VB_MODE:
+		if (v > SIS315_VB_MODE_INDEXED)
+			return SIS315_REJECT(s, "8ad0 = 0x%x", v);
+		s->hw.dw[SIS315_REG_SLOT(e)] = v;
 		return 0;
 	case SIS315_R_TEX_ADDR:
 		if (v)
@@ -360,15 +381,47 @@ static int sis315_check_textures(struct sis315_submit *s)
 	return 0;
 }
 
-static int sis315_check_draw(struct sis315_submit *s, u32 n)
+/* Indices of an indexed buffer mode draw inside the vertex buffer */
+static int sis315_check_indices(struct sis315_submit *s, const u32 *idx, u32 n,
+				u32 stride)
+{
+	u32 count = s->hw.r8ae0 & SIS315_VB_COUNT_MASK, i, max = 0;
+
+	if (s->hw.r8ac8 != SIS315_VB_CTL_INDEXED ||
+	    (s->hw.r8ae8 & (SIS315_PRIM_INDEXED | SIS315_PRIM_INLINE)) !=
+	    SIS315_PRIM_INDEXED)
+		return SIS315_REJECT(s, "indexed draw: 8ac8 0x%x, 8ae8 0x%x",
+				     s->hw.r8ac8, s->hw.r8ae8);
+	if (!count || (count + 1) / 2 != n)
+		return SIS315_REJECT(s, "%u indices in %u dwords", count, n);
+	for (i = 0; i < count / 2; i++)
+		max = max(max, max(idx[i] & 0xffff, idx[i] >> 16));
+	if (count & 1)
+		max = max(max, idx[i] & 0xffff);
+	return sis315_check_extent(s, "vertex buffer", &s->vb,
+				   (u64)(max + 1) * stride * 4,
+				   SIS315_SUBMIT_BO_READ);
+}
+
+static int sis315_check_draw(struct sis315_submit *s, const u32 *data, u32 n)
 {
 	const struct sis315_chip *chip = s->sdev->chip;
 	u32 stride = SIS315_VTX_DWORDS(s->hw.r8ae0);
 	u32 xmax, ymax, cpp, pitch, fmt, zx, zy;
 	int ret;
 
-	if (!stride || !n || n % stride)
-		return SIS315_REJECT(s, "%u vertex dwords, vertex size %u", n, stride);
+	if (s->hw.r8ad0 == SIS315_VB_MODE_INDEXED) {
+		ret = stride ? sis315_check_indices(s, data, n, stride) :
+			       SIS315_REJECT(s, "indexed draw, vertex size 0");
+		if (ret)
+			return ret;
+	} else if (!stride || !n || n % stride ||
+		   (s->sdev->fam->vbuf &&
+		    (s->hw.r8ae0 & SIS315_VB_COUNT_MASK ||
+		     s->hw.r8ae8 & SIS315_PRIM_INDEXED))) {
+		return SIS315_REJECT(s, "%u vertex dwords, 8ae0 0x%x, 8ae8 0x%x",
+				     n, s->hw.r8ae0, s->hw.r8ae8);
+	}
 	if (s->draw_ok)
 		return 0;
 
@@ -654,6 +707,7 @@ void sis315_parse_init(struct sis315_submit *s, const struct sis315_hw_state *hw
 	s->color.bo = SIS315_ADDR_UNSET;
 	s->z.bo = SIS315_ADDR_UNSET;
 	s->cz.bo = SIS315_ADDR_UNSET;
+	s->vb.bo = SIS315_ADDR_UNSET;
 	for (st = 0; st < SIS315_TEX_STAGES; st++)
 		for (l = 0; l < SIS315_TEX_LEVELS; l++)
 			s->tex[st][l].bo = SIS315_ADDR_UNSET;
@@ -740,7 +794,7 @@ int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw)
 		} else if (hdr == SIS315_VERTICES) {
 			ret = sis315_burst_len(s, cmds, ndw, pos, &n);
 			if (!ret)
-				ret = sis315_check_draw(s, n);
+				ret = sis315_check_draw(s, &cmds[pos + 2], n);
 		} else {
 			return SIS315_REJECT(s, "packet 0x%08x at %u", hdr, pos);
 		}
@@ -778,12 +832,42 @@ static u32 sis315_fence_dwords(struct sis315_device *sdev, u32 *dw, u32 pos,
 	return pos;
 }
 
+/* Packet mode again for the next client after an indexed buffer mode draw */
+static int sis315_restore_packet_mode(struct sis315_submit *s)
+{
+	struct sis315_hw_state *hw = &s->hw;
+	int ret;
+
+	if (!s->sdev->fam || !s->sdev->fam->vbuf ||
+	    (!hw->r8ad0 && !(hw->r8ae0 & SIS315_VB_COUNT_MASK) &&
+	     !(hw->r8ae8 & SIS315_PRIM_INDEXED)))
+		return 0;
+	ret = sis315_out_room(s, 7 * 4);
+	if (ret)
+		return ret;
+	hw->r8ad0 = 0;
+	hw->r8ae0 &= ~SIS315_VB_COUNT_MASK;
+	hw->r8ae8 &= ~SIS315_PRIM_INDEXED;
+	sis315_out_even(s);
+	sis315_q_put(&s->q, SIS315_REG(SIS315_3D_VB_MODE));
+	sis315_q_put(&s->q, 0);
+	sis315_q_put(&s->q, SIS315_REG(SIS315_3D_VTX_FORMAT));
+	sis315_q_put(&s->q, hw->r8ae0);
+	sis315_q_put(&s->q, SIS315_REG(SIS315_3D_PRIM));
+	sis315_q_put(&s->q, hw->r8ae8);
+	return 0;
+}
+
 /* Ends the output with the fence of seqno */
 int sis315_parse_finish(struct sis315_submit *s, u64 seqno)
 {
-	u32 tail[8], p = s->q.len / 4 % 4, end;
+	u32 tail[8], p, end;
 	int ret;
 
+	ret = sis315_restore_packet_mode(s);
+	if (ret)
+		return ret;
+	p = s->q.len / 4 % 4;
 	end = sis315_fence_dwords(s->sdev, tail, p, seqno);
 	ret = sis315_out_room(s, (end - p) * 4);
 	if (ret)

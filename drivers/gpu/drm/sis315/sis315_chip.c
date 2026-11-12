@@ -129,6 +129,7 @@ static const struct sis315_reg_write sis315_init_330[] = {
 #define FAM_330		0x2
 #define FAM_BOTH	(FAM_325 | FAM_330)
 #define FAM_CZ		0x4	/* 315 class coarse Z, ICD family 0x400 */
+#define FAM_VB		0x8	/* indexed buffer mode, ICD family 0x400 */
 
 struct sis315_reg_range {
 	u16 first, last;
@@ -137,8 +138,10 @@ struct sis315_reg_range {
 };
 
 /*
- * Registers the vendor ICD writes (TRACED), with a known role.  Refused:
- * everything else, among them the vertex buffer 0x8ac0-0x8ad0, the coarse
+ * Registers the vendor ICD writes (TRACED), with a known role, and the
+ * indexed buffer mode 0x8ac0 / 0x8ac8 / 0x8ad0 of the vendor drivers
+ * (STATIC, 3D-NOTES.md "Vertex buffer and indexed buffer mode").  Refused:
+ * everything else, among them the non-indexed buffer mode 0x8acc, the coarse
  * Z images 0x8a90-0x8a9c and 8d5c outside the 315 class mode 1 coarse Z
  * (3D-NOTES.md "Coarse Z"), the stereo targets 8b10/8b1c/8b2c-8b34 and
  * parameters 8aec-8af4 (address carrying), 8b60 other than 0 (D3D vertex
@@ -154,10 +157,14 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8aa4, 0x8aa4, SIS315_R_FREE, FAM_BOTH },	/* coarse Z clear word */
 	{ 0x8aa8, 0x8ab4, SIS315_R_FREE, FAM_BOTH },	/* vertex format */
 	{ 0x8ab8, 0x8abc, SIS315_R_FREE, FAM_330 },	/* 660 slots */
+	{ 0x8ac0, 0x8ac0, SIS315_R_VB_ADDR, FAM_VB },
+	{ 0x8ac8, 0x8ac8, SIS315_R_VB_CTL, FAM_VB },
+	{ 0x8ad0, 0x8ad0, SIS315_R_VB_MODE, FAM_VB },
 	{ 0x8ad4, 0x8ad8, SIS315_R_ZERO, FAM_330 },
 	{ 0x8adc, 0x8adc, SIS315_R_FREE, FAM_BOTH },
-	{ 0x8ae0, 0x8ae0, SIS315_R_TRACK, FAM_BOTH },	/* vertex size */
-	{ 0x8ae4, 0x8ae8, SIS315_R_FREE, FAM_BOTH },	/* primitive */
+	{ 0x8ae0, 0x8ae0, SIS315_R_SHADOW, FAM_BOTH },	/* vertex size, count */
+	{ 0x8ae4, 0x8ae4, SIS315_R_FREE, FAM_BOTH },
+	{ 0x8ae8, 0x8ae8, SIS315_R_SHADOW, FAM_BOTH },	/* primitive */
 	{ 0x8b00, 0x8b00, SIS315_R_TRACK, FAM_BOTH },	/* enables */
 	{ 0x8b04, 0x8b04, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b08, 0x8b08, SIS315_R_TRACK, FAM_BOTH },	/* Z pitch, func, width */
@@ -224,6 +231,12 @@ static u32 sis315_track_slot(u32 reg)
 		return offsetof(struct sis315_hw_state, r8a98) / 4;
 	case SIS315_3D_CZ_GRID:
 		return offsetof(struct sis315_hw_state, r8a9c) / 4;
+	case SIS315_3D_PRIM:
+		return offsetof(struct sis315_hw_state, r8ae8) / 4;
+	case SIS315_3D_VB_CTL:
+		return offsetof(struct sis315_hw_state, r8ac8) / 4;
+	case SIS315_3D_VB_MODE:
+		return offsetof(struct sis315_hw_state, r8ad0) / 4;
 	}
 	return offsetof(struct sis315_hw_state, stage) / 4 + off / 4;
 }
@@ -264,6 +277,9 @@ int sis315_family_init(struct sis315_device *sdev)
 		f->coarse_z = chip->chip != SIS315_CHIP_661;
 		if (f->coarse_z)
 			fam |= FAM_CZ;
+		f->vbuf = chip->chip != SIS315_CHIP_661;
+		if (f->vbuf)
+			fam |= FAM_VB;
 	} else {
 		fam = FAM_330;
 		f->endlist_val = 3;

@@ -53,7 +53,7 @@ struct sis315_submit {
 	u32 next_reloc;
 
 	struct sis315_hw_state hw;
-	struct sis315_addr color, z, cz;
+	struct sis315_addr color, z, cz, vb;
 	struct sis315_addr tex[SIS315_TEX_STAGES][SIS315_TEX_LEVELS];
 
 	struct sis315_qout q;

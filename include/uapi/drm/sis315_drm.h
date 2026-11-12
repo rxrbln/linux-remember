@@ -69,6 +69,7 @@ extern "C" {
 #define SIS315_PARAM_MAX_SUBMIT		12	/* max cmds_size of one submission */
 #define SIS315_PARAM_FLIP		13	/* 1: SIS315_KPKT_FLIP and SCANOUT available */
 #define SIS315_PARAM_COARSE_Z		14	/* 1: coarse Z registers accepted (see below) */
+#define SIS315_PARAM_VBUF		15	/* 1: indexed buffer mode accepted (see below) */
 
 struct drm_sis315_getparam {
 	__u32 param;
@@ -149,6 +150,7 @@ struct drm_sis315_gem_wait {
 #define SIS315_TEX_LEVELS	12
 #define SIS315_REG_TEX_STAGE(s)	 (0x8ba0 + 0x60 * (s))
 #define SIS315_REG_TEX_LEVEL(s, l) (SIS315_REG_TEX_STAGE(s) + 0x18 + 4 * (l))	/* address, flags 0 */
+#define SIS315_REG_VB_ADDR	0x8ac0	/* vertex buffer, flags 0 (family 0x400) */
 
 /*
  * Registers tracked for the draw checks (TRACE-NOTES.md "Frame buffer /
@@ -188,7 +190,21 @@ struct drm_sis315_gem_wait {
  * of w entries plus the block of the clip maxima lie inside its writable
  * buffer object.
  *
- * Refused: 0x8b70-0x8b78 (kernel fences), 0x8ac0-0x8ad0 (vertex buffer),
+ * Indexed buffer mode (family 0x400, SIS315_PARAM_VBUF; 3D-NOTES.md
+ * "Vertex buffer and indexed buffer mode"): 0x8ac0 the vertex buffer
+ * (relocated, value 0, READ bo), 0x8ac8 = SIS315_VB_CTL_INDEXED, 0x8ad0 =
+ * 1, 0x8ae8 with SIS315_PRIM_INDEXED and without SIS315_PRIM_INLINE, 0x8ae0
+ * [19:0] the index count.  SIS315_VERTICES then carries 16 bit indices,
+ * two per dword, the first in bits 15:0 of the host endian dword, an odd
+ * count padded: count + 1 = 2 * dwords or count = 2 * dwords.  The address
+ * is written in the same submission and (largest index + 1) vertices of
+ * 0x8ae0 [25:20] dwords lie inside its bo.  Draws with 0x8ad0 = 0 take
+ * 0x8ae0 [19:0] = 0 and 0x8ae8 without SIS315_PRIM_INDEXED; the kernel
+ * ends a submission that left 0x8ad0 = 1 with 0x8ad0 = 0 and both bits
+ * cleared.
+ *
+ * Refused: 0x8b70-0x8b78 (kernel fences), 0x8ac4, 0x8acc (non-indexed
+ * vertex buffer mode), 0x8ac0-0x8ad0 on family 0x800,
  * 0x8a90-0x8a9c and 0x8d5c outside the coarse Z rules, the stereo targets
  * 0x8b10, 0x8b1c, 0x8b2c-0x8b34 and parameters 0x8aec-0x8af4, other 0x8a84
  * coarse Z bits 0x58000000, 0x8b60 other than 0, 0x8d60 values other than
@@ -201,6 +217,11 @@ struct drm_sis315_gem_wait {
  * does after each dispatch, and end each list with the family's end of
  * list and cache clear sequences (3D-NOTES.md "Per chip differences").
  */
+
+#define SIS315_VB_CTL_INDEXED	0x40000000u	/* 0x8ac8 */
+#define SIS315_PRIM_INDEXED	0x00000040u	/* 0x8ae8: indices in the stream */
+#define SIS315_PRIM_INLINE	0x00000080u	/* 0x8ae8: vertices in the stream */
+#define SIS315_VB_COUNT_MASK	0x000fffffu	/* 0x8ae0: index count */
 
 /* Address relocation, sorted by dword */
 #define SIS315_NO_BO		0xffffffffu	/* kernel scratch page, offset 0 */

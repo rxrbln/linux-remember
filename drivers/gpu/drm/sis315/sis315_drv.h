@@ -85,12 +85,19 @@ enum sis315_reg_class {
 	SIS315_R_CZ_ADDR,	/* 8a90: coarse Z buffer */
 	SIS315_R_CZ_PITCH,	/* 8a98: pitch << 14 | pitch */
 	SIS315_R_CZ_CLEAR,	/* 8d5c: coarse Z clear with a checked grid */
+	SIS315_R_SHADOW,	/* any value, shadowed, no target checks depend on it */
+	SIS315_R_VB_ADDR,	/* 8ac0: vertex buffer of the indexed mode */
+	SIS315_R_VB_CTL,	/* 8ac8: SIS315_VB_CTL_INDEXED only */
+	SIS315_R_VB_MODE,	/* 8ad0: 0 or 1 (indexed) */
 };
 
 /* Classes kept in struct sis315_hw_state */
 #define SIS315_REG_TRACKED(cls)	((cls) == SIS315_R_TRACK || \
 				 (cls) == SIS315_R_8A84 || \
-				 (cls) == SIS315_R_CZ_PITCH)
+				 (cls) == SIS315_R_CZ_PITCH || \
+				 (cls) == SIS315_R_SHADOW || \
+				 (cls) == SIS315_R_VB_CTL || \
+				 (cls) == SIS315_R_VB_MODE)
 
 #define SIS315_REG_FIRST	0x8a00
 #define SIS315_REG_LAST		0x9efc
@@ -111,6 +118,7 @@ struct sis315_family {
 	u32 cc_8b00_pulse;
 	u32 cc_8b00_n;
 	bool coarse_z;		/* 8a84 mode 1 and 8a90-8a9c, 8d5c accepted */
+	bool vbuf;		/* indexed buffer mode 8ac0 / 8ac8 / 8ad0 accepted */
 	u16 regs[SIS315_NR_REGS];	/* class | slot << 8 */
 	u16 free_run[SIS315_NR_REGS];	/* SIS315_R_FREE registers from here on */
 };
@@ -121,9 +129,10 @@ struct sis315_hw_state {
 		struct {
 			u32 r8ae0, r8b00, r8b08, r8b20, r8b64, r8b68;
 			u32 r8a84, r8a98, r8a9c;
+			u32 r8ae8, r8ac8, r8ad0;
 			u32 stage[SIS315_TEX_STAGES][24];
 		};
-		u32 dw[9 + SIS315_TEX_STAGES * 24];
+		u32 dw[12 + SIS315_TEX_STAGES * 24];
 	};
 };
 
@@ -362,6 +371,10 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 /* 3D registers of the draw checks (TRACE-NOTES.md) */
 #define SIS315_3D_VTX_FORMAT	0x8ae0
 #	define SIS315_VTX_DWORDS(v)	(((v) >> 20) & 0x3f)
+#define SIS315_3D_PRIM		0x8ae8
+#define SIS315_3D_VB_CTL	0x8ac8
+#define SIS315_3D_VB_MODE	0x8ad0
+#	define SIS315_VB_MODE_INDEXED	1
 #define SIS315_3D_ENABLE	0x8b00
 #	define SIS315_EN_Z_USED		0x00580000	/* depth test, Z write, stencil */
 #	define SIS315_EN_Z_WRITES	0x00500000	/* Z write, stencil */
