@@ -397,20 +397,37 @@ static bool sis315_fence_waited(struct sis315_device *sdev)
 	return false;
 }
 
+/* 2D engine idle and its queue empty, confirmed like the vendor's idle reads */
+static bool sis315_2d_drained(struct sis315_device *sdev, u32 status)
+{
+	const u32 idle_2d = SIS315_QS_2D_IDLE | SIS315_QS_2D_EMPTY;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		if ((status & idle_2d) != idle_2d)
+			return false;
+		if (i < 2)
+			status = sis315_status(sdev);
+	}
+	return true;
+}
+
 /*
  * Retires in order: 0x8b70 passed the seqno (wrap safe), for submissions
- * with 2D operations also the 2D engine idle and its queue empty; with
- * idle_check (lockup timer, 2D only families, hung engine) any submission
- * once the whole engine is idle.  True while waited for work is pending.
+ * with 2D operations also the 2D engine drained.  Like the vendor fence
+ * test (sisdx32 0xbaa4aa30) all retire once the engine is idle and RP == WP,
+ * tested whenever a pending 2D fence read Q_STATUS, with idle_check (lockup
+ * timer), for 2D only families and a hung engine.  True while waited for
+ * work is pending.
  */
 static bool __sis315_fence_process(struct sis315_device *sdev, bool idle_check)
 {
-	const u32 idle_2d = SIS315_QS_2D_IDLE | SIS315_QS_2D_EMPTY;
-	bool has_3d = sis315_has_3d(sdev), have_status = false, poll;
+	bool has_3d = sis315_has_3d(sdev), have_status = false, drained = false;
 	struct sis315_fence *f, *tmp;
 	u32 hw = 0, status = 0;
 	unsigned long flags;
 	u64 old, retired;
+	bool poll;
 	LIST_HEAD(done);
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
@@ -425,20 +442,22 @@ static bool __sis315_fence_process(struct sis315_device *sdev, bool idle_check)
 		list_for_each_entry(f, &sdev->fence_list, node) {
 			if (f->base.seqno <= sdev->seq_retired)
 				continue;
+			if (f->has_2d && !have_status) {
+				status = sis315_status(sdev);
+				have_status = true;
+			}
 			if ((s32)(hw - lower_32_bits(f->base.seqno)) < 0)
 				break;
-			if (f->has_2d) {
-				if (!have_status)
-					status = sis315_status(sdev);
-				have_status = true;
-				if ((status & idle_2d) != idle_2d)
+			if (f->has_2d && !drained) {
+				if (!sis315_2d_drained(sdev, status))
 					break;
+				drained = true;
 			}
 			WRITE_ONCE(sdev->seq_retired, f->base.seqno);
 		}
 	}
 
-	if ((idle_check || !has_3d || READ_ONCE(sdev->hung)) &&
+	if ((have_status || idle_check || !has_3d || READ_ONCE(sdev->hung)) &&
 	    (sdev->seq_retired != sdev->seq_emitted || READ_ONCE(sdev->hung))) {
 		if (!have_status)
 			status = sis315_status(sdev);

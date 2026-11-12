@@ -450,8 +450,9 @@ int sis315_gem_wait_ioctl(struct drm_device *dev, void *data,
 	usage = (args->flags & SIS315_GEM_WAIT_READ) ? DMA_RESV_USAGE_WRITE :
 						       DMA_RESV_USAGE_READ;
 
+	/* Finished work returns without a sleep for the next poll */
+	sis315_fence_process(to_sis315_device(dev));
 	if (args->flags & SIS315_GEM_WAIT_NOWAIT) {
-		sis315_fence_process(to_sis315_device(dev));
 		ret = dma_resv_test_signaled(gem->resv, usage) ? 0 : -EBUSY;
 	} else {
 		timeout = args->timeout_ns > 0 ?
