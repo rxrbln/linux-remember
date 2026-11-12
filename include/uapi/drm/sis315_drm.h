@@ -37,6 +37,7 @@ extern "C" {
 #define DRM_IOCTL_SIS315_ENGINE     DRM_IOWR(DRM_COMMAND_BASE + DRM_SIS315_ENGINE, struct drm_sis315_engine)
 
 /* Family codes of the vendor ICD (GetChipVer), SIS315_PARAM_FAMILY */
+#define SIS315_FAMILY_UNKNOWN	0x000	/* variant without vendor 3D table */
 #define SIS315_FAMILY_310	0x100	/* 0x0310: no 3D in the vendor ICD */
 #define SIS315_FAMILY_315	0x200	/* 0x0315: no 3D in the vendor ICD */
 #define SIS315_FAMILY_325	0x400	/* 315PRO/315E, 650/651/M650/740, 661 */

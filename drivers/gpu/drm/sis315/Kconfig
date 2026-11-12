@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_SIS315
+	tristate "SiS 315/330/650/660 (310 family) 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated command queue submission for the 3D and 2D engines of
+	  the SiS 310 family (315, 315H, 315PRO/315E, 330, 650/651/M650/740,
+	  660/661/760), used by the Mesa sis315 DRI2 driver.  Display is left
+	  to the X driver.  The 315 and 315H only get 2D operations, the
+	  vendor driver has no 3D path for them.
+
+	  The same PCI IDs are claimed by sisfb, only one of the two drivers
+	  can bind to a card.
+
+	  If M is selected, the module will be called sis315.
