@@ -185,12 +185,13 @@ static u8 sis315_sr26_size(u32 qsize)
 	return (ilog2(qsize >> 19) << 2) & SIS315_SR26_SIZE_MASK;
 }
 
-/* Family init list, the fence counters at 0, end of list and cache clear */
+/* Family init list, the fence counters at 0, end of list and cache clear;
+ * like the vendor the cache clear starts from 0 as its shadow does
+ */
 static int sis315_emit_init(struct sis315_device *sdev)
 {
 	const struct sis315_family *f = sdev->fam;
 	u32 n = 0, i, *dw;
-	u32 r8b00 = 0, r8b04 = 0;
 	int ret;
 
 	dw = kmalloc_array(2 * (f->init_n + 3 + f->endlist_n + f->cc_8b00_n + 4) + 4,
@@ -198,36 +199,26 @@ static int sis315_emit_init(struct sis315_device *sdev)
 	if (!dw)
 		return -ENOMEM;
 
+#define OUT(reg, val) do {						\
+	dw[n++] = SIS315_REG(reg);					\
+	dw[n++] = (val);						\
+	sis315_hw_track(&sdev->hw, reg, val);				\
+} while (0)
+
 	memset(&sdev->hw, 0, sizeof(sdev->hw));
-	for (i = 0; i < f->init_n; i++) {
-		dw[n++] = SIS315_REG(f->init[i].reg);
-		dw[n++] = f->init[i].val;
-		sis315_hw_track(&sdev->hw, f->init[i].reg, f->init[i].val);
-		if (f->init[i].reg == SIS315_3D_ENABLE)
-			r8b00 = f->init[i].val;
-		else if (f->init[i].reg == 0x8b04)
-			r8b04 = f->init[i].val;
-	}
-	for (i = 0; i < 3; i++) {
-		dw[n++] = SIS315_REG(SIS315_FENCE_REG + 4 * i);
-		dw[n++] = 0;
-	}
-	for (i = 0; i < f->endlist_n; i++) {
-		dw[n++] = SIS315_REG(SIS315_3D_ENDLIST);
-		dw[n++] = f->endlist_val;
-	}
-	if (f->cc_8b04_pulse) {
-		dw[n++] = SIS315_REG(0x8b04);
-		dw[n++] = r8b04 | f->cc_8b04_pulse;
-	}
-	dw[n++] = SIS315_REG(0x8b04);
-	dw[n++] = r8b04;
-	for (i = 0; i < f->cc_8b00_n; i++) {
-		dw[n++] = SIS315_REG(SIS315_3D_ENABLE);
-		dw[n++] = r8b00 | f->cc_8b00_pulse;
-	}
-	dw[n++] = SIS315_REG(SIS315_3D_ENABLE);
-	dw[n++] = r8b00;
+	for (i = 0; i < f->init_n; i++)
+		OUT(f->init[i].reg, f->init[i].val);
+	for (i = 0; i < 3; i++)
+		OUT(SIS315_FENCE_REG + 4 * i, 0);
+	for (i = 0; i < f->endlist_n; i++)
+		OUT(SIS315_3D_ENDLIST, f->endlist_val);
+	if (f->cc_8b04_pulse)
+		OUT(0x8b04, f->cc_8b04_pulse);
+	OUT(0x8b04, 0);
+	for (i = 0; i < f->cc_8b00_n; i++)
+		OUT(SIS315_3D_ENABLE, f->cc_8b00_pulse);
+	OUT(SIS315_3D_ENABLE, 0);
+#undef OUT
 	while (n % 4)
 		dw[n++] = SIS315_NIL;
 

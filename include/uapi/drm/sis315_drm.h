@@ -147,33 +147,39 @@ struct drm_sis315_gem_wait {
 
 /*
  * Registers tracked for the draw checks (TRACE-NOTES.md "Frame buffer /
- * Z setup"):
+ * Z setup", "Texture stage registers"):
  *   0x8b00 enables: bits 19 depth test, 20 Z write, 22 stencil test (Z
- *          buffer used), bits 9, 10, 14:12 texturing
+ *          buffer used); [14:12] number of texture stages in use, bits
+ *          9 / 10 alone use stage 0
  *   0x8b20 [11:0] colour pitch / 4, [23:16] format 0x11 RGB565, 0x33 ARGB8888
  *   0x8b08 [11:0] Z pitch / 4, bit 23 32 bit Z (Z24S8, Z32), else Z16
  *   0x8b64 / 0x8b68 y / x clip: [25:13] min, [12:0] max inclusive,
  *          bits 31:26 must be 0 at a draw
- *   stage +0x00 [11:8] mip levels - 1, +0x08 width << 12 | height,
- *          +0x48 + 4 (l / 2) level pitch, 16 bits per level (even level
- *          in [31:16]), log2(pitch bytes) << 9 | 1
+ *   stage +0x00 [31:24] format, [15:12] texture type (must be 0: no 3D or
+ *          cube maps), [11:8] mip levels - 1; +0x04 bits 31:20 (AGP level
+ *          flags) must be 0; +0x08 width << 12 | height; +0x48 + 4 (l / 2)
+ *          level pitch codes e << 9 | m (pitch m << e), even level in
+ *          [31:16], bits 15:13 0; code 0 repeats one row
  *   0x8ae0 [25:20] dwords per vertex
  *
  * Draws (SIS315_VERTICES): the vertex dword count is a non-zero multiple
  * of the vertex size.  Colour address and both clip registers must have
- * been written in the same submission; rows ymin..ymax of the colour
- * buffer up to pixel xmax lie inside its buffer object.  With depth test,
- * Z write or stencil test the same holds for the Z address (on the 660 and
- * 760 the Z rows extend 8 pixels further).  With any texturing bit set all
- * four stages are checked: every level 0..n of each stage was written in
- * the submission and pitch * height of the level lies inside its buffer
- * object.  Unused stages point their levels at SIS315_NO_BO.
+ * been written in the same submission; rows 0..ymax of the colour buffer
+ * up to pixel xmax lie inside its buffer object (clip maxima are
+ * inclusive: a 640x480 buffer takes 639 / 479).  With depth test, Z write
+ * or stencil test the same holds for the Z address (on the 660 and 760
+ * the Z rows extend 8 pixels further).  Each texture stage in use has
+ * every level 0..n written in the submission, (rows - 1) * pitch + max(
+ * pitch, 4 * level width) inside its buffer object (DXT: rows of 4x4
+ * blocks).
  *
- * Refused: 0x8b70-0x8b78 (kernel fences), 0x8ac0-0x8ad0 (AGP vertex
- * buffer), 0x8aec-0x8af4, 0x8a90-0x8a9c, 0x8a84 bit 27 and 8d60 values
- * other than the end of list (2 on family 0x400, 3 on 0x800), registers
- * of the other family and anything not documented.  8d64 takes 2 only,
- * 0x8ad4/0x8ad8 0 only.
+ * Refused: 0x8b70-0x8b78 (kernel fences), 0x8ac0-0x8ad0 (vertex buffer),
+ * 0x8a90-0x8a9c (coarse Z images), the stereo targets 0x8b10, 0x8b1c,
+ * 0x8b2c-0x8b34 and parameters 0x8aec-0x8af4, 0x8a84 coarse Z bits
+ * 0x58000000, 0x8b60 other than 0, 0x8d60 values other than the end of
+ * list (2 on family 0x400, 3 on 0x800), registers of the other family and
+ * anything not written by the vendor ICD.  0x8d64 takes 2 only,
+ * 0x8ad4 / 0x8ad8 0 only.
  *
  * Hardware state is kept between submissions, but other clients may
  * change it: emit the full state in every submission like the vendor ICD

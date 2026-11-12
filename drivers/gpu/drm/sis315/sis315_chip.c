@@ -77,10 +77,10 @@ const struct sis315_chip *sis315_chip_lookup(u16 pci_id, u16 host_id)
 }
 
 /* ================================================================
- * Init lists (TRACE-NOTES.md "Command stream structure", Init310HW3D)
+ * Init lists, Init310HW3D as traced for 0x0325 / 0x0330 (identical for the
+ * other chips of each family), up to the end of list
  */
 
-#define FLT_1		0x3f800000
 #define STAGE(s)	(0x8ba0 + SIS315_TEX_STAGE_SIZE * (s))
 
 static const struct sis315_reg_write sis315_init_325[] = {
@@ -88,40 +88,37 @@ static const struct sis315_reg_write sis315_init_325[] = {
 	{ 0x8b64, 0x60000000 }, { 0x8b08, 0xf0030000 }, { 0x8b0c, 0xffffffff },
 	{ 0x8b24, 0xffffffff }, { 0x8b18, 0x07000000 }, { 0x8b20, 0x0c000000 },
 	{ 0x8b38, 0x00008000 }, { 0x8b3c, 0x04000000 }, { 0x8b5c, 0x00010001 },
-	{ 0x8b60, 0x00000000 }, { 0x8d30, 0x00000000 },
-	{ STAGE(0), 0x00030004 }, { STAGE(0) + 4, 0 }, { STAGE(0) + 8, 0 },
-	{ 0x8d34, 0x60510500 }, { 0x8d44, 0x18c6a000 },
-	{ STAGE(1), 0x00030000 }, { STAGE(1) + 4, 0 }, { STAGE(1) + 8, 0 },
-	{ 0x8d38, 0x14515400 }, { 0x8d48, 0x18c6a000 },
-	{ STAGE(2), 0x00030000 }, { STAGE(2) + 4, 0 }, { STAGE(2) + 8, 0 },
-	{ 0x8d3c, 0x14515400 }, { 0x8d4c, 0x18c6a000 },
-	{ STAGE(3), 0x00030000 }, { STAGE(3) + 4, 0 }, { STAGE(3) + 8, 0 },
-	{ 0x8d40, 0x14515400 }, { 0x8d50, 0x18c6a000 },
-	{ 0x9400, 0x00000000 }, { 0x9404, 0x0002a808 }, { 0x9a00, 0x00004000 },
-	{ 0x9a04, 0xfffff000 },
-	{ 0x8b90, 0x00f0f0f0 }, { 0x8b94, 0x0000f0f0 }, { 0x8b98, 0xf1111f1f },
+	{ 0x8b60, 0x00000000 }, { 0x8d30, 0x00000000 }, { 0x8ba0, 0x00030004 },
+	{ 0x8ba4, 0x00000000 }, { 0x8ba8, 0x00000000 }, { 0x8d34, 0x60510500 },
+	{ 0x8d44, 0x18c6a000 }, { 0x8c00, 0x00030000 }, { 0x8c04, 0x00000000 },
+	{ 0x8c08, 0x00000000 }, { 0x8d38, 0x14515400 }, { 0x8d48, 0x18c6a000 },
+	{ 0x8c60, 0x00030000 }, { 0x8c64, 0x00000000 }, { 0x8c68, 0x00000000 },
+	{ 0x8d3c, 0x14515400 }, { 0x8d4c, 0x18c6a000 }, { 0x8cc0, 0x00030000 },
+	{ 0x8cc4, 0x00000000 }, { 0x8cc8, 0x00000000 }, { 0x8d40, 0x14515400 },
+	{ 0x8d50, 0x18c6a000 }, { 0x9400, 0x00000000 }, { 0x9404, 0x0002a808 },
+	{ 0x9a00, 0x00004000 }, { 0x9a04, 0xfffff000 }, { 0x8b90, 0x00f0f0f0 },
+	{ 0x8b94, 0x0000f0f0 }, { 0x8b98, 0xf1111f1f },
 };
 
-/* Untested: the 325 list with the TRACED 330 values and additions, without
- * the 0x400 combiner registers (the 330 uses 8d90..)
- */
 static const struct sis315_reg_write sis315_init_330[] = {
 	{ 0x8a84, 0x84060000 }, { 0x8b00, 0x203180a4 }, { 0x8b04, 0x06802040 },
 	{ 0x8b64, 0x60000000 }, { 0x8b08, 0xf0030000 }, { 0x8b0c, 0xffffffff },
 	{ 0x8b24, 0xffffffff }, { 0x8b18, 0x07000000 }, { 0x8b20, 0x0c000000 },
 	{ 0x8b38, 0x00008000 }, { 0x8b3c, 0x04000000 }, { 0x8b5c, 0x00010001 },
-	{ 0x8b60, 0x00000000 },
-	{ STAGE(0), 0x00030004 }, { STAGE(0) + 4, 0 }, { STAGE(0) + 8, 0 },
-	{ STAGE(1), 0x00030000 }, { STAGE(1) + 4, 0 }, { STAGE(1) + 8, 0 },
-	{ STAGE(2), 0x00030000 }, { STAGE(2) + 4, 0 }, { STAGE(2) + 8, 0 },
-	{ STAGE(3), 0x00030000 }, { STAGE(3) + 4, 0 }, { STAGE(3) + 8, 0 },
-	{ 0x9400, 0x00000000 }, { 0x9404, 0x00135008 }, { 0x9a00, 0x00004000 },
-	{ 0x9a04, 0xfffff000 },
-	{ 0x8b90, 0xfe000000 }, { 0x8b94, 0x0000f0f0 }, { 0x8b98, 0xf1111f1f },
-	{ 0x8b9c, 0xfe000031 }, { 0x8a8c, 0x40000000 }, { 0x9900, 0x00000000 },
-	{ 0x8e90, 0xf8000018 }, { 0x8aa4, 0x0000ffff },
-	{ 0x8d78, FLT_1 }, { 0x8d7c, 0x42800000 }, { 0x8d80, FLT_1 },
-	{ 0x9940, FLT_1 }, { 0x9944, 0 }, { 0x9948, 0 }, { 0x994c, FLT_1 },
+	{ 0x8b60, 0x00000000 }, { 0x8d30, 0x00000000 }, { 0x8ba0, 0x00030004 },
+	{ 0x8ba4, 0x00000000 }, { 0x8ba8, 0x00000000 }, { 0x8d34, 0x60510500 },
+	{ 0x8d44, 0x18c6a000 }, { 0x8c00, 0x00030000 }, { 0x8c04, 0x00000000 },
+	{ 0x8c08, 0x00000000 }, { 0x8d38, 0x14515400 }, { 0x8d48, 0x18c6a000 },
+	{ 0x8c60, 0x00030000 }, { 0x8c64, 0x00000000 }, { 0x8c68, 0x00000000 },
+	{ 0x8d3c, 0x14515400 }, { 0x8d4c, 0x18c6a000 }, { 0x8cc0, 0x00030000 },
+	{ 0x8cc4, 0x00000000 }, { 0x8cc8, 0x00000000 }, { 0x8d40, 0x14515400 },
+	{ 0x8d50, 0x18c6a000 }, { 0x9400, 0x00000000 }, { 0x9404, 0x00135008 },
+	{ 0x9a00, 0x00004000 }, { 0x9a04, 0xfffff000 }, { 0x8b90, 0xfe000000 },
+	{ 0x8b94, 0x0000f0f0 }, { 0x8b98, 0xf1111f1f }, { 0x8b9c, 0xfe000031 },
+	{ 0x8a8c, 0x40000000 }, { 0x9900, 0x00000000 }, { 0x8e90, 0xf8000018 },
+	{ 0x8aa4, 0x0000ffff }, { 0x8d78, 0x3f800000 }, { 0x8d7c, 0x42800000 },
+	{ 0x8d80, 0x3f800000 }, { 0x994c, 0x3f800000 }, { 0x9940, 0x3f800000 },
+	{ 0x9944, 0x00000000 }, { 0x9948, 0x00000000 },
 };
 
 /* ================================================================
@@ -139,9 +136,11 @@ struct sis315_reg_range {
 };
 
 /*
- * Registers written by the vendor ICD / D3D HAL with a known role.
- * Everything else, the AGP vertex buffer 0x8ac0-0x8ad0, the surface
- * registers 0x8aec-0x8af4 and 0x8a90-0x8a9c (roles OPEN) stays refused.
+ * Registers the vendor ICD writes (TRACED), with a known role.  Refused:
+ * everything else, among them the vertex buffer 0x8ac0-0x8ad0, the coarse
+ * Z images 0x8a90-0x8a9c, the stereo targets 8b10/8b1c/8b2c-8b34 and
+ * parameters 8aec-8af4 (address carrying), 8b60 other than 0 (D3D vertex
+ * ring address) and the D3D 2D-through-3D-header writes.
  */
 static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8a84, 0x8a84, SIS315_R_8A84, FAM_BOTH },
@@ -156,20 +155,20 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x8b00, 0x8b00, SIS315_R_TRACK, FAM_BOTH },	/* enables */
 	{ 0x8b04, 0x8b04, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b08, 0x8b08, SIS315_R_TRACK, FAM_BOTH },	/* Z pitch, func, width */
-	{ 0x8b0c, 0x8b10, SIS315_R_FREE, FAM_BOTH },	/* Z/stencil masks */
+	{ 0x8b0c, 0x8b0c, SIS315_R_FREE, FAM_BOTH },	/* Z/stencil mask */
 	{ 0x8b14, 0x8b14, SIS315_R_Z_ADDR, FAM_BOTH },
-	{ 0x8b18, 0x8b1c, SIS315_R_FREE, FAM_BOTH },	/* alpha test */
+	{ 0x8b18, 0x8b18, SIS315_R_FREE, FAM_BOTH },	/* alpha test */
 	{ 0x8b20, 0x8b20, SIS315_R_TRACK, FAM_BOTH },	/* colour pitch, format, ROP */
 	{ 0x8b24, 0x8b24, SIS315_R_FREE, FAM_BOTH },	/* colour mask */
 	{ 0x8b28, 0x8b28, SIS315_R_COLOR_ADDR, FAM_BOTH },
-	{ 0x8b2c, 0x8b34, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b38, 0x8b48, SIS315_R_FREE, FAM_BOTH },	/* fog */
 	{ 0x8b50, 0x8b54, SIS315_R_FREE, FAM_BOTH },	/* stencil */
-	{ 0x8b5c, 0x8b60, SIS315_R_FREE, FAM_BOTH },	/* blend */
+	{ 0x8b5c, 0x8b5c, SIS315_R_FREE, FAM_BOTH },	/* blend */
+	{ 0x8b60, 0x8b60, SIS315_R_ZERO, FAM_BOTH },	/* D3D ring address */
 	{ 0x8b64, 0x8b68, SIS315_R_TRACK, FAM_BOTH },	/* clip */
 	{ 0x8b90, 0x8b98, SIS315_R_FREE, FAM_BOTH },
 	{ 0x8b9c, 0x8b9c, SIS315_R_FREE, FAM_330 },
-	{ 0x8d30, 0x8d50, SIS315_R_FREE, FAM_325 },	/* combiners */
+	{ 0x8d30, 0x8d50, SIS315_R_FREE, FAM_BOTH },	/* combiners */
 	{ 0x8d60, 0x8d60, SIS315_R_ENDLIST, FAM_BOTH },
 	{ 0x8d64, 0x8d64, SIS315_R_PRIMEND, FAM_BOTH },
 	{ 0x8d68, 0x8d80, SIS315_R_FREE, FAM_330 },	/* 3D clip floats */
@@ -180,11 +179,14 @@ static const struct sis315_reg_range sis315_reg_ranges[] = {
 	{ 0x9900, 0x9930, SIS315_R_FREE, FAM_BOTH },	/* lights */
 	{ 0x9940, 0x994c, SIS315_R_FREE, FAM_330 },
 	{ 0x9a00, 0x9aac, SIS315_R_FREE, FAM_BOTH },	/* materials */
+	{ 0x9b00, 0x9bd0, SIS315_R_FREE, FAM_325 },	/* lights */
 };
 
-/* Texture stage block: control, filter, size, 3 x unknown use, levels, pitches */
+/* Texture stage block: control, filter (AGP level bits refused), size,
+ * colours, 12 level addresses, 6 level pitch pairs (TRACED layout)
+ */
 static const u8 sis315_stage_class[24] = {
-	SIS315_R_TRACK, SIS315_R_FREE, SIS315_R_TRACK,
+	SIS315_R_TRACK, SIS315_R_TEXFILTER, SIS315_R_TRACK,
 	SIS315_R_FREE, SIS315_R_FREE, SIS315_R_FREE,
 	[6 ... 17] = SIS315_R_TEX_ADDR,
 	[18 ... 23] = SIS315_R_TRACK,
@@ -227,7 +229,7 @@ int sis315_family_init(struct sis315_device *sdev)
 		f->init = sis315_init_330;
 		f->init_n = ARRAY_SIZE(sis315_init_330);
 		f->cc_8b04_pulse = 0;
-		f->cc_8b00_pulse = 0x00000040;
+		f->cc_8b00_pulse = 0x00200040;
 		f->cc_8b00_n = 4;
 	}
 

@@ -69,7 +69,7 @@ struct sis315_reg_write {
 	u32 val;
 };
 
-/* Register classes of the 3D whitelist, 0x8a00..0x9aff */
+/* Register classes of the 3D whitelist, 0x8a00..0x9bff */
 enum sis315_reg_class {
 	SIS315_R_DENY = 0,
 	SIS315_R_FREE,		/* any value */
@@ -80,11 +80,12 @@ enum sis315_reg_class {
 	SIS315_R_ZERO,		/* 0 only */
 	SIS315_R_ENDLIST,	/* 8d60: the family's end of list value */
 	SIS315_R_PRIMEND,	/* 8d64: 2 */
-	SIS315_R_8A84,		/* bit 27 refused */
+	SIS315_R_8A84,		/* coarse Z enables refused */
+	SIS315_R_TEXFILTER,	/* stage +0x04: AGP level bits refused */
 };
 
 #define SIS315_REG_FIRST	0x8a00
-#define SIS315_REG_LAST		0x9afc
+#define SIS315_REG_LAST		0x9bfc
 #define SIS315_NR_REGS		((SIS315_REG_LAST - SIS315_REG_FIRST) / 4 + 1)
 
 /* Per family 3D description: init list, end of list, register classes */
@@ -312,6 +313,7 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_EN_Z_USED		0x00580000	/* depth test, Z write, stencil */
 #	define SIS315_EN_Z_WRITES	0x00500000	/* Z write, stencil */
 #	define SIS315_EN_TEXTURE	0x00007600	/* bits 9, 10, 14:12 */
+#	define SIS315_EN_STAGES(v)	(((v) >> 12) & 0x7)
 #define SIS315_3D_ZSET		0x8b08
 #	define SIS315_ZSET_32		0x00800000
 #define SIS315_3D_DSTSET	0x8b20
@@ -325,13 +327,18 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_CLIP_MIN(v)	(((v) >> 13) & 0x1fff)
 #	define SIS315_CLIP_MAX(v)	((v) & 0x1fff)
 #define SIS315_3D_8A84		0x8a84
-#	define SIS315_8A84_REFUSED	0x08000000
+#	define SIS315_8A84_REFUSED	0x58000000	/* coarse Z modes */
 #define SIS315_3D_ENDLIST	0x8d60
 #define SIS315_3D_PRIMEND	0x8d64
 #	define SIS315_PRIMEND_VAL	2
 #define SIS315_COLOR_ADDR_FLAGS	0x58000000
 #define SIS315_Z_ADDR_FLAGS	0x2c000000
 #define SIS315_TEX_STAGE_SIZE	0x60
+#	define SIS315_TEX_FMT(v)	((v) >> 24)
+#	define SIS315_TEX_TYPE_MASK	0x0000f000	/* 3D, cube: family 0x800 */
+#	define SIS315_TEX_AGP_LEVELS	0xfff00000	/* +0x04 bit 20 + level */
+#	define SIS315_TEX_FMT_DXT1	0x19
+#	define SIS315_TEX_FMT_DXT5	0x1b
 
 /* 2D engine (xf86-video-sis sis310_accel.h) */
 #define SIS315_2D_SRC_ADDR	0x8200
