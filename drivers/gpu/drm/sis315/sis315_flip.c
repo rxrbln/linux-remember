@@ -7,11 +7,14 @@
  * a slot with the 2D register 0x825c behind the rendering.
  *
  * No flip status register and no vertical blank interrupt are known: a
- * vsync flip counts as shown one retrace period (measured during the
- * slot setup's retrace sync) after the engine executed it, like the
- * vendor's time based GetFlipStatus.  The image a flip moves away from
- * stays pinned and refuses writes until then; flipped images stay
- * pinned while they may be on display.
+ * vsync flip counts as shown at the end of the first vertical blank after
+ * the engine executed it, from the CRT1 scan line at that time, or one
+ * retrace period later (measured during the slot setup's retrace sync)
+ * when the scan line does not match the CRTC timing, like the vendor's
+ * time based GetFlipStatus.  The image a flip moves away from stays
+ * pinned and refuses writes until then, writes queued behind a flip
+ * without vsync go at once; flipped images stay pinned while they may be
+ * on display.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -44,6 +47,9 @@ struct sis315_flip_entry {
 	struct dma_fence_cb cb;
 	bool executed;
 	u64 done_ns;			/* fence signal time */
+	void __iomem *mmio;		/* scan line at the signal, NULL: wait_ns */
+	struct sis315_vtiming vt;
+	u32 frame_ns;
 };
 
 struct sis315_flip {
@@ -56,6 +62,9 @@ struct sis315_flip {
 	u8 cr54, cr55, cr56;		/* as found before the first setup */
 	u8 cr55_set;
 	u32 frame_ns;			/* retrace period, 0 unknown */
+	struct sis315_vtiming vt;
+	bool scan_ok;			/* scan line matches vt */
+	bool scan_logged;
 	struct drm_file *owner;
 
 	spinlock_t lock;		/* list, release */
@@ -98,27 +107,76 @@ static bool sis315_crt1_scanning(struct sis315_device *sdev)
 	return on;
 }
 
+/* CRT1 scan line (sisdx32 sub_baa0f160): 0x8514 = 0, read, until two
+ * reads agree or differ by one; ~0 when they never do
+ */
+static u32 sis315_crt1_line(void __iomem *mmio)
+{
+	u32 a, b;
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		writel(0, mmio + SIS315_CRT1_COUNTER);
+		a = SIS315_CRT1_LINE(readl(mmio + SIS315_CRT1_COUNTER));
+		writel(0, mmio + SIS315_CRT1_COUNTER);
+		b = SIS315_CRT1_LINE(readl(mmio + SIS315_CRT1_COUNTER));
+		if (b == a || b - a == 1)
+			return b;
+	}
+	return ~0u;
+}
+
+static void sis315_crt1_vtiming(struct sis315_device *sdev,
+				struct sis315_vtiming *t)
+{
+	u8 lock = sis315_unlock(sdev);
+
+	sis315_vtiming_decode(t, sis315_cr_read(sdev, 0x06),
+			      sis315_cr_read(sdev, 0x07),
+			      sis315_cr_read(sdev, 0x10),
+			      sis315_cr_read(sdev, 0x12),
+			      sis315_sr_read(sdev, 0x0a));
+	sis315_relock(sdev, lock);
+}
+
 /*
  * The vendor's sync before CR55 changes (sub_baa6fff0, FlipToGDISurface):
  * while in retrace, four times until a retrace and through it.  Returns
- * the measured retrace period, 0 when unknown.
+ * the measured retrace period, 0 when unknown; checks the scan line at
+ * the last retrace start against the CRTC timing.
  */
 static u32 sis315_flip_retrace_sync(struct sis315_flip *fl)
 {
 	struct sis315_device *sdev = fl->sdev;
 	u64 edge[4], t, period;
+	u32 line = ~0u;
 	int i;
 
 	fl->display_off = !sis315_crt1_scanning(sdev);
 	if (fl->display_off || !sis315_retrace_wait(sdev, false, &t))
 		return 0;
-	for (i = 0; i < 4; i++)
-		if (!sis315_retrace_wait(sdev, true, &edge[i]) ||
-		    !sis315_retrace_wait(sdev, false, &t))
+	for (i = 0; i < 4; i++) {
+		if (!sis315_retrace_wait(sdev, true, &edge[i]))
 			return 0;
+		if (i == 3)
+			line = sis315_crt1_line(sdev->mmio);
+		if (!sis315_retrace_wait(sdev, false, &t))
+			return 0;
+	}
 	period = div_u64(edge[3] - edge[0], 3);
-	return period >= SIS315_FRAME_MIN_NS && period <= SIS315_FRAME_MAX_NS ?
-	       period : 0;
+	if (period < SIS315_FRAME_MIN_NS || period > SIS315_FRAME_MAX_NS)
+		return 0;
+
+	sis315_crt1_vtiming(sdev, &fl->vt);
+	fl->scan_ok = sis315_vtiming_check(&fl->vt, line);
+	if (!fl->scan_logged) {
+		drm_info(&sdev->drm, "flip timing: %u lines, display %u, retrace %u, scan line %u at the retrace: %s\n",
+			 fl->vt.total, fl->vt.display, fl->vt.sync_start, line,
+			 fl->scan_ok ? "flips shown after the next blank" :
+				       "flips shown one period after execution");
+		fl->scan_logged = true;
+	}
+	return period;
 }
 
 /* CRTC start address, bytes (xf86-video-sis SISSetStartAddressCRT1) */
@@ -156,8 +214,15 @@ static bool sis315_flip_shown(const struct sis315_flip_entry *e, u64 now)
 static void sis315_flip_signaled(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct sis315_flip_entry *e = container_of(cb, struct sis315_flip_entry, cb);
+	u64 ns;
 
 	e->done_ns = ktime_get_ns();
+	if (e->mmio && !fence->error) {
+		ns = sis315_flip_vblank_ns(&e->vt, e->frame_ns,
+					   sis315_crt1_line(e->mmio));
+		if (ns < e->wait_ns)
+			e->wait_ns = ns;
+	}
 	smp_wmb();
 	WRITE_ONCE(e->executed, true);
 }
@@ -262,9 +327,13 @@ static int sis315_sleep_until(u64 until)
 	return 0;
 }
 
-/* Waits until no flip moving the display away from bo is pending */
-int sis315_flip_wait_write(struct sis315_device *sdev, struct sis315_bo *bo,
-			   bool nowait)
+/*
+ * Waits until no flip moving the display away from bo is pending.  Writes
+ * queued behind a flip without vsync need no wait: the queue executes the
+ * flip first.
+ */
+static int __sis315_flip_wait_write(struct sis315_device *sdev,
+				    struct sis315_bo *bo, bool nowait, bool queued)
 {
 	struct sis315_flip *fl = sdev->flip;
 	struct sis315_flip_entry *next;
@@ -280,6 +349,8 @@ int sis315_flip_wait_write(struct sis315_device *sdev, struct sis315_bo *bo,
 		spin_lock(&fl->lock);
 		sis315_flip_prune(fl, ktime_get_ns());
 		next = sis315_flip_leaving(fl, bo);
+		if (next && queued && !next->wait_ns)
+			next = NULL;
 		if (next && READ_ONCE(next->executed)) {
 			smp_rmb();
 			until = next->done_ns + next->wait_ns;
@@ -305,6 +376,13 @@ int sis315_flip_wait_write(struct sis315_device *sdev, struct sis315_bo *bo,
 	}
 }
 
+/* CPU writes */
+int sis315_flip_wait_write(struct sis315_device *sdev, struct sis315_bo *bo,
+			   bool nowait)
+{
+	return __sis315_flip_wait_write(sdev, bo, nowait, false);
+}
+
 int sis315_flip_wait_writes(struct sis315_device *sdev, struct sis315_submit *s)
 {
 	u32 i;
@@ -313,7 +391,7 @@ int sis315_flip_wait_writes(struct sis315_device *sdev, struct sis315_submit *s)
 	for (i = 0; i < s->nr_bos; i++) {
 		if (!(s->bos[i].flags & SIS315_SUBMIT_BO_WRITE))
 			continue;
-		ret = sis315_flip_wait_write(sdev, s->bos[i].bo, false);
+		ret = __sis315_flip_wait_write(sdev, s->bos[i].bo, false, true);
 		if (ret)
 			return ret;
 	}
@@ -459,12 +537,18 @@ int sis315_flip_prepare(struct sis315_device *sdev, struct sis315_flip_req *req,
 	}
 
 	e->addr = req->addr;
-	if (novsync || fl->display_off)
+	if (novsync || fl->display_off) {
 		e->wait_ns = 0;
-	else if (fl->frame_ns)
+	} else if (fl->frame_ns) {
 		e->wait_ns = fl->frame_ns + fl->frame_ns / 64 + SIS315_SLEEP_SLACK_NS;
-	else
+		if (fl->scan_ok) {
+			e->mmio = sdev->mmio;
+			e->vt = fl->vt;
+			e->frame_ns = fl->frame_ns;
+		}
+	} else {
 		e->wait_ns = SIS315_FLIP_UNKNOWN_NS;
+	}
 	req->entry = e;
 	*val = sis315_flip_value(slot);
 	drm_dbg_driver(&sdev->drm, "flip to 0x%x, slot %d%s\n", req->addr, slot,

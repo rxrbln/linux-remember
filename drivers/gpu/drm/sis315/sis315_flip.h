@@ -27,6 +27,9 @@
 #	define SIS315_CR56_DUAL		0x80
 #define SIS315_RELIO_INPSTAT	0x5a
 #	define SIS315_INPSTAT_VRETRACE	0x08
+#define SIS315_CRT1_COUNTER	0x8514	/* sisdx32 GetScanLine sub_baa0f160 */
+#	define SIS315_CRT1_LINE(v)	(((v) >> 16) & 0x7ff)
+#define SIS315_FLIP_SLACK_LINES	2
 
 /* Flip record +0 bit 1, +0xc and the slot list +0x18..+0x38 */
 struct sis315_flip_slots {
@@ -37,6 +40,48 @@ struct sis315_flip_slots {
 	bool not_pingpong;	/* target is not the image shown before the last flip */
 	u32 left;		/* image shown before the last flip */
 };
+
+/* CRT1 vertical timing in scan lines, register layout of sisfb
+ * SiS_CalcCRRegisters (CR06 / CR07 / CR10 / CR12, SR0A bits 10)
+ */
+struct sis315_vtiming {
+	u32 total, display, sync_start;
+};
+
+static inline void sis315_vtiming_decode(struct sis315_vtiming *t, u8 cr06,
+					 u8 cr07, u8 cr10, u8 cr12, u8 sr0a)
+{
+	t->total = (cr06 | (cr07 & 0x01) << 8 | (cr07 & 0x20) << 4 |
+		    (sr0a & 0x01) << 10) + 2;
+	t->display = (cr12 | (cr07 & 0x02) << 7 | (cr07 & 0x40) << 3 |
+		      (sr0a & 0x02) << 9) + 1;
+	t->sync_start = (cr10 | (cr07 & 0x04) << 6 | (cr07 & 0x80) << 2 |
+			 (sr0a & 0x08) << 7) + 1;
+}
+
+/* The scan line read at a retrace start matches the programmed timing */
+static inline bool sis315_vtiming_check(const struct sis315_vtiming *t, u32 line)
+{
+	return t->display < t->sync_start && t->sync_start < t->total &&
+	       t->total <= 2048 && line + 2 >= t->sync_start &&
+	       line <= t->sync_start + 2;
+}
+
+/*
+ * Time from a scan line read after a vsync flip executed until the end of
+ * the first vertical blank starting later: the latch point inside the
+ * blank is OPEN.  ~0 for an impossible line.
+ */
+static inline u64 sis315_flip_vblank_ns(const struct sis315_vtiming *t,
+					u32 frame_ns, u32 line)
+{
+	u32 lines;
+
+	if (line >= t->total)
+		return ~0ull;
+	lines = (line < t->display ? t->total : 2 * t->total) - line;
+	return div_u64((u64)frame_ns * (lines + SIS315_FLIP_SLACK_LINES), t->total);
+}
 
 static inline void sis315_flip_slots_init(struct sis315_flip_slots *sl)
 {
