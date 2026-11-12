@@ -18,6 +18,7 @@
 #include <linux/pci.h>
 #include <linux/timer.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
@@ -38,6 +39,7 @@
 
 #define SIS315_MAX_SUBMIT_BOS	65536
 #define SIS315_LOCKUP_TIMEOUT	(2 * HZ)
+#define SIS315_RECOVER_INTERVAL	(10 * HZ)	/* automatic resets at most this often */
 #define SIS315_MAX_INFLIGHT	64	/* submissions before waiting */
 #define SIS315_QUEUE_GAP	0x200	/* vendor MinCmdQueueLength default */
 #define SIS315_CONSOLE_RESERVE_DIV 2	/* console keeps half of video memory */
@@ -172,6 +174,13 @@ struct sis315_device {
 	bool hung;
 	bool init_pending;		/* 3D init list waits for an extended mode */
 
+	/* Engine reset of a hung engine (vendor disable / enable) */
+	struct work_struct recover_work;
+	bool recover_auto;		/* lockups reset the engine */
+	bool recover_deferred;		/* after the X server releases the queue */
+	unsigned long recover_last;	/* jiffies of the last reset */
+	unsigned int recoveries, recover_failures;
+
 	struct mutex submit_lock;
 
 	/* X server writing the queue itself (2D acceleration) */
@@ -274,6 +283,9 @@ int sis315_engine_ioctl(struct drm_device *dev, void *data,
 void sis315_engine_file_close(struct sis315_device *sdev,
 			      struct drm_file *file_priv);
 int sis315_engine_wait(struct sis315_device *sdev, struct drm_file *file_priv);
+int sis315_recover_locked(struct sis315_device *sdev, bool sr20, const char *why);
+int sis315_stall_test_locked(struct sis315_device *sdev);
+void sis315_engine_dump(struct sis315_device *sdev, struct drm_printer *p);
 
 				/* sis315_ttm.c */
 int sis315_ttm_init(struct sis315_device *sdev);
@@ -328,10 +340,15 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_SR_UNLOCK		0x86
 #	define SIS315_SR_UNLOCKED	0xa1
 #define SIS315_SR_DRAM_SIZE	0x14
+#define SIS315_SR_21		0x21	/* bit 4 cleared by the vendor queue setup */
 #define SIS315_SR_PCI		0x20
 #	define SIS315_SR20_ENABLE	0xa1	/* linear, relocated I/O, MMIO */
+#	define SIS315_SR20_VENDOR	0xaf	/* sisgr.drv engine enable */
 #define SIS315_SR_ENGINE	0x1e
 #	define SIS315_SR1E_ENABLE	0xda	/* T&L, 2D, vertex fetch, parser, 3D */
+#	define SIS315_SR1E_2D		0x40
+#	define SIS315_SR1E_3D_ON	0x9a	/* T&L, vertex fetch, parser, 3D */
+#	define SIS315_SR1E_3D_OFF	0x82	/* T&L, 3D */
 #define SIS315_SR_QUEUE		0x26
 #	define SIS315_SR26_RESET	0x01
 #	define SIS315_SR26_VRAM		0x40
@@ -341,8 +358,10 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 #	define SIS315_SR06_EXTENDED	0x02	/* extended mode: linear BAR0 aperture */
 #define SIS315_SR_QUEUE_THRESHOLD 0x27
 #	define SIS315_SR27_THRESHOLD	0x1f
+#	define SIS315_SR27_VENDOR	0x20	/* sisgr.drv engine enable */
 #define SIS315_CR_QUEUE_FLIP	0x55
 #	define SIS315_CR55_KEEP		0x33
+#define SIS315_CR_48		0x48	/* bit 5 set by the vendor queue setup */
 #define SIS315_CR_LFB		0x78
 #define SIS315_CR_UMA		0x79
 

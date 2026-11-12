@@ -8,8 +8,10 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/seq_file.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
@@ -21,6 +23,14 @@
 static unsigned int queue_kb = 1024;
 module_param(queue_kb, uint, 0444);
 MODULE_PARM_DESC(queue_kb, "Command queue size in KiB: 512, 1024 (default), 2048 or 4096");
+
+static bool recover = true;
+module_param(recover, bool, 0444);
+MODULE_PARM_DESC(recover, "Reset a hung engine with the vendor engine disable / enable (default on)");
+
+static bool debug_stall;
+module_param(debug_stall, bool, 0444);
+MODULE_PARM_DESC(debug_stall, "debugfs sis315_stall queues a stream that stops the engine (default off)");
 
 static int sis315_getparam_ioctl(struct drm_device *dev, void *data,
 				 struct drm_file *file_priv)
@@ -217,6 +227,115 @@ static void sis315_ttm_release(struct drm_device *dev, void *data)
 	sis315_ttm_fini(data);
 }
 
+#ifdef CONFIG_DEBUG_FS
+static int sis315_engine_show(struct seq_file *m, void *unused)
+{
+	struct sis315_device *sdev = m->private;
+	struct drm_printer p = drm_seq_file_printer(m);
+	int idx;
+
+	if (!drm_dev_enter(&sdev->drm, &idx))
+		return -ENODEV;
+	sis315_engine_dump(sdev, &p);
+	drm_dev_exit(idx);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sis315_engine);
+
+/* submit_lock held on success, the X server does not own the queue */
+static int sis315_debugfs_lock(struct sis315_device *sdev)
+{
+	int ret;
+
+	for (;;) {
+		ret = wait_event_interruptible(sdev->engine_queue,
+					       !READ_ONCE(sdev->engine_owner));
+		if (ret)
+			return ret;
+		mutex_lock(&sdev->submit_lock);
+		if (!sdev->engine_owner)
+			return 0;
+		mutex_unlock(&sdev->submit_lock);
+	}
+}
+
+/* "1": engine reset, "2": with the vendor SR20 steps; queued work drains first */
+static ssize_t sis315_recover_write(struct file *file, const char __user *ubuf,
+				    size_t len, loff_t *offp)
+{
+	struct sis315_device *sdev = file_inode(file)->i_private;
+	unsigned int mode;
+	int ret, idx;
+
+	ret = kstrtouint_from_user(ubuf, len, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode != 1 && mode != 2)
+		return -EINVAL;
+	if (!drm_dev_enter(&sdev->drm, &idx))
+		return -ENODEV;
+	ret = sis315_debugfs_lock(sdev);
+	if (!ret) {
+		if (!READ_ONCE(sdev->hung))
+			sis315_wait_idle_locked(sdev);
+		ret = sis315_recover_locked(sdev, mode == 2, "debugfs");
+		mutex_unlock(&sdev->submit_lock);
+	}
+	drm_dev_exit(idx);
+	return ret ?: len;
+}
+
+static const struct file_operations sis315_recover_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sis315_recover_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t sis315_stall_write(struct file *file, const char __user *ubuf,
+				  size_t len, loff_t *offp)
+{
+	struct sis315_device *sdev = file_inode(file)->i_private;
+	bool on;
+	int ret, idx;
+
+	ret = kstrtobool_from_user(ubuf, len, &on);
+	if (ret || !on)
+		return ret ?: len;
+	if (!drm_dev_enter(&sdev->drm, &idx))
+		return -ENODEV;
+	ret = sis315_debugfs_lock(sdev);
+	if (!ret) {
+		ret = sis315_stall_test_locked(sdev);
+		mutex_unlock(&sdev->submit_lock);
+	}
+	drm_dev_exit(idx);
+	return ret ?: len;
+}
+
+static const struct file_operations sis315_stall_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sis315_stall_write,
+	.llseek = noop_llseek,
+};
+
+static void sis315_debugfs_init(struct sis315_device *sdev)
+{
+	struct dentry *root = sdev->drm.debugfs_root;
+
+	debugfs_create_file("sis315_engine", 0444, root, sdev, &sis315_engine_fops);
+	debugfs_create_file("sis315_recover", 0200, root, sdev, &sis315_recover_fops);
+	if (debug_stall && sis315_has_3d(sdev))
+		debugfs_create_file("sis315_stall", 0200, root, sdev,
+				    &sis315_stall_fops);
+}
+#else
+static void sis315_debugfs_init(struct sis315_device *sdev)
+{
+}
+#endif
+
 static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	struct sis315_device *sdev;
@@ -247,6 +366,7 @@ static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	sdev->rev = pdev->revision;
 	mutex_init(&sdev->submit_lock);
 	init_waitqueue_head(&sdev->engine_queue);
+	sdev->recover_auto = recover;
 
 	pci_set_master(pdev);
 
@@ -309,6 +429,7 @@ static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	ret = drm_dev_register(dev, 0);
 	if (ret)
 		goto err_reserve;
+	sis315_debugfs_init(sdev);
 
 	drm_info(dev, "SiS %s (family 0x%x, chip 0x%x%s), %llu KiB video memory, %u KiB queue, %s\n",
 		 sdev->chip->name, sdev->chip->family, sdev->chip->chip,

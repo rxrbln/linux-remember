@@ -77,6 +77,8 @@ static bool sis315_hw_idle(struct sis315_device *sdev, bool check_wp)
 	return !sis315_read_rp(sdev, &rp) && rp == READ_ONCE(sdev->wp);
 }
 
+static void sis315_mark_hung(struct sis315_device *sdev);
+
 /*
  * Polls until done() holds.  The timeout restarts as long as the read
  * pointer moves; a stalled queue marks the engine hung.  Short spins
@@ -104,8 +106,7 @@ static int sis315_poll(struct sis315_device *sdev,
 		} else if (time_after(jiffies, timeout)) {
 			drm_err(&sdev->drm, "%s: queue stalled, rp 0x%x wp 0x%x status 0x%08x\n",
 				what, rp, sdev->wp, sis315_status(sdev));
-			WRITE_ONCE(sdev->hung, true);
-			wake_up_all(&sdev->fence_queue);
+			sis315_mark_hung(sdev);
 			return -EIO;
 		}
 		if (++spins < 64)
@@ -503,9 +504,9 @@ static enum hrtimer_restart sis315_poll_timer(struct hrtimer *t)
 	return HRTIMER_RESTART;
 }
 
-/* Lockup detection: no read pointer, fence or status change for 2 s.  No
- * engine reset is known: a hung engine refuses submissions and keeps its
- * fences until it is found idle again
+/* Lockup detection: no read pointer, fence or status change for 2 s.  A
+ * hung engine refuses submissions and keeps its fences until it is found
+ * idle again or the engine reset ran
  */
 static void sis315_fence_timer(struct timer_list *t)
 {
@@ -534,8 +535,7 @@ static void sis315_fence_timer(struct timer_list *t)
 		drm_err(&sdev->drm, "engine lockup: rp 0x%x wp 0x%x status 0x%08x fence 0x%x, seq %llu\n",
 			rp, READ_ONCE(sdev->wp), status, fence,
 			READ_ONCE(sdev->seq_retired) + 1);
-		WRITE_ONCE(sdev->hung, true);
-		wake_up_all(&sdev->fence_queue);
+		sis315_mark_hung(sdev);
 	}
 	mod_timer(&sdev->fence_timer, jiffies +
 		  msecs_to_jiffies(READ_ONCE(sdev->hung) ? 100 : 10));
@@ -736,6 +736,14 @@ static void sis315_engine_return(struct sis315_device *sdev, u32 wp)
 		sis315_queue_setup(sdev);
 }
 
+/* A lockup found while the X server owned the queue resets it now */
+static void sis315_engine_returned(struct sis315_device *sdev)
+{
+	if (sdev->recover_deferred && !sdev->engine_owner && READ_ONCE(sdev->hung))
+		sis315_recover_locked(sdev, false, "lockup");
+	sdev->recover_deferred = false;
+}
+
 int sis315_engine_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv)
 {
@@ -765,6 +773,7 @@ int sis315_engine_ioctl(struct drm_device *dev, void *data,
 			ret = -EINVAL;
 		else
 			sis315_engine_return(sdev, args->wp);
+		sis315_engine_returned(sdev);
 		mutex_unlock(&sdev->submit_lock);
 		wake_up_all(&sdev->engine_queue);
 		return ret;
@@ -787,6 +796,7 @@ void sis315_engine_file_close(struct sis315_device *sdev,
 		    !sis315_read_rp(sdev, &rp))
 			WRITE_ONCE(sdev->wp, rp & ~15u);
 		sis315_engine_return(sdev, READ_ONCE(sdev->wp));
+		sis315_engine_returned(sdev);
 	}
 	mutex_unlock(&sdev->submit_lock);
 	wake_up_all(&sdev->engine_queue);
@@ -814,6 +824,269 @@ int sis315_engine_wait(struct sis315_device *sdev, struct drm_file *file_priv)
 }
 
 /* ================================================================
+ * Engine recovery
+ *
+ * The vendor has no stall recovery.  The only engine reset in its code is
+ * the display driver's engine disable in DISABLE (sisgr.drv 0xb0a5c, on
+ * the way to text mode) and the engine enable of its mode set (0xb9203 ->
+ * 0xba500, queue 0xba6ff), both behind unbounded Q_STATUS idle waits.  A
+ * hung engine gets these register steps once; its pending work fails.
+ */
+
+static void sis315_sr_and_or(struct sis315_device *sdev, u8 index, u8 and, u8 or)
+{
+	sis315_sr_write(sdev, index, (sis315_sr_read(sdev, index) & and) | or);
+}
+
+static void sis315_cr_and_or(struct sis315_device *sdev, u8 index, u8 and, u8 or)
+{
+	sis315_cr_write(sdev, index, (sis315_cr_read(sdev, index) & and) | or);
+}
+
+struct sis315_engine_regs {
+	u32 status, rp, wp, fence;
+	u8 sr1e, sr20, sr21, sr26, sr27, cr48, cr55;
+};
+
+static void sis315_engine_regs(struct sis315_device *sdev,
+			       struct sis315_engine_regs *r)
+{
+	u8 lock = sis315_unlock(sdev);
+
+	r->sr1e = sis315_sr_read(sdev, SIS315_SR_ENGINE);
+	r->sr20 = sis315_sr_read(sdev, SIS315_SR_PCI);
+	r->sr21 = sis315_sr_read(sdev, SIS315_SR_21);
+	r->sr26 = sis315_sr_read(sdev, SIS315_SR_QUEUE);
+	r->sr27 = sis315_sr_read(sdev, SIS315_SR_QUEUE_THRESHOLD);
+	r->cr48 = sis315_cr_read(sdev, SIS315_CR_48);
+	r->cr55 = sis315_cr_read(sdev, SIS315_CR_QUEUE_FLIP);
+	sis315_relock(sdev, lock);
+	r->status = sis315_status(sdev);
+	r->rp = SIS315_READ(SIS315_Q_READ_PTR);
+	r->wp = SIS315_READ(SIS315_Q_WRITE_PTR);
+	r->fence = sis315_has_3d(sdev) ? SIS315_READ(SIS315_FENCE_REG) : 0;
+}
+
+/* Q_STATUS idle within ms, without the hung state; 0 or -ETIMEDOUT */
+static int sis315_poll_idle_hw(struct sis315_device *sdev, unsigned int ms)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(ms);
+
+	do {
+		if (sis315_hw_idle(sdev, false))
+			return 0;
+		usleep_range(100, 200);
+	} while (time_before(jiffies, timeout));
+	return sis315_hw_idle(sdev, false) ? 0 : -ETIMEDOUT;
+}
+
+static void sis315_engine_regs_print(struct drm_printer *p, const char *what,
+				     const struct sis315_engine_regs *r)
+{
+	drm_printf(p, "%s: status 0x%08x rp 0x%x wp 0x%x fence 0x%x, SR1E 0x%02x SR20 0x%02x SR21 0x%02x SR26 0x%02x SR27 0x%02x CR48 0x%02x CR55 0x%02x\n",
+		   what, r->status, r->rp, r->wp, r->fence, r->sr1e, r->sr20,
+		   r->sr21, r->sr26, r->sr27, r->cr48, r->cr55);
+}
+
+/*
+ * The vendor register steps in their order: DISABLE 0xb0a5c (queue modes
+ * off with the size kept, 2D off, then T&L / 3D off), the engine enable
+ * 0xba500 (SR1E 2D, then T&L / fetch / parser / 3D, SR27 bit 5) and the
+ * queue setup 0xba6ff.  SR20 (host interface decode) only with sr20: the
+ * vendor writes its undocumented bits 1 and 3.  The ALi host bridge CR48
+ * pulse of 0xba5ea is not done, like in sis315_queue_setup.
+ */
+static void sis315_engine_reset(struct sis315_device *sdev, bool sr20)
+{
+	bool cr66 = sdev->chip->pci_id == 0x0330 || sdev->chip->pci_id == 0x6330;
+	u8 lock = sis315_unlock(sdev), cr55, sr26, cr66v = 0, cr67v = 0;
+	u32 rp;
+
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, 0x0f, 0);
+	sis315_sr_and_or(sdev, SIS315_SR_ENGINE, (u8)~SIS315_SR1E_2D, 0);
+	sis315_sr_and_or(sdev, SIS315_SR_ENGINE, (u8)~SIS315_SR1E_3D_OFF, 0);
+	if (sr20)
+		sis315_sr_and_or(sdev, SIS315_SR_PCI, 0xfb, 0);
+	sis315_relock(sdev, lock);
+
+	/* The vendor sets a mode in between; the engines stay off a moment */
+	usleep_range(1000, 2000);
+
+	lock = sis315_unlock(sdev);
+	if (sr20)
+		sis315_sr_write(sdev, SIS315_SR_PCI, SIS315_SR20_VENDOR);
+	if (cr66) {
+		cr66v = sis315_cr_read(sdev, 0x66);
+		sis315_cr_write(sdev, 0x66, 0);
+		cr67v = sis315_cr_read(sdev, 0x67);
+		sis315_cr_write(sdev, 0x67, 0);
+	}
+	sis315_sr_and_or(sdev, SIS315_SR_ENGINE, 0xff, SIS315_SR1E_2D);
+	sis315_sr_and_or(sdev, SIS315_SR_ENGINE, 0xff, SIS315_SR1E_3D_ON);
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE_THRESHOLD, 0xff, SIS315_SR27_VENDOR);
+	if (sr20)
+		sis315_sr_and_or(sdev, SIS315_SR_PCI, 0xfb, 0);
+
+	cr55 = sis315_cr_read(sdev, SIS315_CR_QUEUE_FLIP);
+	sis315_cr_write(sdev, SIS315_CR_QUEUE_FLIP, cr55 & SIS315_CR55_KEEP);
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, 0xff, SIS315_SR26_RESET);
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, 0x3f, 0);
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, 0xff, SIS315_SR26_VRAM);
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, (u8)~SIS315_SR26_SIZE_MASK,
+			 sis315_sr26_size(sdev->qsize));
+	sis315_sr_and_or(sdev, SIS315_SR_QUEUE, (u8)~SIS315_SR26_RESET, 0);
+	rp = SIS315_READ(SIS315_Q_READ_PTR) & sdev->qmask & ~15u;
+	SIS315_WRITE(SIS315_Q_WRITE_PTR, rp);
+	SIS315_WRITE(SIS315_Q_BASE, sdev->qoffset);
+	sis315_sr_and_or(sdev, SIS315_SR_21, (u8)~0x10, 0);
+	sis315_cr_and_or(sdev, SIS315_CR_48, 0xff, 0x20);
+	sis315_cr_write(sdev, SIS315_CR_QUEUE_FLIP, cr55);
+	if (cr66) {
+		sis315_cr_write(sdev, 0x66, cr66v);
+		sis315_cr_write(sdev, 0x67, cr67v);
+	}
+	sr26 = sis315_sr_read(sdev, SIS315_SR_QUEUE);
+	sis315_relock(sdev, lock);
+
+	sdev->sr26 = SIS315_SR26_VRAM | sis315_sr26_size(sdev->qsize);
+	WRITE_ONCE(sdev->wp, rp);
+	if ((sr26 & ~0x02) != sdev->sr26)
+		drm_warn(&sdev->drm, "engine reset: SR26 reads 0x%02x\n", sr26);
+}
+
+/*
+ * Resets the engine (the vendor steps above), fails all pending fences,
+ * then sets the queue and the 3D state up again when the engine is idle.
+ * submit_lock held, the X server does not own the queue.
+ */
+int sis315_recover_locked(struct sis315_device *sdev, bool sr20, const char *why)
+{
+	struct drm_printer p = drm_info_printer(sdev->drm.dev);
+	struct sis315_engine_regs r;
+	bool idle;
+	int ret;
+
+	if (WARN_ON(sdev->engine_owner))
+		return -EBUSY;
+	sdev->recover_deferred = false;
+	sdev->recover_last = jiffies;
+	sis315_engine_regs(sdev, &r);
+	drm_warn(&sdev->drm, "engine reset (%s%s), seq %llu..%llu lost\n", why,
+		 sr20 ? ", SR20" : "", READ_ONCE(sdev->seq_retired) + 1,
+		 READ_ONCE(sdev->seq_emitted));
+	sis315_engine_regs_print(&p, "before", &r);
+
+	WRITE_ONCE(sdev->hung, true);
+	wake_up_all(&sdev->fence_queue);
+	sis315_engine_reset(sdev, sr20);
+	sis315_fence_fail_all(sdev);
+
+	idle = !sis315_poll_idle_hw(sdev, 100) && sis315_hw_idle(sdev, true);
+	sis315_engine_regs(sdev, &r);
+	sis315_engine_regs_print(&p, "after", &r);
+	if (!idle) {
+		sdev->recover_failures++;
+		drm_err(&sdev->drm, "engine reset failed, the engine stays hung\n");
+		return -EIO;
+	}
+
+	sdev->last_progress = jiffies;
+	WRITE_ONCE(sdev->hung, false);
+	sdev->init_pending = sis315_has_3d(sdev);
+	ret = sis315_engine_ready(sdev);
+	if (ret && ret != -EAGAIN) {
+		sdev->recover_failures++;
+		drm_err(&sdev->drm, "engine reset: 3D init failed: %d\n", ret);
+		return ret;
+	}
+	sis315_flip_restore_locked(sdev);
+	sdev->recoveries++;
+	drm_info(&sdev->drm, "engine reset done (%u so far)\n", sdev->recoveries);
+	return 0;
+}
+
+static void sis315_recover_work(struct work_struct *work)
+{
+	struct sis315_device *sdev = container_of(work, struct sis315_device,
+						  recover_work);
+
+	mutex_lock(&sdev->submit_lock);
+	if (READ_ONCE(sdev->hung)) {
+		if (sdev->engine_owner)
+			sdev->recover_deferred = true;
+		else
+			sis315_recover_locked(sdev, false, "lockup");
+	}
+	mutex_unlock(&sdev->submit_lock);
+}
+
+/* Stops waiters and submissions; a new hang resets the engine once, at
+ * most every SIS315_RECOVER_INTERVAL
+ */
+static void sis315_mark_hung(struct sis315_device *sdev)
+{
+	WRITE_ONCE(sdev->hung, true);
+	wake_up_all(&sdev->fence_queue);
+	if (READ_ONCE(sdev->recover_auto) &&
+	    (!sdev->recoveries ||
+	     time_after(jiffies, sdev->recover_last + SIS315_RECOVER_INTERVAL)))
+		schedule_work(&sdev->recover_work);
+}
+
+/*
+ * Debug only: a 3D register write header at an odd dword, the stream that
+ * stopped the 2D engine on the board (DRIVER-NOTES.md), with a fence for
+ * the lockup detection.  submit_lock held.
+ */
+int sis315_stall_test_locked(struct sis315_device *sdev)
+{
+	struct sis315_fence *f;
+	u64 seqno = sdev->seq_emitted + 1;
+	u32 dw[8] = {
+		SIS315_NIL, SIS315_REG(SIS315_3D_ENDLIST), sdev->fam->endlist_val,
+		SIS315_NIL,
+		SIS315_REG(SIS315_FENCE_REG), lower_32_bits(seqno),
+		SIS315_NIL_3D, SIS315_NIL_3D,
+	};
+	int ret;
+
+	if (!sis315_has_3d(sdev) || sdev->engine_owner)
+		return -EBUSY;
+	if (READ_ONCE(sdev->hung))
+		return -EIO;
+	ret = sis315_engine_ready(sdev);
+	if (ret)
+		return ret;
+	f = sis315_fence_alloc();
+	if (!f)
+		return -ENOMEM;
+	ret = sis315_emit(sdev, dw, ARRAY_SIZE(dw));
+	if (ret) {
+		kfree(f);
+		return ret;
+	}
+	drm_warn(&sdev->drm, "stall test stream queued, seq %llu\n", seqno);
+	dma_fence_put(sis315_fence_publish(sdev, f, seqno));
+	return 0;
+}
+
+/* Engine state for debugfs */
+void sis315_engine_dump(struct sis315_device *sdev, struct drm_printer *p)
+{
+	struct sis315_engine_regs r;
+
+	sis315_engine_regs(sdev, &r);
+	sis315_engine_regs_print(p, "engine", &r);
+	drm_printf(p, "sw wp 0x%x, seq emitted %llu retired %llu, hung %d, owner %s\n",
+		   READ_ONCE(sdev->wp), READ_ONCE(sdev->seq_emitted),
+		   READ_ONCE(sdev->seq_retired), READ_ONCE(sdev->hung),
+		   READ_ONCE(sdev->engine_owner) ? "X server" : "kernel");
+	drm_printf(p, "resets %u, failed %u, automatic %d, deferred %d\n",
+		   sdev->recoveries, sdev->recover_failures,
+		   READ_ONCE(sdev->recover_auto), sdev->recover_deferred);
+}
+
+/* ================================================================
  * Init
  */
 
@@ -825,6 +1098,7 @@ int sis315_queue_init(struct sis315_device *sdev)
 	INIT_LIST_HEAD(&sdev->fence_list);
 	init_waitqueue_head(&sdev->fence_queue);
 	timer_setup(&sdev->fence_timer, sis315_fence_timer, 0);
+	INIT_WORK(&sdev->recover_work, sis315_recover_work);
 	hrtimer_setup(&sdev->poll_timer, sis315_poll_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	sdev->fence_context = dma_fence_context_alloc(1);
@@ -836,12 +1110,33 @@ int sis315_queue_init(struct sis315_device *sdev)
 	if (!sdev->ring)
 		return -ENOMEM;
 
+	/* An engine left stopped by an earlier session is reset first */
+	if (sdev->recover_auto && sis315_poll_idle_hw(sdev, 200)) {
+		struct drm_printer p = drm_info_printer(sdev->drm.dev);
+		struct sis315_engine_regs r;
+
+		sis315_engine_regs(sdev, &r);
+		drm_warn(&sdev->drm, "engine not idle at load, resetting it\n");
+		sis315_engine_regs_print(&p, "before", &r);
+		sis315_engine_reset(sdev, false);
+		sdev->recover_last = jiffies;
+		if (sis315_poll_idle_hw(sdev, 100)) {
+			sdev->recover_failures++;
+			drm_err(&sdev->drm, "engine reset failed\n");
+		} else {
+			sdev->recoveries++;
+		}
+		sis315_engine_regs(sdev, &r);
+		sis315_engine_regs_print(&p, "after", &r);
+	}
 	return sis315_queue_setup(sdev);
 }
 
 void sis315_queue_fini(struct sis315_device *sdev)
 {
+	WRITE_ONCE(sdev->recover_auto, false);
 	timer_delete_sync(&sdev->fence_timer);
+	cancel_work_sync(&sdev->recover_work);
 	hrtimer_cancel(&sdev->poll_timer);
 	sis315_fence_fail_all(sdev);
 }
