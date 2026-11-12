@@ -511,9 +511,11 @@ int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw)
 			pos++;
 			continue;
 		}
-		/* Vendor streams start every header on an even dword (ICD Check_64Boundary) */
+		/* Every header on an even dword: one NIL like the ICD's Check_64Boundary,
+		 * kernel packet expansions change the parity of the client stream
+		 */
 		if (s->out_pos & 1)
-			return SIS315_REJECT(s, "header 0x%08x at odd dword %u", hdr, pos);
+			s->out[s->out_pos++] = SIS315_NIL;
 		if (!has_3d)
 			return SIS315_REJECT(s, "3D packet 0x%08x without 3D", hdr);
 
