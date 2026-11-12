@@ -88,6 +88,10 @@ enum sis315_reg_class {
 #define SIS315_REG_LAST		0x9efc
 #define SIS315_NR_REGS		((SIS315_REG_LAST - SIS315_REG_FIRST) / 4 + 1)
 
+/* Register table entry: class, hw state slot of SIS315_R_TRACK registers */
+#define SIS315_REG_CLASS(e)	((e) & 0xff)
+#define SIS315_REG_SLOT(e)	((e) >> 8)
+
 /* Per family 3D description: init list, end of list, register classes */
 struct sis315_family {
 	u32 family;
@@ -98,13 +102,19 @@ struct sis315_family {
 	u32 cc_8b04_pulse;	/* ClearCache 8b04 pulse bits, 0: one plain write */
 	u32 cc_8b00_pulse;
 	u32 cc_8b00_n;
-	u8 regs[SIS315_NR_REGS];	/* enum sis315_reg_class */
+	u16 regs[SIS315_NR_REGS];	/* class | slot << 8 */
+	u16 free_run[SIS315_NR_REGS];	/* SIS315_R_FREE registers from here on */
 };
 
 /* 3D state the draw checks need, kept across submissions like the hardware */
 struct sis315_hw_state {
-	u32 r8ae0, r8b00, r8b08, r8b20, r8b64, r8b68;
-	u32 stage[SIS315_TEX_STAGES][24];
+	union {
+		struct {
+			u32 r8ae0, r8b00, r8b08, r8b20, r8b64, r8b68;
+			u32 stage[SIS315_TEX_STAGES][24];
+		};
+		u32 dw[6 + SIS315_TEX_STAGES * 24];
+	};
 };
 
 struct sis315_device {
@@ -168,6 +178,7 @@ struct sis315_bo {
 
 struct sis315_fence {
 	struct dma_fence base;
+	struct sis315_device *sdev;
 	struct list_head node;
 	bool has_2d;		/* also needs the 2D engine drained */
 };
@@ -205,14 +216,29 @@ static inline bool sis315_has_3d(struct sis315_device *sdev)
 				/* sis315_chip.c */
 const struct sis315_chip *sis315_chip_lookup(u16 pci_id, u16 host_id);
 int sis315_family_init(struct sis315_device *sdev);
-u8 sis315_reg_class(struct sis315_device *sdev, u32 reg);
+
+static __always_inline u32 sis315_reg_entry(const struct sis315_family *f,
+					    u32 reg)
+{
+	u32 i = (reg - SIS315_REG_FIRST) / 4;
+
+	if (reg & 3 || i >= SIS315_NR_REGS)
+		return SIS315_R_DENY;
+	return f->regs[i];
+}
+
+static inline u8 sis315_reg_class(struct sis315_device *sdev, u32 reg)
+{
+	return sdev->fam ? SIS315_REG_CLASS(sis315_reg_entry(sdev->fam, reg)) :
+			   SIS315_R_DENY;
+}
 
 				/* sis315_queue.c */
 int sis315_queue_init(struct sis315_device *sdev);
 void sis315_queue_fini(struct sis315_device *sdev);
 int sis315_queue_setup(struct sis315_device *sdev);
 int sis315_engine_ready(struct sis315_device *sdev);
-int sis315_emit(struct sis315_device *sdev, u32 *dw, u32 ndw);
+int sis315_emit(struct sis315_device *sdev, const u32 *dw, u32 ndw);
 int sis315_wait_idle_locked(struct sis315_device *sdev);
 void sis315_fence_process(struct sis315_device *sdev);
 struct sis315_fence *sis315_fence_alloc(void);
@@ -220,8 +246,6 @@ struct dma_fence *sis315_fence_publish(struct sis315_device *sdev,
 				       struct sis315_fence *f, u64 seqno);
 int sis315_seq_wait(struct sis315_device *sdev, u64 seqno, bool intr,
 		    long timeout);
-u32 sis315_fence_dwords(struct sis315_device *sdev, u32 *dw, u32 pos,
-			u64 seqno);
 int sis315_wait_ioctl(struct drm_device *dev, void *data,
 		      struct drm_file *file_priv);
 int sis315_engine_ioctl(struct drm_device *dev, void *data,
@@ -252,8 +276,11 @@ void sis315_reserve_release(struct sis315_device *sdev);
 void sis315_reserve_file_close(struct sis315_device *sdev,
 			       struct drm_file *file_priv);
 
-				/* sis315_submit.c */
-void sis315_hw_track(struct sis315_hw_state *hw, u32 reg, u32 val);
+				/* sis315_submit.c, sis315_parse.c */
+void sis315_hw_track(const struct sis315_family *f, struct sis315_hw_state *hw,
+		     u32 reg, u32 val);
+int sis315_submit_open(struct drm_file *file_priv);
+void sis315_submit_close(struct drm_file *file_priv);
 int sis315_submit_ioctl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv);
 

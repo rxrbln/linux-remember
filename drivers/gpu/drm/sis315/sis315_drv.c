@@ -90,18 +90,25 @@ static const struct drm_ioctl_desc sis315_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SIS315_ENGINE, sis315_engine_ioctl, DRM_AUTH),
 };
 
+static int sis315_open(struct drm_device *dev, struct drm_file *file_priv)
+{
+	return sis315_submit_open(file_priv);
+}
+
 static void sis315_postclose(struct drm_device *dev, struct drm_file *file_priv)
 {
 	struct sis315_device *sdev = to_sis315_device(dev);
 
 	sis315_engine_file_close(sdev, file_priv);
 	sis315_reserve_file_close(sdev, file_priv);
+	sis315_submit_close(file_priv);
 }
 
 DEFINE_DRM_GEM_FOPS(sis315_driver_fops);
 
 static const struct drm_driver sis315_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.open = sis315_open,
 	.postclose = sis315_postclose,
 	.ioctls = sis315_ioctls,
 	.num_ioctls = ARRAY_SIZE(sis315_ioctls),
@@ -240,6 +247,12 @@ static int sis315_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (!sdev->relio)
 		return -ENODEV;
 	sdev->fb_base = pci_resource_start(pdev, 0);
+	/* Write combining for queue and buffer mappings, an MTRR without PAT */
+	if (devm_arch_io_reserve_memtype_wc(&pdev->dev, sdev->fb_base,
+					    pci_resource_len(pdev, 0)) ||
+	    devm_arch_phys_wc_add(&pdev->dev, sdev->fb_base,
+				  pci_resource_len(pdev, 0)) < 0)
+		drm_info(dev, "no write combining for video memory\n");
 
 	ret = sis315_hw_init(sdev, pdev);
 	if (ret)

@@ -7,8 +7,9 @@
  * the family's whitelist, patches the address registers from the
  * relocation list, bounds every draw by the colour, Z and texture buffer
  * objects and expands the 2D kernel packets into the X driver's register
- * sequences.  Kept free of submission plumbing for the host test
- * tools/sis315/parse-test.c.
+ * sequences.  Validated packets go straight into the command queue at its
+ * software write pointer, published only once the whole submission passed.
+ * Kept free of submission plumbing for the host test tools/sis315/parse-test.c.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
@@ -19,36 +20,33 @@
  * Register shadow
  */
 
-void sis315_hw_track(struct sis315_hw_state *hw, u32 reg, u32 val)
+void sis315_hw_track(const struct sis315_family *f, struct sis315_hw_state *hw,
+		     u32 reg, u32 val)
 {
-	u32 off;
+	u32 e = sis315_reg_entry(f, reg);
 
-	switch (reg) {
-	case SIS315_3D_VTX_FORMAT:
-		hw->r8ae0 = val;
-		return;
-	case SIS315_3D_ENABLE:
-		hw->r8b00 = val;
-		return;
-	case SIS315_3D_ZSET:
-		hw->r8b08 = val;
-		return;
-	case SIS315_3D_DSTSET:
-		hw->r8b20 = val;
-		return;
-	case SIS315_3D_CLIP_Y:
-		hw->r8b64 = val;
-		return;
-	case SIS315_3D_CLIP_X:
-		hw->r8b68 = val;
-		return;
-	}
+	if (SIS315_REG_CLASS(e) == SIS315_R_TRACK)
+		hw->dw[SIS315_REG_SLOT(e)] = val;
+}
 
-	off = reg - SIS315_REG_TEX_STAGE(0);
-	if (reg >= SIS315_REG_TEX_STAGE(0) &&
-	    off < SIS315_TEX_STAGES * SIS315_TEX_STAGE_SIZE)
-		hw->stage[off / SIS315_TEX_STAGE_SIZE]
-			 [(off % SIS315_TEX_STAGE_SIZE) / 4] = val;
+/* ================================================================
+ * Queue output
+ */
+
+static __always_inline int sis315_out_room(struct sis315_submit *s, u32 bytes)
+{
+	if (likely(s->q.len + bytes <= s->q.avail))
+		return 0;
+	return sis315_queue_reserve(s->sdev, &s->q, bytes);
+}
+
+/* Every 3D header on an even dword: one NIL like the ICD's Check_64Boundary,
+ * kernel packet expansions change the parity of the client stream
+ */
+static __always_inline void sis315_out_even(struct sis315_submit *s)
+{
+	if (s->q.len & 4)
+		sis315_q_put(&s->q, SIS315_NIL);
 }
 
 /* ================================================================
@@ -114,14 +112,18 @@ static int sis315_check_extent(struct sis315_submit *s, const char *what,
 static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 {
 	struct sis315_device *sdev = s->sdev;
-	u32 v = *val, addr, off, stage, level;
+	u32 v = *val, addr, off, stage, level, e;
 	int ret;
 
-	switch (sis315_reg_class(sdev, reg)) {
+	e = sis315_reg_entry(sdev->fam, reg);
+	switch (SIS315_REG_CLASS(e)) {
 	case SIS315_R_FREE:
 		return 0;
 	case SIS315_R_TRACK:
-		sis315_hw_track(&s->hw, reg, v);
+		if (s->hw.dw[SIS315_REG_SLOT(e)] != v) {
+			s->hw.dw[SIS315_REG_SLOT(e)] = v;
+			s->draw_ok = false;
+		}
 		return 0;
 	case SIS315_R_ZERO:
 		if (v)
@@ -150,6 +152,7 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 		if (ret)
 			return ret;
 		*val = v | addr >> 1;
+		s->draw_ok = false;
 		return 0;
 	case SIS315_R_Z_ADDR:
 		if (v && v != SIS315_Z_ADDR_FLAGS)
@@ -158,6 +161,7 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 		if (ret)
 			return ret;
 		*val = v | addr >> 2;
+		s->draw_ok = false;
 		return 0;
 	case SIS315_R_TEX_ADDR:
 		if (v)
@@ -169,6 +173,7 @@ static int sis315_check_reg(struct sis315_submit *s, u32 reg, u32 *val, u32 idx)
 		if (ret)
 			return ret;
 		*val = addr;
+		s->draw_ok = false;
 		return 0;
 	}
 	return SIS315_REJECT(s, "register 0x%x", reg);
@@ -257,6 +262,8 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
 
 	if (!stride || !n || n % stride)
 		return SIS315_REJECT(s, "%u vertex dwords, vertex size %u", n, stride);
+	if (s->draw_ok)
+		return 0;
 
 	ret = sis315_clip(s, &xmax, &ymax);
 	if (ret)
@@ -291,8 +298,12 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
 			return ret;
 	}
 
-	if (s->hw.r8b00 & SIS315_EN_TEXTURE)
-		return sis315_check_textures(s);
+	if (s->hw.r8b00 & SIS315_EN_TEXTURE) {
+		ret = sis315_check_textures(s);
+		if (ret)
+			return ret;
+	}
+	s->draw_ok = true;
 	return 0;
 }
 
@@ -300,16 +311,19 @@ static int sis315_check_draw(struct sis315_submit *s, u32 n)
  * 2D kernel packets (xf86-video-sis sis310_accel.c, SISVRAMQ)
  */
 
+/* Largest kernel packet expansion: alignment and eight register writes */
+#define SIS315_KPKT_OUT_MAX	((3 + 16) * 4)
+
 static void sis315_out_align(struct sis315_submit *s)
 {
-	while (s->out_pos % 4)
-		s->out[s->out_pos++] = SIS315_NIL;
+	while (s->q.len % 16)
+		sis315_q_put(&s->q, SIS315_NIL);
 }
 
 static void sis315_out_2d(struct sis315_submit *s, u32 reg, u32 val)
 {
-	s->out[s->out_pos++] = SIS315_HDR_REG2D | reg;
-	s->out[s->out_pos++] = val;
+	sis315_q_put(&s->q, SIS315_HDR_REG2D | reg);
+	sis315_q_put(&s->q, val);
 }
 
 /* Checks a 2D rectangle, returns its base address with y rebased to 0 when
@@ -482,14 +496,32 @@ void sis315_parse_init(struct sis315_submit *s, const struct sis315_hw_state *hw
 		for (l = 0; l < SIS315_TEX_LEVELS; l++)
 			s->tex[st][l].bo = SIS315_ADDR_UNSET;
 	s->next_reloc = 0;
-	s->out_pos = 0;
+	s->draw_ok = false;
 	s->has_2d = false;
+}
+
+/* Register burst: one check when all registers are free ones */
+static int sis315_check_burst(struct sis315_submit *s, u32 reg, u32 *vals,
+			      u32 n, u32 idx)
+{
+	const struct sis315_family *f = s->sdev->fam;
+	u32 i = (reg - SIS315_REG_FIRST) / 4;
+	int ret;
+
+	if (!(reg & 3) && i < SIS315_NR_REGS && f->free_run[i] >= n)
+		return 0;
+	for (i = 0; i < n; i++) {
+		ret = sis315_check_reg(s, reg + 4 * i, &vals[i], idx + i);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw)
 {
-	bool has_3d = sis315_has_3d(s->sdev);
-	u32 pos = 0, hdr, reg, n, i;
+	const struct sis315_family *f = s->sdev->fam;
+	u32 pos = 0, hdr, reg, n;
 	int ret;
 
 	while (pos < ndw) {
@@ -499,6 +531,9 @@ int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw)
 			n = SIS315_KPKT_NDW(hdr);
 			if (n > ndw - pos - 1)
 				return SIS315_REJECT(s, "kernel packet at %u overruns", pos);
+			ret = sis315_out_room(s, SIS315_KPKT_OUT_MAX);
+			if (ret)
+				return ret;
 			ret = sis315_kpkt(s, hdr, &cmds[pos + 1]);
 			if (ret)
 				return ret;
@@ -507,57 +542,89 @@ int sis315_parse(struct sis315_submit *s, u32 *cmds, u32 ndw)
 		}
 
 		if (hdr == SIS315_NIL || hdr == SIS315_NIL_3D) {
-			s->out[s->out_pos++] = hdr;
+			ret = sis315_out_room(s, 4);
+			if (ret)
+				return ret;
+			sis315_q_put(&s->q, hdr);
 			pos++;
 			continue;
 		}
-		/* Every header on an even dword: one NIL like the ICD's Check_64Boundary,
-		 * kernel packet expansions change the parity of the client stream
-		 */
-		if (s->out_pos & 1)
-			s->out[s->out_pos++] = SIS315_NIL;
-		if (!has_3d)
+		if (!f)
 			return SIS315_REJECT(s, "3D packet 0x%08x without 3D", hdr);
 
 		if ((hdr & SIS315_HDR_REG_MASK) == SIS315_REG(0)) {
 			if (ndw - pos < 2)
 				return SIS315_REJECT(s, "truncated write at %u", pos);
 			reg = hdr & 0xffff;
-			ret = sis315_check_reg(s, reg, &cmds[pos + 1], pos + 1);
+			ret = SIS315_REG_CLASS(sis315_reg_entry(f, reg)) == SIS315_R_FREE ?
+			      0 : sis315_check_reg(s, reg, &cmds[pos + 1], pos + 1);
+			if (!ret)
+				ret = sis315_out_room(s, 12);
 			if (ret)
 				return ret;
-			n = 0;
-		} else if ((hdr & SIS315_HDR_REG_MASK) == SIS315_BURST(0)) {
+			sis315_out_even(s);
+			sis315_q_put(&s->q, hdr);
+			sis315_q_put(&s->q, cmds[pos + 1]);
+			pos += 2;
+			continue;
+		}
+
+		if ((hdr & SIS315_HDR_REG_MASK) == SIS315_BURST(0)) {
 			ret = sis315_burst_len(s, cmds, ndw, pos, &n);
-			if (ret)
-				return ret;
-			reg = hdr & 0xffff;
-			for (i = 0; i < n; i++) {
-				ret = sis315_check_reg(s, reg + 4 * i,
-						       &cmds[pos + 2 + i], pos + 2 + i);
-				if (ret)
-					return ret;
-			}
+			if (!ret)
+				ret = sis315_check_burst(s, hdr & 0xffff, &cmds[pos + 2],
+							 n, pos + 2);
 		} else if (hdr == SIS315_VERTICES) {
 			ret = sis315_burst_len(s, cmds, ndw, pos, &n);
-			if (ret)
-				return ret;
-			ret = sis315_check_draw(s, n);
-			if (ret)
-				return ret;
+			if (!ret)
+				ret = sis315_check_draw(s, n);
 		} else {
 			return SIS315_REJECT(s, "packet 0x%08x at %u", hdr, pos);
 		}
-
-		/* Register write: header and value; bursts: two headers and n */
-		i = n ? n + 2 : 2;
-		memcpy(&s->out[s->out_pos], &cmds[pos], i * 4);
-		s->out_pos += i;
-		pos += i;
+		if (!ret)
+			ret = sis315_out_room(s, (n + 3) * 4);
+		if (ret)
+			return ret;
+		/* Two headers and n dwords in one copy */
+		sis315_out_even(s);
+		sis315_q_copy(&s->q, &cmds[pos], n + 2);
+		pos += n + 2;
 	}
 
 	if (s->next_reloc != s->nr_relocs)
 		return SIS315_REJECT(s, "relocation %u at dword %u unused",
 				     s->next_reloc, s->relocs[s->next_reloc].dword);
+	return 0;
+}
+
+/* Pads to a 16 byte unit and appends the fence write, returns the new end */
+static u32 sis315_fence_dwords(struct sis315_device *sdev, u32 *dw, u32 pos,
+			       u64 seqno)
+{
+	/* D3D HAL batch end (sisdx32 0xbaa57d90): fence write and 3D NILs */
+	u32 nil = sis315_has_3d(sdev) ? SIS315_NIL_3D : SIS315_NIL;
+
+	while (pos % 4)
+		dw[pos++] = nil;
+	if (sis315_has_3d(sdev)) {
+		dw[pos++] = SIS315_REG(SIS315_FENCE_REG);
+		dw[pos++] = lower_32_bits(seqno);
+		dw[pos++] = SIS315_NIL_3D;
+		dw[pos++] = SIS315_NIL_3D;
+	}
+	return pos;
+}
+
+/* Ends the output with the fence of seqno */
+int sis315_parse_finish(struct sis315_submit *s, u64 seqno)
+{
+	u32 tail[8], p = s->q.len / 4 % 4, end;
+	int ret;
+
+	end = sis315_fence_dwords(s->sdev, tail, p, seqno);
+	ret = sis315_out_room(s, (end - p) * 4);
+	if (ret)
+		return ret;
+	sis315_q_copy(&s->q, tail + p, end - p);
 	return 0;
 }

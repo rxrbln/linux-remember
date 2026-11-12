@@ -14,11 +14,12 @@
  */
 
 #include <linux/delay.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 
 #include <drm/drm_auth.h>
 
-#include "sis315_drv.h"
+#include "sis315_submit.h"
 
 /* ================================================================
  * Queue pointers and space
@@ -86,12 +87,13 @@ static int sis315_poll(struct sis315_device *sdev,
 		       const char *what)
 {
 	unsigned long timeout = jiffies + SIS315_LOCKUP_TIMEOUT;
-	u32 last = SIS315_READ(SIS315_Q_READ_PTR), rp;
 	unsigned int spins = 0;
+	u32 last, rp;
 
+	if (done(sdev, arg))
+		return 0;
+	last = SIS315_READ(SIS315_Q_READ_PTR);
 	for (;;) {
-		if (done(sdev, arg))
-			return 0;
 		if (READ_ONCE(sdev->hung))
 			return -EIO;
 
@@ -110,73 +112,84 @@ static int sis315_poll(struct sis315_device *sdev,
 			udelay(1);
 		else
 			usleep_range(20, 50);
+		if (done(sdev, arg))
+			return 0;
 	}
 }
+
+struct sis315_space {
+	u32 need, avail;
+};
 
 static bool sis315_space_done(struct sis315_device *sdev, void *arg)
 {
+	struct sis315_space *sp = arg;
 	u32 rp;
 
-	return !sis315_read_rp(sdev, &rp) &&
-	       sis315_queue_space(sdev, rp) >= *(u32 *)arg;
+	if (sis315_read_rp(sdev, &rp))
+		return false;
+	sp->avail = sis315_queue_space(sdev, rp);
+	return sp->avail >= sp->need;
 }
 
-static void sis315_ring_copy(struct sis315_device *sdev, const u32 *dw,
-			     u32 bytes)
+/* Output starts at the software write pointer, called with submit_lock held */
+void sis315_queue_begin(struct sis315_device *sdev, struct sis315_qout *q)
 {
-	u32 first = min(bytes, sdev->qsize - sdev->wp);
+	q->ring = sdev->ring;
+	q->mask = sdev->qmask;
+	q->pos = sdev->wp;
+	q->len = 0;
+	q->avail = 0;
+}
 
-	memcpy_toio(sdev->ring + sdev->wp, dw, first);
-	if (bytes > first)
-		memcpy_toio(sdev->ring, (const u8 *)dw + first, bytes - first);
+/* Waits until bytes more fit behind the output, at most half the queue */
+int sis315_queue_reserve(struct sis315_device *sdev, struct sis315_qout *q,
+			 u32 bytes)
+{
+	struct sis315_space sp = { .need = q->len + bytes };
+	int ret;
+
+	if (sp.need > sdev->qsize / 2) {
+		drm_dbg_driver(&sdev->drm, "submit rejected: %u queue bytes\n", sp.need);
+		return -EINVAL;
+	}
+	if (READ_ONCE(sdev->hung))
+		return -EIO;
+	ret = sis315_poll(sdev, sis315_space_done, &sp, "emit");
+	if (!ret)
+		q->avail = sp.avail;
+	return ret;
 }
 
 /*
- * Copies ndw dwords (a multiple of four, at most half the queue) into the
- * queue and publishes them, called with submit_lock held.  The vendor
- * reads the last dword back before the pointer update to flush posted
- * writes.  dw is converted to little endian in place.
+ * Publishes the output (a multiple of 16 bytes).  The vendor reads the last
+ * dword back before the pointer update to flush posted writes.
  */
-int sis315_emit(struct sis315_device *sdev, u32 *dw, u32 ndw)
+void sis315_queue_publish(struct sis315_device *sdev, struct sis315_qout *q)
 {
-	u32 bytes = ndw * 4;
-	int ret;
-
-	if (WARN_ON(ndw % 4 || bytes > sdev->qsize / 2))
-		return -EINVAL;
-	if (READ_ONCE(sdev->hung))
-		return -EIO;
-
-	ret = sis315_poll(sdev, sis315_space_done, &bytes, "emit");
-	if (ret)
-		return ret;
-
-	cpu_to_le32_array(dw, ndw);
-	sis315_ring_copy(sdev, dw, bytes);
-	WRITE_ONCE(sdev->wp, (sdev->wp + bytes) & sdev->qmask);
+	WARN_ON(q->len % 16);
+	WRITE_ONCE(sdev->wp, q->pos);
 	/* Drain the write combining buffers before the engine sees the pointer */
 	wmb();
-	readl(sdev->ring + ((sdev->wp - 4) & sdev->qmask));
-	SIS315_WRITE(SIS315_Q_WRITE_PTR, sdev->wp);
-	return 0;
+	readl(sdev->ring + ((q->pos - 4) & sdev->qmask));
+	SIS315_WRITE(SIS315_Q_WRITE_PTR, q->pos);
 }
 
-/* Pads to a 16 byte unit and appends the fence write, returns the new end */
-u32 sis315_fence_dwords(struct sis315_device *sdev, u32 *dw, u32 pos,
-			u64 seqno)
+/* Kernel built packets, ndw a multiple of four; submit_lock held */
+int sis315_emit(struct sis315_device *sdev, const u32 *dw, u32 ndw)
 {
-	/* D3D HAL batch end (sisdx32 0xbaa57d90): fence write and 3D NILs */
-	u32 nil = sis315_has_3d(sdev) ? SIS315_NIL_3D : SIS315_NIL;
+	struct sis315_qout q;
+	int ret;
 
-	while (pos % 4)
-		dw[pos++] = nil;
-	if (sis315_has_3d(sdev)) {
-		dw[pos++] = SIS315_REG(SIS315_FENCE_REG);
-		dw[pos++] = lower_32_bits(seqno);
-		dw[pos++] = SIS315_NIL_3D;
-		dw[pos++] = SIS315_NIL_3D;
-	}
-	return pos;
+	if (WARN_ON(ndw % 4))
+		return -EINVAL;
+	sis315_queue_begin(sdev, &q);
+	ret = sis315_queue_reserve(sdev, &q, ndw * 4);
+	if (ret)
+		return ret;
+	sis315_q_copy(&q, dw, ndw);
+	sis315_queue_publish(sdev, &q);
+	return 0;
 }
 
 /* ================================================================
@@ -205,7 +218,7 @@ static int sis315_emit_init(struct sis315_device *sdev)
 #define OUT(reg, val) do {						\
 	dw[n++] = SIS315_REG(reg);					\
 	dw[n++] = (val);						\
-	sis315_hw_track(&sdev->hw, reg, val);				\
+	sis315_hw_track(f, &sdev->hw, reg, val);			\
 } while (0)
 
 	memset(&sdev->hw, 0, sizeof(sdev->hw));
@@ -329,17 +342,35 @@ static const char *sis315_fence_get_timeline_name(struct dma_fence *fence)
 	return "sis315-queue";
 }
 
+#define SIS315_POLL_NS	(100 * NSEC_PER_USEC)
+
+static void sis315_poll_start(struct sis315_device *sdev)
+{
+	if (!hrtimer_is_queued(&sdev->poll_timer))
+		hrtimer_start(&sdev->poll_timer, ns_to_ktime(SIS315_POLL_NS),
+			      HRTIMER_MODE_REL_SOFT);
+}
+
+/* A dma_fence waiter (TTM, GEM_WAIT) appeared, fence_lock held */
+static bool sis315_fence_enable_signaling(struct dma_fence *fence)
+{
+	struct sis315_fence *f = container_of(fence, struct sis315_fence, base);
+
+	if (!READ_ONCE(f->sdev->hung))
+		sis315_poll_start(f->sdev);
+	return true;
+}
+
 static const struct dma_fence_ops sis315_fence_ops = {
 	.get_driver_name = sis315_fence_get_driver_name,
 	.get_timeline_name = sis315_fence_get_timeline_name,
+	.enable_signaling = sis315_fence_enable_signaling,
 };
 
 static bool sis315_seq_retired(struct sis315_device *sdev, u64 seqno)
 {
 	return seqno <= READ_ONCE(sdev->seq_retired);
 }
-
-#define SIS315_POLL_NS	(100 * NSEC_PER_USEC)
 
 static void sis315_fence_put_list(struct list_head *done)
 {
@@ -351,61 +382,95 @@ static void sis315_fence_put_list(struct list_head *done)
 	}
 }
 
+/* Someone waits for a pending fence: a seq_wait sleeper or a dma_fence
+ * waiter; polling stops otherwise, the lockup timer retires the rest
+ */
+static bool sis315_fence_waited(struct sis315_device *sdev)
+{
+	struct sis315_fence *f;
+
+	if (wq_has_sleeper(&sdev->fence_queue))
+		return true;
+	list_for_each_entry_reverse(f, &sdev->fence_list, node)
+		if (test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &f->base.flags))
+			return true;
+	return false;
+}
+
 /*
  * Retires in order: 0x8b70 passed the seqno (wrap safe), for submissions
- * with 2D operations also the 2D engine idle and its queue empty; any
- * submission once the whole engine is idle.  True while work is pending.
+ * with 2D operations also the 2D engine idle and its queue empty; with
+ * idle_check (lockup timer, 2D only families, hung engine) any submission
+ * once the whole engine is idle.  True while waited for work is pending.
  */
-static bool __sis315_fence_process(struct sis315_device *sdev)
+static bool __sis315_fence_process(struct sis315_device *sdev, bool idle_check)
 {
+	const u32 idle_2d = SIS315_QS_2D_IDLE | SIS315_QS_2D_EMPTY;
+	bool has_3d = sis315_has_3d(sdev), have_status = false, poll;
 	struct sis315_fence *f, *tmp;
+	u32 hw = 0, status = 0;
 	unsigned long flags;
-	u32 hw = 0, status;
-	bool idle, busy;
+	u64 old, retired;
 	LIST_HEAD(done);
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
-	busy = sdev->seq_retired != sdev->seq_emitted;
-	if (!busy && !READ_ONCE(sdev->hung))
-		goto out;
-
-	if (sis315_has_3d(sdev))
-		hw = SIS315_READ(SIS315_FENCE_REG);
-	status = sis315_status(sdev);
-	/* While the X server writes the queue its write pointer is unknown */
-	idle = !READ_ONCE(sdev->engine_owner) && sis315_hw_idle(sdev, true);
-
-	if (idle) {
-		WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
-		WRITE_ONCE(sdev->hung, false);
+	old = sdev->seq_retired;
+	if (old == sdev->seq_emitted && !READ_ONCE(sdev->hung)) {
+		spin_unlock_irqrestore(&sdev->fence_lock, flags);
+		return false;
 	}
-	list_for_each_entry_safe(f, tmp, &sdev->fence_list, node) {
-		if (f->base.seqno > sdev->seq_retired) {
-			if (!sis315_has_3d(sdev) ||
-			    (s32)(hw - lower_32_bits(f->base.seqno)) < 0)
+
+	if (has_3d) {
+		hw = SIS315_READ(SIS315_FENCE_REG);
+		list_for_each_entry(f, &sdev->fence_list, node) {
+			if (f->base.seqno <= sdev->seq_retired)
+				continue;
+			if ((s32)(hw - lower_32_bits(f->base.seqno)) < 0)
 				break;
-			if (f->has_2d && (status & (SIS315_QS_2D_IDLE | SIS315_QS_2D_EMPTY)) !=
-					 (SIS315_QS_2D_IDLE | SIS315_QS_2D_EMPTY))
-				break;
+			if (f->has_2d) {
+				if (!have_status)
+					status = sis315_status(sdev);
+				have_status = true;
+				if ((status & idle_2d) != idle_2d)
+					break;
+			}
 			WRITE_ONCE(sdev->seq_retired, f->base.seqno);
 		}
+	}
+
+	if ((idle_check || !has_3d || READ_ONCE(sdev->hung)) &&
+	    (sdev->seq_retired != sdev->seq_emitted || READ_ONCE(sdev->hung))) {
+		if (!have_status)
+			status = sis315_status(sdev);
+		/* While the X server writes the queue its write pointer is unknown */
+		if (status & SIS315_QS_IDLE && !READ_ONCE(sdev->engine_owner) &&
+		    sis315_hw_idle(sdev, true)) {
+			WRITE_ONCE(sdev->seq_retired, sdev->seq_emitted);
+			WRITE_ONCE(sdev->hung, false);
+		}
+	}
+
+	list_for_each_entry_safe(f, tmp, &sdev->fence_list, node) {
+		if (f->base.seqno > sdev->seq_retired)
+			break;
 		dma_fence_signal_locked(&f->base);
 		list_move_tail(&f->node, &done);
 	}
-	busy = sdev->seq_retired != sdev->seq_emitted;
-out:
+	retired = sdev->seq_retired;
+	poll = retired != sdev->seq_emitted && !READ_ONCE(sdev->hung) &&
+	       sis315_fence_waited(sdev);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+
 	sis315_fence_put_list(&done);
-	wake_up_all(&sdev->fence_queue);
-	return busy;
+	if (retired != old)
+		__wake_up(&sdev->fence_queue, TASK_NORMAL, 0, &retired);
+	return poll;
 }
 
 void sis315_fence_process(struct sis315_device *sdev)
 {
-	if (__sis315_fence_process(sdev) && !READ_ONCE(sdev->hung) &&
-	    !hrtimer_is_queued(&sdev->poll_timer))
-		hrtimer_start(&sdev->poll_timer, ns_to_ktime(SIS315_POLL_NS),
-			      HRTIMER_MODE_REL_SOFT);
+	if (__sis315_fence_process(sdev, false))
+		sis315_poll_start(sdev);
 }
 
 static enum hrtimer_restart sis315_poll_timer(struct hrtimer *t)
@@ -413,9 +478,10 @@ static enum hrtimer_restart sis315_poll_timer(struct hrtimer *t)
 	struct sis315_device *sdev = container_of(t, struct sis315_device,
 						  poll_timer);
 
-	if (__sis315_fence_process(sdev) && !READ_ONCE(sdev->hung))
-		hrtimer_start(t, ns_to_ktime(SIS315_POLL_NS), HRTIMER_MODE_REL_SOFT);
-	return HRTIMER_NORESTART;
+	if (!__sis315_fence_process(sdev, false))
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(SIS315_POLL_NS));
+	return HRTIMER_RESTART;
 }
 
 /* Lockup detection: no read pointer, fence or status change for 2 s.  No
@@ -427,7 +493,8 @@ static void sis315_fence_timer(struct timer_list *t)
 	struct sis315_device *sdev = timer_container_of(sdev, t, fence_timer);
 	u32 rp, fence = 0, status;
 
-	sis315_fence_process(sdev);
+	if (__sis315_fence_process(sdev, true))
+		sis315_poll_start(sdev);
 	if (READ_ONCE(sdev->seq_retired) == READ_ONCE(sdev->seq_emitted))
 		return;
 
@@ -485,6 +552,7 @@ struct dma_fence *sis315_fence_publish(struct sis315_device *sdev,
 {
 	unsigned long flags;
 
+	f->sdev = sdev;
 	dma_fence_init(&f->base, &sis315_fence_ops, &sdev->fence_lock,
 		       sdev->fence_context, seqno);
 
@@ -497,35 +565,62 @@ struct dma_fence *sis315_fence_publish(struct sis315_device *sdev,
 	list_add_tail(&f->node, &sdev->fence_list);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
 
-	sis315_fence_process(sdev);
 	if (!timer_pending(&sdev->fence_timer))
 		mod_timer(&sdev->fence_timer, jiffies + msecs_to_jiffies(10));
 	return &f->base;
+}
+
+struct sis315_waiter {
+	struct wait_queue_entry wq;
+	u64 seqno;
+};
+
+/* Retirement wakes a waiter once its seqno passed, lockups wake all */
+static int sis315_waiter_wake(struct wait_queue_entry *wq, unsigned int mode,
+			      int sync, void *key)
+{
+	struct sis315_waiter *w = container_of(wq, struct sis315_waiter, wq);
+
+	if (key && *(const u64 *)key < w->seqno)
+		return 0;
+	return autoremove_wake_function(wq, mode, sync, key);
 }
 
 /* 0 when retired, -ETIME, -EIO for a hung engine or -ERESTARTSYS */
 int sis315_seq_wait(struct sis315_device *sdev, u64 seqno, bool intr,
 		    long timeout)
 {
-	long ret;
+	struct sis315_waiter w = { .seqno = seqno };
+	int ret = 0;
 
 	sis315_fence_process(sdev);
 	if (sis315_seq_retired(sdev, seqno))
 		return 0;
 
-	if (intr)
-		ret = wait_event_interruptible_timeout(sdev->fence_queue,
-				sis315_seq_retired(sdev, seqno) ||
-				READ_ONCE(sdev->hung), timeout);
-	else
-		ret = wait_event_timeout(sdev->fence_queue,
-				sis315_seq_retired(sdev, seqno) ||
-				READ_ONCE(sdev->hung), timeout);
-	if (ret < 0)
-		return ret;
-	if (sis315_seq_retired(sdev, seqno))
-		return 0;
-	return ret ? -EIO : -ETIME;
+	init_wait_func(&w.wq, sis315_waiter_wake);
+	for (;;) {
+		prepare_to_wait(&sdev->fence_queue, &w.wq,
+				intr ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
+		if (sis315_seq_retired(sdev, seqno))
+			break;
+		if (READ_ONCE(sdev->hung)) {
+			ret = -EIO;
+			break;
+		}
+		if (intr && signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+		if (!timeout) {
+			ret = -ETIME;
+			break;
+		}
+		/* Polled while this waiter is queued */
+		sis315_poll_start(sdev);
+		timeout = schedule_timeout(timeout);
+	}
+	finish_wait(&sdev->fence_queue, &w.wq);
+	return ret;
 }
 
 static bool sis315_idle_done(struct sis315_device *sdev, void *arg)

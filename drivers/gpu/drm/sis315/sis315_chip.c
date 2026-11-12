@@ -193,9 +193,33 @@ static const u8 sis315_stage_class[24] = {
 	[18 ... 23] = SIS315_R_TRACK,
 };
 
+/* dword index of a tracked register in struct sis315_hw_state */
+static u32 sis315_track_slot(u32 reg)
+{
+	u32 off = reg - SIS315_REG_TEX_STAGE(0);
+
+	switch (reg) {
+	case SIS315_3D_VTX_FORMAT:
+		return offsetof(struct sis315_hw_state, r8ae0) / 4;
+	case SIS315_3D_ENABLE:
+		return offsetof(struct sis315_hw_state, r8b00) / 4;
+	case SIS315_3D_ZSET:
+		return offsetof(struct sis315_hw_state, r8b08) / 4;
+	case SIS315_3D_DSTSET:
+		return offsetof(struct sis315_hw_state, r8b20) / 4;
+	case SIS315_3D_CLIP_Y:
+		return offsetof(struct sis315_hw_state, r8b64) / 4;
+	case SIS315_3D_CLIP_X:
+		return offsetof(struct sis315_hw_state, r8b68) / 4;
+	}
+	return offsetof(struct sis315_hw_state, stage) / 4 + off / 4;
+}
+
 static void sis315_set_class(struct sis315_family *f, u32 reg, u8 cls)
 {
-	f->regs[(reg - SIS315_REG_FIRST) / 4] = cls;
+	u32 slot = cls == SIS315_R_TRACK ? sis315_track_slot(reg) : 0;
+
+	f->regs[(reg - SIS315_REG_FIRST) / 4] = cls | slot << 8;
 }
 
 int sis315_family_init(struct sis315_device *sdev)
@@ -246,14 +270,11 @@ int sis315_family_init(struct sis315_device *sdev)
 		for (i = 0; i < ARRAY_SIZE(sis315_stage_class); i++)
 			sis315_set_class(f, STAGE(s) + 4 * i, sis315_stage_class[i]);
 
+	/* Bursts over free registers only are checked once */
+	for (i = SIS315_NR_REGS; i--; )
+		f->free_run[i] = SIS315_REG_CLASS(f->regs[i]) != SIS315_R_FREE ? 0 :
+				 i + 1 < SIS315_NR_REGS ? f->free_run[i + 1] + 1 : 1;
+
 	sdev->fam = f;
 	return 0;
-}
-
-u8 sis315_reg_class(struct sis315_device *sdev, u32 reg)
-{
-	if (!sdev->fam || reg & 3 || reg < SIS315_REG_FIRST ||
-	    reg > SIS315_REG_LAST)
-		return SIS315_R_DENY;
-	return sdev->fam->regs[(reg - SIS315_REG_FIRST) / 4];
 }

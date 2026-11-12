@@ -1,17 +1,74 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Command submission of the SiS 310 family render driver: buffer lookup
- * and placement, validation (sis315_parse.c), queue write and fences.
+ * and placement, validation into the queue (sis315_parse.c) and fences.
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
 #include <linux/dma-resv.h>
+#include <linux/log2.h>
 #include <linux/slab.h>
 
 #include <drm/drm_exec.h>
 
 #include "sis315_submit.h"
+
+/* ================================================================
+ * Per file submission buffers, grown on demand and kept for reuse
+ */
+
+struct sis315_file {
+	struct mutex lock;
+	u32 *cmds;
+	struct drm_sis315_submit_bo *ubos;
+	struct drm_sis315_reloc *relocs;
+	struct sis315_submit_bo *bos;
+	u32 cmds_cap, ubos_cap, relocs_cap, bos_cap;
+	struct sis315_submit s;
+};
+
+static int __sis315_grow(void **buf, u32 *cap, u32 n, size_t size)
+{
+	void *p;
+
+	if (n <= *cap)
+		return 0;
+	n = max_t(u32, roundup_pow_of_two(n), 16);
+	p = kvmalloc_array(n, size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	kvfree(*buf);
+	*buf = p;
+	*cap = n;
+	return 0;
+}
+
+#define sis315_grow(buf, cap, n) \
+	__sis315_grow((void **)&(buf), &(cap), n, sizeof(*(buf)))
+
+int sis315_submit_open(struct drm_file *file_priv)
+{
+	struct sis315_file *sf = kzalloc_obj(*sf);
+
+	if (!sf)
+		return -ENOMEM;
+	mutex_init(&sf->lock);
+	file_priv->driver_priv = sf;
+	return 0;
+}
+
+void sis315_submit_close(struct drm_file *file_priv)
+{
+	struct sis315_file *sf = file_priv->driver_priv;
+
+	kvfree(sf->cmds);
+	kvfree(sf->ubos);
+	kvfree(sf->relocs);
+	kvfree(sf->bos);
+	mutex_destroy(&sf->lock);
+	kfree(sf);
+}
 
 /* ================================================================
  * Submission
@@ -22,16 +79,14 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 {
 	struct ttm_operation_ctx ctx = { .interruptible = true };
 	struct sis315_device *sdev = to_sis315_device(dev);
+	struct sis315_file *sf = file_priv->driver_priv;
+	struct sis315_submit *s = &sf->s;
 	struct drm_sis315_submit *args = data;
-	struct drm_sis315_submit_bo *ubos = NULL;
-	struct drm_sis315_reloc *relocs = NULL;
-	struct sis315_submit *s;
-	struct sis315_fence *sfence = NULL;
+	struct sis315_fence *sfence;
 	struct dma_fence *fence;
 	struct drm_exec exec;
 	u32 max_submit = sdev->qsize / 4, ndw, i;
 	bool scratch = false;
-	u32 *cmds = NULL;
 	u64 seqno;
 	int ret;
 
@@ -45,59 +100,60 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 	}
 	ndw = args->cmds_size / 4;
 
-	s = kzalloc_obj(*s);
-	if (!s)
-		return -ENOMEM;
-	s->sdev = sdev;
-
 	sfence = sis315_fence_alloc();
-	cmds = kvmalloc_array(ndw, sizeof(u32), GFP_KERNEL);
-	/* 2D packets grow by less than twice, plus padding and the fence */
-	s->out = kvmalloc_array(2 * ndw + 8, sizeof(u32), GFP_KERNEL);
-	ubos = kvmalloc_array(args->nr_bos, sizeof(*ubos), GFP_KERNEL);
-	relocs = kvmalloc_array(args->nr_relocs, sizeof(*relocs), GFP_KERNEL);
-	s->bos = kvcalloc(args->nr_bos + 1, sizeof(*s->bos), GFP_KERNEL);
-	if (!sfence || !cmds || !s->out || !s->bos ||
-	    (args->nr_bos && !ubos) || (args->nr_relocs && !relocs)) {
-		ret = -ENOMEM;
-		goto out_free;
-	}
+	if (!sfence)
+		return -ENOMEM;
+	ret = mutex_lock_interruptible(&sf->lock);
+	if (ret)
+		goto out_fence;
 
-	if (copy_from_user(cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
-	    copy_from_user(ubos, u64_to_user_ptr(args->bos),
-			   (size_t)args->nr_bos * sizeof(*ubos)) ||
-	    copy_from_user(relocs, u64_to_user_ptr(args->relocs),
-			   (size_t)args->nr_relocs * sizeof(*relocs))) {
+	s->sdev = sdev;
+	s->nr_bos = 0;
+	ret = sis315_grow(sf->cmds, sf->cmds_cap, ndw) ?:
+	      sis315_grow(sf->ubos, sf->ubos_cap, args->nr_bos) ?:
+	      sis315_grow(sf->relocs, sf->relocs_cap, args->nr_relocs) ?:
+	      sis315_grow(sf->bos, sf->bos_cap, args->nr_bos + 1);
+	if (ret)
+		goto out_file;
+	s->bos = sf->bos;
+
+	if (copy_from_user(sf->cmds, u64_to_user_ptr(args->cmds), args->cmds_size) ||
+	    copy_from_user(sf->ubos, u64_to_user_ptr(args->bos),
+			   (size_t)args->nr_bos * sizeof(*sf->ubos)) ||
+	    copy_from_user(sf->relocs, u64_to_user_ptr(args->relocs),
+			   (size_t)args->nr_relocs * sizeof(*sf->relocs))) {
 		ret = -EFAULT;
-		goto out_free;
+		goto out_file;
 	}
 
 	for (i = 0; i < args->nr_relocs; i++) {
-		if (relocs[i].pad || relocs[i].dword >= ndw ||
-		    (i && relocs[i].dword <= relocs[i - 1].dword)) {
+		const struct drm_sis315_reloc *r = &sf->relocs[i];
+
+		if (r->pad || r->dword >= ndw || (i && r->dword <= r[-1].dword)) {
 			ret = SIS315_REJECT(s, "relocation %u", i);
-			goto out_free;
+			goto out_file;
 		}
-		scratch |= relocs[i].bo == SIS315_NO_BO;
+		scratch |= r->bo == SIS315_NO_BO;
 	}
-	s->relocs = relocs;
+	s->relocs = sf->relocs;
 	s->nr_relocs = args->nr_relocs;
 
 	for (i = 0; i < args->nr_bos; i++) {
+		const struct drm_sis315_submit_bo *ubo = &sf->ubos[i];
 		struct drm_gem_object *gem;
 
-		if (!ubos[i].flags || ubos[i].flags &
+		if (!ubo->flags || ubo->flags &
 		    ~(SIS315_SUBMIT_BO_READ | SIS315_SUBMIT_BO_WRITE)) {
-			ret = SIS315_REJECT(s, "bo %u flags 0x%x", i, ubos[i].flags);
+			ret = SIS315_REJECT(s, "bo %u flags 0x%x", i, ubo->flags);
 			goto out_put;
 		}
-		gem = drm_gem_object_lookup(file_priv, ubos[i].handle);
+		gem = drm_gem_object_lookup(file_priv, ubo->handle);
 		if (!gem) {
 			ret = -ENOENT;
 			goto out_put;
 		}
 		s->bos[s->nr_bos].bo = to_sis315_bo(gem);
-		s->bos[s->nr_bos].flags = ubos[i].flags;
+		s->bos[s->nr_bos].flags = ubo->flags;
 		s->nr_bos++;
 		if (to_sis315_bo(gem)->domain != SIS315_GEM_DOMAIN_VRAM) {
 			ret = SIS315_REJECT(s, "bo %u is a system memory bo", i);
@@ -116,12 +172,14 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_put;
 
-	if (sdev->reserve_lost || READ_ONCE(sdev->hung)) {
-		mutex_unlock(&sdev->submit_lock);
+	if (sdev->reserve_lost || READ_ONCE(sdev->hung))
 		ret = -EIO;
-		goto out_put;
-	}
-	ret = sis315_engine_ready(sdev);
+	else
+		ret = sis315_engine_ready(sdev);
+	/* Completion is polled, bound the submissions in flight */
+	if (!ret && sdev->seq_emitted - READ_ONCE(sdev->seq_retired) >= SIS315_MAX_INFLIGHT)
+		ret = sis315_seq_wait(sdev, sdev->seq_emitted - SIS315_MAX_INFLIGHT / 2,
+				      true, MAX_SCHEDULE_TIMEOUT);
 	if (ret) {
 		mutex_unlock(&sdev->submit_lock);
 		goto out_put;
@@ -153,24 +211,14 @@ int sis315_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s->nr_bos; i++)
 		s->bos[i].addr = sis315_bo_vram_offset(s->bos[i].bo);
 
-	sis315_parse_init(s, &sdev->hw);
-	ret = sis315_parse(s, cmds, ndw);
-	if (ret)
-		goto out_unlock;
-
-	/* Completion is polled, bound the submissions in flight */
-	if (sdev->seq_emitted - READ_ONCE(sdev->seq_retired) >= SIS315_MAX_INFLIGHT) {
-		ret = sis315_seq_wait(sdev, sdev->seq_emitted - SIS315_MAX_INFLIGHT / 2,
-				      true, MAX_SCHEDULE_TIMEOUT);
-		if (ret)
-			goto out_unlock;
-	}
-
+	/* Validated into the queue behind the write pointer, published at the end */
 	seqno = sdev->seq_emitted + 1;
-	s->out_pos = sis315_fence_dwords(sdev, s->out, s->out_pos, seqno);
-	ret = sis315_emit(sdev, s->out, s->out_pos);
+	sis315_parse_init(s, &sdev->hw);
+	sis315_queue_begin(sdev, &s->q);
+	ret = sis315_parse(s, sf->cmds, ndw) ?: sis315_parse_finish(s, seqno);
 	if (ret)
 		goto out_unlock;
+	sis315_queue_publish(sdev, &s->q);
 
 	sdev->hw = s->hw;
 	sfence->has_2d = s->has_2d;
@@ -201,13 +249,9 @@ out_unlock:
 out_put:
 	for (i = 0; i < s->nr_bos; i++)
 		drm_gem_object_put(&s->bos[i].bo->tbo.base);
-out_free:
+out_file:
+	mutex_unlock(&sf->lock);
+out_fence:
 	kfree(sfence);
-	kvfree(s->bos);
-	kvfree(s->out);
-	kvfree(relocs);
-	kvfree(ubos);
-	kvfree(cmds);
-	kfree(s);
 	return ret;
 }
