@@ -784,7 +784,10 @@ void lynx3d_regs_dump(struct lynx3d_device *ldev, struct drm_printer *p)
 		u16 first, last;
 	} ranges[] = {
 		{ 0x000, 0x044 }, { 0x094, 0x0fc }, { LYNX3D_VPR, LYNX3D_VPR + 0x10 },
-		{ LYNX3D_DMA_TABLE, LYNX3D_DMA_TOTAL },
+		{ LYNX3D_DMA_TABLE, LYNX3D_DMA_STATUS },
+		{ LYNX3D_MC_ICMD_BM, LYNX3D_MC_ICMD_BM + 0x10 },
+		{ LYNX3D_MC_IDCT_BM, LYNX3D_MC_IDCT_BM + 0x10 },
+		{ LYNX3D_MC_CORE, LYNX3D_MCR_PITCH_UV },
 	};
 	unsigned int i;
 	u32 r;

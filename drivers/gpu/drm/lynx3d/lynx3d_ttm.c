@@ -508,3 +508,95 @@ int lynx3d_gem_wait_ioctl(struct drm_device *dev, void *data,
 	drm_gem_object_put(gem);
 	return ret;
 }
+
+/* ================================================================
+ * GEM_PIN: VRAM bos for the display driver's video window
+ */
+
+struct lynx3d_pin {
+	struct list_head node;
+	struct drm_file *file;
+	struct lynx3d_bo *bo;		/* reference */
+};
+
+static void lynx3d_pin_drop(struct lynx3d_pin *pin)
+{
+	lynx3d_bo_put(pin->bo);
+	list_del(&pin->node);
+	kfree(pin);
+}
+
+int lynx3d_gem_pin_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv)
+{
+	struct ttm_operation_ctx ctx = { .interruptible = true };
+	struct lynx3d_device *ldev = to_lynx3d_device(dev);
+	struct drm_lynx3d_gem_pin *args = data;
+	struct drm_gem_object *gem;
+	struct lynx3d_pin *pin;
+	struct lynx3d_bo *bo;
+	int ret = 0;
+
+	if (args->flags & ~LYNX3D_GEM_PIN_UNPIN)
+		return -EINVAL;
+	gem = drm_gem_object_lookup(file_priv, args->handle);
+	if (!gem)
+		return -ENOENT;
+	bo = to_lynx3d_bo(gem);
+
+	mutex_lock(&ldev->submit_lock);
+	if (args->flags & LYNX3D_GEM_PIN_UNPIN) {
+		ret = -EINVAL;
+		list_for_each_entry(pin, &ldev->pins, node)
+			if (pin->file == file_priv && pin->bo == bo) {
+				lynx3d_pin_drop(pin);
+				ret = 0;
+				break;
+			}
+		goto out;
+	}
+	if (bo->domain != LYNX3D_GEM_DOMAIN_VRAM) {
+		ret = -EINVAL;
+		goto out;
+	}
+	pin = kzalloc_obj(*pin);
+	if (!pin) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = ttm_bo_reserve(&bo->tbo, true, false, NULL);
+	if (ret) {
+		kfree(pin);
+		goto out;
+	}
+	lynx3d_bo_placement(bo, LYNX3D_GEM_DOMAIN_VRAM);
+	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+	if (!ret) {
+		ttm_bo_pin(&bo->tbo);
+		args->offset = lynx3d_bo_vram_offset(bo);
+	}
+	ttm_bo_unreserve(&bo->tbo);
+	if (ret) {
+		kfree(pin);
+		goto out;
+	}
+	drm_gem_object_get(gem);
+	pin->bo = bo;
+	pin->file = file_priv;
+	list_add(&pin->node, &ldev->pins);
+out:
+	mutex_unlock(&ldev->submit_lock);
+	drm_gem_object_put(gem);
+	return ret;
+}
+
+void lynx3d_pin_file_close(struct lynx3d_device *ldev, struct drm_file *file_priv)
+{
+	struct lynx3d_pin *pin, *tmp;
+
+	mutex_lock(&ldev->submit_lock);
+	list_for_each_entry_safe(pin, tmp, &ldev->pins, node)
+		if (pin->file == file_priv)
+			lynx3d_pin_drop(pin);
+	mutex_unlock(&ldev->submit_lock);
+}

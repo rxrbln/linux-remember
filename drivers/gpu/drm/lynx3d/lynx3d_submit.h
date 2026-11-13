@@ -16,7 +16,8 @@
 struct lynx3d_submit_bo {
 	struct lynx3d_bo *bo;
 	u32 flags;
-	u32 addr;		/* video memory offset */
+	u32 addr;		/* video memory offset, 0 for system memory */
+	bool system;		/* staging bo: upload source only */
 };
 
 struct lynx3d_addr {
@@ -54,6 +55,15 @@ struct lynx3d_kop {
 	u32 sx, sy, dx, dy, w, h;
 	u32 value;
 	bool r2l;		/* blit from the bottom right corner */
+
+	/* LYNX3D_KPKT_UPLOAD: dst is the video memory address of dst_bo + dst_off */
+	struct lynx3d_bo *src_bo, *dst_bo;
+	u32 src_off, dst_off, size;
+	bool src_system;
+
+	/* LYNX3D_KPKT_MC: slot Y addresses (~0 unbound), stream positions */
+	u32 slot[LYNX3D_MC_SLOTS];
+	u32 icmd, nr_icmd, idct, nr_idct;	/* dword index in the stream, count */
 };
 
 struct lynx3d_submit {
@@ -129,6 +139,25 @@ static inline void lynx3d_flip_write(struct lynx3d_device *ldev, u32 addr8)
 		       ldev->regs + LYNX3D_VPR_START2);
 }
 
+/*
+ * Immediate data bytes of an MC instruction (MC-NOTES.md section 10): the
+ * coded blocks only, IH0 / IH1 the left / right half of hsize, all of it
+ * for the CbCr pairs of LHB; twice that without IM8.  0 without IMM or
+ * with IMM and no block.
+ */
+static inline u32 lynx3d_mc_imm_bytes(u16 a, u16 b)
+{
+	u32 hs = (b >> 9) & 0x1f, vs = (b >> 1) & 0x1f, w;
+
+	if (!(a & 0x8000) || !(a & 0x0400))
+		return 0;
+	if (a & 0x0040)
+		w = hs;
+	else
+		w = (a & 0x0020 ? hs / 2 : 0) + (a & 0x0010 ? hs / 2 : 0);
+	return w * vs * (a & 0x1000 ? 1 : 2);
+}
+
 				/* lynx3d_parse.c */
 void lynx3d_parse_init(struct lynx3d_submit *s, const struct lynx3d_hw_state *hw);
 int lynx3d_parse(struct lynx3d_submit *s, u32 *cmds, u32 ndw);
@@ -138,6 +167,14 @@ int lynx3d_kops_grow(struct lynx3d_submit *s);
 
 				/* lynx3d_exec.c */
 int lynx3d_exec(struct lynx3d_submit *s, const u32 *cmds, u32 ndw);
+
+				/* lynx3d_upload.c, lynx3d_mc.c, the host tests' own */
+int lynx3d_upload_cpu(struct lynx3d_submit *s, const struct lynx3d_kop *k);
+const void *lynx3d_upload_map(struct lynx3d_submit *s, const struct lynx3d_kop *k,
+			      void **cookie);
+void lynx3d_upload_unmap(void *cookie);
+int lynx3d_mc_dma(struct lynx3d_device *ldev, const u32 *icmd, u32 nr_icmd,
+		  const u32 *idct, u32 nr_idct);
 
 				/* lynx3d_flip.c, the host tests' own */
 int lynx3d_flip_prepare(struct lynx3d_device *ldev, struct lynx3d_flip_req *req);

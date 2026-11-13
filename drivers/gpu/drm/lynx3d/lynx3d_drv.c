@@ -39,6 +39,18 @@ static int dma = -1;
 module_param(dma, int, 0444);
 MODULE_PARM_DESC(dma, "0720 bus master DMA executor: -1 the vendor rule (default; off on PCI boards from rev 0xb1), 0 off, 1 on");
 
+static bool upload_dma;
+module_param(upload_dma, bool, 0444);
+MODULE_PARM_DESC(upload_dma, "Uploads by 2D host blit through the bus master, with the DMA executor (default off, untested)");
+
+static int mc = -1;
+module_param(mc, int, 0444);
+MODULE_PARM_DESC(mc, "Motion compensation: -1 the chip default (0720 on, 0820 off, OPEN there), 0 off, 1 on");
+
+static bool mc_dma;
+module_param(mc_dma, bool, 0444);
+MODULE_PARM_DESC(mc_dma, "Motion compensation through the ICMD / IDCT bus masters, with the DMA executor (default off, untested)");
+
 static unsigned int vram_kb;
 module_param(vram_kb, uint, 0444);
 MODULE_PARM_DESC(vram_kb, "Video memory size in KiB, 0: from the BIOS scratch register SR71 (default)");
@@ -89,6 +101,12 @@ static int lynx3d_getparam_ioctl(struct drm_device *dev, void *data,
 	case LYNX3D_PARAM_CAPS3D:
 		args->value = ldev->caps3d;
 		break;
+	case LYNX3D_PARAM_UPLOAD_DMA:
+		args->value = READ_ONCE(ldev->dma_active) && ldev->upload_dma;
+		break;
+	case LYNX3D_PARAM_MC:
+		args->value = ldev->mc;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -105,6 +123,7 @@ static const struct drm_ioctl_desc lynx3d_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(LYNX3D_FB_RESERVE, lynx3d_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(LYNX3D_ENGINE, lynx3d_engine_ioctl, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(LYNX3D_SCANOUT, lynx3d_scanout_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LYNX3D_GEM_PIN, lynx3d_gem_pin_ioctl, DRM_MASTER),
 };
 
 static int lynx3d_open(struct drm_device *dev, struct drm_file *file_priv)
@@ -117,6 +136,7 @@ static void lynx3d_postclose(struct drm_device *dev, struct drm_file *file_priv)
 	struct lynx3d_device *ldev = to_lynx3d_device(dev);
 
 	lynx3d_engine_file_close(ldev, file_priv);
+	lynx3d_pin_file_close(ldev, file_priv);
 	lynx3d_flip_file_close(ldev, file_priv);
 	lynx3d_reserve_file_close(ldev, file_priv);
 	lynx3d_submit_close(file_priv);
@@ -470,6 +490,7 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	spin_lock_init(&ldev->vga_lock);
 	init_waitqueue_head(&ldev->engine_queue);
 	INIT_LIST_HEAD(&ldev->debugfs_node);
+	INIT_LIST_HEAD(&ldev->pins);
 	ldev->recover_auto = recover;
 
 	/* One BAR: video memory and the register window (chip table) */
@@ -496,11 +517,15 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	if (ret)
 		return ret;
 	ldev->tex2 = tex2 && chip->tex2;
+	ldev->mc = mc < 0 ? chip->mc : mc > 0;
 	if (dma > 0 || (dma < 0 && ldev->dma_vendor)) {
 		ret = lynx3d_dma_enable(ldev, true);
 		if (ret)
 			drm_warn(dev, "no bus master DMA (%d), PIO executor\n", ret);
 	}
+	ldev->upload_dma = upload_dma;
+	if (mc_dma && lynx3d_mmio_alive(ldev))
+		lynx3d_mc_dma_enable(ldev, true);
 	/* Write combining for buffer mappings, an MTRR without PAT */
 	if (devm_arch_io_reserve_memtype_wc(&pdev->dev, ldev->fb_base, ldev->vram_size) ||
 	    devm_arch_phys_wc_add(&pdev->dev, ldev->fb_base, ldev->vram_size) < 0)
@@ -541,8 +566,11 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		 (u64)ldev->vram_size >> 10, &ldev->fb_base,
 		 lynx3d_mmio_alive(ldev) ? "registers decoded" :
 					   "registers not decoded until the X driver sets a mode");
-	drm_info(dev, "%s executor (vendor: %s)%s\n", ldev->dma_active ? "bus master DMA" : "PIO",
-		 ldev->dma_vendor ? "DMA" : "PIO", ldev->tex2 ? ", texture 2 accepted" : "");
+	drm_info(dev, "%s executor (vendor: %s)%s%s%s%s\n",
+		 ldev->dma_active ? "bus master DMA" : "PIO",
+		 ldev->dma_vendor ? "DMA" : "PIO", ldev->tex2 ? ", texture 2 accepted" : "",
+		 ldev->upload_dma && ldev->dma_active ? ", uploads by DMA" : "",
+		 ldev->mc ? ", motion compensation" : "", ldev->mc_dma ? " by DMA" : "");
 	return 0;
 
 err_reserve:

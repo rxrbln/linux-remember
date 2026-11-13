@@ -158,9 +158,11 @@ int lynx3d_submit_ioctl(struct drm_device *dev, void *data,
 		}
 		s->bos[s->nr_bos].bo = to_lynx3d_bo(gem);
 		s->bos[s->nr_bos].flags = ubo->flags;
+		/* staging memory: only an upload source, read */
+		s->bos[s->nr_bos].system = to_lynx3d_bo(gem)->domain != LYNX3D_GEM_DOMAIN_VRAM;
 		s->nr_bos++;
-		if (to_lynx3d_bo(gem)->domain != LYNX3D_GEM_DOMAIN_VRAM) {
-			ret = LYNX3D_REJECT(s, "bo %u is a system memory bo", i);
+		if (s->bos[s->nr_bos - 1].system && ubo->flags != LYNX3D_SUBMIT_BO_READ) {
+			ret = LYNX3D_REJECT(s, "system memory bo %u not read only", i);
 			goto out_put;
 		}
 	}
@@ -204,7 +206,8 @@ int lynx3d_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s->nr_bos; i++) {
 		struct lynx3d_bo *bo = s->bos[i].bo;
 
-		lynx3d_bo_placement(bo, LYNX3D_GEM_DOMAIN_VRAM);
+		lynx3d_bo_placement(bo, s->bos[i].system ? LYNX3D_GEM_DOMAIN_SYSTEM :
+					LYNX3D_GEM_DOMAIN_VRAM);
 		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 		if (ret) {
 			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
@@ -214,7 +217,7 @@ int lynx3d_submit_ioctl(struct drm_device *dev, void *data,
 	}
 	/* Reserved buffers are not evicted by the validation of later ones */
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].addr = lynx3d_bo_vram_offset(s->bos[i].bo);
+		s->bos[i].addr = s->bos[i].system ? 0 : lynx3d_bo_vram_offset(s->bos[i].bo);
 
 	/* The whole stream is validated before the first register write */
 	lynx3d_parse_init(s, &ldev->hw);

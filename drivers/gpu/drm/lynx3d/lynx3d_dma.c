@@ -139,6 +139,7 @@ void lynx3d_dma_stop(struct lynx3d_device *ldev)
 	WRITE_ONCE(ldev->dma_status, NULL);
 	WRITE_ONCE(ldev->dma_active, false);
 	ldev->dma_setup = false;
+	ldev->mc_dma = false;
 	drm_warn(&ldev->drm, "DMA off, PIO executor\n");
 }
 

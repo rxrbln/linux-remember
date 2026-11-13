@@ -68,7 +68,8 @@ struct lynx3d_chip {
 	u8 mclk[4][2];		/* SR6A / SR6B of the 3D MCLK per SR83 [1:0] */
 	u8 mclk_b0[2];		/* SR83 0 on revisions <= 0xb0 */
 	bool burst_3d_off;	/* 0820: SR17 bit 5 off while 3D runs */
-	bool dma_capable;	/* vendor bus master path (0720), LYNX3D_PARAM_DMA later */
+	bool dma_capable;	/* vendor bus master path (0720) */
+	bool mc;		/* motion compensation by default (0820: OPEN, parameter mc) */
 	u32 flip_pending;	/* VPR0C bit set by a flip, cleared at the latch */
 	u32 flip_addr_mask;	/* VPR0C address field, 64 bit units */
 	bool tex2;		/* texture 2 may be enabled (module parameter tex2), DOC: not on the SM722 */
@@ -88,6 +89,7 @@ struct lynx3d_hw_state {
 
 struct lynx3d_flip;
 struct lynx3d_dma;
+struct lynx3d_mc_dma;
 
 struct lynx3d_device {
 	struct drm_device drm;
@@ -106,6 +108,11 @@ struct lynx3d_device {
 	u32 caps3d;			/* LYNX3D_CAPS3D_* quirk word */
 	bool tex2;			/* LYNX3D_PARAM_TEX2 */
 	bool dma_active;		/* LYNX3D_PARAM_DMA: bus master executor */
+	bool upload_dma;		/* uploads by host blit DMA (module parameter) */
+	bool mc;			/* LYNX3D_PARAM_MC */
+	bool mc_dma;			/* MC through the ICMD / IDCT bus masters */
+	struct lynx3d_mc_dma *mcd;	/* their buffers, lynx3d_mc.c */
+	struct list_head pins;		/* GEM_PIN, submit_lock */
 	bool dma_setup;			/* 0x3014 / DPRFC programmed */
 	u32 *dma_status;		/* completion dword, NULL without DMA */
 	struct lynx3d_dma *dma;		/* buffers, lynx3d_dma.c */
@@ -204,7 +211,7 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
  */
 
 /* Register window from chip->reg_offset (lynx3d.h, smi_driver.c SMI_MapMmio) */
-#define LYNX3D_REGS_SIZE	0x4000
+#define LYNX3D_REGS_SIZE	0x5000	/* up to the IDCT data port */
 #define LYNX3D_VPR		0x0800
 #define LYNX3D_VGA_PORTS	0x3c0
 #define LYNX3D_VGA_SIZE		0x20
@@ -336,6 +343,26 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 #	define LYNX3D_GO_HW_PERSP_OFF	0x80
 #	define LYNX3D_GO_HW_TWO_TEX	0x40
 #define LYNX3D_VTX_REG(vs, off)	(LYNX3D_VTX_BASE + LYNX3D_VTX_STRIDE * (vs) + (off))
+
+/* Motion compensation (MC-NOTES.md section 2) */
+#define LYNX3D_MC_ICMD_BM	0x1800	/* ICMD bus master: +0 table, +4 status, +8, +c count */
+#define LYNX3D_MC_IDCT_BM	0x2000
+#define LYNX3D_MC_BM_TABLE	0x00
+#define LYNX3D_MC_BM_STATUS	0x04	/* & 0x3ffff == 0x3ffff when done (vendor) */
+#define LYNX3D_MC_BM_BLOCK	0x08
+#define LYNX3D_MC_BM_COUNT	0x0c	/* 0x80000000 | (bytes / 8 - 1) */
+#define LYNX3D_MC_CORE		0x3800
+#define LYNX3D_MCR_ENABLE	(LYNX3D_MC_CORE + 0x00)
+#define LYNX3D_MCR_Y(s)		(LYNX3D_MC_CORE + 0x04 + 4 * (s))
+#define LYNX3D_MCR_UV(s)	(LYNX3D_MC_CORE + 0x14 + 4 * (s))
+#define LYNX3D_MCR_PITCH_Y	(LYNX3D_MC_CORE + 0x24)
+#define LYNX3D_MCR_PITCH_UV	(LYNX3D_MC_CORE + 0x28)
+#define LYNX3D_MC_ICMD_PORT	0x4000
+#define LYNX3D_MC_IDCT_PORT	0x4800
+#define LYNX3D_MC_PORT_DW	512	/* 2 KB windows */
+#define LYNX3D_MC_END		0x20008000	/* vendor batch end store */
+#define LYNX3D_SR_DRAM		0x60	/* bit 1 around 0720 rev >= 0xb1 16 MB MC DMA */
+#	define LYNX3D_SR60_REFRESH	0x02
 
 /* Video processor */
 #define LYNX3D_VPR_START	(LYNX3D_VPR + 0x0c)	/* VPR0C, 64 bit units */
@@ -471,6 +498,9 @@ int lynx3d_dma_kick(struct lynx3d_device *ldev, u32 ndw);
 u32 *lynx3d_dma_buffer(struct lynx3d_device *ldev);
 void lynx3d_dma_flip(struct lynx3d_device *ldev);
 
+				/* lynx3d_mc.c */
+int lynx3d_mc_dma_enable(struct lynx3d_device *ldev, bool on);
+
 				/* lynx3d_ttm.c */
 int lynx3d_ttm_init(struct lynx3d_device *ldev);
 void lynx3d_ttm_fini(struct lynx3d_device *ldev);
@@ -493,6 +523,9 @@ void lynx3d_reserve_release(struct lynx3d_device *ldev);
 void lynx3d_reserve_file_close(struct lynx3d_device *ldev,
 			       struct drm_file *file_priv);
 u64 lynx3d_vram_avail(struct lynx3d_device *ldev);
+int lynx3d_gem_pin_ioctl(struct drm_device *dev, void *data,
+			 struct drm_file *file_priv);
+void lynx3d_pin_file_close(struct lynx3d_device *ldev, struct drm_file *file_priv);
 
 				/* lynx3d_flip.c */
 int lynx3d_flip_init(struct lynx3d_device *ldev);

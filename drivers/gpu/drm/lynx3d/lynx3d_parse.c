@@ -108,6 +108,8 @@ static int lynx3d_reloc(struct lynx3d_submit *s, u32 idx, u32 shift, u32 mask,
 	}
 	sbo = &s->bos[bo];
 	addr = sbo->addr + r->offset;
+	if (sbo->system)
+		return LYNX3D_REJECT(s, "dword %u: bo %u in system memory", idx, bo);
 	if (r->offset >= sbo->bo->tbo.base.size || addr & ((1u << shift) - 1) ||
 	    (addr >> shift) & ~mask)
 		return LYNX3D_REJECT(s, "dword %u: bo %u offset 0x%x", idx, bo,
@@ -577,8 +579,9 @@ static int lynx3d_check_2d(struct lynx3d_submit *s, u32 bo, u32 offset,
 	if (bo >= s->nr_user)
 		return LYNX3D_REJECT(s, "2D bo index %u of %u", bo, s->nr_user);
 	sbo = &s->bos[bo];
-	if ((sbo->flags & flags) != flags)
-		return LYNX3D_REJECT(s, "2D bo %u flags 0x%x", bo, sbo->flags);
+	if ((sbo->flags & flags) != flags || sbo->system)
+		return LYNX3D_REJECT(s, "2D bo %u flags 0x%x%s", bo, sbo->flags,
+				     sbo->system ? ", system memory" : "");
 	if ((cpp != 1 && cpp != 2 && cpp != 4) || !pitch || pitch % cpp ||
 	    pitch / cpp > LYNX3D_2D_MAX_DIM || offset % 16 || !w || !h ||
 	    w > LYNX3D_2D_MAX_DIM || h > LYNX3D_2D_MAX_DIM ||
@@ -727,7 +730,7 @@ static int lynx3d_kpkt_flip(struct lynx3d_submit *s, const u32 *data)
 				     f->bo, f->offset, f->pitch, f->height, f->flags);
 	sbo = &s->bos[f->bo];
 	addr = sbo->addr + f->offset;
-	if (!(sbo->flags & LYNX3D_SUBMIT_BO_READ) ||
+	if (!(sbo->flags & LYNX3D_SUBMIT_BO_READ) || sbo->system ||
 	    (u64)f->offset + (u64)f->pitch * f->height > sbo->bo->tbo.base.size ||
 	    addr % 16 || (addr >> 3) & ~s->ldev->chip->flip_addr_mask)
 		return LYNX3D_REJECT(s, "flip image outside bo %u", f->bo);
@@ -744,7 +747,230 @@ static int lynx3d_kpkt_flip(struct lynx3d_submit *s, const u32 *data)
 	return ret;
 }
 
-static int lynx3d_kpkt(struct lynx3d_submit *s, u32 hdr, const u32 *data)
+/* ================================================================
+ * Upload
+ */
+
+static int lynx3d_kpkt_upload(struct lynx3d_submit *s, const u32 *data)
+{
+	const struct drm_lynx3d_kpkt_upload *u = (const void *)data;
+	struct lynx3d_submit_bo *src, *dst;
+	struct lynx3d_kop *k;
+	int ret;
+
+	if (u->pad || u->src_bo >= s->nr_user || u->dst_bo >= s->nr_user ||
+	    u->src_offset % 16 || u->dst_offset % 16 || !u->size || u->size % 16)
+		return LYNX3D_REJECT(s, "upload bo %u + 0x%x -> bo %u + 0x%x, 0x%x bytes",
+				     u->src_bo, u->src_offset, u->dst_bo, u->dst_offset,
+				     u->size);
+	src = &s->bos[u->src_bo];
+	dst = &s->bos[u->dst_bo];
+	if (!(src->flags & LYNX3D_SUBMIT_BO_READ) ||
+	    !(dst->flags & LYNX3D_SUBMIT_BO_WRITE) || dst->system ||
+	    (u64)u->src_offset + u->size > src->bo->tbo.base.size ||
+	    (u64)u->dst_offset + u->size > dst->bo->tbo.base.size ||
+	    (src->bo == dst->bo && u->src_offset < u->dst_offset + u->size &&
+	     u->dst_offset < u->src_offset + u->size))
+		return LYNX3D_REJECT(s, "upload bo %u -> bo %u: flags, bounds or overlap",
+				     u->src_bo, u->dst_bo);
+	ret = lynx3d_split_check(s, "upload", (u64)dst->addr + u->dst_offset,
+				 (u64)dst->addr + u->dst_offset + u->size);
+	if (ret)
+		return ret;
+
+	k = lynx3d_kop_add(s, LYNX3D_KPKT_UPLOAD);
+	if (!k)
+		return -ENOMEM;
+	k->src_bo = src->bo;
+	k->dst_bo = dst->bo;
+	k->src_off = u->src_offset;
+	k->dst_off = u->dst_offset;
+	k->dst = dst->addr + u->dst_offset;
+	k->size = u->size;
+	k->src_system = src->system;
+	return 0;
+}
+
+/* ================================================================
+ * Motion compensation (MC-NOTES.md section 3)
+ */
+
+#define LYNX3D_MC_A_MC		0x8000
+#define LYNX3D_MC_A_RSVD	0x4000
+#define LYNX3D_MC_A_ISL		0x2000
+#define LYNX3D_MC_A_IM8		0x1000
+#define LYNX3D_MC_A_MRD		0x0800
+#define LYNX3D_MC_A_IMM		0x0400
+#define LYNX3D_MC_A_MWR		0x0100
+#define LYNX3D_MC_B_RSVD	0xc0c0
+#define LYNX3D_MC_B_HSIZE(b)	(((b) >> 9) & 0x1f)
+#define LYNX3D_MC_B_HHP		0x0100
+#define LYNX3D_MC_B_VSIZE(b)	(((b) >> 1) & 0x1f)
+#define LYNX3D_MC_B_VHP		0x0001
+#define LYNX3D_MC_FLUSH_B	0x2000
+#define LYNX3D_MC_ADDR_RSVD	0xe000	/* D / F words */
+#define LYNX3D_MC_STEP2		0x1000	/* RVS / WVS */
+#define LYNX3D_MC_PLANE_Y	0
+#define LYNX3D_MC_PLANE_CBCR	3
+
+struct lynx3d_mc_check {
+	const struct drm_lynx3d_kpkt_mc *m;
+	u32 bound;		/* slots with a picture */
+	u32 rd, wr;		/* slots readable / writable */
+};
+
+/* C / D or E / F: a rectangle of w pels and h lines in a bound slot's plane */
+static int lynx3d_mc_rect(struct lynx3d_submit *s, const struct lynx3d_mc_check *c,
+			  u16 cw, u16 dw, u32 w, u32 h, bool write)
+{
+	u32 slot = cw >> 14, plane = (cw >> 12) & 3, x = cw & 0xfff, y = dw & 0xfff;
+	u32 step = dw & LYNX3D_MC_STEP2 ? 2 : 1, pw = c->m->width, ph = c->m->height;
+
+	if (dw & LYNX3D_MC_ADDR_RSVD)
+		return LYNX3D_REJECT(s, "MC address word 0x%04x", dw);
+	if (!((write ? c->wr : c->rd) & 1u << slot))
+		return LYNX3D_REJECT(s, "MC %s slot %u (0x%04x 0x%04x) not bound for it",
+				     write ? "write" : "read", slot, cw, dw);
+	if (plane == LYNX3D_MC_PLANE_CBCR) {
+		/* x in Cb / Cr pairs, width bytes per line, half the lines */
+		x *= 2;
+		ph /= 2;
+	} else if (plane != LYNX3D_MC_PLANE_Y) {
+		return LYNX3D_REJECT(s, "MC plane %u (no Cb / Cr slot registers)", plane);
+	}
+	if (x + w > pw || y + (h - 1) * step >= ph)
+		return LYNX3D_REJECT(s, "MC rectangle %ux%u at %u,%u step %u outside %ux%u",
+				     w, h, x, y, step, pw, ph);
+	return 0;
+}
+
+/* The instruction words; idct_bytes the immediate data they take */
+static int lynx3d_mc_icmd(struct lynx3d_submit *s, const struct lynx3d_mc_check *c,
+			  const u32 *dw, u32 ndw, u64 *idct_bytes)
+{
+	u32 nw = 2 * ndw, i = 0, hs, vs, need;
+	u16 a, b;
+	int ret;
+
+#define W(n)	((u16)(dw[(n) / 2] >> ((n) % 2 * 16)))
+	*idct_bytes = 0;
+	while (i < nw) {
+		if (nw - i < 2)
+			return LYNX3D_REJECT(s, "MC instruction truncated at word %u", i);
+		a = W(i);
+		b = W(i + 1);
+		if (!(a & LYNX3D_MC_A_MC)) {
+			if (a || b != LYNX3D_MC_FLUSH_B)
+				return LYNX3D_REJECT(s, "MC controller command 0x%04x 0x%04x", a, b);
+			i += 2;
+			continue;
+		}
+		hs = LYNX3D_MC_B_HSIZE(b);
+		vs = LYNX3D_MC_B_VSIZE(b);
+		if (a & (LYNX3D_MC_A_RSVD | LYNX3D_MC_A_ISL) || b & LYNX3D_MC_B_RSVD)
+			return LYNX3D_REJECT(s, "MC instruction 0x%04x 0x%04x", a, b);
+		if (a & (LYNX3D_MC_A_MRD | LYNX3D_MC_A_MWR) ?
+		    (hs != 8 && hs != 16) || (vs != 4 && vs != 8) : hs > 16 || vs > 8)
+			return LYNX3D_REJECT(s, "MC rectangle %ux%u (0x%04x 0x%04x)", hs, vs, a, b);
+		need = 2 + (a & LYNX3D_MC_A_MRD ? 2 : 0) + (a & LYNX3D_MC_A_MWR ? 2 : 0);
+		if (nw - i < need)
+			return LYNX3D_REJECT(s, "MC instruction truncated at word %u", i);
+		i += 2;
+		if (a & LYNX3D_MC_A_MRD) {
+			/* half pel reads take one more pel / line */
+			ret = lynx3d_mc_rect(s, c, W(i), W(i + 1),
+					     hs + (b & LYNX3D_MC_B_HHP ?
+						   (((W(i) >> 12) & 3) == LYNX3D_MC_PLANE_CBCR ? 2 : 1) : 0),
+					     vs + (b & LYNX3D_MC_B_VHP ? 1 : 0), false);
+			if (ret)
+				return ret;
+			i += 2;
+		}
+		if (a & LYNX3D_MC_A_MWR) {
+			ret = lynx3d_mc_rect(s, c, W(i), W(i + 1), hs, vs, true);
+			if (ret)
+				return ret;
+			i += 2;
+		}
+		/* immediate data of the coded blocks, in whole 64 bit units */
+		if (a & LYNX3D_MC_A_IMM) {
+			need = lynx3d_mc_imm_bytes(a, b);
+			if (!need || need % 8)
+				return LYNX3D_REJECT(s, "MC immediate data of %u bytes", need);
+			*idct_bytes += need;
+		}
+	}
+#undef W
+	return 0;
+}
+
+static int lynx3d_kpkt_mc(struct lynx3d_submit *s, const u32 *data, u32 ndw, u32 pos)
+{
+	const struct drm_lynx3d_kpkt_mc *m = (const void *)data;
+	const u32 hdr_dw = sizeof(*m) / 4;
+	struct lynx3d_mc_check c = { .m = m };
+	struct lynx3d_kop *k;
+	u64 idct_bytes, end;
+	u32 i, addr;
+	int ret;
+
+	if (!s->ldev->mc)
+		return LYNX3D_REJECT(s, "no motion compensation (LYNX3D_PARAM_MC 0)");
+	if (ndw < hdr_dw || m->flags || (u64)hdr_dw + m->nr_icmd + m->nr_idct != ndw ||
+	    !m->pitch || m->pitch % 16 || m->pitch >> 4 > 0x1ff || m->width < 2 ||
+	    m->width % 2 || m->width > m->pitch || m->width > 4096 || !m->height ||
+	    m->height % 2 || m->height > 4096)
+		return LYNX3D_REJECT(s, "MC packet: %u dwords, pitch %u, %ux%u, %u + %u data",
+				     ndw, m->pitch, m->width, m->height, m->nr_icmd, m->nr_idct);
+
+	k = lynx3d_kop_add(s, LYNX3D_KPKT_MC);
+	if (!k)
+		return -ENOMEM;
+	for (i = 0; i < LYNX3D_MC_SLOTS; i++) {
+		const struct drm_lynx3d_mc_slot *sl = &m->slot[i];
+		struct lynx3d_submit_bo *sbo;
+
+		k->slot[i] = ~0u;
+		if (sl->bo == LYNX3D_NO_BO)
+			continue;
+		if (sl->bo >= s->nr_user)
+			return LYNX3D_REJECT(s, "MC slot %u bo %u of %u", i, sl->bo, s->nr_user);
+		sbo = &s->bos[sl->bo];
+		addr = sbo->addr + sl->offset;
+		/* Y pitch x height, then CbCr pitch x height / 2 */
+		end = (u64)sl->offset + (u64)m->pitch * m->height * 3 / 2;
+		if (sbo->system || sl->offset % 8 || end > sbo->bo->tbo.base.size ||
+		    sbo->addr + end > LYNX3D_2D_MAX_BASE)
+			return LYNX3D_REJECT(s, "MC slot %u: bo %u offset 0x%x", i, sl->bo,
+					     sl->offset);
+		ret = lynx3d_split_check(s, "MC picture", addr, sbo->addr + end);
+		if (ret)
+			return ret;
+		c.bound |= 1u << i;
+		if (sbo->flags & LYNX3D_SUBMIT_BO_READ)
+			c.rd |= 1u << i;
+		if (sbo->flags & LYNX3D_SUBMIT_BO_WRITE)
+			c.wr |= 1u << i;
+		k->slot[i] = addr;
+	}
+	ret = lynx3d_mc_icmd(s, &c, data + hdr_dw, m->nr_icmd, &idct_bytes);
+	if (ret)
+		return ret;
+	if (idct_bytes != (u64)m->nr_idct * 4)
+		return LYNX3D_REJECT(s, "MC immediate data: instructions take %llu bytes, %u given",
+				     idct_bytes, m->nr_idct * 4);
+
+	k->dst_pitch = m->pitch;
+	k->w = m->width;
+	k->h = m->height;
+	k->icmd = pos + 1 + hdr_dw;
+	k->nr_icmd = m->nr_icmd;
+	k->idct = k->icmd + m->nr_icmd;
+	k->nr_idct = m->nr_idct;
+	return 0;
+}
+
+static int lynx3d_kpkt(struct lynx3d_submit *s, u32 hdr, const u32 *data, u32 pos)
 {
 	u32 type = LYNX3D_KPKT_TYPE(hdr), ndw = LYNX3D_KPKT_NDW(hdr);
 
@@ -761,6 +987,12 @@ static int lynx3d_kpkt(struct lynx3d_submit *s, u32 hdr, const u32 *data)
 		if (ndw != sizeof(struct drm_lynx3d_kpkt_flip) / 4)
 			break;
 		return lynx3d_kpkt_flip(s, data);
+	case LYNX3D_KPKT_UPLOAD:
+		if (ndw != sizeof(struct drm_lynx3d_kpkt_upload) / 4)
+			break;
+		return lynx3d_kpkt_upload(s, data);
+	case LYNX3D_KPKT_MC:
+		return lynx3d_kpkt_mc(s, data, ndw, pos);
 	}
 	return LYNX3D_REJECT(s, "kernel packet 0x%08x", hdr);
 }
@@ -817,7 +1049,7 @@ int lynx3d_parse(struct lynx3d_submit *s, u32 *cmds, u32 ndw)
 			n = LYNX3D_KPKT_NDW(hdr);
 			if (hdr & 0x0f000000 || n > avail)
 				return LYNX3D_REJECT(s, "kernel packet 0x%08x at %u", hdr, pos);
-			ret = lynx3d_kpkt(s, hdr, &cmds[pos + 1]);
+			ret = lynx3d_kpkt(s, hdr, &cmds[pos + 1], pos);
 			break;
 		default:
 			return LYNX3D_REJECT(s, "packet 0x%08x at %u", hdr, pos);

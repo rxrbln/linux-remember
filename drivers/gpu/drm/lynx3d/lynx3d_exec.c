@@ -260,8 +260,81 @@ static int lynx3d_exec_blit(struct lynx3d_pio *p, const struct lynx3d_kop *k)
 	return 0;
 }
 
+/* ================================================================
+ * Motion compensation by register writes (MC-NOTES.md sections 2, 5)
+ */
+
+/* MCR00 = 0, the bound slots' Y / CbCr starts, the pitches, MCR00 = 1 */
+static void lynx3d_mc_setup(struct lynx3d_pio *p, const struct lynx3d_kop *k)
+{
+	u32 i, uv = k->dst_pitch * k->h;
+
+	lynx3d_pio_write(p, LYNX3D_MCR_ENABLE, 0);
+	for (i = 0; i < LYNX3D_MC_SLOTS; i++) {
+		if (k->slot[i] == ~0u)
+			continue;
+		lynx3d_pio_write(p, LYNX3D_MCR_Y(i), k->slot[i] >> 3);
+		lynx3d_pio_write(p, LYNX3D_MCR_UV(i), (k->slot[i] + uv) >> 3);
+	}
+	lynx3d_pio_write(p, LYNX3D_MCR_PITCH_Y, k->dst_pitch >> 4);
+	lynx3d_pio_write(p, LYNX3D_MCR_PITCH_UV, k->dst_pitch >> 4);
+	lynx3d_pio_write(p, LYNX3D_MCR_ENABLE, 1);
+}
+
+/*
+ * The data ports from their base, wrapping in the 2 KB windows (INFERRED:
+ * one FIFO behind each window): per instruction its covered ICMD dwords,
+ * then its immediate data, so no FIFO waits on data not yet sent; the
+ * vendor end store closes the batch
+ */
+static void lynx3d_mc_pio(struct lynx3d_pio *p, const struct lynx3d_kop *k,
+			  const u32 *cmds)
+{
+	const u32 *ic = cmds + k->icmd, *id = cmds + k->idct;
+	u32 nw = 2 * k->nr_icmd, i = 0, iw = 0, dd = 0, n;
+	u16 a, b;
+
+#define W(x)	((u16)(ic[(x) / 2] >> ((x) % 2 * 16)))
+	while (i < nw) {
+		a = W(i);
+		b = W(i + 1);
+		i += 2;
+		if (a & 0x8000)
+			i += (a & 0x0800 ? 2 : 0) + (a & 0x0100 ? 2 : 0);
+		for (; iw < i / 2; iw++)
+			lynx3d_pio_write(p, LYNX3D_MC_ICMD_PORT + 4 * (iw % LYNX3D_MC_PORT_DW),
+					 ic[iw]);
+		n = lynx3d_mc_imm_bytes(a, b) / 4;
+		for (; n; n--, dd++)
+			lynx3d_pio_write(p, LYNX3D_MC_IDCT_PORT + 4 * (dd % LYNX3D_MC_PORT_DW),
+					 id[dd]);
+	}
+#undef W
+	lynx3d_pio_write(p, LYNX3D_MC_ICMD_PORT + 4 * (iw % LYNX3D_MC_PORT_DW), LYNX3D_MC_END);
+}
+
+static int lynx3d_exec_mc(struct lynx3d_pio *p, const struct lynx3d_kop *k,
+			  const u32 *cmds)
+{
+	struct lynx3d_device *ldev = p->ldev;
+	int ret;
+
+	/* the vendor's 2D / video idle before a batch, 3D work drained too */
+	p->in_state = false;
+	ret = lynx3d_pio_idle(p) ?: lynx3d_wait_2d_idle(ldev);
+	if (ret)
+		return ret;
+	lynx3d_mc_setup(p, k);
+	if (ldev->mc_dma)
+		return lynx3d_mc_dma(ldev, cmds + k->icmd, k->nr_icmd, cmds + k->idct,
+				     k->nr_idct);
+	lynx3d_mc_pio(p, k, cmds);
+	p->busy_2d = true;
+	return 0;
+}
+
 static int lynx3d_exec_kop(struct lynx3d_pio *p, struct lynx3d_submit *s,
-			   const struct lynx3d_kop *k)
+			   const struct lynx3d_kop *k, const u32 *cmds)
 {
 	int ret;
 
@@ -282,6 +355,13 @@ static int lynx3d_exec_kop(struct lynx3d_pio *p, struct lynx3d_submit *s,
 			return ret;
 		lynx3d_dma_flip(p->ldev);
 		return lynx3d_flip_execute(p->ldev, &s->flip);
+	case LYNX3D_KPKT_UPLOAD:
+		/* earlier work may still read the destination */
+		p->in_state = false;
+		ret = lynx3d_pio_idle(p);
+		return ret ?: lynx3d_upload_cpu(s, k);
+	case LYNX3D_KPKT_MC:
+		return lynx3d_exec_mc(p, k, cmds);
 	}
 	return -EINVAL;
 }
@@ -345,6 +425,96 @@ static int lynx3d_dmab_put(struct lynx3d_dmab *b, u32 hdr, const u32 *data, u32 
 	return 0;
 }
 
+/*
+ * Upload by DMA (D3D-NOTES.md section 8, INFERRED): per 4 KB block one 2D
+ * host blit write of one 32 bit line (the SMI_SetupForImageWrite /
+ * ImageWriteRect registers, start last) and its host blit data packet
+ * filling the block exactly: the data packet has no length field, so its
+ * end is the blit's size and the block's end at once.  The staging bytes
+ * are copied into the DMA buffer; the last block of a buffer is left for
+ * its end mask; drained before later packets read the destination.
+ * Destinations below the 2D engine's 8 MB, staging sources only.
+ */
+#define LYNX3D_HBLT_DATA	0x80000000	/* host blit write data mask */
+#define LYNX3D_2D_HOSTBLT_WRITE	0x00080000
+#define LYNX3D_HBLT_REGS_DW	23	/* the register packets below */
+#define LYNX3D_HBLT_DW		(LYNX3D_DMA_BLOCK_DW - LYNX3D_HBLT_REGS_DW - 1)
+
+static bool lynx3d_upload_by_dma(struct lynx3d_device *ldev, const struct lynx3d_kop *k)
+{
+	return k->type == LYNX3D_KPKT_UPLOAD && ldev->upload_dma && k->src_system &&
+	       k->dst + k->size <= LYNX3D_2D_MAX_BASE;
+}
+
+static int lynx3d_dmab_reg(struct lynx3d_dmab *b, u32 reg, u32 val)
+{
+	return lynx3d_dmab_put(b, LYNX3D_REGS(reg, 1), &val, 1);
+}
+
+/* A fresh block, not the buffer's last one */
+static int lynx3d_dmab_block(struct lynx3d_dmab *b)
+{
+	const u32 last = LYNX3D_DMA_BUF_SIZE / 4 - LYNX3D_DMA_BLOCK_DW;
+
+	if (b->pos % LYNX3D_DMA_BLOCK_DW) {
+		b->buf[b->pos] = LYNX3D_DMA_END_BLOCK;
+		b->pos = ALIGN(b->pos, LYNX3D_DMA_BLOCK_DW);
+	}
+	return b->pos >= last ? lynx3d_dmab_kick(b) : 0;
+}
+
+static int lynx3d_dma_hostblit(struct lynx3d_dmab *b, u32 dst, const u32 *data, u32 n)
+{
+	const u32 masks[2] = { 0xffffffff, 0xffffffff };
+	u32 pitch = n << 16 | n;
+	int ret;
+
+	ret = lynx3d_dmab_block(b) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_PITCH, pitch) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_FORMAT, LYNX3D_2D_FMT(4) | LYNX3D_2D_PAT_ORIGIN) ?:
+	      lynx3d_dmab_put(b, LYNX3D_REGS(LYNX3D_2D_CMP_MASK, 2), masks, 2) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_SCISSOR_L, 0) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_WINDOW, pitch) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_SRC_BASE, 0) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_DST_BASE, dst >> 3) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_SRC, 0) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_DST, 0) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_DIM, n << 16 | 1) ?:
+	      lynx3d_dmab_reg(b, LYNX3D_2D_CTRL, LYNX3D_2D_START | LYNX3D_2D_HOSTBLT_WRITE |
+			      LYNX3D_2D_ROP_COPY);
+	if (ret)
+		return ret;
+	b->buf[b->pos++] = LYNX3D_HBLT_DATA;
+	memcpy(&b->buf[b->pos], data, n * 4);
+	b->pos += n;
+	return 0;
+}
+
+static int lynx3d_dma_upload(struct lynx3d_pio *p, struct lynx3d_dmab *b,
+			     struct lynx3d_submit *s, const struct lynx3d_kop *k)
+{
+	u32 off, n;
+	const u8 *src;
+	void *cookie;
+	int ret;
+
+	ret = lynx3d_2d_begin(p);
+	if (ret)
+		return ret;
+	src = lynx3d_upload_map(s, k, &cookie);
+	if (!src)
+		return -ENOMEM;
+	for (off = 0; !ret && off < k->size; off += n * 4) {
+		n = min((k->size - off) / 4, (u32)LYNX3D_HBLT_DW);
+		ret = lynx3d_dma_hostblit(b, k->dst + off, (const u32 *)(src + off), n);
+	}
+	ret = ret ?: lynx3d_dmab_kick(b);
+	ret = ret ?: lynx3d_dma_wait(p->ldev);
+	lynx3d_upload_unmap(cookie);
+	p->busy_2d = true;
+	return ret;
+}
+
 /* Register bursts beyond one block go as several packets */
 #define LYNX3D_DMA_REGS_MAX	(LYNX3D_DMA_BLOCK_DW - 2)
 
@@ -380,8 +550,11 @@ static int lynx3d_exec_dma(struct lynx3d_submit *s, const u32 *cmds, u32 ndw)
 			if (WARN_ON(kop >= s->nr_kops))
 				return -EINVAL;
 			ret = lynx3d_dmab_kick(&b) ?: lynx3d_dma_wait(ldev);
-			if (!ret)
-				ret = lynx3d_exec_kop(&p, s, &s->kops[kop++]);
+			if (!ret && lynx3d_upload_by_dma(ldev, &s->kops[kop]))
+				ret = lynx3d_dma_upload(&p, &b, s, &s->kops[kop]);
+			else if (!ret)
+				ret = lynx3d_exec_kop(&p, s, &s->kops[kop], cmds);
+			kop++;
 			pos += 1 + LYNX3D_KPKT_NDW(hdr);
 			break;
 		default:
@@ -432,7 +605,7 @@ int lynx3d_exec(struct lynx3d_submit *s, const u32 *cmds, u32 ndw)
 		case LYNX3D_PKT_KERNEL:
 			if (WARN_ON(kop >= s->nr_kops))
 				return -EINVAL;
-			ret = lynx3d_exec_kop(&p, s, &s->kops[kop++]);
+			ret = lynx3d_exec_kop(&p, s, &s->kops[kop++], cmds);
 			pos += 1 + LYNX3D_KPKT_NDW(hdr);
 			break;
 		default:
