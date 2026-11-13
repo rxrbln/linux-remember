@@ -54,6 +54,31 @@ extern "C" {
 #define LYNX3D_PARAM_FLIP		9	/* 1: LYNX3D_KPKT_FLIP and SCANOUT available */
 #define LYNX3D_PARAM_TEX2		10	/* 1: second texture (DPRC0, DPRBC, two texture Go) accepted */
 #define LYNX3D_PARAM_OGL_VERTEX		11	/* 1: OpenGL vertex register layout (CMD1 bit 31) accepted */
+#define LYNX3D_PARAM_CAPS3D		12	/* LYNX3D_CAPS3D_* quirk word of the chip / revision */
+
+/*
+ * Per chip / revision quirk word: the vendor HAL's default Caps3D
+ * (D3D-NOTES.md "Default Caps3D word"), 0820 rev 0xa2 0x88003, rev 0xa3
+ * 0x3 (0x80003 with SR71 bit 7), 0720 0x1, 0720 rev 0xb0 0x1800001; the
+ * kernel module parameter caps3d replaces it like the vendor registry
+ * value.  Bits the kernel applies itself are marked (kernel).
+ */
+#define LYNX3D_CAPS3D_IDLE_FLUSH	(1u << 0)	/* (kernel) idle wait before every state block */
+#define LYNX3D_CAPS3D_IDLE_LIMIT	(1u << 1)	/* (kernel) bounded idle wait, 3D abort pulse on timeout */
+#define LYNX3D_CAPS3D_NO_RETILE		(1u << 9)	/* textures linear, not tiled */
+#define LYNX3D_CAPS3D_NO_TEXTURE	(1u << 12)
+#define LYNX3D_CAPS3D_NO_Z		(1u << 13)
+#define LYNX3D_CAPS3D_NO_BLEND		(1u << 14)
+#define LYNX3D_CAPS3D_NO_BILINEAR	(1u << 15)	/* nearest filtering, texel offset 0 */
+#define LYNX3D_CAPS3D_HALF_TEX		(1u << 16)	/* driver mip generation, halved size for non mipmapped > 8 */
+#define LYNX3D_CAPS3D_NO_MIPMAP		(1u << 17)
+#define LYNX3D_CAPS3D_CI8		(1u << 18)	/* 0720: palettised textures */
+#define LYNX3D_CAPS3D_ALT_TEXCONV	(1u << 19)	/* box filtered mip chain from the last supplied level */
+#define LYNX3D_CAPS3D_DMA		(1u << 21)	/* 0720 bus master DMA, inverted on rev >= 0xb1 */
+#define LYNX3D_CAPS3D_DXT		(1u << 22)	/* 0720: DXT1 / DXT2 / DXT3 textures */
+#define LYNX3D_CAPS3D_FORCE_ZUPDATE	(1u << 23)	/* (kernel) CMD0 bit 27 at every state block (rev 0xb0 hang) */
+#define LYNX3D_CAPS3D_ZFILL_KEEP_ZE	(1u << 24)	/* Z clear by CMD2 bit 29 without toggling Z enable */
+#define LYNX3D_CAPS3D_PSR		(1u << 25)	/* 0720 rev >= 0xb1: CMD2 bit 8, CMD1 bit 30 with nearest filtering */
 
 struct drm_lynx3d_getparam {
 	__u32 param;
