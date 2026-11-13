@@ -43,8 +43,8 @@ u64 pcx_fence_publish(struct pcx_device *ldev, struct pcx_fence *f)
 {
 	u64 seqno = READ_ONCE(ldev->seq_emitted) + 1;
 
-	dma_fence_init(&f->base, &pcx_fence_ops, &ldev->fence_lock,
-		       ldev->fence_context, seqno);
+	/* Inline lock: fences in an exporter's reservation outlive the device */
+	dma_fence_init(&f->base, &pcx_fence_ops, NULL, ldev->fence_context, seqno);
 	WRITE_ONCE(ldev->seq_emitted, seqno);
 	return seqno;
 }
@@ -70,23 +70,28 @@ void pcx_job_free(struct pcx_job *job)
 	kfree(job);
 }
 
-/* irq_lock held: the running render ended */
-static void pcx_job_finish_locked(struct pcx_device *ldev, int error)
+/* irq_lock held: job ended (running cleared by the caller) */
+static void pcx_job_finish_locked(struct pcx_device *ldev, struct pcx_job *job, int error)
 {
-	struct pcx_job *job = ldev->running;
-
-	ldev->running = NULL;
 	ldev->last_us = ktime_us_delta(ktime_get(), job->start);
-	if (error) {
+	if (error)
 		dma_fence_set_error(&job->fence->base, error);
-		ldev->err_seq = job->seqno;
-	}
 	dma_fence_signal(&job->fence->base);
 	WRITE_ONCE(ldev->seq_retired, job->seqno);
 	list_add_tail(&job->node, &ldev->done);
 	wake_up_all(&ldev->fence_queue);
 	cancel_delayed_work(&ldev->timeout_work);
 	queue_work(ldev->wq, &ldev->exec_work);
+	queue_work(system_unbound_wq, &ldev->free_work);
+}
+
+/* irq_lock held: the running render ended normally */
+static void pcx_running_done_locked(struct pcx_device *ldev)
+{
+	struct pcx_job *job = ldev->running;
+
+	ldev->running = NULL;
+	pcx_job_finish_locked(ldev, job, 0);
 }
 
 /* irq_lock held: INTSTATUS read (acknowledges) while a render runs */
@@ -100,7 +105,7 @@ static bool pcx_check_eor_locked(struct pcx_device *ldev)
 	if (!(status & PCX_INT_EOR))
 		return false;
 	ldev->last_status = status;
-	pcx_job_finish_locked(ldev, 0);
+	pcx_running_done_locked(ldev);
 	return true;
 }
 
@@ -121,7 +126,7 @@ irqreturn_t pcx_irq_handler(int irq, void *arg)
 	if (ldev->running) {
 		ldev->last_status = status;
 		ldev->irq_done++;
-		pcx_job_finish_locked(ldev, 0);
+		pcx_running_done_locked(ldev);
 	}
 out:
 	spin_unlock(&ldev->irq_lock);
@@ -185,8 +190,11 @@ static void pcx_kick(struct pcx_device *ldev, struct pcx_job *job)
 	else
 		r->object_offset = (u32)(param->dma + param->user_size);
 	pcx_hw_program(ldev->regs, ldev->chip, r);
-	PCX_WRITE(ldev, PCX_INTMASK, job->poll ? 0 : PCX_INT_EOR);
+	/* Masked without a handler: an unhandled shared line gets disabled */
+	PCX_WRITE(ldev, PCX_INTMASK, (job->poll || !ldev->irq) ? 0 : PCX_INT_EOR);
 	pcx_hw_softreset(ldev->regs, pcx_reset_reads);
+	/* A late poll of the previous render must not see this one */
+	hrtimer_cancel(&ldev->poll_timer);
 
 	spin_lock_irq(&ldev->irq_lock);
 	ldev->kick_status = pcx_hw_start(ldev->regs);
@@ -229,12 +237,10 @@ static bool pcx_deps_ready(struct pcx_job *job)
 static void pcx_exec_work(struct work_struct *w)
 {
 	struct pcx_device *ldev = container_of(w, struct pcx_device, exec_work);
-	struct pcx_job *job, *tmp;
-	LIST_HEAD(done);
+	struct pcx_job *job;
 
 	mutex_lock(&ldev->exec_lock);
 	spin_lock_irq(&ldev->irq_lock);
-	list_splice_init(&ldev->done, &done);
 	job = ldev->running || list_empty(&ldev->queue) ? NULL :
 		list_first_entry(&ldev->queue, struct pcx_job, node);
 	spin_unlock_irq(&ldev->irq_lock);
@@ -246,21 +252,44 @@ static void pcx_exec_work(struct work_struct *w)
 		pcx_kick(ldev, job);
 	}
 	mutex_unlock(&ldev->exec_lock);
+}
 
+/*
+ * Finished jobs drop their references outside the kick queue: a last put
+ * of an imported target or a local bo takes reservation locks
+ */
+static void pcx_free_work(struct work_struct *w)
+{
+	struct pcx_device *ldev = container_of(w, struct pcx_device, free_work);
+	struct pcx_job *job, *tmp;
+	LIST_HEAD(done);
+
+	spin_lock_irq(&ldev->irq_lock);
+	list_splice_init(&ldev->done, &done);
+	spin_unlock_irq(&ldev->irq_lock);
 	list_for_each_entry_safe(job, tmp, &done, node) {
 		list_del(&job->node);
 		pcx_job_free(job);
 	}
 }
 
-/* The render did not end in time: SOFTRESET pulse, registers again */
+/* A failed render: WAIT on its seqno returns -EIO */
+static void pcx_record_failure(struct pcx_device *ldev, u64 seqno)
+{
+	WRITE_ONCE(ldev->err_seq, seqno);
+	xa_store(&ldev->failed, (unsigned long)seqno, xa_mk_value(1), GFP_KERNEL);
+}
+
+/*
+ * The render did not end in time: detach it, SOFTRESET pulse and register
+ * init, only then its fence signals (the engine may write until the reset)
+ */
 static void pcx_timeout_work(struct work_struct *w)
 {
 	struct pcx_device *ldev = container_of(to_delayed_work(w), struct pcx_device,
 					       timeout_work);
-	struct pcx_job *job;
+	struct pcx_job *job, *hung = NULL;
 	s64 left = 0;
-	u64 seqno = 0;
 
 	mutex_lock(&ldev->exec_lock);
 	spin_lock_irq(&ldev->irq_lock);
@@ -268,19 +297,23 @@ static void pcx_timeout_work(struct work_struct *w)
 	if (job && !pcx_check_eor_locked(ldev)) {
 		left = pcx_timeout_ms - ktime_ms_delta(ktime_get(), job->start);
 		if (left <= 0) {
-			seqno = job->seqno;
+			hung = job;
+			ldev->running = NULL;
 			ldev->timeouts++;
-			pcx_job_finish_locked(ldev, -ETIMEDOUT);
 		}
 	}
 	spin_unlock_irq(&ldev->irq_lock);
 
-	if (seqno) {
+	if (hung) {
 		drm_err(&ldev->drm, "render %llu timed out after %u ms, INTSTATUS after the kick 0x%08x, resetting\n",
-			seqno, pcx_timeout_ms, ldev->kick_status);
+			hung->seqno, pcx_timeout_ms, ldev->kick_status);
 		pcx_hw_softreset(ldev->regs, pcx_reset_reads);
 		pcx_exec_hw_init(ldev);
 		ldev->resets++;
+		pcx_record_failure(ldev, hung->seqno);
+		spin_lock_irq(&ldev->irq_lock);
+		pcx_job_finish_locked(ldev, hung, -ETIMEDOUT);
+		spin_unlock_irq(&ldev->irq_lock);
 	} else if (left > 0) {
 		mod_delayed_work(ldev->wq, &ldev->timeout_work, msecs_to_jiffies(left));
 	}
@@ -301,11 +334,12 @@ int pcx_exec_init(struct pcx_device *ldev)
 	mutex_init(&ldev->submit_lock);
 	mutex_init(&ldev->exec_lock);
 	spin_lock_init(&ldev->irq_lock);
-	spin_lock_init(&ldev->fence_lock);
 	INIT_LIST_HEAD(&ldev->queue);
 	INIT_LIST_HEAD(&ldev->done);
 	init_waitqueue_head(&ldev->fence_queue);
 	INIT_WORK(&ldev->exec_work, pcx_exec_work);
+	INIT_WORK(&ldev->free_work, pcx_free_work);
+	xa_init(&ldev->failed);
 	INIT_DELAYED_WORK(&ldev->timeout_work, pcx_timeout_work);
 	hrtimer_setup(&ldev->poll_timer, pcx_poll_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
@@ -318,8 +352,8 @@ int pcx_exec_init(struct pcx_device *ldev)
 void pcx_exec_fini(struct pcx_device *ldev)
 {
 	struct pcx_job *job, *tmp;
+	struct pcx_job *hung;
 	LIST_HEAD(dead);
-	bool reset;
 
 	/* No submission queues after this */
 	mutex_lock(&ldev->submit_lock);
@@ -332,13 +366,17 @@ void pcx_exec_fini(struct pcx_device *ldev)
 			   msecs_to_jiffies(pcx_timeout_ms));
 	mutex_lock(&ldev->exec_lock);
 	spin_lock_irq(&ldev->irq_lock);
-	reset = ldev->running;
-	if (reset)
-		pcx_job_finish_locked(ldev, -ENODEV);
+	hung = ldev->running;
+	ldev->running = NULL;
 	list_splice_init(&ldev->queue, &dead);
 	spin_unlock_irq(&ldev->irq_lock);
-	if (reset)
+	if (hung) {
 		pcx_hw_softreset(ldev->regs, pcx_reset_reads);
+		pcx_record_failure(ldev, hung->seqno);
+		spin_lock_irq(&ldev->irq_lock);
+		pcx_job_finish_locked(ldev, hung, -ENODEV);
+		spin_unlock_irq(&ldev->irq_lock);
+	}
 	mutex_unlock(&ldev->exec_lock);
 
 	hrtimer_cancel(&ldev->poll_timer);
@@ -349,13 +387,16 @@ void pcx_exec_fini(struct pcx_device *ldev)
 		list_del(&job->node);
 		if (job->nr_deps && READ_ONCE(job->dep_armed))
 			dma_fence_remove_callback(job->deps[job->next_dep], &job->dep_cb);
+		pcx_record_failure(ldev, job->seqno);
 		dma_fence_set_error(&job->fence->base, -ENODEV);
 		dma_fence_signal(&job->fence->base);
 		WRITE_ONCE(ldev->seq_retired, job->seqno);
 		pcx_job_free(job);
 	}
 	wake_up_all(&ldev->fence_queue);
+	flush_work(&ldev->free_work);
 	destroy_workqueue(ldev->wq);
+	xa_destroy(&ldev->failed);
 }
 
 /* ================================================================
@@ -388,7 +429,7 @@ int pcx_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *file_pri
 			return -ETIME;
 	}
 	/* The waited for render itself failed (timeout, removal) */
-	return READ_ONCE(ldev->err_seq) == seqno ? -EIO : 0;
+	return xa_load(&ldev->failed, (unsigned long)seqno) ? -EIO : 0;
 }
 
 void pcx_exec_debugfs(struct pcx_device *ldev, struct drm_printer *p)

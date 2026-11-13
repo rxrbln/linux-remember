@@ -15,6 +15,7 @@
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
@@ -65,16 +66,17 @@ struct pcx_device {
 	struct pcx_job *running;
 	struct workqueue_struct *wq;
 	struct work_struct exec_work;
+	struct work_struct free_work;	/* drops finished jobs' references */
 	struct delayed_work timeout_work;
 	struct hrtimer poll_timer;
 	bool custom_fog;		/* fog table differs from the vendor's */
 	bool stopping;
 
-	/* Fences, seqno = submission order */
-	spinlock_t fence_lock;
+	/* Fences (inline locks), seqno = submission order */
 	u64 fence_context;
 	u64 seq_emitted, seq_retired;
 	u64 err_seq;			/* last render that failed */
+	struct xarray failed;		/* seqnos of failed renders */
 	wait_queue_head_t fence_queue;
 
 	/* Statistics (debugfs) */

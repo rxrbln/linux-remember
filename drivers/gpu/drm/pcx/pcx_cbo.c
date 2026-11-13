@@ -84,9 +84,11 @@ int pcx_cbo_create(struct pcx_device *ldev, u32 domain, u64 size, u32 region_siz
 	size_t alloc;
 	int ret;
 
+	/* The region area must not share a CPU page with the plane area */
+	BUILD_BUG_ON(PAGE_SIZE > PCX_PARAM_PAGE);
 	if (domain == PCX_GEM_DOMAIN_PARAM) {
 		if (!size || size % PCX_PARAM_PAGE || !region_size || region_size % SZ_4K ||
-		    size + region_size > PCX_TLB_SPACE)
+		    size > PCX_TLB_SPACE || region_size > PCX_TLB_SPACE - size)
 			return -EINVAL;
 		alloc = roundup_pow_of_two(max_t(size_t, size + region_size,
 						 PCX_PARAM_MIN_ALLOC));

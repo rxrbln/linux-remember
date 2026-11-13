@@ -42,9 +42,9 @@ unsigned int pcx_reset_reads = 1000;
 module_param_named(reset_reads, pcx_reset_reads, uint, 0644);
 MODULE_PARM_DESC(reset_reads, "Register reads after the SOFTRESET pulse (default 1000, the verified PoC value)");
 
-static int pcx2_rev = PCX_REV_PCX2_002;
+static int pcx2_rev;
 module_param(pcx2_rev, int, 0444);
-MODULE_PARM_DESC(pcx2_rev, "PCX2 stepping, 2: PCX2_002 (default), 3: PCX2_003 (how the vendor tells them apart is not known)");
+MODULE_PARM_DESC(pcx2_rev, "PCX2 stepping: 0 from the PCI revision like the vendor VxD (3: PCX2_003, else PCX2_002; default), 2: PCX2_002, 3: PCX2_003");
 
 /* ================================================================
  * ioctls
@@ -187,6 +187,21 @@ static int pcx_debugfs_lmem(struct seq_file *m, void *data)
  * Probe
  */
 
+/*
+ * The vendor VxD (vsgl.dev 4.1.1) takes revision 1 as PCX2_002 and 3 as
+ * PCX2_003; its input is INFERRED to be the PCI revision ID
+ */
+static u32 pcx_stepping(struct pci_dev *pdev)
+{
+	if (pdev->device != PCX_PCI_PCX2)
+		return PCX_REV_PCX1;
+	if (pcx2_rev)
+		return pcx2_rev;
+	if (pdev->revision != 1 && pdev->revision != 3)
+		dev_info(&pdev->dev, "PCI revision %u, taken as PCX2_002\n", pdev->revision);
+	return pdev->revision == 3 ? PCX_REV_PCX2_003 : PCX_REV_PCX2_002;
+}
+
 static void pcx_lmem_release_action(struct drm_device *dev, void *arg)
 {
 	pcx_lmem_fini(arg);
@@ -229,10 +244,9 @@ static int pcx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	u8 latency;
 	int ret;
 
-	chip = pcx_chip_lookup(pdev->device, pdev->device == PCX_PCI_PCX2 ? pcx2_rev :
-							      PCX_REV_PCX1);
+	chip = pcx_chip_lookup(pdev->device, pcx_stepping(pdev));
 	if (!chip) {
-		dev_err(&pdev->dev, "pcx2_rev=%d is not 2 or 3\n", pcx2_rev);
+		dev_err(&pdev->dev, "pcx2_rev=%d is not 0, 2 or 3\n", pcx2_rev);
 		return -EINVAL;
 	}
 
@@ -317,6 +331,8 @@ static void pcx_pci_remove(struct pci_dev *pdev)
 	struct pcx_device *ldev = to_pcx_device(dev);
 
 	drm_dev_unplug(dev);
+	/* CPU mappings of local memory and bos go with the BARs */
+	unmap_mapping_range(dev->anon_inode->i_mapping, 0, 0, 1);
 	pcx_exec_fini(ldev);
 	PCX_WRITE(ldev, PCX_INTMASK, 0);
 	pcx_lmem_release(ldev);

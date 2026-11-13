@@ -275,7 +275,7 @@ struct drm_pcx_submit_bo {
  * render not finished within the kernel's timeout is aborted (soft
  * reset), its fence signals with an error.
  */
-#define PCX_SUBMIT_POLL		0x1	/* completion by polling INTSTATUS, not the interrupt */
+#define PCX_SUBMIT_POLL		0x1	/* end of render interrupt masked, completion by polling INTSTATUS */
 
 struct drm_pcx_submit {
 	__u32 param;		/* PARAM bo handle */

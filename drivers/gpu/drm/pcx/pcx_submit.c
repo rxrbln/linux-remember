@@ -10,6 +10,7 @@
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 
 #include "pcx_drv.h"
@@ -162,7 +163,7 @@ out:
 	return ret;
 }
 
-int pcx_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+static int pcx_submit(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
 	struct pcx_device *ldev = to_pcx_device(dev);
 	struct drm_pcx_submit *args = data;
@@ -246,5 +247,16 @@ err:
 		job->fence = NULL;
 	}
 	pcx_job_free(job);
+	return ret;
+}
+
+int pcx_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	ret = pcx_submit(dev, data, file_priv);
+	drm_dev_exit(idx);
 	return ret;
 }

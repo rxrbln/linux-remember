@@ -7,12 +7,14 @@
 
 #include <linux/dma-resv.h>
 
+#include <drm/drm_drv.h>
+
 #include "pcx_drv.h"
 
-int pcx_gem_create_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+static int pcx_gem_create(struct drm_device *dev, struct drm_pcx_gem_create *args,
+			  struct drm_file *file_priv)
 {
 	struct pcx_device *ldev = to_pcx_device(dev);
-	struct drm_pcx_gem_create *args = data;
 	struct drm_gem_object *gem;
 	struct pcx_cbo *cbo;
 	struct pcx_bo *bo;
@@ -45,6 +47,18 @@ int pcx_gem_create_ioctl(struct drm_device *dev, void *data, struct drm_file *fi
 
 	ret = drm_gem_handle_create(file_priv, gem, &args->handle);
 	drm_gem_object_put(gem);
+	return ret;
+}
+
+/* Local memory is cleared through the BAR mapping: not after removal */
+int pcx_gem_create_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	ret = pcx_gem_create(dev, data, file_priv);
+	drm_dev_exit(idx);
 	return ret;
 }
 
