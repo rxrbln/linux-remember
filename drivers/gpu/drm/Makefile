@@ -134,6 +134,7 @@ obj-$(CONFIG_DRM_VRAM_HELPER) += drm_vram_helper.o
 drm_ttm_helper-y := drm_gem_ttm_helper.o
 drm_ttm_helper-$(CONFIG_DRM_FBDEV_EMULATION) += drm_fbdev_ttm.o
 obj-$(CONFIG_DRM_TTM_HELPER) += drm_ttm_helper.o
+obj-$(CONFIG_DRM_TTM_VRAM_PRIME) += drm_ttm_vram_prime.o
 
 #
 # Modesetting helpers

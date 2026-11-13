@@ -261,6 +261,15 @@ config DRM_TTM_HELPER
 	help
 	  Helpers for ttm-based gem objects
 
+config DRM_TTM_VRAM_PRIME
+	tristate
+	depends on DRM
+	select DRM_TTM
+	help
+	  PRIME export of TTM video memory buffer objects as one contiguous
+	  bus range of the frame buffer BAR, for render-only importers
+	  drawing into the card's video memory
+
 config DRM_GEM_DMA_HELPER
 	tristate
 	depends on DRM
