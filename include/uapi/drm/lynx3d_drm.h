@@ -286,7 +286,7 @@ struct drm_lynx3d_kpkt_blit {
 
 struct drm_lynx3d_kpkt_flip {
 	__u32 bo;
-	__u32 offset;		/* bytes, 8 byte aligned */
+	__u32 offset;		/* bytes, 16 byte aligned */
 	__u32 pitch;		/* bytes */
 	__u32 height;
 	__u32 flags;		/* LYNX3D_FLIP_* */
