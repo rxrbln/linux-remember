@@ -24,6 +24,8 @@ struct lynx3d_pio {
 	struct lynx3d_device *ldev;
 	bool in_state;		/* inside a state block: packets since the idle wait */
 	bool busy_2d;		/* 2D operation since the last idle wait */
+	bool drawn;		/* 3D draw since the last idle wait */
+	bool synced;		/* an idle wait in this submission */
 	bool saved;
 	u32 save[LYNX3D_2D_NR_SAVE];
 };
@@ -33,6 +35,8 @@ static const u16 lynx3d_2d_save_regs[LYNX3D_2D_NR_SAVE] = LYNX3D_2D_SAVE_REGS;
 static int lynx3d_pio_idle(struct lynx3d_pio *p)
 {
 	p->busy_2d = false;
+	p->drawn = false;
+	p->synced = true;
 	return lynx3d_wait_hw_idle(p->ldev, "pio");
 }
 
@@ -58,6 +62,8 @@ static int lynx3d_state_begin(struct lynx3d_pio *p)
 	if (caps & (LYNX3D_CAPS3D_IDLE_FLUSH | LYNX3D_CAPS3D_IDLE_LIMIT)) {
 		ret = lynx3d_wait_state_idle(ldev);
 		p->busy_2d = false;
+		p->drawn = false;
+		p->synced = true;
 	} else if (p->busy_2d) {
 		ret = lynx3d_pio_idle(p);
 	}
@@ -137,8 +143,10 @@ static int lynx3d_exec_verts(struct lynx3d_pio *p, u32 hdr, const u32 *data)
 		lynx3d_exec_vertex(p, vs, fvf, data, data + 3);
 	}
 	/* Go of the last vertex set written, one register behind three addresses */
-	if (go & (LYNX3D_GO_XY | LYNX3D_GO_ALL))
+	if (go & (LYNX3D_GO_XY | LYNX3D_GO_ALL)) {
 		lynx3d_pio_write(p, LYNX3D_VTX_REG(last, LYNX3D_VTX_GO), lynx3d_go_hw(go));
+		p->drawn = true;
+	}
 	return 0;
 }
 
@@ -159,11 +167,20 @@ static int lynx3d_2d_save(struct lynx3d_pio *p)
 	return 0;
 }
 
+/* 3D work before the operation drains first, else the display driver's
+ * 2D wait (no hardware polygon / trapezoid commands are ever used)
+ */
 static int lynx3d_2d_begin(struct lynx3d_pio *p)
 {
-	int ret = lynx3d_pio_idle(p);
+	int ret;
 
 	p->in_state = false;
+	if (p->drawn || !p->synced) {
+		ret = lynx3d_pio_idle(p);
+	} else {
+		ret = lynx3d_wait_2d_idle(p->ldev);
+		p->busy_2d = false;
+	}
 	return ret ?: lynx3d_2d_save(p);
 }
 
@@ -232,7 +249,7 @@ static int lynx3d_exec_blit(struct lynx3d_pio *p, const struct lynx3d_kop *k)
 		dy += k->h - 1;
 	}
 	lynx3d_2d_setup(p, k);
-	ret = lynx3d_pio_idle(p);
+	ret = lynx3d_wait_2d_idle(p->ldev);
 	if (ret)
 		return ret;
 	lynx3d_pio_write(p, LYNX3D_2D_SRC, sx << 16 | sy);

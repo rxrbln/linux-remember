@@ -63,7 +63,11 @@ struct lynx3d_chip {
 	bool cmd2;		/* CMD2, DPR9C, DPRC8 (0720 HAL only) */
 	bool flush_0e;		/* 0820 state flush: SR15 bit 6 pulse, DPR0E = 0x000f */
 	u8 idle_mask, idle_val, idle_reads;	/* vendor SR16 idle test */
-	u8 idle2d_mask, idle2d_val;	/* 2D idle test after a flip */
+	u8 idle2d_mask, idle2d_val, idle2d_reads;	/* SMDRV 2D wait, also after a flip */
+	u32 mem_split;		/* 0820 internal / external memory boundary, 0: none */
+	u8 mclk[4][2];		/* SR6A / SR6B of the 3D MCLK per SR83 [1:0] */
+	u8 mclk_b0[2];		/* SR83 0 on revisions <= 0xb0 */
+	bool burst_3d_off;	/* 0820: SR17 bit 5 off while 3D runs */
 	bool dma_capable;	/* vendor bus master path (0720), LYNX3D_PARAM_DMA later */
 	u32 flip_pending;	/* VPR0C bit set by a flip, cleared at the latch */
 	u32 flip_addr_mask;	/* VPR0C address field, 64 bit units */
@@ -102,6 +106,12 @@ struct lynx3d_device {
 	u32 caps3d;			/* LYNX3D_CAPS3D_* quirk word */
 	bool dma_vendor;		/* the vendor HAL would use bus master DMA */
 	bool flip_2d_wait;		/* 2D idle before the next engine work */
+
+	/* 3D engine bring up (vendor ContextCreate), submit_lock */
+	bool engine3d_on;
+	u8 sr66, sr6a, sr6b;		/* as found */
+	bool sr17_burst;		/* 0820: SR17 bit 5 set at load */
+	bool sr17_known;
 
 	/* Submission sequence numbers, also the dma_fence seqno */
 	spinlock_t fence_lock;
@@ -147,7 +157,7 @@ struct lynx3d_device {
 struct lynx3d_bo {
 	struct ttm_buffer_object tbo;
 	struct ttm_placement placement;
-	struct ttm_place place;
+	struct ttm_place place[2];	/* 0820: below / above the memory split */
 	u32 domain;
 	u32 submit_flags;	/* scratch of the submission holding the lock */
 };
@@ -196,6 +206,8 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 /* MMIO VGA ports, offsets from 0x3c0 */
 #define LYNX3D_VGA_SR_INDEX	0x04
 #define LYNX3D_VGA_SR_DATA	0x05
+#define LYNX3D_VGA_STATUS1	0x1a	/* 0x3da, colour mode */
+#	define LYNX3D_STATUS1_VRETRACE	0x08
 
 /* Sequencer (SCR / PDR / GPR) registers */
 #define LYNX3D_SR_PCI		0x15
@@ -213,6 +225,12 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 #define LYNX3D_SR_FIFO_LO	0x46
 #define LYNX3D_SR_FIFO_MID	0x47
 #define LYNX3D_SR_FIFO_HI	0x49
+#define LYNX3D_SR17_BURST	0x20
+#define LYNX3D_SR_3D_CTL	0x66	/* bit 0: 3D engine and 3D MCLK off */
+#	define LYNX3D_SR66_3D_OFF	0x01
+#define LYNX3D_SR_MCLK_NUM	0x6a
+#define LYNX3D_SR_MCLK_DEN	0x6b
+#define LYNX3D_SR_MCLK_SEL	0x83	/* BIOS: [1:0] 3D MCLK */
 #define LYNX3D_SR_PANEL	0x31	/* bit 2: second display address VPR44 */
 #	define LYNX3D_SR31_VPR44	0x04
 #define LYNX3D_SR_SCRATCH2	0x71	/* BIOS memory size, [7:6]; 0820 rev 0xa3: bit 7 Caps3D */
@@ -376,6 +394,8 @@ static inline bool lynx3d_hw_idle(struct lynx3d_device *ldev)
 const struct lynx3d_chip *lynx3d_chip_lookup(u16 pci_id, u8 rev);
 u64 lynx3d_chip_vram(const struct lynx3d_chip *chip, u8 sr71);
 u32 lynx3d_chip_caps3d(const struct lynx3d_chip *chip, u8 rev, u8 sr71);
+void lynx3d_chip_mclk(const struct lynx3d_chip *chip, u8 rev, u32 caps3d, u8 sr83,
+		      u8 *num, u8 *den);
 bool lynx3d_chip_dma(const struct lynx3d_chip *chip, u8 rev, u32 caps3d, bool agp);
 
 				/* lynx3d_fence.c */
@@ -387,6 +407,9 @@ int lynx3d_wait_hw_idle(struct lynx3d_device *ldev, const char *what);
 void lynx3d_abort_pulse(struct lynx3d_device *ldev);
 int lynx3d_wait_state_idle(struct lynx3d_device *ldev);
 int lynx3d_wait_2d_idle(struct lynx3d_device *ldev);
+int lynx3d_3d_enable(struct lynx3d_device *ldev);
+void lynx3d_3d_disable(struct lynx3d_device *ldev);
+void lynx3d_burst_probe(struct lynx3d_device *ldev);
 int lynx3d_wait_idle_locked(struct lynx3d_device *ldev);
 void lynx3d_fence_process(struct lynx3d_device *ldev);
 struct lynx3d_fence *lynx3d_fence_alloc(void);

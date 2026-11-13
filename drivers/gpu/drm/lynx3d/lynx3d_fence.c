@@ -122,15 +122,123 @@ int lynx3d_wait_state_idle(struct lynx3d_device *ldev)
 
 static bool lynx3d_2d_idle(struct lynx3d_device *ldev)
 {
-	return (lynx3d_status(ldev) & ldev->chip->idle2d_mask) == ldev->chip->idle2d_val;
+	const struct lynx3d_chip *chip = ldev->chip;
+	unsigned int i;
+
+	for (i = 0; i < chip->idle2d_reads; i++)
+		if ((lynx3d_status(ldev) & chip->idle2d_mask) != chip->idle2d_val)
+			return false;
+	return true;
 }
 
-/* 2D idle after a flip (vendor kick step 2: 0720 SR16 bit 3 clear, 0820
- * (SR16 & 0x18) == 0x10)
+/* The 2D wait of the display driver (SMDRV BITBLT 0x103e1): 0720 SR16
+ * bit 3 clear on two reads in a row, 0820 (SR16 & 0x18) == 0x10; also
+ * after a flip (SMDD32 kick step 2)
  */
 int lynx3d_wait_2d_idle(struct lynx3d_device *ldev)
 {
 	return lynx3d_poll(ldev, lynx3d_2d_idle, "2D idle");
+}
+
+/* ================================================================
+ * 3D engine bring up (SMDD32 ContextCreate sub_baa0fc70 / ContextDestroy
+ * sub_baa104c0, D3D-NOTES.md section 7)
+ */
+
+/* sub_baa10800: input status 1 bit 3 set, clear, twice; bounded for a
+ * display that is off
+ */
+static void lynx3d_retrace_wait2(struct lynx3d_device *ldev)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(200);
+	int edge;
+
+	for (edge = 0; edge < 4; edge++) {
+		bool want = !(edge & 1);
+
+		while (!!(readb(ldev->vga + LYNX3D_VGA_STATUS1) & LYNX3D_STATUS1_VRETRACE) != want) {
+			if (time_after(jiffies, timeout)) {
+				drm_dbg_driver(&ldev->drm, "no vertical retrace, display off?\n");
+				return;
+			}
+			cpu_relax();
+		}
+	}
+}
+
+/* 0820: SR17 bit 5 (burst) as found at load, restored at teardown */
+void lynx3d_burst_probe(struct lynx3d_device *ldev)
+{
+	if (ldev->sr17_known || !ldev->chip->burst_3d_off || !lynx3d_mmio_alive(ldev))
+		return;
+	ldev->sr17_burst = lynx3d_sr_read(ldev, LYNX3D_SR_CMD1) & LYNX3D_SR17_BURST;
+	ldev->sr17_known = true;
+}
+
+/*
+ * First 3D use: engine idle (NT miniport), SR66 bit 0 cleared (3D engine
+ * and its clock on), SR6A / SR6B saved and the 3D MCLK written, SR6A
+ * first, two retraces; on the 0820 burst off.  The 0720 SR17 |= 0x60
+ * belongs to the bus master path only.  submit_lock held, engine ready.
+ */
+int lynx3d_3d_enable(struct lynx3d_device *ldev)
+{
+	const struct lynx3d_chip *chip = ldev->chip;
+	u8 num, den, sr17;
+	int ret;
+
+	if (ldev->engine3d_on)
+		return 0;
+	ret = lynx3d_wait_hw_idle(ldev, "3D enable");
+	if (ret)
+		return ret;
+	lynx3d_burst_probe(ldev);
+	ldev->sr66 = lynx3d_sr_read(ldev, LYNX3D_SR_3D_CTL);
+	ldev->sr6a = lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_NUM);
+	ldev->sr6b = lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_DEN);
+	lynx3d_chip_mclk(chip, ldev->rev, ldev->caps3d,
+			 lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_SEL), &num, &den);
+
+	lynx3d_sr_write(ldev, LYNX3D_SR_3D_CTL, ldev->sr66 & ~LYNX3D_SR66_3D_OFF);
+	lynx3d_sr_write(ldev, LYNX3D_SR_MCLK_NUM, num);
+	lynx3d_sr_write(ldev, LYNX3D_SR_MCLK_DEN, den);
+	lynx3d_retrace_wait2(ldev);
+	sr17 = lynx3d_sr_read(ldev, LYNX3D_SR_CMD1);
+	if (chip->burst_3d_off && ldev->sr17_burst)
+		lynx3d_sr_write(ldev, LYNX3D_SR_CMD1, sr17 & ~LYNX3D_SR17_BURST);
+
+	drm_info(&ldev->drm, "3D engine on: SR66 0x%02x -> 0x%02x, 3D MCLK SR6A / SR6B 0x%02x / 0x%02x -> 0x%02x / 0x%02x (SR83 0x%02x), SR17 0x%02x%s\n",
+		 ldev->sr66, ldev->sr66 & ~LYNX3D_SR66_3D_OFF, ldev->sr6a, ldev->sr6b,
+		 num, den, lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_SEL), sr17,
+		 chip->burst_3d_off && ldev->sr17_burst ? ", burst off" : "");
+	ldev->engine3d_on = true;
+	return 0;
+}
+
+/* Last use (unload): 3D idle, SR6B then SR6A restored, retrace, SR66 bit 0
+ * set (3D off), retrace, the 0820 burst bit back
+ */
+void lynx3d_3d_disable(struct lynx3d_device *ldev)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(200);
+
+	if (!ldev->engine3d_on || !lynx3d_mmio_alive(ldev))
+		return;
+	while (lynx3d_status(ldev) & (LYNX3D_SR16_2D_BUSY | LYNX3D_SR16_3D_BUSY) &&
+	       time_before(jiffies, timeout))
+		usleep_range(100, 200);
+	lynx3d_sr_write(ldev, LYNX3D_SR_MCLK_DEN, ldev->sr6b);
+	lynx3d_sr_write(ldev, LYNX3D_SR_MCLK_NUM, ldev->sr6a);
+	lynx3d_retrace_wait2(ldev);
+	lynx3d_sr_write(ldev, LYNX3D_SR_3D_CTL,
+			lynx3d_sr_read(ldev, LYNX3D_SR_3D_CTL) | LYNX3D_SR66_3D_OFF);
+	lynx3d_retrace_wait2(ldev);
+	if (ldev->chip->burst_3d_off && ldev->sr17_burst)
+		lynx3d_sr_write(ldev, LYNX3D_SR_CMD1,
+				lynx3d_sr_read(ldev, LYNX3D_SR_CMD1) | LYNX3D_SR17_BURST);
+	drm_info(&ldev->drm, "3D engine off: SR6A / SR6B 0x%02x / 0x%02x restored\n",
+		 ldev->sr6a, ldev->sr6b);
+	ldev->engine3d_on = false;
 }
 
 /* Idle within ms without the hung state; 0 or -ETIMEDOUT */
@@ -617,7 +725,16 @@ void lynx3d_engine_dump(struct lynx3d_device *ldev, struct drm_printer *p)
 		   READ_ONCE(ldev->seq_emitted), READ_ONCE(ldev->seq_retired),
 		   READ_ONCE(ldev->hung),
 		   READ_ONCE(ldev->engine_owner) ? "X server" : "kernel");
-	drm_printf(p, "Caps3D 0x%08x, vendor DMA path %d\n", ldev->caps3d, ldev->dma_vendor);
+	drm_printf(p, "Caps3D 0x%08x, vendor DMA path %d, 3D engine %s (saved SR66 0x%02x SR6A 0x%02x SR6B 0x%02x)\n",
+		   ldev->caps3d, ldev->dma_vendor, ldev->engine3d_on ? "on" : "off",
+		   ldev->sr66, ldev->sr6a, ldev->sr6b);
+	if (alive)
+		drm_printf(p, "SR66 0x%02x SR6A 0x%02x SR6B 0x%02x SR83 0x%02x SR31 0x%02x\n",
+			   lynx3d_sr_read(ldev, LYNX3D_SR_3D_CTL),
+			   lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_NUM),
+			   lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_DEN),
+			   lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_SEL),
+			   lynx3d_sr_read(ldev, LYNX3D_SR_PANEL));
 	drm_printf(p, "shadow CMD0 0x%08x CMD1 0x%08x CMD2 0x%08x known 0x%x\n",
 		   ldev->hw.cmd0, ldev->hw.cmd1, ldev->hw.cmd2, ldev->hw.known);
 	drm_printf(p, "resets %u, failed %u, automatic %d, deferred %d\n",

@@ -156,13 +156,30 @@ static void lynx3d_bo_destroy(struct ttm_buffer_object *tbo)
 	kfree(bo);
 }
 
+/*
+ * On the Lynx3D no buffer straddles the internal / external memory split
+ * at FB + 0x280000 (vendor heaps; README: ROP3 copies across it produce
+ * garbage): VRAM placement in the range below, then the one above
+ */
 void lynx3d_bo_placement(struct lynx3d_bo *bo, u32 domain)
 {
-	memset(&bo->place, 0, sizeof(bo->place));
-	bo->place.mem_type = domain == LYNX3D_GEM_DOMAIN_VRAM ?
-		TTM_PL_VRAM : TTM_PL_SYSTEM;
+	struct lynx3d_device *ldev = bdev_to_lynx3d(bo->tbo.bdev);
+	u32 split = ldev->chip->mem_split;
+
+	memset(bo->place, 0, sizeof(bo->place));
 	bo->placement.num_placement = 1;
-	bo->placement.placement = &bo->place;
+	bo->placement.placement = bo->place;
+	if (domain != LYNX3D_GEM_DOMAIN_VRAM) {
+		bo->place[0].mem_type = TTM_PL_SYSTEM;
+		return;
+	}
+	bo->place[0].mem_type = TTM_PL_VRAM;
+	if (!split || split >= ldev->vram_size)
+		return;
+	bo->place[0].lpfn = split >> PAGE_SHIFT;
+	bo->place[1].mem_type = TTM_PL_VRAM;
+	bo->place[1].fpfn = split >> PAGE_SHIFT;
+	bo->placement.num_placement = 2;
 }
 
 int lynx3d_bo_create(struct lynx3d_device *ldev, u64 size, u32 domain,
@@ -221,8 +238,9 @@ int lynx3d_bo_create_pinned(struct lynx3d_device *ldev, u64 start, u64 size,
 		goto err_put;
 
 	lynx3d_bo_placement(bo, LYNX3D_GEM_DOMAIN_VRAM);
-	bo->place.fpfn = start >> PAGE_SHIFT;
-	bo->place.lpfn = (start + bo->tbo.base.size) >> PAGE_SHIFT;
+	bo->placement.num_placement = 1;
+	bo->place[0].fpfn = start >> PAGE_SHIFT;
+	bo->place[0].lpfn = (start + bo->tbo.base.size) >> PAGE_SHIFT;
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret)
 		ttm_bo_pin(&bo->tbo);
@@ -253,13 +271,17 @@ void lynx3d_bo_put(struct lynx3d_bo *bo)
  * Reserved display areas
  */
 
-/* Pins size bytes at the start and top bytes at the end */
+/* Pins size bytes at the start and top bytes at the end, at least the
+ * 2 KB cursor / pop-up icon area (vendor README)
+ */
+#define LYNX3D_TOP_MIN	2048
+
 static int lynx3d_reserve(struct lynx3d_device *ldev, u64 size, u64 top)
 {
 	int ret;
 
 	size = PAGE_ALIGN(size);
-	top = PAGE_ALIGN(top);
+	top = PAGE_ALIGN(max_t(u64, top, LYNX3D_TOP_MIN));
 	if (!size || size + top > ldev->vram_size)
 		return -EINVAL;
 

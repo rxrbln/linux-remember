@@ -446,6 +446,7 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	    devm_arch_phys_wc_add(&pdev->dev, ldev->fb_base, ldev->vram_size) < 0)
 		drm_info(dev, "no write combining for video memory\n");
 
+	lynx3d_burst_probe(ldev);
 	ret = lynx3d_fence_init(ldev);
 	if (ret)
 		return ret;
@@ -480,6 +481,9 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		 (u64)ldev->vram_size >> 10, &ldev->fb_base,
 		 lynx3d_mmio_alive(ldev) ? "registers decoded" :
 					   "registers not decoded until the X driver sets a mode");
+	drm_info(dev, "PIO executor%s\n", ldev->dma_vendor ?
+		 ", the vendor would use bus master DMA here (not implemented yet)" :
+		 ", as the vendor on this board");
 	return 0;
 
 err_reserve:
@@ -502,6 +506,7 @@ static void lynx3d_pci_remove(struct pci_dev *pdev)
 	if (!READ_ONCE(ldev->hung) && lynx3d_mmio_alive(ldev))
 		lynx3d_wait_idle_locked(ldev);
 	lynx3d_flip_restore_locked(ldev);
+	lynx3d_3d_disable(ldev);
 	lynx3d_reserve_release(ldev);
 	mutex_unlock(&ldev->submit_lock);
 	lynx3d_flip_fini(ldev);

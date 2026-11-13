@@ -184,7 +184,7 @@ int lynx3d_submit_ioctl(struct drm_device *dev, void *data,
 	if (ldev->reserve_lost || READ_ONCE(ldev->hung))
 		ret = -EIO;
 	else
-		ret = lynx3d_engine_ready(ldev);
+		ret = lynx3d_engine_ready(ldev) ?: lynx3d_3d_enable(ldev);
 	if (ret) {
 		mutex_unlock(&ldev->submit_lock);
 		goto out_put;

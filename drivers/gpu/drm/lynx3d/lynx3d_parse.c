@@ -119,6 +119,25 @@ static int lynx3d_reloc(struct lynx3d_submit *s, u32 idx, u32 shift, u32 mask,
 	return 0;
 }
 
+/* Lynx3D: [start, end) of video memory on one side of the internal /
+ * external memory split (pinned display areas may straddle it)
+ */
+static int lynx3d_split_check(struct lynx3d_submit *s, const char *what,
+			      u64 start, u64 end)
+{
+	u32 split = s->ldev->chip->mem_split;
+
+	if (!split || end <= split || start >= split)
+		return 0;
+	return LYNX3D_REJECT(s, "%s 0x%llx..0x%llx crosses the memory split at 0x%x",
+			     what, start, end, split);
+}
+
+static u64 lynx3d_addr_vram(struct lynx3d_submit *s, const struct lynx3d_addr *a)
+{
+	return (u64)s->bos[a->bo].addr + a->offset;
+}
+
 /* Bytes of the buffer object behind a from its offset, checking flags */
 static int lynx3d_addr_room(struct lynx3d_submit *s, const char *what,
 			    const struct lynx3d_addr *a, u32 flags, u64 *room)
@@ -309,7 +328,9 @@ static int lynx3d_surface_rows(struct lynx3d_submit *s, const char *what,
 		return LYNX3D_REJECT(s, "%s bo %d: 0x%llx bytes for a pitch of %u",
 				     what, a->bo, room, pitch);
 	*rows = min_t(u64, r - 1, U32_MAX);
-	return 0;
+	/* the rows, the line and 2 KB the engine may draw beyond them */
+	return lynx3d_split_check(s, what, lynx3d_addr_vram(s, a), lynx3d_addr_vram(s, a) +
+				  min(room, (u64)r * pitch + LYNX3D_DRAW_SLACK));
 }
 
 /*
@@ -374,6 +395,10 @@ static int lynx3d_draw_state(struct lynx3d_submit *s)
 		if (!extent || extent > room)
 			return LYNX3D_REJECT(s, "texture 1: CMD0 0x%08x needs 0x%llx, bo %d has 0x%llx",
 					     cmd0, extent, s->tex1.bo, room);
+		ret = lynx3d_split_check(s, "texture 1", lynx3d_addr_vram(s, &s->tex1),
+					 lynx3d_addr_vram(s, &s->tex1) + extent);
+		if (ret)
+			return ret;
 	}
 
 	s->swap_xy = draw == LYNX3D_DRAW_LINE_X || draw == LYNX3D_DRAW_AA_LINE_X;
@@ -507,6 +532,9 @@ static int lynx3d_check_2d(struct lynx3d_submit *s, u32 bo, u32 offset,
 	if (sbo->addr + end > LYNX3D_2D_MAX_BASE)
 		return LYNX3D_REJECT(s, "2D bo %u: 0x%llx beyond the 2D engine's 8 MB",
 				     bo, sbo->addr + end);
+	if (lynx3d_split_check(s, "2D", sbo->addr + offset + (u64)*y * pitch,
+			       sbo->addr + end))
+		return -EINVAL;
 
 	*base = sbo->addr + offset;
 	if (pitch % 8 == 0) {
@@ -594,6 +622,10 @@ static int lynx3d_kpkt_blit(struct lynx3d_submit *s, const u32 *data)
 	}
 	if (ret)
 		return ret;
+	/* Lynx3D: source and destination on one side of the memory split */
+	if (s->ldev->chip->mem_split &&
+	    (sbase >= s->ldev->chip->mem_split) != (dbase >= s->ldev->chip->mem_split))
+		return LYNX3D_REJECT(s, "blit 0x%x -> 0x%x across the memory split", sbase, dbase);
 
 	k = lynx3d_kop_add(s, LYNX3D_KPKT_BLIT);
 	if (!k)
