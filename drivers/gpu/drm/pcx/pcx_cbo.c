@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Physically contiguous buffer objects of the PowerVR PCX1 / PCX2 render
+ * driver: parameter buffers (TLB space), render targets in system memory,
+ * and PRIME imported render targets (the display card's VRAM).
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/log2.h>
+#include <linux/slab.h>
+
+#include <drm/drm_prime.h>
+
+#include "pcx_drv.h"
+
+#define PCX_PARAM_MIN_ALLOC	(64 * 1024)
+#define PCX_CONTIG_MAX		(64u << 20)
+
+static void pcx_cbo_free(struct drm_gem_object *gem)
+{
+	struct pcx_cbo *cbo = to_pcx_cbo(gem);
+
+	if (drm_gem_is_imported(gem))
+		drm_prime_gem_destroy(gem, cbo->sgt);
+	else if (cbo->vaddr)
+		dma_free_wc(gem->dev->dev, cbo->alloc, cbo->vaddr, cbo->dma);
+	drm_gem_object_release(gem);
+	kfree(cbo);
+}
+
+/* PARAM: the plane area only, the region area stays the kernel's */
+static int pcx_cbo_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	struct pcx_cbo *cbo = to_pcx_cbo(gem);
+
+	if (!cbo->vaddr)
+		return -EINVAL;
+	vma->vm_pgoff -= drm_vma_node_start(&gem->vma_node);
+	vm_flags_mod(vma, VM_DONTDUMP | VM_DONTEXPAND, VM_PFNMAP);
+	return dma_mmap_wc(gem->dev->dev, vma, cbo->vaddr, cbo->dma, cbo->user_size);
+}
+
+static const struct vm_operations_struct pcx_cbo_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs pcx_cbo_funcs = {
+	.free = pcx_cbo_free,
+	.mmap = pcx_cbo_mmap,
+	.vm_ops = &pcx_cbo_vm_ops,
+};
+
+bool pcx_gem_is_cbo(struct drm_gem_object *gem)
+{
+	return gem->funcs == &pcx_cbo_funcs;
+}
+
+static struct pcx_cbo *pcx_cbo_alloc(struct drm_device *dev, size_t size)
+{
+	struct pcx_cbo *cbo = kzalloc_obj(*cbo);
+
+	if (!cbo)
+		return ERR_PTR(-ENOMEM);
+	cbo->base.funcs = &pcx_cbo_funcs;
+	drm_gem_private_object_init(dev, &cbo->base, size);
+	return cbo;
+}
+
+/*
+ * PARAM: size bytes of planes + region_size bytes of region area in one
+ * naturally aligned power of two allocation, so the TLB pages share the
+ * top address byte PAGE_CTRL carries (VERIFIED with one contiguous 2 MB
+ * buffer; whether every slot may lie in another 16 MB is OPEN).
+ */
+int pcx_cbo_create(struct pcx_device *ldev, u32 domain, u64 size, u32 region_size,
+		   struct pcx_cbo **pcbo)
+{
+	struct drm_device *dev = &ldev->drm;
+	struct pcx_cbo *cbo;
+	size_t alloc;
+	int ret;
+
+	if (domain == PCX_GEM_DOMAIN_PARAM) {
+		if (!size || size % PCX_PARAM_PAGE || !region_size || region_size % SZ_4K ||
+		    size + region_size > PCX_TLB_SPACE)
+			return -EINVAL;
+		alloc = roundup_pow_of_two(max_t(size_t, size + region_size,
+						 PCX_PARAM_MIN_ALLOC));
+	} else {
+		if (!size || size > PCX_CONTIG_MAX || region_size)
+			return -EINVAL;
+		size = PAGE_ALIGN(size);
+		alloc = size;
+	}
+
+	cbo = pcx_cbo_alloc(dev, size);
+	if (IS_ERR(cbo))
+		return PTR_ERR(cbo);
+	cbo->domain = domain;
+	cbo->user_size = size;
+	cbo->region_size = alloc - size;
+	cbo->alloc = alloc;
+	cbo->vaddr = dma_alloc_wc(dev->dev, alloc, &cbo->dma, GFP_KERNEL | __GFP_NOWARN);
+	if (!cbo->vaddr) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	ret = -ENOMEM;
+	if ((u64)cbo->dma + alloc > (1ull << 32))
+		goto err;
+	if (domain == PCX_GEM_DOMAIN_PARAM &&
+	    ((cbo->dma & (PCX_PARAM_PAGE - 1)) ||
+	     (cbo->dma >> 24) != ((cbo->dma + alloc - 1) >> 24))) {
+		drm_dbg_driver(dev, "parameter buffer at %pad crosses 16 MB\n", &cbo->dma);
+		goto err;
+	}
+	ret = drm_gem_create_mmap_offset(&cbo->base);
+	if (ret)
+		goto err;
+	*pcbo = cbo;
+	return 0;
+err:
+	drm_gem_object_put(&cbo->base);
+	return ret;
+}
+
+/*
+ * The display card's buffer: one contiguous bus range of this device
+ * (the exporter maps its VRAM BAR range for us, dma_map_resource) below
+ * 4 GB, SOFADDR is 32 bit
+ */
+struct drm_gem_object *pcx_gem_prime_import_sg_table(struct drm_device *dev,
+						     struct dma_buf_attachment *attach,
+						     struct sg_table *sgt)
+{
+	size_t size = attach->dmabuf->size;
+	struct pcx_cbo *cbo;
+	dma_addr_t dma;
+
+	if (drm_prime_get_contiguous_size(sgt) < size)
+		return ERR_PTR(-EINVAL);
+	dma = sg_dma_address(sgt->sgl);
+	if ((u64)dma + size > (1ull << 32)) {
+		drm_dbg_driver(dev, "imported buffer at %pad above 4 GB\n", &dma);
+		return ERR_PTR(-EINVAL);
+	}
+
+	cbo = pcx_cbo_alloc(dev, size);
+	if (IS_ERR(cbo))
+		return ERR_CAST(cbo);
+	cbo->domain = PCX_GEM_DOMAIN_IMPORT;
+	cbo->dma = dma;
+	cbo->alloc = size;
+	cbo->sgt = sgt;
+	return &cbo->base;
+}

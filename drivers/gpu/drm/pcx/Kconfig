@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_PCX
+	tristate "PowerVR Series 1 PCX1 / PCX2 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver for the PowerVR PCX1 (NEC MIDAS4) and PCX2
+	  (MIDAS5) PCI 3D accelerators, used by the Mesa pcx DRI2 driver.
+	  The chip has no display: it renders tiles into a buffer of the
+	  display card (PRIME import) or into system memory.
+
+	  If M is selected, the module will be called pcx.
