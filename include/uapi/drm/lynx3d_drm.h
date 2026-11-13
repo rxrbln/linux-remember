@@ -101,15 +101,17 @@ struct drm_lynx3d_gem_wait {
  *	registers reg, reg + 4, ... (byte offsets in the 2D/3D register
  *	port, 1 <= n <= LYNX3D_REGS_MAX)
  * LYNX3D_VERTS(vs, fvf, go), vertex data
- *	vs LYNX3D_VS_V0..V2: one vertex into vertex register set 0..2;
- *	LYNX3D_VS_ALL: three vertices, sets 0, 1, 2.  Each vertex holds, in
- *	this order, x, y, z (always), 1/w (LYNX3D_FVF_TEX1), diffuse ARGB
- *	(LYNX3D_FVF_DIFFUSE), specular ARGB (LYNX3D_FVF_SPECULAR), s/w, t/w
- *	(LYNX3D_FVF_TEX1), s2/w, t2/w (LYNX3D_FVF_TEX2), all IEEE floats
- *	except the colours.  go: LYNX3D_GO_* bits, with LYNX3D_GO_ALL the
- *	setup engine draws the primitive of CMD1 [2:0] from the three vertex
- *	register sets as they are after this packet, so strips and fans
- *	replace one vertex set per primitive.
+ *	vs LYNX3D_VS_V0..V2: one vertex into vertex register set 0..2:
+ *	x, y, z, then diffuse ARGB (LYNX3D_FVF_DIFFUSE), specular ARGB
+ *	(LYNX3D_FVF_SPECULAR), 1/w, s, t (LYNX3D_FVF_TEX1), s2, t2
+ *	(LYNX3D_FVF_TEX2).  LYNX3D_VS_ALL: three vertices, sets 0, 1, 2:
+ *	x, y, z of all three first, then per vertex the optional fields in
+ *	the same order (the hardware DMA vertex layout, D3D-NOTES.md "Vertex
+ *	data").  All IEEE floats except the colours.  go: LYNX3D_GO_* bits,
+ *	with LYNX3D_GO_ALL the setup engine draws the primitive of CMD1
+ *	[2:0] from the three vertex register sets as they are after this
+ *	packet, so strips and fans replace one vertex set per primitive
+ *	(round robin, flat colour vertex = the replaced set).
  * LYNX3D_KPKT(type, ndw), ndw dwords
  *	kernel packet (2D fill / blit, flip), see below.
  * Host blit data and low level engine packets are refused.
@@ -160,29 +162,34 @@ struct drm_lynx3d_gem_wait {
  * Registers (3D-NOTES.md "Command registers").
  *
  * Address registers need a relocation for their value dword; user space
- * writes only the flag bits listed, the kernel adds the buffer address in
- * the register's unit:
- *   DPRD0 Z base, 8 byte units, flags 0 (local Z only)
- *   DPRD4 frame buffer base, 8 byte units, flags 0
- *   DPRCC texture 1 base, 16 byte units, flags 0 or LYNX3D_TEX_FLUSH
- *   DPRC0 texture 2 base, 16 byte units, flags 0 (LYNX3D_PARAM_TEX2)
+ * writes only the flag bits listed, the kernel adds the buffer's offset
+ * from the frame buffer start in the register's unit (chip specific,
+ * D3D-NOTES.md "Formats", "Targets"):
+ *   DPRD0 Z base, flags 0 (local Z only)
+ *   DPRD4 frame buffer base, flags 0
+ *   DPRCC texture 1 base, flags 0 or LYNX3D_TEX_FLUSH
+ *   DPRC0 texture 2 base, flags 0 (LYNX3D_PARAM_TEX2)
  *
- * Accepted without relocation: DPR94 (Z init value), DPR9C-DPRA8 (alpha
- * reference, morph alpha, colour keys), DPRBC (LYNX3D_PARAM_TEX2), DPRC8
- * (texture 1 blend), DPRD8 (strides), DPRDC-DPRE8 (command sets, compare
- * colour), DPREC (fog colour), DPR300-DPR4FC (fog table / palette).
- * CMD1 bits 29 (setup engine disable) and 24:23 (DMA control) must be 0,
- * bit 31 only with LYNX3D_PARAM_OGL_VERTEX.  Everything else (2D
- * registers, vertex and rendering registers, DPRC4, DPRFC, the bus
- * master registers) is refused; vertices go through LYNX3D_VERTS.
+ * Accepted without relocation: DPR94 (Z init value), DPR9C-DPRB0 (alpha
+ * reference, morph alpha, colour keys, 3D clip DPRAC / DPRB0), DPRBC
+ * (LYNX3D_PARAM_TEX2), DPRC8 (texture 1 blend), DPRD8 (strides),
+ * DPRDC-DPRE8 (command sets, compare colour), DPREC (fog colour),
+ * DPR300-DPR4FC (fog table / palette).  The Lynx3D 0820 takes neither
+ * DPR9C, DPRC8 nor CMD2 (its texture blend is CMD0 [21:17]).  CMD1 bits
+ * 29 (setup engine disable) and 24:23 (DMA control) must be 0, bit 31
+ * only with LYNX3D_PARAM_OGL_VERTEX.  Everything else (2D registers,
+ * vertex and rendering registers, DPRC4, DPRFC, the bus master
+ * registers) is refused; vertices go through LYNX3D_VERTS.
  *
  * Draw checks: at a LYNX3D_GO_ALL the frame buffer base and stride and,
  * with Z enabled (CMD0 bit 26), the Z base and stride were written in the
  * same submission, and every x of the three vertex sets lies in
  * [0, stride) and every y in [0, rows) of the frame buffer's (and Z
- * buffer's) buffer object; with texture 1 enabled (CMD0 bit 24) its base
+ * buffer's) buffer object, where rows leaves one line plus 2 KB of the
+ * buffer object unused (the engine draws past the surface border,
+ * D3D-NOTES.md "Targets"); with texture 1 enabled (CMD0 bit 24) its base
  * was written in the submission and the level chain of CMD0 [10:0] fits
- * its buffer object (D3D-NOTES.md "Texture layout").
+ * its buffer object (D3D-NOTES.md "Tiling").
  *
  * Hardware state is kept between submissions, but other clients may
  * change it: emit the full state in every submission.
