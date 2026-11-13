@@ -243,8 +243,17 @@ static void mach64_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_mach64_bo(gem)->tbo);
 }
 
+/* Video memory buffers only, pinned there while an importer is attached */
+static struct dma_buf *mach64_gem_prime_export(struct drm_gem_object *gem, int flags)
+{
+	if (to_mach64_bo(gem)->domain != MACH64_GEM_DOMAIN_VRAM)
+		return ERR_PTR(-EINVAL);
+	return drm_ttm_vram_prime_export(gem, flags);
+}
+
 static const struct drm_gem_object_funcs mach64_gem_funcs = {
 	.free = mach64_gem_free,
+	.export = mach64_gem_prime_export,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };

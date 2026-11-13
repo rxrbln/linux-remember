@@ -6,6 +6,7 @@ config DRM_MACH64
 	select DRM_TTM
 	select DRM_TTM_HELPER
 	select DRM_EXEC
+	select DRM_TTM_VRAM_PRIME
 	help
 	  Render-only DRM driver providing GEM/TTM managed video memory and
 	  command submission for the 3D engine of the ATI Mach64 GT-Pro

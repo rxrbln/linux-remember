@@ -109,6 +109,7 @@ static const struct drm_driver mach64_driver = {
 	.ioctls = mach64_ioctls,
 	.num_ioctls = ARRAY_SIZE(mach64_ioctls),
 	.fops = &mach64_driver_fops,
+	.gem_prime_import = drm_ttm_vram_prime_import,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
 	.major = DRIVER_MAJOR,
