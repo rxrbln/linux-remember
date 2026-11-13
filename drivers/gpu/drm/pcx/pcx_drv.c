@@ -47,48 +47,6 @@ module_param(pcx2_rev, int, 0444);
 MODULE_PARM_DESC(pcx2_rev, "PCX2 stepping, 2: PCX2_002 (default), 3: PCX2_003 (how the vendor tells them apart is not known)");
 
 /* ================================================================
- * Chips
- */
-
-static const struct pcx_chip pcx_chips[] = {
-	{
-		.pci_id = PCX_PCI_PCX1, .chip = PCX_CHIP_PCX1, .rev = PCX_REV_PCX1,
-		.name = "PCX1", .words_per_plane = 3, .min_planes = 35,
-		.max_planes = 3730, .ooc_bytes = (3730 - 1024) * 16, .arbmode = 0x1,
-		.pcx2_regs = false, .tlb_regions = false, .features = 0,
-		.tested = false,
-	}, {
-		.pci_id = PCX_PCI_PCX2, .chip = PCX_CHIP_PCX2, .rev = PCX_REV_PCX2_002,
-		.name = "PCX2_002", .words_per_plane = 4, .min_planes = 3,
-		.max_planes = 11000, .ooc_bytes = (11000 - 1024) * 16, .arbmode = 0xd,
-		.pcx2_regs = true, .tlb_regions = true,
-		.features = PCX_FEAT_IEEE | PCX_FEAT_FILTER_REG | PCX_FEAT_FASTFOG |
-			    PCX_FEAT_C_ERRATUM | PCX_FEAT_TLB_REGIONS,
-		.tested = false,
-	}, {
-		.pci_id = PCX_PCI_PCX2, .chip = PCX_CHIP_PCX2, .rev = PCX_REV_PCX2_003,
-		.name = "PCX2_003", .words_per_plane = 4, .min_planes = 3,
-		.max_planes = 11000, .ooc_bytes = (11000 - 1024) * 16, .arbmode = 0xd,
-		.pcx2_regs = true, .tlb_regions = true,
-		.features = PCX_FEAT_IEEE | PCX_FEAT_FILTER_REG | PCX_FEAT_FASTFOG |
-			    PCX_FEAT_SURF_BILINEAR | PCX_FEAT_BLEND_FACTORS |
-			    PCX_FEAT_TEX_1555_444 | PCX_FEAT_TLB_REGIONS,
-		.tested = false,
-	},
-};
-
-static const struct pcx_chip *pcx_chip_lookup(u16 pci_id)
-{
-	u32 rev = pci_id == PCX_PCI_PCX2 ? pcx2_rev : PCX_REV_PCX1;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(pcx_chips); i++)
-		if (pcx_chips[i].pci_id == pci_id && pcx_chips[i].rev == rev)
-			return &pcx_chips[i];
-	return NULL;
-}
-
-/* ================================================================
  * ioctls
  */
 
@@ -271,7 +229,8 @@ static int pcx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	u8 latency;
 	int ret;
 
-	chip = pcx_chip_lookup(pdev->device);
+	chip = pcx_chip_lookup(pdev->device, pdev->device == PCX_PCI_PCX2 ? pcx2_rev :
+							      PCX_REV_PCX1);
 	if (!chip) {
 		dev_err(&pdev->dev, "pcx2_rev=%d is not 2 or 3\n", pcx2_rev);
 		return -EINVAL;

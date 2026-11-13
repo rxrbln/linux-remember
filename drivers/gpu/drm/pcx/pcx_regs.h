@@ -146,6 +146,9 @@ struct pcx_parse_ctx {
 	u32 region_cap;		/* PARAM region area bytes */
 };
 
+				/* pcx_chip.c */
+const struct pcx_chip *pcx_chip_lookup(u16 pci_id, u32 rev);
+
 				/* pcx_parse.c */
 int pcx_parse_target(const struct pcx_parse_ctx *c, const struct drm_pcx_target *t,
 		     struct pcx_render *r);
