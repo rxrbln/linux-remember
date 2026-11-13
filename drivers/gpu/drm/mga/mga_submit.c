@@ -1347,7 +1347,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_mga_submit *args = data;
 	struct drm_mga_submit_bo *ubos = NULL;
 	struct mga_submit s = { .mdev = mdev };
-	struct dma_fence *fence;
+	struct dma_fence *fence, *foreign = NULL;
 	struct drm_exec exec;
 	u64 seq_start;
 	u32 *cmds = NULL;
@@ -1401,6 +1401,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		}
 	}
 
+retry:
 	ret = mga_engine_wait(mdev, file_priv);
 	if (ret)
 		goto out_put;
@@ -1423,6 +1424,22 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 			if (ret)
 				goto out_unlock;
 		}
+	}
+
+	/* Renders of an importer (PRIME) finish first, waited for unlocked */
+	for (i = 0; i < s.nr_bos && !foreign; i++)
+		foreign = drm_ttm_vram_prime_foreign_fence(&s.bos[i].bo->tbo.base,
+							   mdev->fence_context,
+							   s.bos[i].flags & MGA_SUBMIT_BO_WRITE);
+	if (foreign) {
+		drm_exec_fini(&exec);
+		mutex_unlock(&mdev->submit_lock);
+		ret = dma_fence_wait(foreign, true);
+		dma_fence_put(foreign);
+		foreign = NULL;
+		if (ret)
+			goto out_put;
+		goto retry;
 	}
 
 	/* Validate the whole stream before anything reaches the engine, this

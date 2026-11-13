@@ -243,6 +243,7 @@ static void mga_gem_free(struct drm_gem_object *gem)
 
 static const struct drm_gem_object_funcs mga_gem_funcs = {
 	.free = mga_gem_free,
+	.export = mga_gem_prime_export,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };

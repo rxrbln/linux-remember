@@ -47,6 +47,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_print.h>
+#include <drm/drm_ttm_vram_prime.h>
 #include <drm/mga_drm.h>
 #include <drm/ttm/ttm_bo.h>
 #include <drm/ttm/ttm_device.h>
@@ -322,6 +323,9 @@ void mga_reserve_file_close(struct mga_device *mdev, struct drm_file *file_priv)
 int mga_scanout_ioctl(struct drm_device *dev, void *data,
 		      struct drm_file *file_priv);
 void mga_scanout_file_close(struct mga_device *mdev, struct drm_file *file_priv);
+
+				/* mga_prime.c */
+struct dma_buf *mga_gem_prime_export(struct drm_gem_object *gem, int flags);
 
 				/* mga_submit.c */
 int mga_submit_ioctl(struct drm_device *dev, void *data,
