@@ -1,0 +1,338 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * Public header of the Silicon Motion Lynx3D / Lynx3DM / Lynx3DM+ render
+ * driver.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Registers and stream format as documented in docs/lynx3d (README.md,
+ * 3D-NOTES.md, D3D-NOTES.md) of the remember project.
+ */
+
+#ifndef __LYNX3D_DRM_H__
+#define __LYNX3D_DRM_H__
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define DRM_LYNX3D_GETPARAM	0x00
+#define DRM_LYNX3D_GEM_CREATE	0x01
+#define DRM_LYNX3D_GEM_MMAP	0x02
+#define DRM_LYNX3D_GEM_WAIT	0x03
+#define DRM_LYNX3D_SUBMIT	0x04
+#define DRM_LYNX3D_WAIT		0x05
+#define DRM_LYNX3D_FB_RESERVE	0x06
+#define DRM_LYNX3D_ENGINE	0x07
+#define DRM_LYNX3D_SCANOUT	0x08
+
+#define DRM_IOCTL_LYNX3D_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GETPARAM, struct drm_lynx3d_getparam)
+#define DRM_IOCTL_LYNX3D_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GEM_CREATE, struct drm_lynx3d_gem_create)
+#define DRM_IOCTL_LYNX3D_GEM_MMAP   DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GEM_MMAP, struct drm_lynx3d_gem_mmap)
+#define DRM_IOCTL_LYNX3D_GEM_WAIT   DRM_IOW(DRM_COMMAND_BASE + DRM_LYNX3D_GEM_WAIT, struct drm_lynx3d_gem_wait)
+#define DRM_IOCTL_LYNX3D_SUBMIT     DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_SUBMIT, struct drm_lynx3d_submit)
+#define DRM_IOCTL_LYNX3D_WAIT       DRM_IOW(DRM_COMMAND_BASE + DRM_LYNX3D_WAIT, struct drm_lynx3d_wait)
+#define DRM_IOCTL_LYNX3D_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_FB_RESERVE, struct drm_lynx3d_fb_reserve)
+#define DRM_IOCTL_LYNX3D_ENGINE     DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_ENGINE, struct drm_lynx3d_engine)
+#define DRM_IOCTL_LYNX3D_SCANOUT    DRM_IOW(DRM_COMMAND_BASE + DRM_LYNX3D_SCANOUT, struct drm_lynx3d_scanout)
+
+/* LYNX3D_PARAM_CHIP */
+#define LYNX3D_CHIP_LYNX3D	1	/* 126f:0820 */
+#define LYNX3D_CHIP_LYNX3DM	2	/* 126f:0720 before revision 0xca */
+#define LYNX3D_CHIP_LYNX3DMP	3	/* 126f:0720 revision 0xca (SM722) */
+
+#define LYNX3D_PARAM_PCI_ID		1	/* PCI device id */
+#define LYNX3D_PARAM_PCI_REV		2	/* PCI revision */
+#define LYNX3D_PARAM_CHIP		3	/* LYNX3D_CHIP_* */
+#define LYNX3D_PARAM_TESTED		4	/* 1: chip verified on hardware */
+#define LYNX3D_PARAM_VRAM_SIZE		5	/* bytes of video memory */
+#define LYNX3D_PARAM_VRAM_AVAIL		6	/* VRAM_SIZE minus pinned areas */
+#define LYNX3D_PARAM_MAX_SUBMIT		7	/* max cmds_size of one submission */
+#define LYNX3D_PARAM_DMA		8	/* 1: submissions run by bus master DMA, 0: by the kernel's register writes */
+#define LYNX3D_PARAM_FLIP		9	/* 1: LYNX3D_KPKT_FLIP and SCANOUT available */
+#define LYNX3D_PARAM_TEX2		10	/* 1: second texture (DPRC0, DPRBC, two texture Go) accepted */
+#define LYNX3D_PARAM_OGL_VERTEX		11	/* 1: OpenGL vertex register layout (CMD1 bit 31) accepted */
+
+struct drm_lynx3d_getparam {
+	__u32 param;
+	__u32 pad;
+	__u64 value;		/* out */
+};
+
+/* Placement domain of a buffer object */
+#define LYNX3D_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
+#define LYNX3D_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+
+struct drm_lynx3d_gem_create {
+	__u64 size;
+	__u32 flags;		/* LYNX3D_GEM_DOMAIN_* */
+	__u32 handle;		/* out */
+};
+
+struct drm_lynx3d_gem_mmap {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;		/* out, fake offset for mmap(2) */
+};
+
+#define LYNX3D_GEM_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+#define LYNX3D_GEM_WAIT_READ	0x2	/* CPU only reads, wait for GPU writes */
+
+struct drm_lynx3d_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+};
+
+/*
+ * Command stream.
+ *
+ * Host endian dwords in the mask / data layout of the 2D/3D bus master
+ * DMA stream (databook appendix G): every packet is a 32 bit mask followed
+ * by its data.  The kernel validates every packet, patches buffer
+ * addresses from the relocation list and runs the stream either by bus
+ * master DMA or by writing the registers itself (LYNX3D_PARAM_DMA); the
+ * semantics below are the same for both.  The DMA control bits 29:28 (end
+ * of block / buffer) are set by the kernel and must be 0.
+ *
+ * LYNX3D_REGS(reg, n), n values
+ *	registers reg, reg + 4, ... (byte offsets in the 2D/3D register
+ *	port, 1 <= n <= LYNX3D_REGS_MAX)
+ * LYNX3D_VERTS(vs, fvf, go), vertex data
+ *	vs LYNX3D_VS_V0..V2: one vertex into vertex register set 0..2;
+ *	LYNX3D_VS_ALL: three vertices, sets 0, 1, 2.  Each vertex holds, in
+ *	this order, x, y, z (always), 1/w (LYNX3D_FVF_TEX1), diffuse ARGB
+ *	(LYNX3D_FVF_DIFFUSE), specular ARGB (LYNX3D_FVF_SPECULAR), s/w, t/w
+ *	(LYNX3D_FVF_TEX1), s2/w, t2/w (LYNX3D_FVF_TEX2), all IEEE floats
+ *	except the colours.  go: LYNX3D_GO_* bits, with LYNX3D_GO_ALL the
+ *	setup engine draws the primitive of CMD1 [2:0] from the three vertex
+ *	register sets as they are after this packet, so strips and fans
+ *	replace one vertex set per primitive.
+ * LYNX3D_KPKT(type, ndw), ndw dwords
+ *	kernel packet (2D fill / blit, flip), see below.
+ * Host blit data and low level engine packets are refused.
+ */
+#define LYNX3D_REGS_MAX		0xfff
+#define LYNX3D_REGS(reg, n)	(0x40000000u | ((__u32)(reg) << 12) | (n))
+#define LYNX3D_VERTS(vs, fvf, go) (((__u32)(vs) << 26) | ((__u32)(fvf) << 22) | (go))
+
+#define LYNX3D_PKT_TYPE(hdr)	((hdr) >> 30)
+#define LYNX3D_PKT_VERTS	0x0
+#define LYNX3D_PKT_REGS		0x1
+#define LYNX3D_PKT_HBLT		0x2	/* refused */
+#define LYNX3D_PKT_KERNEL	0x3
+#define LYNX3D_PKT_CTL_MASK	0x30000000u
+#define LYNX3D_REGS_REG(hdr)	(((hdr) >> 12) & 0xffff)
+#define LYNX3D_REGS_COUNT(hdr)	((hdr) & 0xfff)
+
+#define LYNX3D_VS_V0		0
+#define LYNX3D_VS_V1		1
+#define LYNX3D_VS_V2		2
+#define LYNX3D_VS_ALL		3
+#define LYNX3D_VERTS_VS(hdr)	(((hdr) >> 26) & 0x3)
+#define LYNX3D_VERTS_FVF(hdr)	(((hdr) >> 22) & 0xf)
+#define LYNX3D_VERTS_RSVD	0x003ffcc0u	/* must be 0 */
+
+#define LYNX3D_FVF_TEX2		0x1	/* not with LYNX3D_PARAM_TEX2 = 0 */
+#define LYNX3D_FVF_TEX1		0x2
+#define LYNX3D_FVF_SPECULAR	0x4
+#define LYNX3D_FVF_DIFFUSE	0x8
+
+#define LYNX3D_GO_XY		0x001
+#define LYNX3D_GO_ALL		0x002
+#define LYNX3D_GO_FLAT_V(n)	((n) << 2)	/* flat colour from vertex n */
+#define LYNX3D_GO_FLAT		0x010
+#define LYNX3D_GO_TWO_TEX	0x100	/* not with LYNX3D_PARAM_TEX2 = 0 */
+#define LYNX3D_GO_PERSP_OFF	0x200
+
+/* Kernel packet: header, then ndw dwords of the packet structure */
+#define LYNX3D_KPKT(type, ndw)	(0xc0000000u | ((__u32)(type) << 16) | (ndw))
+#define LYNX3D_KPKT_TYPE(hdr)	(((hdr) >> 16) & 0xff)
+#define LYNX3D_KPKT_NDW(hdr)	((hdr) & 0xffff)
+
+#define LYNX3D_KPKT_FILL	0x1	/* struct drm_lynx3d_kpkt_fill */
+#define LYNX3D_KPKT_BLIT	0x2	/* struct drm_lynx3d_kpkt_blit */
+#define LYNX3D_KPKT_FLIP	0x3	/* struct drm_lynx3d_kpkt_flip, DRM master only */
+
+/*
+ * Registers (3D-NOTES.md "Command registers").
+ *
+ * Address registers need a relocation for their value dword; user space
+ * writes only the flag bits listed, the kernel adds the buffer address in
+ * the register's unit:
+ *   DPRD0 Z base, 8 byte units, flags 0 (local Z only)
+ *   DPRD4 frame buffer base, 8 byte units, flags 0
+ *   DPRCC texture 1 base, 16 byte units, flags 0 or LYNX3D_TEX_FLUSH
+ *   DPRC0 texture 2 base, 16 byte units, flags 0 (LYNX3D_PARAM_TEX2)
+ *
+ * Accepted without relocation: DPR94 (Z init value), DPR9C-DPRA8 (alpha
+ * reference, morph alpha, colour keys), DPRBC (LYNX3D_PARAM_TEX2), DPRC8
+ * (texture 1 blend), DPRD8 (strides), DPRDC-DPRE8 (command sets, compare
+ * colour), DPREC (fog colour), DPR300-DPR4FC (fog table / palette).
+ * CMD1 bits 29 (setup engine disable) and 24:23 (DMA control) must be 0,
+ * bit 31 only with LYNX3D_PARAM_OGL_VERTEX.  Everything else (2D
+ * registers, vertex and rendering registers, DPRC4, DPRFC, the bus
+ * master registers) is refused; vertices go through LYNX3D_VERTS.
+ *
+ * Draw checks: at a LYNX3D_GO_ALL the frame buffer base and stride and,
+ * with Z enabled (CMD0 bit 26), the Z base and stride were written in the
+ * same submission, and every x of the three vertex sets lies in
+ * [0, stride) and every y in [0, rows) of the frame buffer's (and Z
+ * buffer's) buffer object; with texture 1 enabled (CMD0 bit 24) its base
+ * was written in the submission and the level chain of CMD0 [10:0] fits
+ * its buffer object (D3D-NOTES.md "Texture layout").
+ *
+ * Hardware state is kept between submissions, but other clients may
+ * change it: emit the full state in every submission.
+ */
+#define LYNX3D_REG_Z_INIT	0x094
+#define LYNX3D_REG_TEX2_BASE	0x0c0
+#define LYNX3D_REG_TEX1_BLEND	0x0c8
+#define LYNX3D_REG_TEX1_BASE	0x0cc
+#define LYNX3D_REG_Z_BASE	0x0d0
+#define LYNX3D_REG_FB_BASE	0x0d4
+#define LYNX3D_REG_STRIDES	0x0d8	/* [27:16] fb, [11:0] Z, pixels */
+#define LYNX3D_REG_CMD0		0x0dc
+#define LYNX3D_REG_CMD1		0x0e0
+#define LYNX3D_REG_CMD2		0x0e4
+#define LYNX3D_REG_FOG_LUT	0x300	/* 0x300-0x4fc */
+#define LYNX3D_TEX_FLUSH	0x40000000u	/* DPRCC bit 30 */
+
+/* Address relocation, sorted by dword */
+#define LYNX3D_NO_BO		0xffffffffu	/* kernel scratch page, offset 0 */
+
+struct drm_lynx3d_reloc {
+	__u32 dword;		/* index of the value dword in cmds */
+	__u32 bo;		/* index into the bo list or LYNX3D_NO_BO */
+	__u32 offset;		/* byte offset in the buffer object */
+	__u32 pad;
+};
+
+/*
+ * 2D operations, video memory only: offsets 16 byte aligned, pitches in
+ * bytes, multiples of the pixel size, cpp 1, 2 or 4.  The kernel emits the
+ * drawing engine sequences of xf86-video-siliconmotion.
+ */
+struct drm_lynx3d_kpkt_fill {
+	__u32 bo;
+	__u32 offset;
+	__u32 pitch;		/* bytes */
+	__u32 cpp;
+	__u32 x, y;
+	__u32 width, height;
+	__u32 value;		/* pixel value, also for Z buffers */
+	__u32 pad;
+};
+
+/* Screen to screen copy, source and destination may overlap */
+struct drm_lynx3d_kpkt_blit {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 cpp;
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;
+	__u32 pad;
+};
+
+/*
+ * Display flip, at most one per submission: once the engine reaches the
+ * packet, the display shows the image at offset in bo, which has the
+ * display's pitch and format; pitch and height only bound it inside the
+ * bo (READ flag).  Vsync flips take effect at the vertical retrace.
+ * Submissions and GEM_WAIT writing an image a flip moved away from wait
+ * until that flip took effect.  LYNX3D_SCANOUT_RESTORE shows the display
+ * driver's start address again.
+ */
+#define LYNX3D_FLIP_NOVSYNC	0x1	/* switch at once, may tear */
+
+struct drm_lynx3d_kpkt_flip {
+	__u32 bo;
+	__u32 offset;		/* bytes, 8 byte aligned */
+	__u32 pitch;		/* bytes */
+	__u32 height;
+	__u32 flags;		/* LYNX3D_FLIP_* */
+	__u32 pad;
+};
+
+#define LYNX3D_SUBMIT_BO_READ	0x1
+#define LYNX3D_SUBMIT_BO_WRITE	0x2
+
+struct drm_lynx3d_submit_bo {
+	__u32 handle;
+	__u32 flags;		/* LYNX3D_SUBMIT_BO_* */
+};
+
+struct drm_lynx3d_submit {
+	__u64 bos;		/* struct drm_lynx3d_submit_bo array */
+	__u64 relocs;		/* struct drm_lynx3d_reloc array */
+	__u64 cmds;		/* command stream */
+	__u32 nr_bos;
+	__u32 nr_relocs;
+	__u32 cmds_size;	/* bytes, multiple of 4, <= LYNX3D_PARAM_MAX_SUBMIT */
+	__u32 flags;		/* must be zero */
+	__u64 seqno;		/* out, fence sequence number of the submission */
+};
+
+/* Waits for a submission's seqno, 0 for all submitted work (idle) */
+#define LYNX3D_WAIT_NOWAIT	0x1	/* return -EBUSY instead of waiting */
+
+struct drm_lynx3d_wait {
+	__u64 seqno;
+	__s64 timeout_ns;	/* relative, <= 0 waits without timeout */
+	__u32 flags;
+	__u32 pad;
+};
+
+/*
+ * DRM master only: pin the display driver's video memory, size bytes at
+ * the start (front buffer, offscreen memory) and top bytes at the end
+ * (hardware cursor, pop-up icon), replacing the console reservation made
+ * at load.  The handle refers to the area at the start.  Released by a
+ * request with both sizes 0 or when the file is closed.
+ */
+struct drm_lynx3d_fb_reserve {
+	__u64 size;
+	__u64 top;
+	__u32 handle;		/* out */
+	__u32 pad;
+};
+
+/*
+ * DRM master only: the X server's 2D acceleration programs the drawing
+ * engine itself while it holds the engine; submissions wait meanwhile.
+ * ACQUIRE returns once the kernel's work is idle; RELEASE hands the engine
+ * back.
+ */
+#define LYNX3D_ENGINE_ACQUIRE		1
+#define LYNX3D_ENGINE_RELEASE		2
+
+struct drm_lynx3d_engine {
+	__u32 op;
+	__u32 pad;
+};
+
+/*
+ * DRM master only, not while holding the engine: RESTORE waits for the
+ * queued flips, then the display driver's start address is shown again
+ * (before mode sets, VT switches, server exit; also done when the
+ * flipping file closes).
+ */
+#define LYNX3D_SCANOUT_RESTORE		1
+
+struct drm_lynx3d_scanout {
+	__u32 op;
+	__u32 pad;
+};
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif
