@@ -31,6 +31,14 @@ static int caps3d = -1;
 module_param(caps3d, int, 0444);
 MODULE_PARM_DESC(caps3d, "Quirk word LYNX3D_CAPS3D_* replacing the vendor default of the chip / revision, like the vendor's Caps3D registry value (default -1: vendor default)");
 
+static bool tex2;
+module_param(tex2, bool, 0444);
+MODULE_PARM_DESC(tex2, "Accept the second texture (DPRC0, DPRBC, two texture Go, CMD2 [23:16]) on the Lynx3D and Lynx3DM, never on the Lynx3DM+ (default off, untested)");
+
+static int dma = -1;
+module_param(dma, int, 0444);
+MODULE_PARM_DESC(dma, "0720 bus master DMA executor: -1 the vendor rule (default; off on PCI boards from rev 0xb1), 0 off, 1 on");
+
 static unsigned int vram_kb;
 module_param(vram_kb, uint, 0444);
 MODULE_PARM_DESC(vram_kb, "Video memory size in KiB, 0: from the BIOS scratch register SR71 (default)");
@@ -67,13 +75,13 @@ static int lynx3d_getparam_ioctl(struct drm_device *dev, void *data,
 		args->value = LYNX3D_MAX_SUBMIT;
 		break;
 	case LYNX3D_PARAM_DMA:
-		args->value = ldev->chip->dma;
+		args->value = READ_ONCE(ldev->dma_active);
 		break;
 	case LYNX3D_PARAM_FLIP:
 		args->value = ldev->flip != NULL;
 		break;
 	case LYNX3D_PARAM_TEX2:
-		args->value = ldev->chip->tex2;
+		args->value = ldev->tex2;
 		break;
 	case LYNX3D_PARAM_OGL_VERTEX:
 		args->value = ldev->chip->ogl_vertex;
@@ -330,6 +338,42 @@ static const struct file_operations lynx3d_recover_fops = {
 	.llseek = noop_llseek,
 };
 
+/* "0" / "1": PIO / bus master executor (board probes), queued work drains first */
+static ssize_t lynx3d_dma_write(struct file *file, const char __user *ubuf,
+				size_t len, loff_t *offp)
+{
+	struct lynx3d_device *ldev;
+	bool on;
+	int ret, idx;
+
+	ret = kstrtobool_from_user(ubuf, len, &on);
+	if (ret)
+		return ret;
+	ldev = lynx3d_debugfs_get(debugfs_get_aux(file));
+	if (!ldev)
+		return -ENODEV;
+	ret = -ENODEV;
+	if (drm_dev_enter(&ldev->drm, &idx)) {
+		ret = lynx3d_debugfs_lock(ldev);
+		if (!ret) {
+			ret = READ_ONCE(ldev->hung) ? -EIO : lynx3d_wait_idle_locked(ldev);
+			if (!ret)
+				ret = lynx3d_dma_enable(ldev, on);
+			mutex_unlock(&ldev->submit_lock);
+		}
+		drm_dev_exit(idx);
+	}
+	drm_dev_put(&ldev->drm);
+	return ret ?: len;
+}
+
+static const struct file_operations lynx3d_dma_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = lynx3d_dma_write,
+	.llseek = noop_llseek,
+};
+
 /* Before drm_dev_register, which creates the DRM managed files */
 static void lynx3d_debugfs_add(struct lynx3d_device *ldev)
 {
@@ -356,6 +400,14 @@ static void lynx3d_debugfs_init(struct lynx3d_device *ldev)
 			 PTR_ERR(d));
 	else
 		ldev->debugfs_recover = d;
+	if (!ldev->chip->dma_capable)
+		return;
+	d = debugfs_create_file_aux("lynx3d_dma", 0200, root, NULL, ldev,
+				    &lynx3d_dma_fops);
+	if (IS_ERR(d))
+		drm_warn(&ldev->drm, "debugfs lynx3d_dma not created: %ld\n", PTR_ERR(d));
+	else
+		ldev->debugfs_dma = d;
 }
 
 /* Before drm_dev_unplug: no handler finds the device afterwards */
@@ -366,7 +418,9 @@ static void lynx3d_debugfs_fini(struct lynx3d_device *ldev)
 		list_del_init(&ldev->debugfs_node);
 	mutex_unlock(&lynx3d_debugfs_mutex);
 	debugfs_remove(ldev->debugfs_recover);
+	debugfs_remove(ldev->debugfs_dma);
 	ldev->debugfs_recover = NULL;
+	ldev->debugfs_dma = NULL;
 }
 #else
 static void lynx3d_debugfs_add(struct lynx3d_device *ldev)
@@ -441,6 +495,12 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 	ret = lynx3d_hw_init(ldev, pdev, &top);
 	if (ret)
 		return ret;
+	ldev->tex2 = tex2 && chip->tex2;
+	if (dma > 0 || (dma < 0 && ldev->dma_vendor)) {
+		ret = lynx3d_dma_enable(ldev, true);
+		if (ret)
+			drm_warn(dev, "no bus master DMA (%d), PIO executor\n", ret);
+	}
 	/* Write combining for buffer mappings, an MTRR without PAT */
 	if (devm_arch_io_reserve_memtype_wc(&pdev->dev, ldev->fb_base, ldev->vram_size) ||
 	    devm_arch_phys_wc_add(&pdev->dev, ldev->fb_base, ldev->vram_size) < 0)
@@ -481,9 +541,8 @@ static int lynx3d_pci_probe(struct pci_dev *pdev, const struct pci_device_id *en
 		 (u64)ldev->vram_size >> 10, &ldev->fb_base,
 		 lynx3d_mmio_alive(ldev) ? "registers decoded" :
 					   "registers not decoded until the X driver sets a mode");
-	drm_info(dev, "PIO executor%s\n", ldev->dma_vendor ?
-		 ", the vendor would use bus master DMA here (not implemented yet)" :
-		 ", as the vendor on this board");
+	drm_info(dev, "%s executor (vendor: %s)%s\n", ldev->dma_active ? "bus master DMA" : "PIO",
+		 ldev->dma_vendor ? "DMA" : "PIO", ldev->tex2 ? ", texture 2 accepted" : "");
 	return 0;
 
 err_reserve:
@@ -506,6 +565,7 @@ static void lynx3d_pci_remove(struct pci_dev *pdev)
 	if (!READ_ONCE(ldev->hung) && lynx3d_mmio_alive(ldev))
 		lynx3d_wait_idle_locked(ldev);
 	lynx3d_flip_restore_locked(ldev);
+	lynx3d_dma_enable(ldev, false);
 	lynx3d_3d_disable(ldev);
 	lynx3d_reserve_release(ldev);
 	mutex_unlock(&ldev->submit_lock);

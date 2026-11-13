@@ -71,9 +71,8 @@ struct lynx3d_chip {
 	bool dma_capable;	/* vendor bus master path (0720), LYNX3D_PARAM_DMA later */
 	u32 flip_pending;	/* VPR0C bit set by a flip, cleared at the latch */
 	u32 flip_addr_mask;	/* VPR0C address field, 64 bit units */
-	bool tex2;		/* LYNX3D_PARAM_TEX2 */
+	bool tex2;		/* texture 2 may be enabled (module parameter tex2), DOC: not on the SM722 */
 	bool ogl_vertex;	/* LYNX3D_PARAM_OGL_VERTEX */
-	bool dma;		/* LYNX3D_PARAM_DMA */
 	bool tested;
 };
 
@@ -88,6 +87,7 @@ struct lynx3d_hw_state {
 };
 
 struct lynx3d_flip;
+struct lynx3d_dma;
 
 struct lynx3d_device {
 	struct drm_device drm;
@@ -104,6 +104,11 @@ struct lynx3d_device {
 	struct lynx3d_bo *scratch_bo;	/* LYNX3D_NO_BO relocations */
 	struct lynx3d_hw_state hw;
 	u32 caps3d;			/* LYNX3D_CAPS3D_* quirk word */
+	bool tex2;			/* LYNX3D_PARAM_TEX2 */
+	bool dma_active;		/* LYNX3D_PARAM_DMA: bus master executor */
+	bool dma_setup;			/* 0x3014 / DPRFC programmed */
+	u32 *dma_status;		/* completion dword, NULL without DMA */
+	struct lynx3d_dma *dma;		/* buffers, lynx3d_dma.c */
 	bool dma_vendor;		/* the vendor HAL would use bus master DMA */
 	bool flip_2d_wait;		/* 2D idle before the next engine work */
 
@@ -152,7 +157,7 @@ struct lynx3d_device {
 	struct lynx3d_flip *flip;
 
 	struct list_head debugfs_node;	/* devices the debugfs files may name */
-	struct dentry *debugfs_recover;
+	struct dentry *debugfs_recover, *debugfs_dma;
 };
 
 struct lynx3d_bo {
@@ -232,6 +237,10 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 #define LYNX3D_SR_MCLK_NUM	0x6a
 #define LYNX3D_SR_MCLK_DEN	0x6b
 #define LYNX3D_SR_MCLK_SEL	0x83	/* BIOS: [1:0] 3D MCLK */
+#	define LYNX3D_SR17_BUS_MASTER	0x40
+#	define LYNX3D_SR17_DMA_KICK	0x60	/* bus master start, burst (vendor kick) */
+#define LYNX3D_SR_INT_STATUS	0x1a
+#define LYNX3D_SR_INT_MASK2	0x1b
 #define LYNX3D_SR_PANEL	0x31	/* bit 2: second display address VPR44 */
 #	define LYNX3D_SR31_VPR44	0x04
 #define LYNX3D_SR_SCRATCH2	0x71	/* BIOS memory size, [7:6]; 0820 rev 0xa3: bit 7 Caps3D */
@@ -306,7 +315,9 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 #define LYNX3D_CMD1_FB_FMT(v)	(((v) >> 21) & 0x3)
 #	define LYNX3D_FB_FMT_8888	2
 #define LYNX3D_CMD1_DRAW(v)	((v) & 0x7)
+#	define LYNX3D_DRAW_LINE_Y	1
 #	define LYNX3D_DRAW_LINE_X	2	/* X / Y swapped by software */
+#	define LYNX3D_DRAW_AA_LINE_Y	5
 #	define LYNX3D_DRAW_AA_LINE_X	6
 #	define LYNX3D_DRAW_RSVD		7
 
@@ -337,6 +348,17 @@ static inline u32 lynx3d_bo_vram_offset(struct lynx3d_bo *bo)
 #define LYNX3D_DMA_ADDR		0x3004
 #define LYNX3D_DMA_BLOCK	0x3008
 #define LYNX3D_DMA_TOTAL	0x300c
+#	define LYNX3D_DMA_GO		0xc0000000	/* enable, physical address mode */
+#define LYNX3D_DMA_STATUS	0x3014	/* completion dword bus address */
+#define LYNX3D_DMA_BUF_SIZE	0x10000	/* vendor buffer of 16 blocks */
+#define LYNX3D_DMA_BLOCK_DW	1024	/* 4 KB block */
+#define LYNX3D_DMA_END_BLOCK	0x20000000
+#define LYNX3D_DMA_END_BUFFER	0x30000000
+#define LYNX3D_DMA_SENTINEL	0x5aa55aa5
+#define LYNX3D_DMA_BUSY		0xa5	/* status low byte while running */
+#define LYNX3D_REG_TEST		0x0fc	/* DPRFC, kernel only */
+#	define LYNX3D_DPRFC_STATUS_HI	0x00002000	/* status address bit 31 */
+#	define LYNX3D_DPRFC_FLIP	0x00080000	/* rev >= 0xb1 DMA flip toggle */
 
 #define LYNX3D_READ(reg)	readl(ldev->regs + (reg))
 #define LYNX3D_WRITE(reg, val)	writel(val, ldev->regs + (reg))
@@ -380,11 +402,21 @@ static inline u8 lynx3d_status(struct lynx3d_device *ldev)
 /* The vendor's idle test: 0720 SR16 bits 3:2 clear on three reads in a
  * row, 0820 (SR16 & 0x1c) == 0x10
  */
+/* A DMA buffer is running (status low byte 0xa5) */
+static inline bool lynx3d_dma_busy(struct lynx3d_device *ldev)
+{
+	u32 *status = READ_ONCE(ldev->dma_status);
+
+	return status && (READ_ONCE(*status) & 0xff) == LYNX3D_DMA_BUSY;
+}
+
 static inline bool lynx3d_hw_idle(struct lynx3d_device *ldev)
 {
 	const struct lynx3d_chip *chip = ldev->chip;
 	unsigned int i;
 
+	if (lynx3d_dma_busy(ldev))
+		return false;
 	for (i = 0; i < chip->idle_reads; i++)
 		if ((lynx3d_status(ldev) & chip->idle_mask) != chip->idle_val)
 			return false;
@@ -429,6 +461,15 @@ int lynx3d_engine_wait(struct lynx3d_device *ldev, struct drm_file *file_priv);
 int lynx3d_recover_locked(struct lynx3d_device *ldev, const char *why);
 void lynx3d_engine_dump(struct lynx3d_device *ldev, struct drm_printer *p);
 void lynx3d_regs_dump(struct lynx3d_device *ldev, struct drm_printer *p);
+
+				/* lynx3d_dma.c */
+int lynx3d_dma_enable(struct lynx3d_device *ldev, bool on);
+void lynx3d_dma_setup(struct lynx3d_device *ldev);
+void lynx3d_dma_stop(struct lynx3d_device *ldev);
+int lynx3d_dma_wait(struct lynx3d_device *ldev);
+int lynx3d_dma_kick(struct lynx3d_device *ldev, u32 ndw);
+u32 *lynx3d_dma_buffer(struct lynx3d_device *ldev);
+void lynx3d_dma_flip(struct lynx3d_device *ldev);
 
 				/* lynx3d_ttm.c */
 int lynx3d_ttm_init(struct lynx3d_device *ldev);

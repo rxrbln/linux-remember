@@ -278,7 +278,10 @@ static int lynx3d_exec_kop(struct lynx3d_pio *p, struct lynx3d_submit *s,
 		/* the image is complete once the engine is idle */
 		p->in_state = false;
 		ret = lynx3d_pio_idle(p);
-		return ret ?: lynx3d_flip_execute(p->ldev, &s->flip);
+		if (ret)
+			return ret;
+		lynx3d_dma_flip(p->ldev);
+		return lynx3d_flip_execute(p->ldev, &s->flip);
 	}
 	return -EINVAL;
 }
@@ -287,6 +290,117 @@ static int lynx3d_exec_kop(struct lynx3d_pio *p, struct lynx3d_submit *s,
  * Stream
  */
 
+/* ================================================================
+ * Bus master DMA (0720): the validated stream copied into the DMA buffer
+ */
+
+struct lynx3d_dmab {
+	struct lynx3d_device *ldev;
+	u32 *buf;
+	u32 pos;		/* dwords */
+};
+
+/* End of buffer, kick; the other buffer is filled next */
+static int lynx3d_dmab_kick(struct lynx3d_dmab *b)
+{
+	int ret;
+
+	if (!b->pos)
+		return 0;
+	b->buf[b->pos++] = LYNX3D_DMA_END_BUFFER;
+	ret = lynx3d_dma_kick(b->ldev, b->pos);
+	b->buf = lynx3d_dma_buffer(b->ldev);
+	b->pos = 0;
+	return ret;
+}
+
+/*
+ * One packet, never across a 4 KB block: a block with less room than the
+ * packet is closed with the end of block mask and the packet starts at the
+ * next block (sub_baa06b50); every block keeps a dword for its mask.  A
+ * full buffer is kicked.
+ */
+static int lynx3d_dmab_put(struct lynx3d_dmab *b, u32 hdr, const u32 *data, u32 n)
+{
+	const u32 buf_dw = LYNX3D_DMA_BUF_SIZE / 4;
+	u32 left;
+	int ret;
+
+	if (WARN_ON(n + 2 > LYNX3D_DMA_BLOCK_DW))
+		return -EINVAL;
+	left = LYNX3D_DMA_BLOCK_DW - b->pos % LYNX3D_DMA_BLOCK_DW;
+	if (n + 2 > left) {
+		if (b->pos + left + n + 2 > buf_dw) {
+			ret = lynx3d_dmab_kick(b);
+			if (ret)
+				return ret;
+		} else {
+			b->buf[b->pos] = LYNX3D_DMA_END_BLOCK;
+			b->pos += left;
+		}
+	}
+	b->buf[b->pos++] = hdr;
+	memcpy(&b->buf[b->pos], data, n * 4);
+	b->pos += n;
+	return 0;
+}
+
+/* Register bursts beyond one block go as several packets */
+#define LYNX3D_DMA_REGS_MAX	(LYNX3D_DMA_BLOCK_DW - 2)
+
+static int lynx3d_exec_dma(struct lynx3d_submit *s, const u32 *cmds, u32 ndw)
+{
+	struct lynx3d_device *ldev = s->ldev;
+	struct lynx3d_pio p = { .ldev = ldev };
+	struct lynx3d_dmab b = { .ldev = ldev, .buf = lynx3d_dma_buffer(ldev) };
+	u32 pos = 0, kop = 0, hdr, n, reg, k, done;
+	int ret = 0;
+
+	while (!ret && pos < ndw) {
+		hdr = cmds[pos];
+		switch (LYNX3D_PKT_TYPE(hdr)) {
+		case LYNX3D_PKT_REGS:
+			reg = LYNX3D_REGS_REG(hdr);
+			n = LYNX3D_REGS_COUNT(hdr);
+			for (done = 0; !ret && done < n; done += k) {
+				k = min(n - done, (u32)LYNX3D_DMA_REGS_MAX);
+				ret = lynx3d_dmab_put(&b, LYNX3D_REGS(reg + 4 * done, k),
+						      &cmds[pos + 1 + done], k);
+			}
+			pos += 1 + n;
+			break;
+		case LYNX3D_PKT_VERTS:
+			n = (LYNX3D_VERTS_VS(hdr) == LYNX3D_VS_ALL ? 3 : 1) *
+			    lynx3d_fvf_dwords(LYNX3D_VERTS_FVF(hdr));
+			ret = lynx3d_dmab_put(&b, hdr, &cmds[pos + 1], n);
+			pos += 1 + n;
+			break;
+		case LYNX3D_PKT_KERNEL:
+			/* 2D and flips by register writes once the DMA drained */
+			if (WARN_ON(kop >= s->nr_kops))
+				return -EINVAL;
+			ret = lynx3d_dmab_kick(&b) ?: lynx3d_dma_wait(ldev);
+			if (!ret)
+				ret = lynx3d_exec_kop(&p, s, &s->kops[kop++]);
+			pos += 1 + LYNX3D_KPKT_NDW(hdr);
+			break;
+		default:
+			WARN_ON_ONCE(1);
+			return -EINVAL;
+		}
+	}
+	if (!ret)
+		ret = lynx3d_dmab_kick(&b);
+	/* the X server's 2D state back, and its own register writes may follow:
+	 * for the engine holder's other files (AIGLX) the DMA completes first
+	 */
+	if (!ret && (p.saved || ldev->engine_owner))
+		ret = lynx3d_dma_wait(ldev);
+	if (!ret && p.saved)
+		ret = lynx3d_2d_restore(&p);
+	return ret;
+}
+
 /* Runs a stream lynx3d_parse() accepted; submit_lock held, engine ready */
 int lynx3d_exec(struct lynx3d_submit *s, const u32 *cmds, u32 ndw)
 {
@@ -294,6 +408,8 @@ int lynx3d_exec(struct lynx3d_submit *s, const u32 *cmds, u32 ndw)
 	u32 pos = 0, kop = 0, hdr;
 	int ret = 0;
 
+	if (s->ldev->dma_active)
+		return lynx3d_exec_dma(s, cmds, ndw);
 	while (!ret && pos < ndw) {
 		hdr = cmds[pos];
 		if (s->ldev->flip_2d_wait) {

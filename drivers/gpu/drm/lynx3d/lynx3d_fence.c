@@ -188,8 +188,14 @@ int lynx3d_3d_enable(struct lynx3d_device *ldev)
 	u8 num, den, sr17;
 	int ret;
 
-	if (ldev->engine3d_on)
+	if (ldev->engine3d_on) {
+		/* DMA switched on later (debugfs lynx3d_dma) */
+		if (ldev->dma_active && !ldev->dma_setup) {
+			lynx3d_dma_setup(ldev);
+			ldev->dma_setup = true;
+		}
 		return 0;
+	}
 	ret = lynx3d_wait_hw_idle(ldev, "3D enable");
 	if (ret)
 		return ret;
@@ -208,6 +214,10 @@ int lynx3d_3d_enable(struct lynx3d_device *ldev)
 	if (chip->burst_3d_off && ldev->sr17_burst)
 		lynx3d_sr_write(ldev, LYNX3D_SR_CMD1, sr17 & ~LYNX3D_SR17_BURST);
 
+	if (ldev->dma_active && !ldev->dma_setup) {
+		lynx3d_dma_setup(ldev);
+		ldev->dma_setup = true;
+	}
 	drm_info(&ldev->drm, "3D engine on: SR66 0x%02x -> 0x%02x, 3D MCLK SR6A / SR6B 0x%02x / 0x%02x -> 0x%02x / 0x%02x (SR83 0x%02x), SR17 0x%02x%s\n",
 		 ldev->sr66, ldev->sr66 & ~LYNX3D_SR66_3D_OFF, ldev->sr6a, ldev->sr6b,
 		 num, den, lynx3d_sr_read(ldev, LYNX3D_SR_MCLK_SEL), sr17,
@@ -679,6 +689,8 @@ int lynx3d_recover_locked(struct lynx3d_device *ldev, const char *why)
 
 	WRITE_ONCE(ldev->hung, true);
 	wake_up_all(&ldev->fence_queue);
+	/* a DMA lockup falls back to PIO */
+	lynx3d_dma_stop(ldev);
 	lynx3d_abort_pulse(ldev);
 	lynx3d_fence_fail_all(ldev);
 	ldev->hw.known = 0;

@@ -75,6 +75,8 @@ struct lynx3d_submit {
 	bool draw_ok;
 	u32 xlim, ylim;		/* IEEE bits of the exclusive x / y limits */
 	bool swap_xy;		/* X major lines: x registers hold y */
+	u32 sets;		/* LYNX3D_W_VTX() the draw command reads */
+	bool tex2_ok;		/* texture 2 checked for this state */
 
 	/* Resolved kernel packets, grown by the caller */
 	struct lynx3d_kop *kops;

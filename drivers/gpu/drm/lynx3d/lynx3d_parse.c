@@ -174,9 +174,11 @@ enum lynx3d_reg_class {
 /* uAPI register list: 3D state and fog / palette, no 2D, vertex, render,
  * display address or bus master registers
  */
-static enum lynx3d_reg_class lynx3d_reg_class(const struct lynx3d_chip *chip,
+static enum lynx3d_reg_class lynx3d_reg_class(const struct lynx3d_device *ldev,
 					      u32 reg)
 {
+	const struct lynx3d_chip *chip = ldev->chip;
+
 	if (reg >= LYNX3D_REG_FOG_LUT && reg <= LYNX3D_REG_FOG_LUT_LAST)
 		return LYNX3D_R_FREE;
 	switch (reg) {
@@ -190,9 +192,9 @@ static enum lynx3d_reg_class lynx3d_reg_class(const struct lynx3d_chip *chip,
 	case LYNX3D_REG_TEX1_BLEND:
 		return chip->cmd2 ? LYNX3D_R_FREE : LYNX3D_R_DENY;
 	case LYNX3D_REG_TEX2_BLEND:
-		return chip->tex2 ? LYNX3D_R_FREE : LYNX3D_R_DENY;
+		return ldev->tex2 ? LYNX3D_R_FREE : LYNX3D_R_DENY;
 	case LYNX3D_REG_TEX2_BASE:
-		return chip->tex2 ? LYNX3D_R_TEX2_ADDR : LYNX3D_R_DENY;
+		return ldev->tex2 ? LYNX3D_R_TEX2_ADDR : LYNX3D_R_DENY;
 	case LYNX3D_REG_TEX1_BASE:
 		return LYNX3D_R_TEX1_ADDR;
 	case LYNX3D_REG_Z_BASE:
@@ -205,8 +207,9 @@ static enum lynx3d_reg_class lynx3d_reg_class(const struct lynx3d_chip *chip,
 		return LYNX3D_R_CMD0;
 	case LYNX3D_REG_CMD1:
 		return LYNX3D_R_CMD1;
+	/* texture 2 size CMD2 [23:16] also on the 0820 with texture 2 */
 	case LYNX3D_REG_CMD2:
-		return chip->cmd2 ? LYNX3D_R_CMD2 : LYNX3D_R_DENY;
+		return chip->cmd2 || ldev->tex2 ? LYNX3D_R_CMD2 : LYNX3D_R_DENY;
 	}
 	return LYNX3D_R_DENY;
 }
@@ -217,7 +220,7 @@ static int lynx3d_check_reg(struct lynx3d_submit *s, u32 reg, u32 *val, u32 idx)
 	u32 v = *val;
 	int ret;
 
-	switch (lynx3d_reg_class(chip, reg)) {
+	switch (lynx3d_reg_class(s->ldev, reg)) {
 	case LYNX3D_R_FREE:
 		return 0;
 	case LYNX3D_R_CMD0:
@@ -334,10 +337,44 @@ static int lynx3d_surface_rows(struct lynx3d_submit *s, const char *what,
 }
 
 /*
+ * Vertex sets a draw command reads (CMD1 [2:0], databook chapter 25):
+ * triangles all three; lines v0 / v1 (the vendor's line path,
+ * sub_baa01850); points INFERRED, all three bounded
+ */
+static u32 lynx3d_draw_sets(u32 draw)
+{
+	switch (draw) {
+	case LYNX3D_DRAW_LINE_Y:
+	case LYNX3D_DRAW_LINE_X:
+	case LYNX3D_DRAW_AA_LINE_Y:
+	case LYNX3D_DRAW_AA_LINE_X:
+		return LYNX3D_W_VTX(0) | LYNX3D_W_VTX(1);
+	}
+	return LYNX3D_W_VTX_ALL;
+}
+
+/* A texture chain of cmd0 at a inside its bo and on one side of the split */
+static int lynx3d_check_texture(struct lynx3d_submit *s, const char *what,
+				const struct lynx3d_addr *a, u32 cmd0)
+{
+	u64 room, extent = lynx3d_tex_extent(cmd0);
+	int ret;
+
+	ret = lynx3d_addr_room(s, what, a, LYNX3D_SUBMIT_BO_READ, &room);
+	if (ret)
+		return ret;
+	if (!extent || extent > room)
+		return LYNX3D_REJECT(s, "%s: 0x%08x needs 0x%llx, bo %d has 0x%llx",
+				     what, cmd0, extent, a->bo, room);
+	return lynx3d_split_check(s, what, lynx3d_addr_vram(s, a),
+				  lynx3d_addr_vram(s, a) + extent);
+}
+
+/*
  * Bounds of the draw state, cached until a state register changes.  The
- * vendor programs the 8888 colour stride as the byte pitch, 16 bit ones
- * in pixels (D3D-NOTES.md "Targets"): an 8888 stride counts as bytes for
- * x and as pixels for the rows, safe under either meaning (OPEN).
+ * colour stride of DPRD8 is in pixels for the 16 bit formats and the byte
+ * pitch for 8888, as the vendor programs it (D3D-NOTES.md "Targets"); Z
+ * is 16 bit with its stride in pixels.
  */
 static int lynx3d_draw_state(struct lynx3d_submit *s)
 {
@@ -345,7 +382,6 @@ static int lynx3d_draw_state(struct lynx3d_submit *s)
 	u32 cmd0 = s->hw.cmd0, cmd1 = s->hw.cmd1;
 	u32 draw = LYNX3D_CMD1_DRAW(cmd1), fmt = LYNX3D_CMD1_FB_FMT(cmd1);
 	u32 stride, xmax, ymax, zstride, rows, zrows, flags;
-	u64 room, extent;
 	int ret;
 
 	if ((s->hw.known & need) != need)
@@ -358,7 +394,7 @@ static int lynx3d_draw_state(struct lynx3d_submit *s)
 	stride = LYNX3D_STRIDE_FB(s->strides);
 	if (fmt == LYNX3D_FB_FMT_8888) {
 		xmax = stride / 4;
-		ret = lynx3d_surface_rows(s, "frame buffer", &s->fb, stride * 4,
+		ret = lynx3d_surface_rows(s, "frame buffer", &s->fb, stride,
 					  LYNX3D_SUBMIT_BO_WRITE, &rows);
 	} else {
 		xmax = stride;
@@ -387,49 +423,70 @@ static int lynx3d_draw_state(struct lynx3d_submit *s)
 	if (cmd0 & LYNX3D_CMD0_TEXTURE) {
 		if (!(s->written & LYNX3D_W_TEX1))
 			return LYNX3D_REJECT(s, "draw: texture 1 not set in this submission");
-		extent = lynx3d_tex_extent(cmd0);
-		ret = lynx3d_addr_room(s, "texture 1", &s->tex1,
-				       LYNX3D_SUBMIT_BO_READ, &room);
-		if (ret)
-			return ret;
-		if (!extent || extent > room)
-			return LYNX3D_REJECT(s, "texture 1: CMD0 0x%08x needs 0x%llx, bo %d has 0x%llx",
-					     cmd0, extent, s->tex1.bo, room);
-		ret = lynx3d_split_check(s, "texture 1", lynx3d_addr_vram(s, &s->tex1),
-					 lynx3d_addr_vram(s, &s->tex1) + extent);
+		ret = lynx3d_check_texture(s, "texture 1", &s->tex1, cmd0);
 		if (ret)
 			return ret;
 	}
 
+	s->sets = lynx3d_draw_sets(draw);
 	s->swap_xy = draw == LYNX3D_DRAW_LINE_X || draw == LYNX3D_DRAW_AA_LINE_X;
 	s->xlim = lynx3d_f32_bits(xmax);
 	s->ylim = lynx3d_f32_bits(ymax);
+	s->tex2_ok = false;
 	s->draw_ok = true;
 	return 0;
 }
 
-/* The three vertex sets as the setup engine will read them */
+/*
+ * Texture 2 of a two texture draw: base written in this submission, the
+ * chain of CMD2 [23:20] / [19:16] (log2 width / height) with the mipmap
+ * bit of CMD0 inside its bo; its format is not documented (INFERRED: as
+ * texture 1), bounded as 32 bit texels
+ */
+static int lynx3d_check_tex2(struct lynx3d_submit *s)
+{
+	u32 cmd2 = s->hw.cmd2;
+	int ret;
+
+	if (!(s->hw.known & LYNX3D_HW_CMD2) || !(s->written & LYNX3D_W_TEX2))
+		return LYNX3D_REJECT(s, "two texture draw: CMD2 or texture 2 base not set");
+	ret = lynx3d_check_texture(s, "texture 2", &s->tex2, LYNX3D_CMD0_TEXTURE |
+				   (s->hw.cmd0 & LYNX3D_CMD0_MIPMAP) |
+				   ((cmd2 >> 20) & 0xf) << 4 | ((cmd2 >> 16) & 0xf));
+	if (!ret)
+		s->tex2_ok = true;
+	return ret;
+}
+
+/* The vertex sets the draw command reads, as the setup engine sees them */
 static int lynx3d_check_draw(struct lynx3d_submit *s, u32 go)
 {
 	u32 xlim, ylim, i;
 	int ret;
 
-	if (go & LYNX3D_GO_TWO_TEX)
-		return LYNX3D_REJECT(s, "draw: two texture layout not known");
-	if ((s->written & LYNX3D_W_VTX_ALL) != LYNX3D_W_VTX_ALL)
-		return LYNX3D_REJECT(s, "draw: vertex sets 0x%x not all loaded in this submission",
-				     s->written / LYNX3D_W_VTX(0) & 7);
 	if (!s->draw_ok) {
 		ret = lynx3d_draw_state(s);
 		if (ret)
 			return ret;
 	}
+	if (go & LYNX3D_GO_TWO_TEX && !s->tex2_ok) {
+		ret = lynx3d_check_tex2(s);
+		if (ret)
+			return ret;
+	}
+	if ((s->written & s->sets) != s->sets)
+		return LYNX3D_REJECT(s, "draw: vertex sets 0x%x of 0x%x loaded in this submission",
+				     s->written / LYNX3D_W_VTX(0) & 7, s->sets / LYNX3D_W_VTX(0));
+	/* X major lines hold y in the x registers */
 	xlim = s->swap_xy ? s->ylim : s->xlim;
 	ylim = s->swap_xy ? s->xlim : s->ylim;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < 3; i++) {
+		if (!(s->sets & LYNX3D_W_VTX(i)))
+			continue;
 		if (!lynx3d_coord_ok(s->vx[i], xlim) || !lynx3d_coord_ok(s->vy[i], ylim))
 			return LYNX3D_REJECT(s, "draw: vertex %u at 0x%08x, 0x%08x outside 0x%08x, 0x%08x",
 					     i, s->vx[i], s->vy[i], xlim, ylim);
+	}
 	s->nr_draws++;
 	return 0;
 }
@@ -437,7 +494,6 @@ static int lynx3d_check_draw(struct lynx3d_submit *s, u32 go)
 static int lynx3d_check_verts(struct lynx3d_submit *s, u32 hdr, const u32 *data,
 			      u32 avail, u32 *ndw)
 {
-	const struct lynx3d_chip *chip = s->ldev->chip;
 	u32 vs = LYNX3D_VERTS_VS(hdr), fvf = LYNX3D_VERTS_FVF(hdr);
 	u32 go = hdr & 0x3ff, per = lynx3d_fvf_dwords(fvf);
 	u32 nv = vs == LYNX3D_VS_ALL ? 3 : 1, i, set;
@@ -447,8 +503,13 @@ static int lynx3d_check_verts(struct lynx3d_submit *s, u32 hdr, const u32 *data,
 	/* shading 1x and flat colour vertex 3 are reserved */
 	if (go & 0x20 || (go & 0xc) == 0xc)
 		return LYNX3D_REJECT(s, "vertex header 0x%08x: go 0x%x", hdr, go);
-	if ((fvf & LYNX3D_FVF_TEX2 || go & LYNX3D_GO_TWO_TEX) && !chip->tex2)
+	if ((fvf & LYNX3D_FVF_TEX2 || go & LYNX3D_GO_TWO_TEX) && !s->ldev->tex2)
 		return LYNX3D_REJECT(s, "vertex header 0x%08x: no texture 2", hdr);
+	/* s2 / t2 only reach the chip in DMA vertex packets: no D3D register
+	 * is known for them (databook vertex table)
+	 */
+	if (fvf & LYNX3D_FVF_TEX2 && !s->ldev->dma_active)
+		return LYNX3D_REJECT(s, "vertex header 0x%08x: texture 2 coordinates need DMA", hdr);
 	if (nv * per > avail)
 		return LYNX3D_REJECT(s, "vertex packet 0x%08x truncated", hdr);
 
