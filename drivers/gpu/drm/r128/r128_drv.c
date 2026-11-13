@@ -124,6 +124,7 @@ static const struct drm_driver r128_driver = {
 	.ioctls = r128_ioctls,
 	.num_ioctls = ARRAY_SIZE(r128_ioctls),
 	.fops = &r128_driver_fops,
+	.gem_prime_import = drm_ttm_vram_prime_import,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
 	.major = DRIVER_MAJOR,

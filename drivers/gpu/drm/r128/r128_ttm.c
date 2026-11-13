@@ -233,8 +233,21 @@ static void r128_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&bo->tbo);
 }
 
+/* Linear video memory buffers only, pinned there while an importer is
+ * attached; tiled depth buffers have no documented layout
+ */
+static struct dma_buf *r128_gem_prime_export(struct drm_gem_object *gem, int flags)
+{
+	struct r128_bo *bo = to_r128_bo(gem);
+
+	if (bo->domain != R128_GEM_DOMAIN_VRAM || bo->tiled)
+		return ERR_PTR(-EINVAL);
+	return drm_ttm_vram_prime_export(gem, flags);
+}
+
 static const struct drm_gem_object_funcs r128_gem_funcs = {
 	.free = r128_gem_free,
+	.export = r128_gem_prime_export,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };
