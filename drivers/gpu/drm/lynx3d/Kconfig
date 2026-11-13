@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_LYNX3D
+	tristate "Silicon Motion Lynx3D / Lynx3DM / Lynx3DM+ 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  validated command stream submission for the 3D engine of the
+	  Silicon Motion Lynx3D (SM820), Lynx3DM (SM720) and Lynx3DM+
+	  (SM722), used by the Mesa lynx3d DRI2 driver.  Display and 2D
+	  acceleration are left to the X driver (xf86-video-siliconmotion).
+
+	  sm712fb claims the Lynx3DM PCI ID as well, only one of the two
+	  drivers can bind to a card.
+
+	  If M is selected, the module will be called lynx3d.

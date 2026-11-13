@@ -201,6 +201,7 @@ obj-$(CONFIG_DRM_ROCKCHIP) +=rockchip/
 obj-$(CONFIG_DRM_S3VIRGE) += s3virge/
 obj-$(CONFIG_DRM_SIS)	+= sis/
 obj-$(CONFIG_DRM_SIS315) += sis315/
+obj-$(CONFIG_DRM_LYNX3D) += lynx3d/
 obj-$(CONFIG_DRM_SAVAGE) += savage/
 obj-$(CONFIG_DRM_GMA500) += gma500/
 obj-$(CONFIG_DRM_UDL) += udl/
