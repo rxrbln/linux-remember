@@ -52,7 +52,7 @@ extern "C" {
 #define LYNX3D_PARAM_MAX_SUBMIT		7	/* max cmds_size of one submission */
 #define LYNX3D_PARAM_DMA		8	/* 1: submissions run by bus master DMA, 0: by the kernel's register writes */
 #define LYNX3D_PARAM_FLIP		9	/* 1: LYNX3D_KPKT_FLIP and SCANOUT available */
-#define LYNX3D_PARAM_TEX2		10	/* 1: second texture (DPRC0, DPRBC, two texture Go) accepted */
+#define LYNX3D_PARAM_TEX2		10	/* 1: second texture (DPRC0, DPRBC, two texture Go, CMD2 [23:16]) accepted */
 #define LYNX3D_PARAM_OGL_VERTEX		11	/* 1: OpenGL vertex register layout (CMD1 bit 31) accepted */
 #define LYNX3D_PARAM_CAPS3D		12	/* LYNX3D_CAPS3D_* quirk word of the chip / revision */
 
@@ -162,7 +162,7 @@ struct drm_lynx3d_gem_wait {
 #define LYNX3D_VERTS_FVF(hdr)	(((hdr) >> 22) & 0xf)
 #define LYNX3D_VERTS_RSVD	0x003ffcc0u	/* must be 0 */
 
-#define LYNX3D_FVF_TEX2		0x1	/* not with LYNX3D_PARAM_TEX2 = 0 */
+#define LYNX3D_FVF_TEX2		0x1	/* only with LYNX3D_PARAM_TEX2 = 1 and LYNX3D_PARAM_DMA = 1 */
 #define LYNX3D_FVF_TEX1		0x2
 #define LYNX3D_FVF_SPECULAR	0x4
 #define LYNX3D_FVF_DIFFUSE	0x8
@@ -200,21 +200,31 @@ struct drm_lynx3d_gem_wait {
  * (LYNX3D_PARAM_TEX2), DPRC8 (texture 1 blend), DPRD8 (strides),
  * DPRDC-DPRE8 (command sets, compare colour), DPREC (fog colour),
  * DPR300-DPR4FC (fog table / palette).  The Lynx3D 0820 takes neither
- * DPR9C, DPRC8 nor CMD2 (its texture blend is CMD0 [21:17]).  CMD1 bits
+ * DPR9C, DPRC8 nor CMD2 (its texture blend is CMD0 [21:17]; CMD2 only
+ * with LYNX3D_PARAM_TEX2 for the texture 2 size).  CMD1 bits
  * 29 (setup engine disable) and 24:23 (DMA control) must be 0, bit 31
  * only with LYNX3D_PARAM_OGL_VERTEX.  Everything else (2D registers,
  * vertex and rendering registers, DPRC4, DPRFC, the bus master
  * registers) is refused; vertices go through LYNX3D_VERTS.
  *
- * Draw checks: at a LYNX3D_GO_ALL the frame buffer base and stride and,
- * with Z enabled (CMD0 bit 26), the Z base and stride were written in the
- * same submission, and every x of the three vertex sets lies in
- * [0, stride) and every y in [0, rows) of the frame buffer's (and Z
- * buffer's) buffer object, where rows leaves one line plus 2 KB of the
- * buffer object unused (the engine draws past the surface border,
- * D3D-NOTES.md "Targets"); with texture 1 enabled (CMD0 bit 24) its base
- * was written in the submission and the level chain of CMD0 [10:0] fits
- * its buffer object (D3D-NOTES.md "Tiling").
+ * Draw checks: at a LYNX3D_GO_ALL (or XY_GO) the frame buffer base and
+ * stride and, with Z enabled (CMD0 bit 26), the Z base and stride were
+ * written in the same submission, CMD0 / CMD1 in this or an earlier
+ * submission, and the vertex sets the draw command of CMD1 [2:0] reads
+ * were loaded in this submission: lines (1, 2, 5, 6) v0 and v1, triangles
+ * (0, 4) and points (3) all three.  Every x of those sets lies in
+ * [0, width) and every y in [0, rows) of the frame buffer's (and Z
+ * buffer's) buffer object, with x and y exchanged for the X major lines 2
+ * and 6 (their vertex registers hold y in x); width is the DPRD8 colour
+ * stride in pixels for the 16 bit formats, the stride / 4 for 8888, whose
+ * DPRD8 stride is the byte pitch (vendor); rows = (bytes behind the base
+ * - 2048) / pitch - 1, one line plus 2 KB of the buffer object unused (the
+ * engine draws past the surface border, D3D-NOTES.md "Targets").  With
+ * texture 1 enabled (CMD0 bit 24) its base was written in the submission
+ * and the level chain of CMD0 [10:0] fits its buffer object (D3D-NOTES.md
+ * "Tiling"); with LYNX3D_GO_TWO_TEX the texture 2 base and CMD2 were
+ * written, and the chain of CMD2 [23:20] / [19:16] (log2 width / height,
+ * mipmaps with CMD0 bit 25) counted with 4 bytes per texel fits.
  *
  * Hardware state is kept between submissions, but other clients may
  * change it: emit the full state in every submission.
