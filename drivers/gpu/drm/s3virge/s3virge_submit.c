@@ -598,7 +598,7 @@ int s3v_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_s3virge_submit *args = data;
 	struct drm_s3virge_submit_bo *ubos = NULL;
 	struct s3v_submit s = { .sdev = sdev };
-	struct dma_fence *fence;
+	struct dma_fence *fence, *foreign = NULL;
 	struct drm_exec exec;
 	u64 seq_start;
 	u32 *cmds = NULL;
@@ -648,6 +648,7 @@ int s3v_submit_ioctl(struct drm_device *dev, void *data,
 		}
 	}
 
+retry:
 	ret = s3v_engine_wait(sdev, file_priv);
 	if (ret)
 		goto out_put;
@@ -662,6 +663,22 @@ int s3v_submit_ioctl(struct drm_device *dev, void *data,
 			if (ret)
 				goto out_unlock;
 		}
+	}
+
+	/* Renders of an importer (PRIME) finish first, waited for unlocked */
+	for (i = 0; i < s.nr_bos && !foreign; i++)
+		foreign = drm_ttm_vram_prime_foreign_fence(&s.bos[i].bo->tbo.base,
+							   sdev->fence_context,
+							   s.bos[i].flags & S3VIRGE_SUBMIT_BO_WRITE);
+	if (foreign) {
+		drm_exec_fini(&exec);
+		mutex_unlock(&sdev->submit_lock);
+		ret = dma_fence_wait(foreign, true);
+		dma_fence_put(foreign);
+		foreign = NULL;
+		if (ret)
+			goto out_put;
+		goto retry;
 	}
 
 	for (i = 0; i < s.nr_bos; i++) {

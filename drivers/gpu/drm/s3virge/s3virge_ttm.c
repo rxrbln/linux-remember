@@ -141,8 +141,17 @@ static void s3v_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_s3v_bo(gem)->tbo);
 }
 
+/* Video memory buffers only, pinned there while an importer is attached */
+static struct dma_buf *s3v_gem_prime_export(struct drm_gem_object *gem, int flags)
+{
+	if (to_s3v_bo(gem)->domain != S3VIRGE_GEM_DOMAIN_VRAM)
+		return ERR_PTR(-EINVAL);
+	return drm_ttm_vram_prime_export(gem, flags);
+}
+
 static const struct drm_gem_object_funcs s3v_gem_funcs = {
 	.free = s3v_gem_free,
+	.export = s3v_gem_prime_export,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };

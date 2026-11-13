@@ -84,6 +84,7 @@ static const struct drm_driver s3v_driver = {
 	.ioctls = s3v_ioctls,
 	.num_ioctls = ARRAY_SIZE(s3v_ioctls),
 	.fops = &s3v_driver_fops,
+	.gem_prime_import = drm_ttm_vram_prime_import,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
 	.major = DRIVER_MAJOR,
