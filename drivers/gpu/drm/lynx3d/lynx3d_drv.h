@@ -137,6 +137,7 @@ struct lynx3d_device {
 
 	/* X server programming the drawing engine itself (2D acceleration) */
 	struct drm_file *engine_owner;
+	struct pid *engine_owner_tgid;
 	wait_queue_head_t engine_queue;
 
 	/* Display areas pinned at the start and the end */

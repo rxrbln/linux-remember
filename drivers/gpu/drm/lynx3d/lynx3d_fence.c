@@ -14,6 +14,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/pid.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 
@@ -542,6 +543,13 @@ int lynx3d_wait_ioctl(struct drm_device *dev, void *data,
  * Engine handover to the X server's 2D acceleration
  */
 
+static void lynx3d_engine_clear_owner(struct lynx3d_device *ldev)
+{
+	ldev->engine_owner = NULL;
+	put_pid(ldev->engine_owner_tgid);
+	ldev->engine_owner_tgid = NULL;
+}
+
 /* A lockup found while the X server held the engine resets it now */
 static void lynx3d_engine_returned(struct lynx3d_device *ldev)
 {
@@ -572,8 +580,10 @@ int lynx3d_engine_ioctl(struct drm_device *dev, void *data,
 				ret = lynx3d_wait_idle_locked(ldev);
 			if (ret == -EIO)
 				ret = 0;
-			if (!ret)
+			if (!ret) {
 				ldev->engine_owner = file_priv;
+				ldev->engine_owner_tgid = get_pid(task_tgid(current));
+			}
 		}
 		mutex_unlock(&ldev->submit_lock);
 		return ret;
@@ -582,7 +592,7 @@ int lynx3d_engine_ioctl(struct drm_device *dev, void *data,
 		if (ldev->engine_owner != file_priv)
 			ret = -EINVAL;
 		else
-			ldev->engine_owner = NULL;
+			lynx3d_engine_clear_owner(ldev);
 		lynx3d_engine_returned(ldev);
 		mutex_unlock(&ldev->submit_lock);
 		wake_up_all(&ldev->engine_queue);
@@ -597,14 +607,18 @@ void lynx3d_engine_file_close(struct lynx3d_device *ldev,
 {
 	mutex_lock(&ldev->submit_lock);
 	if (ldev->engine_owner == file_priv) {
-		ldev->engine_owner = NULL;
+		lynx3d_engine_clear_owner(ldev);
 		lynx3d_engine_returned(ldev);
 	}
 	mutex_unlock(&ldev->submit_lock);
 	wake_up_all(&ldev->engine_queue);
 }
 
-/* Returns with submit_lock held once no file holds the engine */
+/*
+ * Returns with submit_lock held once no file holds the engine, or at once
+ * for other files of the holding process (AIGLX contexts in the X server
+ * submit between its 2D operations) after its 2D work drained.
+ */
 int lynx3d_engine_wait(struct lynx3d_device *ldev, struct drm_file *file_priv)
 {
 	int ret;
@@ -613,15 +627,22 @@ int lynx3d_engine_wait(struct lynx3d_device *ldev, struct drm_file *file_priv)
 		/* The holder submits only after releasing */
 		if (READ_ONCE(ldev->engine_owner) == file_priv)
 			return -EBUSY;
-		ret = wait_event_interruptible(ldev->engine_queue,
-					       !READ_ONCE(ldev->engine_owner));
-		if (ret)
-			return ret;
 
 		mutex_lock(&ldev->submit_lock);
 		if (!ldev->engine_owner)
 			return 0;
+		if (ldev->engine_owner_tgid == task_tgid(current)) {
+			ret = lynx3d_wait_2d_idle(ldev);
+			if (ret)
+				mutex_unlock(&ldev->submit_lock);
+			return ret;
+		}
 		mutex_unlock(&ldev->submit_lock);
+
+		ret = wait_event_interruptible(ldev->engine_queue,
+					       !READ_ONCE(ldev->engine_owner));
+		if (ret)
+			return ret;
 	}
 }
 
