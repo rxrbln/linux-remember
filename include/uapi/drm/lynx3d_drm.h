@@ -27,6 +27,7 @@ extern "C" {
 #define DRM_LYNX3D_FB_RESERVE	0x06
 #define DRM_LYNX3D_ENGINE	0x07
 #define DRM_LYNX3D_SCANOUT	0x08
+#define DRM_LYNX3D_GEM_PIN	0x09
 
 #define DRM_IOCTL_LYNX3D_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GETPARAM, struct drm_lynx3d_getparam)
 #define DRM_IOCTL_LYNX3D_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GEM_CREATE, struct drm_lynx3d_gem_create)
@@ -37,6 +38,7 @@ extern "C" {
 #define DRM_IOCTL_LYNX3D_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_FB_RESERVE, struct drm_lynx3d_fb_reserve)
 #define DRM_IOCTL_LYNX3D_ENGINE     DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_ENGINE, struct drm_lynx3d_engine)
 #define DRM_IOCTL_LYNX3D_SCANOUT    DRM_IOW(DRM_COMMAND_BASE + DRM_LYNX3D_SCANOUT, struct drm_lynx3d_scanout)
+#define DRM_IOCTL_LYNX3D_GEM_PIN    DRM_IOWR(DRM_COMMAND_BASE + DRM_LYNX3D_GEM_PIN, struct drm_lynx3d_gem_pin)
 
 /* LYNX3D_PARAM_CHIP */
 #define LYNX3D_CHIP_LYNX3D	1	/* 126f:0820 */
@@ -55,6 +57,8 @@ extern "C" {
 #define LYNX3D_PARAM_TEX2		10	/* 1: second texture (DPRC0, DPRBC, two texture Go, CMD2 [23:16]) accepted */
 #define LYNX3D_PARAM_OGL_VERTEX		11	/* 1: OpenGL vertex register layout (CMD1 bit 31) accepted */
 #define LYNX3D_PARAM_CAPS3D		12	/* LYNX3D_CAPS3D_* quirk word of the chip / revision */
+#define LYNX3D_PARAM_UPLOAD_DMA		13	/* 1: LYNX3D_KPKT_UPLOAD runs by bus master DMA, 0: CPU copy */
+#define LYNX3D_PARAM_MC			14	/* 1: LYNX3D_KPKT_MC accepted (motion compensation) */
 
 /*
  * Per chip / revision quirk word: the vendor HAL's default Caps3D
@@ -182,6 +186,8 @@ struct drm_lynx3d_gem_wait {
 #define LYNX3D_KPKT_FILL	0x1	/* struct drm_lynx3d_kpkt_fill */
 #define LYNX3D_KPKT_BLIT	0x2	/* struct drm_lynx3d_kpkt_blit */
 #define LYNX3D_KPKT_FLIP	0x3	/* struct drm_lynx3d_kpkt_flip, DRM master only */
+#define LYNX3D_KPKT_UPLOAD	0x4	/* struct drm_lynx3d_kpkt_upload */
+#define LYNX3D_KPKT_MC		0x5	/* struct drm_lynx3d_kpkt_mc + data, LYNX3D_PARAM_MC */
 
 /*
  * Registers (3D-NOTES.md "Command registers").
@@ -303,6 +309,68 @@ struct drm_lynx3d_kpkt_flip {
 	__u32 pad;
 };
 
+/*
+ * Copy of size bytes from src_bo to a VRAM dst_bo, in stream order: the
+ * data is already in its final (tiled) layout.  The source may be a
+ * LYNX3D_GEM_DOMAIN_SYSTEM staging bo (the only use of system memory bos
+ * in a submission, READ flag) or a VRAM bo; the destination needs WRITE.
+ * Offsets 16 byte aligned, size a non zero multiple of 16, both ranges
+ * inside their bos.  Executed by the CPU or, with LYNX3D_PARAM_UPLOAD_DMA,
+ * by a 2D host blit fed through the bus master.  Later packets of the
+ * submission see the data; GEM_WAIT on the staging bo returns once the
+ * copy is done.
+ */
+struct drm_lynx3d_kpkt_upload {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 size;
+	__u32 pad;
+};
+
+/*
+ * Motion compensation (docs/lynx3d/MC-NOTES.md), LYNX3D_PARAM_MC: four
+ * picture slots, each a Y plane of pitch x height bytes at offset in bo
+ * followed directly by the interleaved CbCr plane of pitch x height / 2;
+ * bo LYNX3D_NO_BO leaves a slot unbound.  The packet's ndw dwords are this
+ * struct, then nr_icmd dwords of the instruction stream (16 bit words, the
+ * first in the low half), then nr_idct dwords of immediate data.
+ *
+ * Slot offsets 8 byte aligned and below 8 MB of video memory (20 bit
+ * slot registers), pitch a multiple of 16 up to 8176, 2 <= width <= pitch,
+ * height even, both at most 4096; Lynx3D: no picture across FB + 2.5 MB.
+ *
+ * Instructions: A word bit 15 set (MC instruction; bit 14 and ISL refused),
+ * or the controller flush A = 0x0000, B = 0x2000.  B: hsize [13:9], HHP
+ * 8, vsize [5:1], VHP 0, other bits 0; with MRD or MWR hsize 8 or 16 and
+ * vsize 4 or 8, else hsize <= 16, vsize <= 8.  C / D (MRD) and E / F
+ * (MWR): slot [15:14] bound in this packet (MRD: READ, MWR: WRITE bo),
+ * plane [13:12] 0 (Y) or 3 (CbCr; 1 / 2 refused), x [11:0], D / F bit 12
+ * RVS / WVS (every other line), [11:0] y, bits 15:13 zero.  The rectangle
+ * (plus one pel / line for the HHP / VHP of a read, every other line with
+ * RVS / WVS) lies inside the plane: Y width x height, CbCr x in pairs,
+ * width bytes x height / 2 lines.  Every IMM instruction takes hsize x
+ * vsize bytes (IM8) or twice that of immediate data; the instructions take
+ * exactly nr_idct dwords.  The kernel appends the vendor's end store.
+ */
+#define LYNX3D_MC_SLOTS		4
+
+struct drm_lynx3d_mc_slot {
+	__u32 bo;		/* index into the bo list, LYNX3D_NO_BO: unbound */
+	__u32 offset;		/* bytes, Y plane start */
+};
+
+struct drm_lynx3d_kpkt_mc {
+	struct drm_lynx3d_mc_slot slot[LYNX3D_MC_SLOTS];
+	__u32 pitch;		/* bytes, Y and CbCr */
+	__u32 width;		/* luma pels */
+	__u32 height;		/* luma lines */
+	__u32 nr_icmd;		/* dwords */
+	__u32 nr_idct;		/* dwords */
+	__u32 flags;		/* must be zero */
+};
+
 #define LYNX3D_SUBMIT_BO_READ	0x1
 #define LYNX3D_SUBMIT_BO_WRITE	0x2
 
@@ -371,6 +439,20 @@ struct drm_lynx3d_engine {
 struct drm_lynx3d_scanout {
 	__u32 op;
 	__u32 pad;
+};
+
+/*
+ * DRM master only: pin a VRAM bo (flags 0) and return its offset from the
+ * frame buffer start, for the display driver's video window, or unpin it
+ * again (LYNX3D_GEM_PIN_UNPIN).  Pins are counted per file and dropped
+ * when the file closes.
+ */
+#define LYNX3D_GEM_PIN_UNPIN	0x1
+
+struct drm_lynx3d_gem_pin {
+	__u32 handle;
+	__u32 flags;
+	__u64 offset;		/* out */
 };
 
 #if defined(__cplusplus)
