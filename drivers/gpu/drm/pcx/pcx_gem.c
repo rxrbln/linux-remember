@@ -32,10 +32,28 @@ static int pcx_gem_create(struct drm_device *dev, struct drm_pcx_gem_create *arg
 		gem = &cbo->base;
 		break;
 	case PCX_GEM_DOMAIN_LOCAL:
-		if ((args->flags & ~(PCX_GEM_LOCAL_TSP | PCX_GEM_LOCAL_MIRROR)) ||
+		if ((args->flags & ~(PCX_GEM_LOCAL_TSP | PCX_GEM_LOCAL_MIRROR |
+				     PCX_GEM_LOCAL_WAIT_FREE)) ||
 		    args->region_size || args->size > ldev->lmem_size)
 			return -EINVAL;
-		ret = pcx_bo_create(ldev, args->size, args->flags, U64_MAX, &bo);
+		ret = pcx_bo_create(ldev, args->size, args->flags & ~PCX_GEM_LOCAL_WAIT_FREE,
+				    U64_MAX, &bo);
+		/*
+		 * Bos the client freed are held by the renders in flight until
+		 * their jobs and TTM's delayed delete release them
+		 */
+		if ((ret == -ENOSPC || ret == -ENOMEM) &&
+		    (args->flags & PCX_GEM_LOCAL_WAIT_FREE)) {
+			const u64 seqno = READ_ONCE(ldev->seq_emitted);
+
+			if (wait_event_interruptible(ldev->fence_queue,
+						     READ_ONCE(ldev->seq_retired) >= seqno))
+				return -ERESTARTSYS;
+			flush_work(&ldev->free_work);
+			flush_workqueue(ldev->bdev.wq);
+			ret = pcx_bo_create(ldev, args->size,
+					    args->flags & ~PCX_GEM_LOCAL_WAIT_FREE, U64_MAX, &bo);
+		}
 		if (ret)
 			return ret;
 		gem = &bo->tbo.base;

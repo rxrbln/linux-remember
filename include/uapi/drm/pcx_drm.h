@@ -120,7 +120,9 @@ struct drm_pcx_getparam {
  *   the rounded size, its mmap shows the bank 0 range first, then the bank
  *   1 range at GEM_INFO size / 2 (not at the unrounded size).  Contents start
  *   zeroed.  CPU mappings are write combined; reading them is slow, the
- *   vendor never reads local memory on PCX2.
+ *   vendor never reads local memory on PCX2.  PCX_GEM_LOCAL_WAIT_FREE:
+ *   without room, wait for the renders in flight and the release of the
+ *   bos they held, then try once more (the client freed what it could).
  * PCX_GEM_DOMAIN_CONTIG: physically contiguous system memory below 4 GB,
  *   a render target the CPU can read (write combined mapping).
  */
@@ -131,6 +133,7 @@ struct drm_pcx_getparam {
 
 #define PCX_GEM_LOCAL_TSP	0x1
 #define PCX_GEM_LOCAL_MIRROR	0x2
+#define PCX_GEM_LOCAL_WAIT_FREE	0x4
 
 #define PCX_PARAM_PAGE		16384	/* TLB page size used by the kernel */
 
