@@ -193,14 +193,6 @@ static void init_amd_k6(struct cpuinfo_x86 *c)
 				mbytes);
 		}
 
-		/*
-		 * K6-III+ (model 13): the TSC keeps counting through ACPI C2
-		 * (measured against the PM timer, +0 ppm over 14.6 s in C2); it
-		 * changes rate with PowerNow!, which the cpufreq notifier handles.
-		 */
-		if (c->x86_model == 13)
-			set_cpu_cap(c, X86_FEATURE_NONSTOP_TSC);
-
 		return;
 	}
 

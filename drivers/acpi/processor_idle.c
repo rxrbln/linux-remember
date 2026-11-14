@@ -822,17 +822,6 @@ static void acpi_processor_setup_cstates(struct acpi_processor *pr)
 static inline void acpi_processor_update_max_cstate(void)
 {
 	dmi_check_system(processor_power_dmi_table);
-#ifdef CONFIG_X86
-	/* Crusoe TSC: constant across LongRun and C1, gains time around C2 sleeps */
-	if (boot_cpu_data.x86_vendor == X86_VENDOR_TRANSMETA &&
-	    boot_cpu_data.x86 == 5 && max_cstate <= ACPI_PROCESSOR_MAX_POWER &&
-	    max_cstate > 1) {
-		pr_notice("Crusoe: limiting to C1 to keep the TSC usable."
-			  " Override with \"processor.max_cstate=%d\"\n",
-			  ACPI_PROCESSOR_MAX_POWER + 1);
-		max_cstate = 1;
-	}
-#endif
 	max_cstate = acpi_processor_cstate_check(max_cstate);
 	if (max_cstate < ACPI_C_STATES_MAX)
 		pr_notice("processor limited to max C-state %d\n", max_cstate);
