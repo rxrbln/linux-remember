@@ -113,7 +113,8 @@ static int pcx_lmem_alloc(struct ttm_resource_manager *man, struct ttm_buffer_ob
 
 	spin_lock(&mgr->lock);
 	if (n->mirror)
-		ret = pcx_lmem_insert_mirror(mgr, n, pages / 2, bo->page_alignment,
+		ret = pcx_lmem_insert_mirror(mgr, n, ttm_to_pcx_bo(bo)->bank_pages,
+					     bo->page_alignment,
 					     place->fpfn, lpfn);
 	else
 		ret = drm_mm_insert_node_in_range(&mgr->mm, &n->node[0], pages,
@@ -390,19 +391,18 @@ int pcx_bo_create(struct pcx_device *ldev, u64 size, u32 flags, u64 fixed,
 		  struct pcx_bo **pbo)
 {
 	struct ttm_operation_ctx ctx = { .interruptible = true };
-	u64 bytes, limit = ldev->lmem_size;
 	struct drm_gem_object *gem;
+	struct pcx_lmem_size ls;
 	struct pcx_bo *bo;
+	u64 bytes, limit;
 	int ret;
 
-	size = PAGE_ALIGN(size);
-	if (flags & PCX_GEM_LOCAL_MIRROR)
-		limit = PCX_LMEM_BANK;
-	if (flags & PCX_GEM_LOCAL_TSP)
-		limit = min_t(u64, limit, PCX_TSP_LIMIT);
-	if (!size || size > limit || (fixed != U64_MAX && (flags & PCX_GEM_LOCAL_MIRROR)))
+	if (pcx_lmem_size(size, flags, ldev->lmem_size, PAGE_SIZE, &ls) ||
+	    (fixed != U64_MAX && (flags & PCX_GEM_LOCAL_MIRROR)))
 		return -EINVAL;
-	bytes = (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * size : size;
+	size = ls.bank;
+	bytes = ls.bytes;
+	limit = ls.limit;
 
 	bo = kzalloc_obj(*bo);
 	if (!bo)
@@ -412,6 +412,7 @@ int pcx_bo_create(struct pcx_device *ldev, u64 size, u32 flags, u64 fixed,
 	drm_gem_private_object_init(&ldev->drm, gem, bytes);
 
 	bo->flags = flags;
+	bo->bank_pages = size >> PAGE_SHIFT;
 	bo->place.mem_type = TTM_PL_VRAM;
 	bo->place.lpfn = limit >> PAGE_SHIFT;
 	if (fixed != U64_MAX) {

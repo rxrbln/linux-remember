@@ -115,9 +115,10 @@ struct drm_pcx_getparam {
  *   byte offset in local memory.  With PCX_GEM_LOCAL_TSP the bo lies
  *   below PCX_PARAM_TSP_LIMIT (TSP tags address 2 MB).  With
  *   PCX_GEM_LOCAL_MIRROR (MIP maps: odd levels in the other bank) size
- *   bytes are allocated at offset in bank 0 and at offset +
- *   PCX_PARAM_LMEM_BANK in bank 1; the bo is 2 * size bytes, its mmap
- *   shows the bank 0 range first, then the bank 1 range.  Contents start
+ *   bytes, rounded up to the CPU page size, are allocated at offset in
+ *   bank 0 and at offset + PCX_PARAM_LMEM_BANK in bank 1; the bo is twice
+ *   the rounded size, its mmap shows the bank 0 range first, then the bank
+ *   1 range at GEM_INFO size / 2 (not at the unrounded size).  Contents start
  *   zeroed.  CPU mappings are write combined; reading them is slow, the
  *   vendor never reads local memory on PCX2.
  * PCX_GEM_DOMAIN_CONTIG: physically contiguous system memory below 4 GB,

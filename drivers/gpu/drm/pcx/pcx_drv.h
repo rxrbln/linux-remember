@@ -93,6 +93,7 @@ struct pcx_bo {
 	struct ttm_placement placement;
 	struct ttm_place place;
 	u32 flags;			/* PCX_GEM_LOCAL_* */
+	u32 bank_pages;			/* pages per bank part (MIRROR: half the bo) */
 };
 
 /* PARAM bo memory: 16 KB chunks, one TLB slot each (pcx_param.c) */

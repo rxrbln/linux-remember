@@ -168,6 +168,14 @@ struct pcx_parse_ctx {
 				/* pcx_chip.c */
 const struct pcx_chip *pcx_chip_lookup(u16 pci_id, u32 rev);
 
+/* LOCAL bo sizes of a GEM_CREATE: bytes per bank part, bytes of the bo */
+struct pcx_lmem_size {
+	u64 bank;		/* size rounded up to the page size */
+	u64 bytes;		/* 2 * bank with PCX_GEM_LOCAL_MIRROR, else bank */
+	u64 limit;		/* end of the placement range */
+};
+int pcx_lmem_size(u64 size, u32 flags, u64 lmem_size, u64 page_size, struct pcx_lmem_size *ls);
+
 				/* pcx_parse.c */
 int pcx_parse_target(const struct pcx_parse_ctx *c, const struct drm_pcx_target *t,
 		     struct pcx_render *r);

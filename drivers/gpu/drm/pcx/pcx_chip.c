@@ -10,6 +10,7 @@
  * PCX2_003 features Source/texapi.c, Source/pcx/hwtexas.h.
  */
 
+#include <linux/errno.h>
 #include <linux/kernel.h>
 
 #include "pcx_regs.h"
@@ -51,3 +52,24 @@ const struct pcx_chip *pcx_chip_lookup(u16 pci_id, u32 rev)
 	return NULL;
 }
 
+
+/*
+ * A MIRROR bo is two parts of the same page rounded size, bank 0 then bank
+ * 1 in its mapping, so neither part can reach into the other however the
+ * size was given; TSP bos stay below the 2 MB the tags address
+ */
+int pcx_lmem_size(u64 size, u32 flags, u64 lmem_size, u64 page_size, struct pcx_lmem_size *ls)
+{
+	if (!size || size > lmem_size)
+		return -EINVAL;
+	ls->bank = ALIGN(size, page_size);
+	ls->limit = lmem_size;
+	if (flags & PCX_GEM_LOCAL_MIRROR)
+		ls->limit = PCX_LMEM_BANK;
+	if (flags & PCX_GEM_LOCAL_TSP)
+		ls->limit = ls->limit < PCX_TSP_LIMIT ? ls->limit : PCX_TSP_LIMIT;
+	if (ls->bank > ls->limit)
+		return -EINVAL;
+	ls->bytes = (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * ls->bank : ls->bank;
+	return 0;
+}
