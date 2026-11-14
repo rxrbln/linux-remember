@@ -71,22 +71,17 @@ void pcx_hw_fog_table(void __iomem *regs, const u32 *table, struct pcx_hw_shadow
 }
 
 /*
- * Every slot is written: slots past the allocation repeat its first TLB
- * page, so any ISP space offset reads the client's own buffer.  Page
- * numbers only, PAGE_CTRL = top address byte | page size (VxD, VERIFIED).
+ * Every slot is written (slots past the PARAM bo repeat its first chunk,
+ * so any ISP space offset reads the client's own buffer).  Page numbers
+ * only, PAGE_CTRL = top address byte of slot 0 | page size (VxD, VERIFIED).
  */
-void pcx_hw_tlb(void __iomem *regs, u64 dma, u32 alloc)
+void pcx_hw_tlb(void __iomem *regs, u32 page_ctrl, const u32 *tlb)
 {
 	unsigned int i;
 
-	PCX_W(regs, PCX_PAGE_CTRL, PCX_PAGE_CTRL_VALUE(dma));
-	for (i = 0; i < PCX_TLB_SLOTS; i++) {
-		u64 off = (u64)i << PCX_TLB_PAGE_SHIFT;
-
-		if (off >= alloc)
-			off = 0;
-		PCX_W(regs, PCX_TLB + i, (u32)((dma + off) >> 12));
-	}
+	PCX_W(regs, PCX_PAGE_CTRL, page_ctrl);
+	for (i = 0; i < PCX_TLB_SLOTS; i++)
+		PCX_W(regs, PCX_TLB + i, tlb[i]);
 }
 
 static void pcx_hw_reg(void __iomem *regs, struct pcx_hw_shadow *sh, u32 idx, u32 v)
@@ -108,7 +103,7 @@ static void pcx_hw_reg(void __iomem *regs, struct pcx_hw_shadow *sh, u32 idx, u3
 /*
  * Per render registers, then PAGE_CTRL and the TLB (VxD order); values
  * the shadow says are in the chip already are skipped, the TLB is only
- * rewritten for another PARAM allocation
+ * rewritten when its slots differ (another PARAM bo)
  */
 void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
 		    const struct pcx_render *r, struct pcx_hw_shadow *sh)
@@ -128,13 +123,14 @@ void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
 		pcx_hw_reg(regs, sh, PCX_IEEEFP, r->ieeefp);
 	}
 	pcx_hw_reg(regs, sh, PCX_OBJECT_OFFSET, r->object_offset);
-	if (sh->tlb_valid && sh->tlb_dma == r->param_dma && sh->tlb_alloc == r->param_alloc) {
+	if (sh->tlb_valid && sh->page_ctrl == r->page_ctrl &&
+	    !memcmp(sh->tlb, r->tlb, sizeof(sh->tlb))) {
 		sh->skipped += PCX_TLB_SLOTS + 1;
 		return;
 	}
-	pcx_hw_tlb(regs, r->param_dma, r->param_alloc);
-	sh->tlb_dma = r->param_dma;
-	sh->tlb_alloc = r->param_alloc;
+	pcx_hw_tlb(regs, r->page_ctrl, r->tlb);
+	memcpy(sh->tlb, r->tlb, sizeof(sh->tlb));
+	sh->page_ctrl = r->page_ctrl;
 	sh->tlb_valid = true;
 	sh->writes += PCX_TLB_SLOTS + 1;
 }

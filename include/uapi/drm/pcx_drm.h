@@ -102,12 +102,12 @@ struct drm_pcx_getparam {
 /*
  * Buffer objects.
  *
- * PCX_GEM_DOMAIN_PARAM: physically contiguous system memory below 4 GB
- *   mapped by the kernel into the ISP's address translation buffer (TLB
- *   space, 16 KB pages).  size bytes of plane area (a multiple of
- *   16 KB, mmap covers it, ISP space offset 0) followed by region_size
- *   bytes (a multiple of 4 KB) the kernel copies SUBMIT region streams
- *   into; size + region_size <= PCX_PARAM_MAX_PARAM.  Planes are read by
+ * PCX_GEM_DOMAIN_PARAM: system memory below 4 GB in 16 KB chunks, one per
+ *   slot of the ISP's address translation buffer (TLB space).  size bytes
+ *   of plane area (a multiple of 16 KB, mmap covers it, ISP space offset
+ *   0) followed by region_size bytes (a multiple of 4 KB, rounded up to
+ *   16 KB, GEM_INFO) the kernel copies SUBMIT region streams into;
+ *   size + region_size <= PCX_PARAM_MAX_PARAM.  Planes are read by
  *   the hardware while a render using the bo runs: GEM_WAIT before
  *   rewriting them.
  * PCX_GEM_DOMAIN_LOCAL: local memory (BAR 1) for TSP parameters and

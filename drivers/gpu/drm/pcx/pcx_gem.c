@@ -102,7 +102,7 @@ int pcx_gem_mmap_ioctl(struct drm_device *dev, void *data, struct drm_file *file
 	gem = drm_gem_object_lookup(file_priv, args->handle);
 	if (!gem)
 		return -ENOENT;
-	if (pcx_gem_is_cbo(gem) && !to_pcx_cbo(gem)->vaddr)
+	if (pcx_gem_is_cbo(gem) && !to_pcx_cbo(gem)->vaddr && !to_pcx_cbo(gem)->param)
 		ret = -EINVAL;
 	else
 		args->offset = drm_vma_node_offset_addr(&gem->vma_node);

@@ -16,7 +16,6 @@
 
 #include "pcx_drv.h"
 
-#define PCX_PARAM_MIN_ALLOC	(64 * 1024)
 #define PCX_CONTIG_MAX		(64u << 20)
 
 static void pcx_cbo_free(struct drm_gem_object *gem)
@@ -25,20 +24,44 @@ static void pcx_cbo_free(struct drm_gem_object *gem)
 
 	if (drm_gem_is_imported(gem))
 		drm_prime_gem_destroy(gem, cbo->sgt);
+	else if (cbo->param)
+		pcx_param_free(gem->dev->dev, cbo->param);
 	else if (cbo->vaddr)
 		dma_free_wc(gem->dev->dev, cbo->alloc, cbo->vaddr, cbo->dma);
 	drm_gem_object_release(gem);
 	kfree(cbo);
 }
 
-/* PARAM: the plane area only, the region area stays the kernel's */
+static vm_fault_t pcx_cbo_fault(struct vm_fault *vmf)
+{
+	struct drm_gem_object *gem = vmf->vma->vm_private_data;
+
+	return pcx_param_fault(to_pcx_cbo(gem)->param, vmf->pgoff, vmf);
+}
+
+static const struct vm_operations_struct pcx_param_vm_ops = {
+	.fault = pcx_cbo_fault,
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+/*
+ * PARAM: the plane area page by page (cached; the kick syncs the chunks
+ * for the device), the region area stays the kernel's.  CONTIG: the
+ * buffer, write combined.
+ */
 static int pcx_cbo_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 {
 	struct pcx_cbo *cbo = to_pcx_cbo(gem);
 
+	vma->vm_pgoff -= drm_vma_node_start(&gem->vma_node);
+	if (cbo->param) {
+		vma->vm_ops = &pcx_param_vm_ops;
+		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+		return 0;
+	}
 	if (!cbo->vaddr)
 		return -EINVAL;
-	vma->vm_pgoff -= drm_vma_node_start(&gem->vma_node);
 	vm_flags_mod(vma, VM_DONTDUMP | VM_DONTEXPAND, VM_PFNMAP);
 	return dma_mmap_wc(gem->dev->dev, vma, cbo->vaddr, cbo->dma, cbo->user_size);
 }
@@ -71,17 +94,15 @@ static struct pcx_cbo *pcx_cbo_alloc(struct drm_device *dev, size_t size)
 }
 
 /*
- * PARAM: size bytes of planes + region_size bytes of region area in one
- * naturally aligned power of two allocation, so the TLB pages share the
- * top address byte PAGE_CTRL carries (VERIFIED with one contiguous 2 MB
- * buffer; whether every slot may lie in another 16 MB is OPEN).
+ * PARAM: size bytes of planes + region_size bytes of region area in 16 KB
+ * chunks (pcx_param.c); CONTIG: one contiguous allocation (SOFADDR is a
+ * linear address)
  */
 int pcx_cbo_create(struct pcx_device *ldev, u32 domain, u64 size, u32 region_size,
 		   struct pcx_cbo **pcbo)
 {
 	struct drm_device *dev = &ldev->drm;
 	struct pcx_cbo *cbo;
-	size_t alloc;
 	int ret;
 
 	/* The region area must not share a CPU page with the plane area */
@@ -90,13 +111,10 @@ int pcx_cbo_create(struct pcx_device *ldev, u32 domain, u64 size, u32 region_siz
 		if (!size || size % PCX_PARAM_PAGE || !region_size || region_size % SZ_4K ||
 		    size > PCX_TLB_SPACE || region_size > PCX_TLB_SPACE - size)
 			return -EINVAL;
-		alloc = roundup_pow_of_two(max_t(size_t, size + region_size,
-						 PCX_PARAM_MIN_ALLOC));
 	} else {
 		if (!size || size > PCX_CONTIG_MAX || region_size)
 			return -EINVAL;
 		size = PAGE_ALIGN(size);
-		alloc = size;
 	}
 
 	cbo = pcx_cbo_alloc(dev, size);
@@ -104,21 +122,21 @@ int pcx_cbo_create(struct pcx_device *ldev, u32 domain, u64 size, u32 region_siz
 		return PTR_ERR(cbo);
 	cbo->domain = domain;
 	cbo->user_size = size;
-	cbo->region_size = alloc - size;
-	cbo->alloc = alloc;
-	cbo->vaddr = dma_alloc_wc(dev->dev, alloc, &cbo->dma, GFP_KERNEL | __GFP_NOWARN);
-	if (!cbo->vaddr) {
+	if (domain == PCX_GEM_DOMAIN_PARAM) {
+		struct pcx_param *p = pcx_param_alloc(ldev, size, region_size);
+
+		if (IS_ERR(p)) {
+			ret = PTR_ERR(p);
+			goto err;
+		}
+		cbo->param = p;
+		cbo->region_size = p->region_bytes;
+	} else {
+		cbo->alloc = size;
+		cbo->vaddr = dma_alloc_wc(dev->dev, size, &cbo->dma, GFP_KERNEL | __GFP_NOWARN);
 		ret = -ENOMEM;
-		goto err;
-	}
-	ret = -ENOMEM;
-	if ((u64)cbo->dma + alloc > (1ull << 32))
-		goto err;
-	if (domain == PCX_GEM_DOMAIN_PARAM &&
-	    ((cbo->dma & (PCX_PARAM_PAGE - 1)) ||
-	     (cbo->dma >> 24) != ((cbo->dma + alloc - 1) >> 24))) {
-		drm_dbg_driver(dev, "parameter buffer at %pad crosses 16 MB\n", &cbo->dma);
-		goto err;
+		if (!cbo->vaddr || (u64)cbo->dma + size > (1ull << 32))
+			goto err;
 	}
 	ret = drm_gem_create_mmap_offset(&cbo->base);
 	if (ret)

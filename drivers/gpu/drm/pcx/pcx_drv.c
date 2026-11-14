@@ -42,6 +42,9 @@ unsigned int pcx_reset_reads = 1000;
 module_param_named(reset_reads, pcx_reset_reads, uint, 0644);
 MODULE_PARM_DESC(reset_reads, "Register reads after the SOFTRESET pulse (default 1000, the verified PoC value)");
 
+module_param_named(tlb_window, pcx_tlb_window, int, 0644);
+MODULE_PARM_DESC(tlb_window, "Parameter buffer chunks: 1 all in one 16 MB window (default, PAGE_CTRL carries address bits 31:24), 0 anywhere, 2 slot 0 below 16 MB and the others above (board probe of the rule)");
+
 static int pcx2_rev;
 module_param(pcx2_rev, int, 0444);
 MODULE_PARM_DESC(pcx2_rev, "PCX2 stepping: 0 from the PCI revision like the vendor VxD (3: PCX2_003, else PCX2_002; default), 2: PCX2_002, 3: PCX2_003");

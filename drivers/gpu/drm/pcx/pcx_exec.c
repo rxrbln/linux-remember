@@ -83,7 +83,7 @@ static void pcx_job_finish_locked(struct pcx_device *ldev, struct pcx_job *job, 
 	wake_up_all(&ldev->fence_queue);
 	cancel_delayed_work(&ldev->timeout_work);
 	queue_work(ldev->wq, &ldev->exec_work);
-	queue_work(system_unbound_wq, &ldev->free_work);
+	queue_work(system_dfl_wq, &ldev->free_work);
 }
 
 /* irq_lock held: the running render ended normally */
@@ -172,20 +172,19 @@ static void pcx_kick(struct pcx_device *ldev, struct pcx_job *job)
 	ktime_t kick;
 	u64 first;
 
-	memcpy((u8 *)param->vaddr + param->user_size, job->region, r->nr_region * 4);
+	pcx_param_upload(ldev->drm.dev, param->param, job->region, r->nr_region);
 	wmb();
 
 	kick = ktime_get();
 	pcx_hw_fog_table(ldev->regs, job->fog_table ? job->fog_table : pcx_fog_table,
 			 &ldev->shadow);
 
-	r->param_dma = param->dma;
-	r->param_alloc = param->alloc;
-	r->page_ctrl = PCX_PAGE_CTRL_VALUE(param->dma);
+	r->tlb = param->param->tlb;
+	r->page_ctrl = param->param->page_ctrl;
 	if (ldev->chip->tlb_regions)
 		r->object_offset = param->user_size | PCX_OBJECT_TLB;
 	else
-		r->object_offset = (u32)(param->dma + param->user_size);
+		r->object_offset = (u32)param->param->region_dma;
 	pcx_hw_program(ldev->regs, ldev->chip, r, &ldev->shadow);
 	/* Masked without a handler: an unhandled shared line gets disabled */
 	PCX_WRITE(ldev, PCX_INTMASK, (job->poll || !ldev->irq) ? 0 : PCX_INT_EOR);

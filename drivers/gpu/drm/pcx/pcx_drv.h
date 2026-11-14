@@ -95,13 +95,26 @@ struct pcx_bo {
 	u32 flags;			/* PCX_GEM_LOCAL_* */
 };
 
-/* Contiguous DMA bo: PARAM, CONTIG, PRIME import */
+/* PARAM bo memory: 16 KB chunks, one TLB slot each (pcx_param.c) */
+struct pcx_param {
+	u32 nchunks, plane_chunks, owned;
+	struct page **pages;		/* PCX_PARAM_PAGE / PAGE_SIZE per chunk */
+	dma_addr_t *dma;		/* per chunk */
+	u32 tlb[PCX_TLB_SLOTS];		/* page numbers of the slots */
+	u32 page_ctrl;
+	void *region;			/* PCX1: contiguous region area */
+	dma_addr_t region_dma;
+	u32 region_bytes;
+};
+
+/* DMA bo: PARAM (chunks), CONTIG (contiguous), PRIME import */
 struct pcx_cbo {
 	struct drm_gem_object base;
 	u32 domain;			/* PCX_GEM_DOMAIN_* */
-	void *vaddr;			/* NULL for imports */
+	struct pcx_param *param;	/* PARAM */
+	void *vaddr;			/* CONTIG */
 	dma_addr_t dma;
-	size_t alloc;			/* bytes allocated (PARAM: TLB space) */
+	size_t alloc;			/* CONTIG / import bytes */
 	u32 user_size;			/* mmap: PARAM plane area, CONTIG size */
 	u32 region_size;		/* PARAM: kernel region area after the plane area */
 	struct sg_table *sgt;		/* import */
@@ -177,6 +190,13 @@ void pcx_bo_put(struct pcx_bo *bo);
 u64 pcx_lmem_avail(struct pcx_device *ldev);
 u32 pcx_white_texel(void);
 u32 pcx_fog_ramp(void);
+
+				/* pcx_param.c */
+extern int pcx_tlb_window;
+struct pcx_param *pcx_param_alloc(struct pcx_device *ldev, u32 size, u32 region_bytes);
+void pcx_param_free(struct device *dev, struct pcx_param *p);
+void pcx_param_upload(struct device *dev, struct pcx_param *p, const __le32 *words, u32 ndw);
+vm_fault_t pcx_param_fault(struct pcx_param *p, pgoff_t pgoff, struct vm_fault *vmf);
 
 				/* pcx_cbo.c */
 bool pcx_gem_is_cbo(struct drm_gem_object *gem);

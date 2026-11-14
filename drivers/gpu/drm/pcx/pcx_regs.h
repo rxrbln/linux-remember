@@ -128,8 +128,7 @@ struct pcx_render {
 	u32 packmode, sofaddr, lstride, xclip;
 	u32 fogamount, fogcol, camera, bilinear, fastfog, ieeefp;
 	u32 object_offset, page_ctrl;
-	u64 param_dma;		/* TLB space base */
-	u32 param_alloc;	/* bytes of the PARAM allocation */
+	const u32 *tlb;		/* PCX_TLB_SLOTS page numbers of the PARAM bo */
 	u32 words_per_plane;
 	u32 cells, lines;	/* window grid */
 	u32 nr_region;		/* dwords */
@@ -148,8 +147,8 @@ struct pcx_render {
 struct pcx_hw_shadow {
 	u32 reg[PCX_SHADOW_REGS];
 	u32 written[PCX_SHADOW_REGS];	/* bool per register */
-	u64 tlb_dma;
-	u32 tlb_alloc;
+	u32 tlb[PCX_TLB_SLOTS];
+	u32 page_ctrl;
 	bool tlb_valid;
 	u32 fog[PCX_FOG_ENTRIES];
 	bool fog_valid;
@@ -183,7 +182,7 @@ void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip, struct pcx_hw_
 void pcx_hw_fog_table(void __iomem *regs, const u32 *table, struct pcx_hw_shadow *sh);
 void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
 		    const struct pcx_render *r, struct pcx_hw_shadow *sh);
-void pcx_hw_tlb(void __iomem *regs, u64 dma, u32 alloc);
+void pcx_hw_tlb(void __iomem *regs, u32 page_ctrl, const u32 *tlb);
 void pcx_hw_softreset(void __iomem *regs, unsigned int reads);
 u32 pcx_hw_start(void __iomem *regs);
 
