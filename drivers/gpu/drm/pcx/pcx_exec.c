@@ -8,6 +8,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 
+#include <linux/math64.h>
 #include <linux/delay.h>
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
@@ -450,6 +451,7 @@ void pcx_exec_debugfs(struct pcx_device *ldev, struct drm_printer *p)
 	drm_printf(p, "INTSTATUS after the last pulse 0x%08x, at the last completion 0x%08x, last render %llu us\n",
 		   ldev->kick_status, ldev->last_status, ldev->last_us);
 	drm_printf(p, "last kick %llu us (max %llu us, reset_reads %u): %u register writes, %u skipped as unchanged\n",
-		   ldev->kick_ns / 1000, ldev->kick_ns_max / 1000, pcx_reset_reads,
+		   div_u64(ldev->kick_ns, NSEC_PER_USEC),
+		   div_u64(ldev->kick_ns_max, NSEC_PER_USEC), pcx_reset_reads,
 		   ldev->shadow.writes, ldev->shadow.skipped);
 }
