@@ -135,7 +135,7 @@ void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
 	sh->writes += PCX_TLB_SLOTS + 1;
 }
 
-/* 1, 0, then >= 64 bus clocks: the PoC's 1000 ID reads (VERIFIED) */
+/* 1, 0, then >= 0x100 bus clocks (vendor SGL); 64 ID reads, >= 4 clocks each (VERIFIED) */
 void pcx_hw_softreset(void __iomem *regs, unsigned int reads)
 {
 	unsigned int i;
