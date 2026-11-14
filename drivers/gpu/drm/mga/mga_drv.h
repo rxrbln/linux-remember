@@ -194,6 +194,9 @@ struct mga_device {
 	wait_queue_head_t engine_queue;
 	ktime_t engine_since;
 
+	/* Submissions waiting for an importer's render (PRIME) */
+	struct drm_ttm_vram_prime_queue *prime_queue;
+
 	/* Scanout or console area pinned at the start of video memory */
 	struct mga_bo *reserve_bo;
 	struct drm_file *reserve_owner;
@@ -328,6 +331,8 @@ void mga_scanout_file_close(struct mga_device *mdev, struct drm_file *file_priv)
 struct dma_buf *mga_gem_prime_export(struct drm_gem_object *gem, int flags);
 
 				/* mga_submit.c */
+int mga_queue_init(struct mga_device *mdev);
+void mga_queue_fini(struct mga_device *mdev);
 int mga_submit_ioctl(struct drm_device *dev, void *data,
 		     struct drm_file *file_priv);
 int mga_engine_ioctl(struct drm_device *dev, void *data,

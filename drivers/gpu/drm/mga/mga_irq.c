@@ -309,6 +309,9 @@ int mga_irq_init(struct mga_device *mdev)
 	mdev->seq_queued = 0;
 	mdev->seq_emitted = 0;
 	mdev->seq_retired = 0;
+	ret = mga_queue_init(mdev);
+	if (ret)
+		return ret;
 
 	/* Disable all interrupts and clear stale ones */
 	MGA_WRITE(MGA_IEN, 0);
@@ -331,6 +334,7 @@ void mga_irq_fini(struct mga_device *mdev)
 {
 	struct pci_dev *pdev = to_pci_dev(mdev->drm.dev);
 
+	mga_queue_fini(mdev);
 	MGA_WRITE(MGA_IEN, 0);
 	if (mdev->irq_requested)
 		free_irq(pdev->irq, mdev);

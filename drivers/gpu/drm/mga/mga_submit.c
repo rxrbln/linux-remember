@@ -38,6 +38,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_drv.h>
 #include <drm/drm_exec.h>
 
 #include "mga_drv.h"
@@ -1339,6 +1340,235 @@ static int mga_engine_wait(struct mga_device *mdev, struct drm_file *file_priv)
 	}
 }
 
+/* Buffers in VRAM or AGP memory, offsets for the stream, reserved or pinned */
+static int mga_submit_place(struct mga_submit *s, struct ttm_operation_ctx *ctx)
+{
+	struct mga_device *mdev = s->mdev;
+	ktime_t tv = ktime_get();
+	u32 i;
+	int ret;
+
+	for (i = 0; i < s->nr_bos; i++) {
+		struct mga_bo *bo = s->bos[i].bo;
+
+		if (s->bos[i].vram_only)
+			mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
+		else
+			mga_bo_placement_texture(bo);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, ctx);
+		if (ret) {
+			drm_dbg_driver(&mdev->drm, "submit: bo %u of %zu bytes not placed: %d\n",
+				       i, bo->tbo.base.size, ret);
+			return ret;
+		}
+	}
+
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)),
+		     &mdev->stats.validate_ns);
+
+	/* Reserved buffers are not evicted by the validation of later ones */
+	for (i = 0; i < s->nr_bos; i++) {
+		struct mga_bo *bo = s->bos[i].bo;
+
+		s->bos[i].agp = mga_bo_in_agp(bo);
+		s->bos[i].offset = s->bos[i].agp ? mdev->agp_base +
+			(bo->tbo.resource->start << PAGE_SHIFT) :
+			mga_bo_vram_offset(bo);
+	}
+	return 0;
+}
+
+/* The placed stream to the engine with submit_lock held; *fence covers the
+ * batches queued, also before a failure, NULL if none or waited for
+ */
+static int mga_submit_emit(struct mga_submit *s, const u32 *cmds, u32 ndw,
+			   struct dma_fence **fence)
+{
+	struct mga_device *mdev = s->mdev;
+	u64 seq_start = mdev->seq_queued;
+	int ret;
+
+	s->emit = true;
+	ret = mga_submit_parse(s, cmds, ndw);
+	if (!ret)
+		ret = mga_ring_kick_final(mdev);
+	if (ret) {
+		mdev->prim_tail = 0;
+		mdev->warp_pipe = ~0;
+	}
+
+	*fence = NULL;
+	if (mdev->seq_queued != seq_start) {
+		*fence = mga_fence_create(mdev, mdev->seq_queued);
+		if (!*fence)
+			mga_wait_idle_locked(mdev);
+	}
+	return ret;
+}
+
+/* One fence per object: a listed duplicate has only one reserved slot */
+static void mga_submit_fence_bos(struct mga_submit *s, struct dma_fence *fence)
+{
+	u32 i;
+
+	for (i = 0; i < s->nr_bos; i++)
+		s->bos[i].bo->submit_flags = 0;
+	for (i = 0; i < s->nr_bos; i++)
+		s->bos[i].bo->submit_flags |= s->bos[i].flags;
+	for (i = 0; i < s->nr_bos; i++) {
+		struct mga_bo *bo = s->bos[i].bo;
+
+		if (!bo->submit_flags)
+			continue;
+		dma_resv_add_fence(bo->tbo.base.resv, fence,
+				   (bo->submit_flags & MGA_SUBMIT_BO_WRITE) ?
+				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
+		bo->submit_flags = 0;
+	}
+}
+
+/*
+ * A submission behind an importer's render (PRIME) or behind queued ones:
+ * validated, placed and pinned at submit, its fence published then, handed
+ * to the engine by the queue once the dependencies signalled and the 2D
+ * driver does not own the engine.
+ */
+struct mga_job {
+	struct drm_ttm_vram_prime_job base;
+	struct mga_submit s;
+	u32 *cmds;
+	u32 ndw;
+};
+
+/* Engine free of the 2D driver, submit_lock held; false once unplugged */
+static bool mga_engine_wait_free(struct mga_device *mdev)
+{
+	for (;;) {
+		wait_event(mdev->engine_queue, !READ_ONCE(mdev->engine_owner) ||
+			   drm_dev_is_unplugged(&mdev->drm));
+		if (drm_dev_is_unplugged(&mdev->drm))
+			return false;
+		mutex_lock(&mdev->submit_lock);
+		if (!mdev->engine_owner)
+			return true;
+		mutex_unlock(&mdev->submit_lock);
+	}
+}
+
+static int mga_job_run(struct drm_ttm_vram_prime_job *base, struct dma_fence **hw)
+{
+	struct mga_job *job = container_of(base, struct mga_job, base);
+	struct mga_device *mdev = job->s.mdev;
+	int idx, ret;
+
+	if (!mga_engine_wait_free(mdev))
+		return -ENODEV;
+	if (!drm_dev_enter(&mdev->drm, &idx)) {
+		mutex_unlock(&mdev->submit_lock);
+		return -ENODEV;
+	}
+	if (mga_is_storm(mdev) && mdev->storm_vga_mode)
+		ret = -EBUSY;
+	else
+		ret = mga_submit_emit(&job->s, job->cmds, job->ndw, hw);
+	mutex_unlock(&mdev->submit_lock);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+/* Unpinned one at a time: no reservation is held while taking another */
+static void mga_job_free(struct drm_ttm_vram_prime_job *base)
+{
+	struct mga_job *job = container_of(base, struct mga_job, base);
+	u32 i;
+
+	for (i = 0; i < job->s.nr_bos; i++) {
+		struct ttm_buffer_object *tbo = &job->s.bos[i].bo->tbo;
+
+		ttm_bo_reserve(tbo, false, false, NULL);
+		ttm_bo_unpin(tbo);
+		ttm_bo_unreserve(tbo);
+		drm_gem_object_put(&tbo->base);
+	}
+	kvfree(job->s.bos);
+	kvfree(job->cmds);
+	kfree(job);
+}
+
+static const struct drm_ttm_vram_prime_queue_ops mga_queue_ops = {
+	.run = mga_job_run,
+	.free = mga_job_free,
+};
+
+int mga_queue_init(struct mga_device *mdev)
+{
+	mdev->prime_queue = drm_ttm_vram_prime_queue_create(dev_name(mdev->drm.dev),
+							    &mga_queue_ops);
+	return PTR_ERR_OR_ZERO(mdev->prime_queue);
+}
+
+/* After drm_dev_unplug(): a job waiting for the engine gives up */
+void mga_queue_fini(struct mga_device *mdev)
+{
+	wake_up_all(&mdev->engine_queue);
+	drm_ttm_vram_prime_queue_destroy(mdev->prime_queue);
+	mdev->prime_queue = NULL;
+}
+
+/* Queued when an importer's fence is pending or earlier jobs are queued */
+static bool mga_submit_must_queue(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	u32 i;
+
+	if (drm_ttm_vram_prime_queue_busy(mdev->prime_queue))
+		return true;
+	for (i = 0; i < s->nr_bos; i++)
+		if (drm_ttm_vram_prime_queue_waits(mdev->prime_queue,
+						   &s->bos[i].bo->tbo.base,
+						   mdev->fence_context,
+						   s->bos[i].flags & MGA_SUBMIT_BO_WRITE))
+			return true;
+	return false;
+}
+
+/* Takes over the stream and the bo list of @s with its references */
+static int mga_submit_queue(struct mga_submit *s, u32 **cmds, u32 ndw)
+{
+	struct mga_device *mdev = s->mdev;
+	struct dma_fence *fence;
+	struct mga_job *job;
+	u32 i;
+	int ret;
+
+	job = kzalloc_obj(*job);
+	if (!job)
+		return -ENOMEM;
+	ret = drm_ttm_vram_prime_job_init(mdev->prime_queue, &job->base);
+	for (i = 0; !ret && i < s->nr_bos; i++)
+		ret = drm_ttm_vram_prime_job_add_deps(&job->base, &s->bos[i].bo->tbo.base,
+						      mdev->fence_context,
+						      s->bos[i].flags & MGA_SUBMIT_BO_WRITE);
+	if (ret) {
+		drm_ttm_vram_prime_job_cleanup(&job->base);
+		kfree(job);
+		return ret;
+	}
+
+	for (i = 0; i < s->nr_bos; i++)
+		ttm_bo_pin(&s->bos[i].bo->tbo);
+	job->s = *s;
+	job->cmds = *cmds;
+	job->ndw = ndw;
+	s->bos = NULL;
+	s->nr_bos = 0;
+	*cmds = NULL;
+
+	fence = drm_ttm_vram_prime_job_push(&job->base);
+	mga_submit_fence_bos(&job->s, fence);
+	return 0;
+}
+
 int mga_submit_ioctl(struct drm_device *dev, void *data,
 		     struct drm_file *file_priv)
 {
@@ -1347,9 +1577,8 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	struct drm_mga_submit *args = data;
 	struct drm_mga_submit_bo *ubos = NULL;
 	struct mga_submit s = { .mdev = mdev };
-	struct dma_fence *fence, *foreign = NULL;
+	struct dma_fence *fence;
 	struct drm_exec exec;
-	u64 seq_start;
 	u32 *cmds = NULL;
 	u32 i;
 	int ret;
@@ -1401,7 +1630,6 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 		}
 	}
 
-retry:
 	ret = mga_engine_wait(mdev, file_priv);
 	if (ret)
 		goto out_put;
@@ -1426,22 +1654,6 @@ retry:
 		}
 	}
 
-	/* Renders of an importer (PRIME) finish first, waited for unlocked */
-	for (i = 0; i < s.nr_bos && !foreign; i++)
-		foreign = drm_ttm_vram_prime_foreign_fence(&s.bos[i].bo->tbo.base,
-							   mdev->fence_context,
-							   s.bos[i].flags & MGA_SUBMIT_BO_WRITE);
-	if (foreign) {
-		drm_exec_fini(&exec);
-		mutex_unlock(&mdev->submit_lock);
-		ret = dma_fence_wait(foreign, true);
-		dma_fence_put(foreign);
-		foreign = NULL;
-		if (ret)
-			goto out_put;
-		goto retry;
-	}
-
 	/* Validate the whole stream before anything reaches the engine, this
 	 * also finds the buffers used only as textures
 	 */
@@ -1457,71 +1669,19 @@ retry:
 	for (i = 0; i < s.nr_bos; i++)
 		s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
 
-	tv = ktime_get();
-	for (i = 0; i < s.nr_bos; i++) {
-		struct mga_bo *bo = s.bos[i].bo;
+	ret = mga_submit_place(&s, &ctx);
+	if (ret)
+		goto out_unlock;
 
-		if (s.bos[i].vram_only)
-			mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
-		else
-			mga_bo_placement_texture(bo);
-		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-		if (ret) {
-			drm_dbg_driver(dev, "submit: bo %u of %zu bytes not placed: %d\n",
-				       i, bo->tbo.base.size, ret);
-			goto out_unlock;
-		}
+	if (mga_submit_must_queue(&s)) {
+		ret = mga_submit_queue(&s, &cmds, args->cmds_size / 4);
+		goto out_unlock;
 	}
 
-	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tv)),
-		     &mdev->stats.validate_ns);
-
-	/* Reserved buffers are not evicted by the validation of later ones */
-	for (i = 0; i < s.nr_bos; i++) {
-		struct mga_bo *bo = s.bos[i].bo;
-
-		s.bos[i].agp = mga_bo_in_agp(bo);
-		s.bos[i].offset = s.bos[i].agp ? mdev->agp_base +
-			(bo->tbo.resource->start << PAGE_SHIFT) :
-			mga_bo_vram_offset(bo);
-	}
-
-	seq_start = mdev->seq_queued;
-	s.emit = true;
-	ret = mga_submit_parse(&s, cmds, args->cmds_size / 4);
-	if (!ret)
-		ret = mga_ring_kick_final(mdev);
-	if (ret) {
-		mdev->prim_tail = 0;
-		mdev->warp_pipe = ~0;
-	}
-
-	/* Batches queued before a failure still reference the buffers */
-	if (mdev->seq_queued != seq_start) {
-		fence = mga_fence_create(mdev, mdev->seq_queued);
-		if (!fence) {
-			mga_wait_idle_locked(mdev);
-		} else {
-			/* One fence per object: a listed duplicate has only
-			 * one reserved slot, its uses are combined
-			 */
-			for (i = 0; i < s.nr_bos; i++)
-				s.bos[i].bo->submit_flags = 0;
-			for (i = 0; i < s.nr_bos; i++)
-				s.bos[i].bo->submit_flags |= s.bos[i].flags;
-			for (i = 0; i < s.nr_bos; i++) {
-				struct mga_bo *bo = s.bos[i].bo;
-
-				if (!bo->submit_flags)
-					continue;
-				dma_resv_add_fence(bo->tbo.base.resv, fence,
-						   (bo->submit_flags & MGA_SUBMIT_BO_WRITE) ?
-						   DMA_RESV_USAGE_WRITE :
-						   DMA_RESV_USAGE_READ);
-				bo->submit_flags = 0;
-			}
-			dma_fence_put(fence);
-		}
+	ret = mga_submit_emit(&s, cmds, args->cmds_size / 4, &fence);
+	if (fence) {
+		mga_submit_fence_bos(&s, fence);
+		dma_fence_put(fence);
 	}
 
 out_unlock:
@@ -1556,7 +1716,16 @@ int mga_engine_ioctl(struct drm_device *dev, void *data,
 
 	switch (args->op) {
 	case MGA_ENGINE_ACQUIRE:
+		/* Queued submissions reach the engine before the 2D driver draws */
 		mutex_lock(&mdev->submit_lock);
+		while (!mdev->engine_owner &&
+		       drm_ttm_vram_prime_queue_busy(mdev->prime_queue)) {
+			mutex_unlock(&mdev->submit_lock);
+			ret = drm_ttm_vram_prime_queue_wait_idle(mdev->prime_queue);
+			if (ret)
+				return ret;
+			mutex_lock(&mdev->submit_lock);
+		}
 		if (mdev->engine_owner && mdev->engine_owner != file_priv) {
 			ret = -EBUSY;
 		} else {
