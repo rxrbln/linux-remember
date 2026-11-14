@@ -165,6 +165,25 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82801DB_0,
 			acpi_pm_check_graylist);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_SERVERWORKS, PCI_DEVICE_ID_SERVERWORKS_LE,
 			acpi_pm_check_graylist);
+
+/*
+ * ALi M1533 / M1543 (Aladdin IV / V / V+) with its M7101 power management
+ * unit: the PM timer is not latched either; a read during a carry mixes
+ * old and new bits (steps back by a few ticks, jumps at bit boundaries
+ * such as 0x160000 -> 0x170001), which lets time leap and stall.
+ */
+static void acpi_pm_check_ali(struct pci_dev *dev)
+{
+	if (acpi_pm_good)
+		return;
+
+	pr_warn("* ALi PM-Timer is not latched, using verified reads (slower)\n");
+	acpi_pm_need_workaround();
+}
+DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_AL, PCI_DEVICE_ID_AL_M1533,
+			acpi_pm_check_ali);
+DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_AL, PCI_DEVICE_ID_AL_M7101,
+			acpi_pm_check_ali);
 #endif
 
 #ifndef CONFIG_X86_64
