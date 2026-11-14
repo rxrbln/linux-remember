@@ -161,26 +161,22 @@ static enum hrtimer_restart pcx_poll_timer(struct hrtimer *t)
 /* Register initialisation, also after a reset; exec_lock held or probe */
 void pcx_exec_hw_init(struct pcx_device *ldev)
 {
-	pcx_hw_init(ldev->regs, ldev->chip);
-	ldev->custom_fog = false;
+	pcx_hw_init(ldev->regs, ldev->chip, &ldev->shadow);
 }
 
 static void pcx_kick(struct pcx_device *ldev, struct pcx_job *job)
 {
 	struct pcx_cbo *param = job->param;
 	struct pcx_render *r = &job->r;
+	ktime_t kick;
 	u64 first;
 
 	memcpy((u8 *)param->vaddr + param->user_size, job->region, r->nr_region * 4);
 	wmb();
 
-	if (job->fog_table) {
-		pcx_hw_fog_table(ldev->regs, job->fog_table);
-		ldev->custom_fog = true;
-	} else if (ldev->custom_fog) {
-		pcx_hw_fog_table(ldev->regs, pcx_fog_table);
-		ldev->custom_fog = false;
-	}
+	kick = ktime_get();
+	pcx_hw_fog_table(ldev->regs, job->fog_table ? job->fog_table : pcx_fog_table,
+			 &ldev->shadow);
 
 	r->param_dma = param->dma;
 	r->param_alloc = param->alloc;
@@ -189,7 +185,7 @@ static void pcx_kick(struct pcx_device *ldev, struct pcx_job *job)
 		r->object_offset = param->user_size | PCX_OBJECT_TLB;
 	else
 		r->object_offset = (u32)(param->dma + param->user_size);
-	pcx_hw_program(ldev->regs, ldev->chip, r);
+	pcx_hw_program(ldev->regs, ldev->chip, r, &ldev->shadow);
 	/* Masked without a handler: an unhandled shared line gets disabled */
 	PCX_WRITE(ldev, PCX_INTMASK, (job->poll || !ldev->irq) ? 0 : PCX_INT_EOR);
 	pcx_hw_softreset(ldev->regs, pcx_reset_reads);
@@ -199,6 +195,8 @@ static void pcx_kick(struct pcx_device *ldev, struct pcx_job *job)
 	spin_lock_irq(&ldev->irq_lock);
 	ldev->kick_status = pcx_hw_start(ldev->regs);
 	job->start = ktime_get();
+	ldev->kick_ns = ktime_to_ns(ktime_sub(job->start, kick));
+	ldev->kick_ns_max = max(ldev->kick_ns_max, ldev->kick_ns);
 	ldev->running = job;
 	ldev->renders++;
 	spin_unlock_irq(&ldev->irq_lock);
@@ -451,4 +449,7 @@ void pcx_exec_debugfs(struct pcx_device *ldev, struct drm_printer *p)
 		   ldev->timeouts, ldev->resets);
 	drm_printf(p, "INTSTATUS after the last pulse 0x%08x, at the last completion 0x%08x, last render %llu us\n",
 		   ldev->kick_status, ldev->last_status, ldev->last_us);
+	drm_printf(p, "last kick %llu us (max %llu us, reset_reads %u): %u register writes, %u skipped as unchanged\n",
+		   ldev->kick_ns / 1000, ldev->kick_ns_max / 1000, pcx_reset_reads,
+		   ldev->shadow.writes, ldev->shadow.skipped);
 }

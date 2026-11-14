@@ -136,6 +136,26 @@ struct pcx_render {
 	u32 tiles, planes;	/* statistics */
 };
 
+/*
+ * Register state the kernel last wrote, so unchanged per render registers,
+ * an unchanged TLB (same PARAM bo) and an identical fog table are not
+ * written again.  Registers, TLB and tables keep their values over the
+ * SOFTRESET pulse (VERIFIED: the PoC programs them once and renders many
+ * times); invalid after the register init.
+ */
+#define PCX_SHADOW_REGS		(PCX_POWERDOWN + 1)	/* all of the 0x000..0x01e block */
+
+struct pcx_hw_shadow {
+	u32 reg[PCX_SHADOW_REGS];
+	u32 written[PCX_SHADOW_REGS];	/* bool per register */
+	u64 tlb_dma;
+	u32 tlb_alloc;
+	bool tlb_valid;
+	u32 fog[PCX_FOG_ENTRIES];
+	bool fog_valid;
+	u32 writes, skipped;		/* statistics of the last program */
+};
+
 /* Facts the validator checks against */
 struct pcx_parse_ctx {
 	void *drm;		/* struct drm_device for messages, NULL on the host */
@@ -159,10 +179,10 @@ int pcx_parse_regions(const struct pcx_parse_ctx *c, const u32 *in, u32 ndw,
 u32 pcx_format_bpp(u32 format);
 
 				/* pcx_hw.c */
-void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip);
-void pcx_hw_fog_table(void __iomem *regs, const u32 *table);
+void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip, struct pcx_hw_shadow *sh);
+void pcx_hw_fog_table(void __iomem *regs, const u32 *table, struct pcx_hw_shadow *sh);
 void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
-		    const struct pcx_render *r);
+		    const struct pcx_render *r, struct pcx_hw_shadow *sh);
 void pcx_hw_tlb(void __iomem *regs, u64 dma, u32 alloc);
 void pcx_hw_softreset(void __iomem *regs, unsigned int reads);
 u32 pcx_hw_start(void __iomem *regs);

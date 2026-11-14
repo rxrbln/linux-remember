@@ -10,6 +10,7 @@
  */
 
 #include <linux/io.h>
+#include <linux/string.h>
 
 #include "pcx_regs.h"
 
@@ -21,9 +22,11 @@
  * PCX2 registers, TMEM_SETUP after those ("otherwise the system locks up
  * when attempting to do a read from TMEM", hwregs.c), filter, arbiter
  */
-void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip)
+void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip, struct pcx_hw_shadow *sh)
 {
 	unsigned int i;
+
+	memset(sh, 0, sizeof(*sh));
 
 	for (i = 0; i < PCX_FOG_ENTRIES; i++)
 		PCX_W(regs, PCX_FOG_TABLE + i, pcx_fog_table[i]);
@@ -50,14 +53,21 @@ void pcx_hw_init(void __iomem *regs, const struct pcx_chip *chip)
 	PCX_W(regs, PCX_FOGAMOUNT, 0);
 	PCX_W(regs, PCX_FOGCOL, 0);
 	PCX_W(regs, PCX_CAMERA, PCX_CAMERA_MAX);
+	memcpy(sh->fog, pcx_fog_table, sizeof(sh->fog));
+	sh->fog_valid = true;
 }
 
-void pcx_hw_fog_table(void __iomem *regs, const u32 *table)
+/* An identical table (memcmp of 128 words) is not uploaded again */
+void pcx_hw_fog_table(void __iomem *regs, const u32 *table, struct pcx_hw_shadow *sh)
 {
 	unsigned int i;
 
+	if (sh->fog_valid && !memcmp(sh->fog, table, sizeof(sh->fog)))
+		return;
 	for (i = 0; i < PCX_FOG_ENTRIES; i++)
 		PCX_W(regs, PCX_FOG_TABLE + i, table[i]);
+	memcpy(sh->fog, table, sizeof(sh->fog));
+	sh->fog_valid = true;
 }
 
 /*
@@ -79,24 +89,54 @@ void pcx_hw_tlb(void __iomem *regs, u64 dma, u32 alloc)
 	}
 }
 
-/* Per render registers, then PAGE_CTRL and the TLB (VxD order) */
-void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
-		    const struct pcx_render *r)
+static void pcx_hw_reg(void __iomem *regs, struct pcx_hw_shadow *sh, u32 idx, u32 v)
 {
-	PCX_W(regs, PCX_PACKMODE, r->packmode);
-	PCX_W(regs, PCX_SOFADDR, r->sofaddr);
-	PCX_W(regs, PCX_LSTRIDE, r->lstride);
-	PCX_W(regs, PCX_XCLIP, r->xclip);
-	PCX_W(regs, PCX_FOGAMOUNT, r->fogamount);
-	PCX_W(regs, PCX_FOGCOL, r->fogcol);
-	PCX_W(regs, PCX_CAMERA, r->camera);
-	if (chip->pcx2_regs) {
-		PCX_W(regs, PCX_BILINEAR, r->bilinear);
-		PCX_W(regs, PCX_FASTFOG, r->fastfog);
-		PCX_W(regs, PCX_IEEEFP, r->ieeefp);
+	if (idx >= PCX_SHADOW_REGS) {
+		PCX_W(regs, idx, v);
+		return;
 	}
-	PCX_W(regs, PCX_OBJECT_OFFSET, r->object_offset);
+	if (sh->written[idx] && sh->reg[idx] == v) {
+		sh->skipped++;
+		return;
+	}
+	PCX_W(regs, idx, v);
+	sh->reg[idx] = v;
+	sh->written[idx] = 1;
+	sh->writes++;
+}
+
+/*
+ * Per render registers, then PAGE_CTRL and the TLB (VxD order); values
+ * the shadow says are in the chip already are skipped, the TLB is only
+ * rewritten for another PARAM allocation
+ */
+void pcx_hw_program(void __iomem *regs, const struct pcx_chip *chip,
+		    const struct pcx_render *r, struct pcx_hw_shadow *sh)
+{
+	sh->writes = 0;
+	sh->skipped = 0;
+	pcx_hw_reg(regs, sh, PCX_PACKMODE, r->packmode);
+	pcx_hw_reg(regs, sh, PCX_SOFADDR, r->sofaddr);
+	pcx_hw_reg(regs, sh, PCX_LSTRIDE, r->lstride);
+	pcx_hw_reg(regs, sh, PCX_XCLIP, r->xclip);
+	pcx_hw_reg(regs, sh, PCX_FOGAMOUNT, r->fogamount);
+	pcx_hw_reg(regs, sh, PCX_FOGCOL, r->fogcol);
+	pcx_hw_reg(regs, sh, PCX_CAMERA, r->camera);
+	if (chip->pcx2_regs) {
+		pcx_hw_reg(regs, sh, PCX_BILINEAR, r->bilinear);
+		pcx_hw_reg(regs, sh, PCX_FASTFOG, r->fastfog);
+		pcx_hw_reg(regs, sh, PCX_IEEEFP, r->ieeefp);
+	}
+	pcx_hw_reg(regs, sh, PCX_OBJECT_OFFSET, r->object_offset);
+	if (sh->tlb_valid && sh->tlb_dma == r->param_dma && sh->tlb_alloc == r->param_alloc) {
+		sh->skipped += PCX_TLB_SLOTS + 1;
+		return;
+	}
 	pcx_hw_tlb(regs, r->param_dma, r->param_alloc);
+	sh->tlb_dma = r->param_dma;
+	sh->tlb_alloc = r->param_alloc;
+	sh->tlb_valid = true;
+	sh->writes += PCX_TLB_SLOTS + 1;
 }
 
 /* 1, 0, then >= 64 bus clocks: the PoC's 1000 ID reads (VERIFIED) */

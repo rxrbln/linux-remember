@@ -69,7 +69,7 @@ struct pcx_device {
 	struct work_struct free_work;	/* drops finished jobs' references */
 	struct delayed_work timeout_work;
 	struct hrtimer poll_timer;
-	bool custom_fog;		/* fog table differs from the vendor's */
+	struct pcx_hw_shadow shadow;	/* register values in the chip, exec_lock */
 	bool stopping;
 
 	/* Fences (inline locks), seqno = submission order */
@@ -84,6 +84,7 @@ struct pcx_device {
 	u32 kick_status;		/* INTSTATUS read after the last pulse */
 	u32 last_status;		/* INTSTATUS of the last completion */
 	u64 last_us;			/* duration of the last render */
+	u64 kick_ns, kick_ns_max;	/* CPU time of the kick sequence */
 };
 
 /* Local memory bo (TTM, placed at creation and pinned) */
