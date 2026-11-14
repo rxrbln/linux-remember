@@ -73,3 +73,22 @@ int pcx_lmem_size(u64 size, u32 flags, u64 lmem_size, u64 page_size, struct pcx_
 	ls->bytes = (flags & PCX_GEM_LOCAL_MIRROR) ? 2 * ls->bank : ls->bank;
 	return 0;
 }
+
+/*
+ * One render at a time in submission order; a head waiting for a foreign
+ * fence holds the later jobs back until the fence signals or its wait
+ * exceeds dep_timeout_ms (0: no limit)
+ */
+enum pcx_next pcx_queue_next(bool running, bool stopping, bool head, bool deps_pending,
+			     s64 dep_wait_ms, u32 dep_timeout_ms)
+{
+	if (stopping || !head)
+		return PCX_NEXT_IDLE;
+	if (running)
+		return PCX_NEXT_BUSY;
+	if (!deps_pending)
+		return PCX_NEXT_KICK;
+	if (dep_timeout_ms && dep_wait_ms >= dep_timeout_ms)
+		return PCX_NEXT_FAIL;
+	return PCX_NEXT_WAIT;
+}

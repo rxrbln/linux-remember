@@ -45,6 +45,10 @@ MODULE_PARM_DESC(reset_reads, "Register reads after the SOFTRESET pulse (default
 module_param_named(tlb_window, pcx_tlb_window, int, 0644);
 MODULE_PARM_DESC(tlb_window, "Parameter buffer chunks: 1 all in one 16 MB window (default, PAGE_CTRL carries address bits 31:24), 0 anywhere, 2 slot 0 below 16 MB and the others above (board probe of the rule)");
 
+unsigned int pcx_dep_timeout_ms = 10000;
+module_param_named(dep_timeout_ms, pcx_dep_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(dep_timeout_ms, "A render waiting longer for another driver's fence is dropped with an error (default 10000, 0: wait forever)");
+
 static int pcx2_rev;
 module_param(pcx2_rev, int, 0444);
 MODULE_PARM_DESC(pcx2_rev, "PCX2 stepping: 0 from the PCI revision like the vendor VxD (3: PCX2_003, else PCX2_002; default), 2: PCX2_002, 3: PCX2_003");

@@ -216,19 +216,51 @@ static void pcx_dep_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	queue_work(job->ldev->wq, &job->ldev->exec_work);
 }
 
-/* exec_lock held: true when the head job may start now */
-static bool pcx_deps_ready(struct pcx_job *job)
+/*
+ * exec_lock held: true while the head waits for a foreign fence (a
+ * callback is armed); signalled dependencies are skipped
+ */
+static bool pcx_deps_pending(struct pcx_job *job)
 {
 	if (READ_ONCE(job->dep_armed))
-		return false;
+		return true;
 	while (job->next_dep < job->nr_deps) {
+		if (!job->dep_since)
+			job->dep_since = ktime_get();
 		WRITE_ONCE(job->dep_armed, true);
 		if (!dma_fence_add_callback(job->deps[job->next_dep], &job->dep_cb,
 					    pcx_dep_cb))
-			return false;
+			return true;
 		WRITE_ONCE(job->dep_armed, false);
 		job->next_dep++;
 	}
+	return false;
+}
+
+static void pcx_record_failure(struct pcx_device *ldev, u64 seqno);
+
+/*
+ * exec_lock held, nothing running: the head's foreign fence did not signal
+ * in time, the job fails without rendering and the queue goes on.  False
+ * when the fence signalled meanwhile (its callback ran or runs).
+ */
+static bool pcx_dep_fail(struct pcx_device *ldev, struct pcx_job *job)
+{
+	struct dma_fence *dep = job->deps[job->next_dep];
+
+	if (!dma_fence_remove_callback(dep, &job->dep_cb))
+		return false;
+	WRITE_ONCE(job->dep_armed, false);
+	drm_err(&ldev->drm, "render %llu: foreign fence %s:%s %llu not signalled after %u ms, render dropped\n",
+		job->seqno, dep->ops->get_driver_name(dep), dep->ops->get_timeline_name(dep),
+		dep->seqno, pcx_dep_timeout_ms);
+	ldev->dep_timeouts++;
+	pcx_record_failure(ldev, job->seqno);
+	spin_lock_irq(&ldev->irq_lock);
+	list_del(&job->node);
+	job->start = ktime_get();
+	pcx_job_finish_locked(ldev, job, -ETIMEDOUT);
+	spin_unlock_irq(&ldev->irq_lock);
 	return true;
 }
 
@@ -236,20 +268,53 @@ static void pcx_exec_work(struct work_struct *w)
 {
 	struct pcx_device *ldev = container_of(w, struct pcx_device, exec_work);
 	struct pcx_job *job;
+	bool running, pending = false;
+	s64 waited = 0;
 
 	mutex_lock(&ldev->exec_lock);
 	spin_lock_irq(&ldev->irq_lock);
-	job = ldev->running || list_empty(&ldev->queue) ? NULL :
-		list_first_entry(&ldev->queue, struct pcx_job, node);
+	running = ldev->running;
+	job = list_first_entry_or_null(&ldev->queue, struct pcx_job, node);
 	spin_unlock_irq(&ldev->irq_lock);
 
-	if (job && !ldev->stopping && pcx_deps_ready(job)) {
+	if (job && !running && !ldev->stopping) {
+		bool first = !job->dep_since;
+
+		pending = pcx_deps_pending(job);
+		if (pending && first)
+			ldev->sub_dep_waits++;
+		if (pending)
+			waited = ktime_ms_delta(ktime_get(), job->dep_since);
+	}
+	switch (pcx_queue_next(running, ldev->stopping, job, pending, waited,
+			       pcx_dep_timeout_ms)) {
+	case PCX_NEXT_KICK:
 		spin_lock_irq(&ldev->irq_lock);
 		list_del(&job->node);
 		spin_unlock_irq(&ldev->irq_lock);
 		pcx_kick(ldev, job);
+		break;
+	case PCX_NEXT_WAIT:
+		/* The callback kicks again; this one only enforces the timeout */
+		if (pcx_dep_timeout_ms)
+			mod_delayed_work(ldev->wq, &ldev->dep_work,
+					 msecs_to_jiffies(pcx_dep_timeout_ms - waited + 1));
+		break;
+	case PCX_NEXT_FAIL:
+		pcx_dep_fail(ldev, job);
+		queue_work(ldev->wq, &ldev->exec_work);
+		break;
+	default:
+		break;
 	}
 	mutex_unlock(&ldev->exec_lock);
+}
+
+static void pcx_dep_work(struct work_struct *w)
+{
+	struct pcx_device *ldev = container_of(to_delayed_work(w), struct pcx_device, dep_work);
+
+	queue_work(ldev->wq, &ldev->exec_work);
 }
 
 /*
@@ -339,6 +404,7 @@ int pcx_exec_init(struct pcx_device *ldev)
 	INIT_WORK(&ldev->free_work, pcx_free_work);
 	xa_init(&ldev->failed);
 	INIT_DELAYED_WORK(&ldev->timeout_work, pcx_timeout_work);
+	INIT_DELAYED_WORK(&ldev->dep_work, pcx_dep_work);
 	hrtimer_setup(&ldev->poll_timer, pcx_poll_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	ldev->fence_context = dma_fence_context_alloc(1);
@@ -379,6 +445,7 @@ void pcx_exec_fini(struct pcx_device *ldev)
 
 	hrtimer_cancel(&ldev->poll_timer);
 	cancel_delayed_work_sync(&ldev->timeout_work);
+	cancel_delayed_work_sync(&ldev->dep_work);
 	flush_workqueue(ldev->wq);
 
 	list_for_each_entry_safe(job, tmp, &dead, node) {
@@ -444,9 +511,13 @@ void pcx_exec_debugfs(struct pcx_device *ldev, struct drm_printer *p)
 	drm_printf(p, "seqno emitted %llu retired %llu, last error %llu\n",
 		   READ_ONCE(ldev->seq_emitted), READ_ONCE(ldev->seq_retired),
 		   READ_ONCE(ldev->err_seq));
-	drm_printf(p, "renders %llu: interrupt %llu, polled %llu (interrupt missing %llu), timeouts %llu, resets %llu\n",
+	drm_printf(p, "renders %llu: interrupt %llu, polled %llu (interrupt missing %llu), timeouts %llu, resets %llu, dependency timeouts %llu\n",
 		   ldev->renders, ldev->irq_done, ldev->poll_done, ldev->irq_missed,
-		   ldev->timeouts, ldev->resets);
+		   ldev->timeouts, ldev->resets, ldev->dep_timeouts);
+	drm_printf(p, "SUBMIT us last / max: validate %u / %u, lock %u / %u, fence %u / %u, total %u / %u; foreign fences %llu, waited for %llu\n",
+		   ldev->sub_us[0][0], ldev->sub_us[0][1], ldev->sub_us[1][0], ldev->sub_us[1][1],
+		   ldev->sub_us[2][0], ldev->sub_us[2][1], ldev->sub_us[3][0], ldev->sub_us[3][1],
+		   ldev->sub_deps, ldev->sub_dep_waits);
 	drm_printf(p, "INTSTATUS after the last pulse 0x%08x, at the last completion 0x%08x, last render %llu us\n",
 		   ldev->kick_status, ldev->last_status, ldev->last_us);
 	drm_printf(p, "last kick %llu us (max %llu us, reset_reads %u): %u register writes, %u skipped as unchanged\n",

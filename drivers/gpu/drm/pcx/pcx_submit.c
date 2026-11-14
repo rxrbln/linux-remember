@@ -119,8 +119,18 @@ static int pcx_job_collect_deps(struct pcx_device *ldev, struct pcx_job *job,
 	return 0;
 }
 
+static void pcx_sub_time(struct pcx_device *ldev, int phase, ktime_t from, ktime_t to)
+{
+	u32 us = (u32)ktime_us_delta(to, from);
+
+	ldev->sub_us[phase][0] = us;
+	ldev->sub_us[phase][1] = max(ldev->sub_us[phase][1], us);
+}
+
+/* submit_lock held; locking waits only for other holders of the reservations */
 static int pcx_job_fence(struct pcx_device *ldev, struct pcx_job *job)
 {
+	ktime_t t0 = ktime_get(), t1;
 	struct dma_fence *fence = &job->fence->base;
 	struct drm_gem_object *param = &job->param->base;
 	struct drm_exec exec;
@@ -146,6 +156,8 @@ static int pcx_job_fence(struct pcx_device *ldev, struct pcx_job *job)
 		}
 	}
 
+	t1 = ktime_get();
+	pcx_sub_time(ldev, 1, t0, t1);
 	ret = pcx_job_collect_deps(ldev, job, param, DMA_RESV_USAGE_WRITE, &cap) ?:
 	      pcx_job_collect_deps(ldev, job, job->target, DMA_RESV_USAGE_READ, &cap);
 	for (i = 0; !ret && i < job->nr_bos; i++)
@@ -158,6 +170,8 @@ static int pcx_job_fence(struct pcx_device *ldev, struct pcx_job *job)
 	dma_resv_add_fence(job->target->resv, fence, DMA_RESV_USAGE_WRITE);
 	for (i = 0; i < job->nr_bos; i++)
 		dma_resv_add_fence(job->bos[i]->resv, fence, DMA_RESV_USAGE_READ);
+	ldev->sub_deps += job->nr_deps;
+	pcx_sub_time(ldev, 2, t1, ktime_get());
 out:
 	drm_exec_fini(&exec);
 	return ret;
@@ -168,6 +182,7 @@ static int pcx_submit(struct drm_device *dev, void *data, struct drm_file *file_
 	struct pcx_device *ldev = to_pcx_device(dev);
 	struct drm_pcx_submit *args = data;
 	struct pcx_parse_ctx ctx = { .drm = dev, .chip = ldev->chip };
+	ktime_t t0 = ktime_get();
 	struct pcx_cbo *target;
 	struct pcx_job *job;
 	u32 ndw;
@@ -225,6 +240,7 @@ static int pcx_submit(struct drm_device *dev, void *data, struct drm_file *file_
 	if (ret)
 		goto err;
 
+	pcx_sub_time(ldev, 0, t0, ktime_get());
 	ret = mutex_lock_interruptible(&ldev->submit_lock);
 	if (ret)
 		goto err;
@@ -237,6 +253,7 @@ static int pcx_submit(struct drm_device *dev, void *data, struct drm_file *file_
 			pcx_exec_queue(ldev, job);
 		}
 	}
+	pcx_sub_time(ldev, 3, t0, ktime_get());
 	mutex_unlock(&ldev->submit_lock);
 	if (!ret)
 		return 0;

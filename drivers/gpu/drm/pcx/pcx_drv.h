@@ -68,6 +68,7 @@ struct pcx_device {
 	struct work_struct exec_work;
 	struct work_struct free_work;	/* drops finished jobs' references */
 	struct delayed_work timeout_work;
+	struct delayed_work dep_work;	/* foreign fence timeout of the head */
 	struct hrtimer poll_timer;
 	struct pcx_hw_shadow shadow;	/* register values in the chip, exec_lock */
 	bool stopping;
@@ -85,6 +86,10 @@ struct pcx_device {
 	u32 last_status;		/* INTSTATUS of the last completion */
 	u64 last_us;			/* duration of the last render */
 	u64 kick_ns, kick_ns_max;	/* CPU time of the kick sequence */
+	u64 dep_timeouts;
+	u32 sub_us[4][2];		/* SUBMIT phases, last / max: validate, lock, fence, total */
+	u64 sub_deps;			/* foreign fences collected */
+	u64 sub_dep_waits;		/* jobs that had to wait for one at the kick */
 };
 
 /* Local memory bo (TTM, placed at creation and pinned) */
@@ -138,6 +143,7 @@ struct pcx_job {
 	u32 nr_deps, next_dep;
 	struct dma_fence_cb dep_cb;
 	bool dep_armed;			/* dep_cb added, not called yet */
+	ktime_t dep_since;		/* first wait for a foreign fence */
 	__le32 *region;			/* validated stream, little endian */
 	u32 *fog_table;			/* NULL: vendor table */
 	struct pcx_render r;
@@ -178,6 +184,7 @@ extern unsigned int pcx_poll_us;
 extern unsigned int pcx_irq_grace_ms;
 extern unsigned int pcx_timeout_ms;
 extern unsigned int pcx_reset_reads;
+extern unsigned int pcx_dep_timeout_ms;
 
 				/* pcx_lmem.c */
 int pcx_lmem_init(struct pcx_device *ldev);

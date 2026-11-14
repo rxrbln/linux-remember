@@ -176,6 +176,17 @@ struct pcx_lmem_size {
 };
 int pcx_lmem_size(u64 size, u32 flags, u64 lmem_size, u64 page_size, struct pcx_lmem_size *ls);
 
+/* What the kick worker does with the head of the queue (pcx_chip.c) */
+enum pcx_next {
+	PCX_NEXT_IDLE,		/* nothing queued, or stopping */
+	PCX_NEXT_BUSY,		/* a render runs, its completion kicks again */
+	PCX_NEXT_WAIT,		/* head waits for a foreign fence (callback armed) */
+	PCX_NEXT_KICK,		/* start the head */
+	PCX_NEXT_FAIL,		/* head's dependency timed out: fail it, go on */
+};
+enum pcx_next pcx_queue_next(bool running, bool stopping, bool head, bool deps_pending,
+			     s64 dep_wait_ms, u32 dep_timeout_ms);
+
 				/* pcx_parse.c */
 int pcx_parse_target(const struct pcx_parse_ctx *c, const struct drm_pcx_target *t,
 		     struct pcx_render *r);
