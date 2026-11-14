@@ -535,15 +535,19 @@ struct dma_fence *drm_ttm_vram_prime_job_push(struct drm_ttm_vram_prime_job *job
 {
 	struct drm_ttm_vram_prime_queue *q = job->queue;
 	struct drm_ttm_vram_prime_fence *f = job->fence;
+	bool head;
 
 	spin_lock_init(&f->lock);
 	job->deadline = jiffies + msecs_to_jiffies(dep_timeout_ms);
 	spin_lock(&q->lock);
 	dma_fence_init(&f->base, &vram_prime_fence_ops, &f->lock, q->context, ++q->seqno);
+	head = list_empty(&q->jobs);
 	list_add_tail(&job->node, &q->jobs);
 	atomic_inc(&q->pending);
 	spin_unlock(&q->lock);
-	queue_work(q->wq, &q->work);
+	/* behind a queued job the worker gets here by itself */
+	if (head)
+		queue_work(q->wq, &q->work);
 	return &f->base;
 }
 EXPORT_SYMBOL(drm_ttm_vram_prime_job_push);
