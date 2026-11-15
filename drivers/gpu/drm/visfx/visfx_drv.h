@@ -101,6 +101,7 @@ struct visfx_device {
 	bool fifo_half_valid;
 	/* submission statistics (debugfs visfx_status) */
 	u64 st_words, st_waits, st_wait_ns;
+	u64 st_flips, st_flips_async, st_uploads;
 	/* last client whose state the engine holds, NULL after kernel 2D work */
 	struct drm_file *ctx_owner;
 	bool dead;

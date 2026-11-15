@@ -97,6 +97,11 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 		return;
 	/* screen objects scan out as they are; A / B by attribute entry 0 */
 	if (visfx_fb_is_screen(fb)) {
+		struct drm_crtc_state *cs = ps->crtc ? drm_atomic_get_new_crtc_state(state, ps->crtc) : NULL;
+
+		vfx->st_flips++;
+		if (cs && cs->async_flip)
+			vfx->st_flips_async++;
 		if (vfx->screen_b.bmap) {
 			mutex_lock(&vfx->hw_lock);
 			if (!visfx_direct_begin(vfx) && !visfx_fifo_reserve(vfx, 1))
@@ -123,6 +128,7 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	if (vfx->screen_b.bmap && old->fb && visfx_fb_is_screen(old->fb) &&
 	    !visfx_fifo_reserve(vfx, 1))
 		visfx_wr(vfx, VISFX_ATTR_DBUF, 0);
+	vfx->st_uploads++;
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
 		const u8 *src = sps->data[0].vaddr;

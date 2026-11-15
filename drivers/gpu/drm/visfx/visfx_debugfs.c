@@ -67,6 +67,8 @@ static int visfx_status_show(struct seq_file *m, void *unused)
 	struct visfx_device *vfx = m->private;
 
 	mutex_lock(&vfx->hw_lock);
+	seq_printf(m, "screen_flips %llu\nasync_flips %llu\ndamage_uploads %llu\n", vfx->st_flips,
+		   vfx->st_flips_async, vfx->st_uploads);
 	seq_printf(m, "words %llu\nfifo_waits %llu\nfifo_wait_ms %llu\n", vfx->st_words,
 		   vfx->st_waits, div_u64(vfx->st_wait_ns, 1000000));
 	seq_printf(m, "status 0x%08x\nfifo_free %u\nfifo_ptr 0x%x\nstream_pending %d\ndead %d\n",
