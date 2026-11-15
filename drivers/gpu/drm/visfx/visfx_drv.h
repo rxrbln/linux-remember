@@ -152,6 +152,7 @@ static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
 /* visfx_hw.c */
 int visfx_hw_init(struct visfx_device *vfx);
 int visfx_hw_reset(struct visfx_device *vfx);
+int visfx_ioctl_attr(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_wait_idle(struct visfx_device *vfx);
 int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n);
 int visfx_screen_surface(struct visfx_device *vfx);

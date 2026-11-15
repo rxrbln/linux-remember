@@ -33,6 +33,7 @@ extern "C" {
 #define DRM_VISFX_WAIT_IDLE		0x04
 #define DRM_VISFX_XFER			0x05
 #define DRM_VISFX_READ_REGS		0x06
+#define DRM_VISFX_ATTR			0x07
 
 #define VISFX_PARAM_STI_ID		0x01	/* STI graphics ID, 0x35acda30 */
 #define VISFX_PARAM_WIDTH		0x02	/* screen size of the boot mode */
@@ -41,6 +42,9 @@ extern "C" {
 #define VISFX_PARAM_MAX_SUBMIT_DW	0x05
 #define VISFX_PARAM_SCREEN_BMAP		0x06	/* visible screen buffer: map descriptor */
 #define VISFX_PARAM_SCREEN_FMT		0x07	/* and 2D format code */
+#define VISFX_PARAM_XINIT		0x08	/* 1: the X server's 32 bpp layout (xinit=1) */
+/* descriptor of the X server's static buffer i = 0..4 (0 when not placed) */
+#define VISFX_PARAM_STATIC_BMAP(i)	(0x10 + (i))
 
 struct drm_visfx_getparam {
 	__u32 param;
@@ -139,6 +143,23 @@ struct drm_visfx_read_regs {
 	__u32 pad;
 };
 
+/*
+ * DRM_VISFX_ATTR (DRM master): display attribute table entry index 0..7,
+ * the per pixel nibble of the attribute planes selects it.  attr goes to
+ * 0x800300 + 4 index, dbuf to 0x800340 + 4 index (bit 0: image buffer
+ * shown, the hardware double buffer swap), through the bracket of STI
+ * sti_util op 3 (latched at vertical retrace, inferred).
+ */
+#define VISFX_ATTR_SET_ATTR		0x1
+#define VISFX_ATTR_SET_DBUF		0x2
+
+struct drm_visfx_attr {
+	__u32 index;
+	__u32 flags;		/* VISFX_ATTR_SET_* */
+	__u32 attr;
+	__u32 dbuf;
+};
+
 #define DRM_IOCTL_VISFX_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GETPARAM, struct drm_visfx_getparam)
 #define DRM_IOCTL_VISFX_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GEM_CREATE, struct drm_visfx_gem_create)
 #define DRM_IOCTL_VISFX_GEM_INFO	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GEM_INFO, struct drm_visfx_gem_info)
@@ -146,6 +167,7 @@ struct drm_visfx_read_regs {
 #define DRM_IOCTL_VISFX_WAIT_IDLE	DRM_IO(DRM_COMMAND_BASE + DRM_VISFX_WAIT_IDLE)
 #define DRM_IOCTL_VISFX_XFER		DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_XFER, struct drm_visfx_xfer)
 #define DRM_IOCTL_VISFX_READ_REGS	DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_READ_REGS, struct drm_visfx_read_regs)
+#define DRM_IOCTL_VISFX_ATTR		DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_ATTR, struct drm_visfx_attr)
 
 #if defined(__cplusplus)
 }

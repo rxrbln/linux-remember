@@ -20,6 +20,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_print.h>
+#include <drm/visfx_drm.h>
 
 #include "visfx_drv.h"
 
@@ -604,4 +605,26 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 		visfx_wr(vfx, VISFX_LUT_CTRL, VISFX_LUT_CTRL_WRITE | VISFX_LUT_SEL(lut) | i);
 		visfx_wr(vfx, VISFX_LUT_DATA, v);
 	}
+}
+
+/* the display attribute table: X's paintAttrVal / paintDattrVal */
+int visfx_ioctl_attr(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct visfx_device *vfx = to_visfx(drm);
+	struct drm_visfx_attr *args = data;
+	int ret = 0;
+
+	if (args->index >= VISFX_ATTR_ENTRIES || !args->flags ||
+	    (args->flags & ~(VISFX_ATTR_SET_ATTR | VISFX_ATTR_SET_DBUF)))
+		return -EINVAL;
+	if (!vfx->screen.bmap)
+		return -ENODEV;
+	mutex_lock(&vfx->hw_lock);
+	ret = visfx_direct_begin(vfx);
+	if (!ret && (args->flags & VISFX_ATTR_SET_ATTR))
+		ret = visfx_sti_reg_write(vfx, VISFX_ATTR_TABLE + 4 * args->index, args->attr);
+	if (!ret && (args->flags & VISFX_ATTR_SET_DBUF))
+		ret = visfx_sti_reg_write(vfx, VISFX_ATTR_DBUF + 4 * args->index, args->dbuf);
+	mutex_unlock(&vfx->hw_lock);
+	return ret;
 }

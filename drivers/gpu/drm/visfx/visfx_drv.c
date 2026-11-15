@@ -62,6 +62,12 @@ static int visfx_ioctl_getparam(struct drm_device *drm, void *data, struct drm_f
 	case VISFX_PARAM_SCREEN_FMT:
 		args->value = vfx->screen.fmt;
 		break;
+	case VISFX_PARAM_XINIT:
+		args->value = !visfx_console_layout(vfx);
+		break;
+	case VISFX_PARAM_STATIC_BMAP(0) ... VISFX_PARAM_STATIC_BMAP(VISFX_NUM_STATIC - 1):
+		args->value = vfx->static_surf[args->param - VISFX_PARAM_STATIC_BMAP(0)].bmap;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -77,6 +83,7 @@ static const struct drm_ioctl_desc visfx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VISFX_WAIT_IDLE, visfx_ioctl_wait_idle, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(VISFX_XFER, visfx_ioctl_xfer, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(VISFX_READ_REGS, visfx_ioctl_read_regs, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(VISFX_ATTR, visfx_ioctl_attr, DRM_MASTER),
 };
 
 static void visfx_postclose(struct drm_device *drm, struct drm_file *file)
