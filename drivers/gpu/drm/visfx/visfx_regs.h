@@ -115,11 +115,17 @@
 #define VISFX_MEM_CONFIG	0x2491a0
 #define VISFX_HW_CONFIG		0x2491c0
 
-/* interrupt block (sys-only region 4), bit roles inferred */
+/* interrupt block (sys-only region 4, docs/irq-dma.md), bit roles inferred */
 #define VISFX_INT_CTRL		0x249000
-#define  VISFX_INT_ENABLE	0x40000000
-#define  VISFX_INT_ACK		0x00400000
-#define VISFX_INT_SOURCE	0x2491c0
+#define  VISFX_INT_GLOBAL	0x40000000
+#define  VISFX_INT_ENABLES	0x77000c00	/* per source enables */
+#define  VISFX_INT_VBLANK_EN	0x04000000
+#define  VISFX_INT_PENDING	0x003fc000	/* per source pending, write 1 to clear */
+#define  VISFX_INT_VBLANK_PEND	0x00040000
+#define  VISFX_INT_EOI		0x00400000
+#define VISFX_EIM_ADDR		0x249200
+#define VISFX_EIM_DATA		0x249240	/* byte swapped */
+#define VISFX_SYS_MIRROR	0x6415e0	/* the ROM mirrors sys region writes here */
 
 #define VISFX_XY(x, y)		(((u32)(x) << 16) | ((u32)(y) & 0xffff))
 

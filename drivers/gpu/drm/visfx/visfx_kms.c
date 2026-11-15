@@ -173,8 +173,23 @@ static const struct drm_crtc_funcs visfx_crtc_funcs = {
 	.page_flip = drm_atomic_helper_page_flip,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
-	/* the retrace interrupt is an EIM, not routed yet (docs/irq-dma.md) */
+	/* without the EIM interrupt (irq=0) */
 	DRM_CRTC_VBLANK_TIMER_FUNCS,
+};
+
+static const struct drm_crtc_funcs visfx_crtc_irq_funcs = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+#else
+	.reset = drm_atomic_helper_crtc_reset,
+#endif
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = visfx_enable_vblank,
+	.disable_vblank = visfx_disable_vblank,
 };
 
 /* ---- encoder, connector */
@@ -262,7 +277,8 @@ int visfx_kms_init(struct visfx_device *vfx)
 	}
 	ret = drm_crtc_init_with_planes(drm, &vfx->crtc, &vfx->primary,
 					visfx_cursor_enabled() ? &vfx->cursor : NULL,
-					&visfx_crtc_funcs, NULL);
+					vfx->irq >= 0 ? &visfx_crtc_irq_funcs : &visfx_crtc_funcs,
+					NULL);
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&vfx->crtc, &visfx_crtc_helper_funcs);

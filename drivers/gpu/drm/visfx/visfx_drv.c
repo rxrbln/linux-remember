@@ -98,6 +98,11 @@ static void visfx_card_mm_release(struct drm_device *drm, void *vfx)
 	visfx_card_mm_fini(vfx);
 }
 
+static void visfx_irq_release(struct drm_device *drm, void *vfx)
+{
+	visfx_irq_fini(vfx);
+}
+
 static int visfx_probe(struct platform_device *pdev)
 {
 	struct sti_struct *sti = *(struct sti_struct **)dev_get_platdata(&pdev->dev);
@@ -146,6 +151,12 @@ static int visfx_probe(struct platform_device *pdev)
 		return ret;
 	visfx_screen_surface(vfx);
 	ret = visfx_hw_init(vfx);
+	if (ret)
+		return ret;
+	ret = visfx_irq_init(vfx);
+	if (ret)
+		return ret;
+	ret = drmm_add_action_or_reset(drm, visfx_irq_release, vfx);
 	if (ret)
 		return ret;
 	ret = visfx_kms_init(vfx);

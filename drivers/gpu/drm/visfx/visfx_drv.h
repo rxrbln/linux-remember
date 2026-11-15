@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/spinlock.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -62,6 +63,8 @@ struct visfx_device {
 	u32 fifo_ptr;
 	bool stream_pending;
 	bool dead;
+	int irq;
+	spinlock_t irq_lock;
 	u8 video_ctrl;
 
 	/* card memory in 4 KB units */
@@ -148,6 +151,12 @@ int visfx_cursor_init(struct visfx_device *vfx);
 
 /* visfx_debugfs.c */
 void visfx_debugfs_init(struct visfx_device *vfx);
+
+/* visfx_irq.c */
+int visfx_irq_init(struct visfx_device *vfx);
+void visfx_irq_fini(struct visfx_device *vfx);
+int visfx_enable_vblank(struct drm_crtc *crtc);
+void visfx_disable_vblank(struct drm_crtc *crtc);
 
 /* visfx_kms.c */
 int visfx_kms_init(struct visfx_device *vfx);
