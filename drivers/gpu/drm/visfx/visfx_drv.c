@@ -153,6 +153,10 @@ static void visfx_irq_release(void *vfx)
 	visfx_irq_fini(vfx);
 }
 
+static bool visfx_fbdev = true;
+module_param_named(fbdev, visfx_fbdev, bool, 0444);
+MODULE_PARM_DESC(fbdev, "fbdev console on the card (default on; off: the DRM device only, for card tests)");
+
 static int visfx_probe(struct platform_device *pdev)
 {
 	struct sti_struct *sti = *(struct sti_struct **)dev_get_platdata(&pdev->dev);
@@ -238,7 +242,7 @@ static int visfx_probe(struct platform_device *pdev)
 		return ret;
 	visfx_debugfs_init(vfx);
 	/* without the screen's buffer map sticon keeps the console */
-	if (vfx->screen.bmap)
+	if (vfx->screen.bmap && visfx_fbdev)
 		drm_client_setup(drm, NULL);
 	return 0;
 }
