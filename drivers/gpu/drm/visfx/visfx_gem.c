@@ -122,8 +122,8 @@ struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj)
 
 /*
  * fbmComputeSurfaceSize / fbmComputeBmap (hp-visualize docs/x-bufmap.md):
- * n = pitch in 64 byte x 32 row tiles (0x800 bytes); the types the static
- * buffers use (0 image / overlay, 1, 2 depth).
+ * n = pitch in 64 byte x 32 row tiles (0x800 bytes); the static buffers'
+ * types (0 image / overlay, 1, 2 depth) and 4 (2D texture level).
  */
 int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l)
 {
@@ -142,6 +142,9 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 	case 1:
 		l->n = round_up(DIV_ROUND_UP(DIV_ROUND_UP(w, 2), 64), 8);
 		break;
+	case 4:
+		l->n = DIV_ROUND_UP(w * cpp, 64);
+		break;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -150,6 +153,12 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 	l->size = round_up(0x800 * l->n * down, 0x1000);
 	if (type == 2)
 		l->size = round_up(l->size, 0x4000);
+	/* types 3..6, non static requests */
+	if (type == 4) {
+		if (l->size > 0x800)
+			l->size = round_up(l->size, 0x4000);
+		l->align = l->size > 0x4000 ? 0x4000 : 0x1000;
+	}
 	l->fmt = type_fmt[type];
 	l->kind = type == 1 ? 0 : cpp == 4 ? 2 : cpp - 1;
 	return 0;
@@ -167,6 +176,7 @@ static const struct {
 	[VISFX_SURF_IMAGE] = { 0, 4 },
 	[VISFX_SURF_OVERLAY] = { 0, 1 },
 	[VISFX_SURF_DEPTH] = { 2, 4 },
+	[VISFX_SURF_TEXTURE] = { 4, 0 },	/* cpp from the request */
 };
 
 /*
@@ -259,11 +269,15 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 {
 	struct visfx_card_bo *bo;
 	struct visfx_layout l;
+	u32 cpp;
 	int ret;
 
 	if (args->kind >= ARRAY_SIZE(visfx_kinds))
 		return -EINVAL;
-	ret = visfx_surface_layout(visfx_kinds[args->kind].type, visfx_kinds[args->kind].cpp,
+	cpp = visfx_kinds[args->kind].cpp ?: args->cpp;
+	if (visfx_kinds[args->kind].cpp && args->cpp)
+		return -EINVAL;
+	ret = visfx_surface_layout(visfx_kinds[args->kind].type, cpp,
 				   args->width, args->height, &l);
 	if (ret)
 		return ret;
@@ -306,11 +320,9 @@ int visfx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *
 	struct drm_gem_shmem_object *shmem;
 	int ret;
 
-	if (args->pad)
-		return -EINVAL;
 	switch (args->domain) {
 	case VISFX_GEM_SYSTEM:
-		if (!args->size || args->width || args->height)
+		if (!args->size || args->width || args->height || args->cpp)
 			return -EINVAL;
 		shmem = drm_gem_shmem_create(drm, PAGE_ALIGN(args->size));
 		if (IS_ERR(shmem))

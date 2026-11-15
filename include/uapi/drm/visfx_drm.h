@@ -56,6 +56,7 @@ struct drm_visfx_getparam {
 #define VISFX_SURF_IMAGE		0x0	/* 32 bpp colour */
 #define VISFX_SURF_OVERLAY		0x1	/* 8 bpp */
 #define VISFX_SURF_DEPTH		0x2	/* Z / stencil */
+#define VISFX_SURF_TEXTURE		0x3	/* one 2D texture level, cpp 1 / 2 / 4 */
 
 struct drm_visfx_gem_create {
 	__u32 domain;		/* VISFX_GEM_* */
@@ -66,7 +67,7 @@ struct drm_visfx_gem_create {
 	__u32 handle;		/* out */
 	__u32 bmap;		/* out, CARD: buffer map descriptor */
 	__u32 fmt;		/* out, CARD: 2D format code */
-	__u32 pad;
+	__u32 cpp;		/* in, VISFX_SURF_TEXTURE: bytes per texel, else 0 */
 };
 
 struct drm_visfx_gem_info {
