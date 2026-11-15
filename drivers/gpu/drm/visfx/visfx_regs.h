@@ -71,6 +71,11 @@
 #define  VISFX_VIDEO_STATE_LATCH 0x02000000	/* also the 0x24b00c bit; role inferred */
 #define VISFX_VIDEO_WRITE_EN	0x24b00c	/* sys region, sti_util op 3 bracket */
 #define VISFX_ATTR_UPDATE	0xac1020
+#define VISFX_SCAN_WINDOW	0xac1024	/* max(y1 - 2, 0) << 16 | y2 + 2 */
+#define VISFX_STEREO_CTRL	0x800048
+#define  VISFX_STEREO_ON	0x01000000
+#define  VISFX_STEREO_STAGE2	0x02000000	/* role open */
+#define  VISFX_STEREO_BIT26	0x04000000
 #define VISFX_ATTR_ENTRIES	8
 #define VISFX_ATTR_TABLE	0x800300	/* + 4 * index: attribute word */
 #define  VISFX_ATTR_IMAGE24_LUT0 0x08000000

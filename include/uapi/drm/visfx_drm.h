@@ -147,17 +147,23 @@ struct drm_visfx_read_regs {
  * DRM_VISFX_ATTR (DRM master): display attribute table entry index 0..7,
  * the per pixel nibble of the attribute planes selects it.  attr goes to
  * 0x800300 + 4 index, dbuf to 0x800340 + 4 index (bit 0: image buffer
- * shown, the hardware double buffer swap), through the bracket of STI
- * sti_util op 3 (latched at vertical retrace, inferred).
+ * shown: the hardware double buffer swap, docs/dbuf.md); with
+ * VISFX_ATTR_SCANWIN the swap waits for the beam outside rows y1..y2
+ * (0xac1024, tear free).  VISFX_ATTR_SET_STEREO switches frame sequential
+ * stereo (0x800048, docs/stereo.md); index is then ignored.
  */
 #define VISFX_ATTR_SET_ATTR		0x1
 #define VISFX_ATTR_SET_DBUF		0x2
+#define VISFX_ATTR_SCANWIN		0x4
+#define VISFX_ATTR_SET_STEREO		0x8
 
 struct drm_visfx_attr {
 	__u32 index;
-	__u32 flags;		/* VISFX_ATTR_SET_* */
+	__u32 flags;		/* VISFX_ATTR_* */
 	__u32 attr;
 	__u32 dbuf;
+	__u16 y1, y2;		/* VISFX_ATTR_SCANWIN: window rows */
+	__u32 stereo;		/* VISFX_ATTR_SET_STEREO: 1 on, 0 off */
 };
 
 #define DRM_IOCTL_VISFX_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GETPARAM, struct drm_visfx_getparam)

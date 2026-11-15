@@ -607,24 +607,64 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 	}
 }
 
-/* the display attribute table: X's paintAttrVal / paintDattrVal */
+/*
+ * legoStereoSyncControl: 0x800048 bit 24 (stereo) set and bit 25 cleared,
+ * 70 ms, then bit 25 up to 1920 pixels wide and 30 ms; off clears both,
+ * 30 ms.  Bit 26 is always cleared.  The waits are HP's 0x8000b8 timer
+ * counts at 20.25 MHz.
+ */
+static int visfx_stereo(struct visfx_device *vfx, bool on)
+{
+	u32 v;
+	int ret;
+
+	ret = visfx_wait_idle(vfx);
+	if (ret)
+		return ret;
+	v = visfx_rd(vfx, VISFX_STEREO_CTRL) & ~VISFX_STEREO_BIT26;
+	if (!on) {
+		visfx_wr(vfx, VISFX_STEREO_CTRL, v & ~(VISFX_STEREO_ON | VISFX_STEREO_STAGE2));
+		msleep(30);
+		return 0;
+	}
+	if (!(v & VISFX_STEREO_ON)) {
+		v = (v | VISFX_STEREO_ON) & ~VISFX_STEREO_STAGE2;
+		visfx_wr(vfx, VISFX_STEREO_CTRL, v);
+		msleep(70);
+	}
+	if (vfx->width <= 1920 && !(v & VISFX_STEREO_STAGE2)) {
+		visfx_wr(vfx, VISFX_STEREO_CTRL, v | VISFX_STEREO_STAGE2);
+		msleep(30);
+	}
+	return visfx_wait_idle(vfx);
+}
+
+/* the display attribute table: X's paintAttrVal / paintDattrVal, direct stores */
 int visfx_ioctl_attr(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct visfx_device *vfx = to_visfx(drm);
 	struct drm_visfx_attr *args = data;
-	int ret = 0;
+	u32 known = VISFX_ATTR_SET_ATTR | VISFX_ATTR_SET_DBUF | VISFX_ATTR_SCANWIN |
+		    VISFX_ATTR_SET_STEREO;
+	int ret;
 
-	if (args->index >= VISFX_ATTR_ENTRIES || !args->flags ||
-	    (args->flags & ~(VISFX_ATTR_SET_ATTR | VISFX_ATTR_SET_DBUF)))
+	if (!args->flags || (args->flags & ~known) ||
+	    (!(args->flags & VISFX_ATTR_SET_STEREO) && args->index >= VISFX_ATTR_ENTRIES))
 		return -EINVAL;
 	if (!vfx->screen.bmap)
 		return -ENODEV;
 	mutex_lock(&vfx->hw_lock);
-	ret = visfx_direct_begin(vfx);
+	ret = visfx_direct_begin(vfx) ?: visfx_fifo_reserve(vfx, 3);
 	if (!ret && (args->flags & VISFX_ATTR_SET_ATTR))
-		ret = visfx_sti_reg_write(vfx, VISFX_ATTR_TABLE + 4 * args->index, args->attr);
-	if (!ret && (args->flags & VISFX_ATTR_SET_DBUF))
-		ret = visfx_sti_reg_write(vfx, VISFX_ATTR_DBUF + 4 * args->index, args->dbuf);
+		visfx_wr(vfx, VISFX_ATTR_TABLE + 4 * args->index, args->attr);
+	if (!ret && (args->flags & VISFX_ATTR_SET_DBUF)) {
+		if (args->flags & VISFX_ATTR_SCANWIN)
+			visfx_wr(vfx, VISFX_SCAN_WINDOW,
+				 (u32)max(args->y1 - 2, 0) << 16 | (u32)(args->y2 + 2));
+		visfx_wr(vfx, VISFX_ATTR_DBUF + 4 * args->index, args->dbuf);
+	}
+	if (!ret && (args->flags & VISFX_ATTR_SET_STEREO))
+		ret = visfx_stereo(vfx, args->stereo);
 	mutex_unlock(&vfx->hw_lock);
 	return ret;
 }
