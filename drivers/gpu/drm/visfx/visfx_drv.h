@@ -33,6 +33,12 @@ struct visfx_surface {
 	u32 fmt;
 };
 
+struct visfx_layout {
+	u32 n, size, align, fmt, kind;
+};
+
+#define VISFX_NUM_STATIC	5
+
 struct visfx_device {
 	struct drm_device drm;
 	struct pci_dev *pdev;
@@ -55,6 +61,10 @@ struct visfx_device {
 	/* card memory in 4 KB units */
 	struct mutex mm_lock;
 	struct drm_mm card_mm;
+	struct drm_mm_node mm_head;
+	/* fbmSetupStaticBuffers 0..4, registers 0x800244 0x800320 0x92113c 0x800270 for 1..4 */
+	struct drm_mm_node statics[VISFX_NUM_STATIC];
+	struct visfx_surface static_surf[VISFX_NUM_STATIC];
 	u64 card_mem;
 
 	struct drm_plane primary;
@@ -107,7 +117,9 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 		    const struct drm_color_lut *c, unsigned int n);
 
 /* visfx_gem.c */
-void visfx_card_mm_init(struct visfx_device *vfx);
+int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l);
+u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
+int visfx_card_mm_init(struct visfx_device *vfx);
 void visfx_card_mm_fini(struct visfx_device *vfx);
 struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj);
 int visfx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);

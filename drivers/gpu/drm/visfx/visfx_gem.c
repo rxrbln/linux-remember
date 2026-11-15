@@ -42,32 +42,127 @@ struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj)
 }
 
 /*
- * fbmComputeSurfaceSize: tilesAcross = ceil(width * cpp / 64), tilesDown =
- * ceil(height / 32), unit 4 KB (hp-visualize docs/x-bufmap.md).  The per
- * type size and the descriptor's tile field are still being decoded, so
- * no layout is produced yet.
+ * fbmComputeSurfaceSize / fbmComputeBmap (hp-visualize docs/x-bufmap.md):
+ * n = pitch in 64 byte x 32 row tiles (0x800 bytes); the types the static
+ * buffers use (0 image / overlay, 1, 2 depth).
  */
-static int visfx_surface_layout(struct visfx_device *vfx, u32 kind, u32 width, u32 height,
-				u32 *units, u32 *tiles, u32 *fmt)
+int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l)
 {
-	return -EOPNOTSUPP;
+	static const u8 type_fmt[8] = { 0, 0, 1, 4, 5, 6, 5, 0 };
+	u32 down = DIV_ROUND_UP(h, 32);
+
+	if (!w || !h || w > 0x8000 || h > 0x8000 || (cpp != 1 && cpp != 2 && cpp != 4))
+		return -EINVAL;
+	l->align = 0x1000;
+	switch (type) {
+	case 0:
+	case 2:
+		l->n = 4 * DIV_ROUND_UP(w, 256) * cpp;
+		l->align = 0x4000;
+		break;
+	case 1:
+		l->n = round_up(DIV_ROUND_UP(DIV_ROUND_UP(w, 2), 64), 8);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (l->n > 0xfff)
+		return -EINVAL;
+	l->size = round_up(0x800 * l->n * down, 0x1000);
+	if (type == 2)
+		l->size = round_up(l->size, 0x4000);
+	l->fmt = type_fmt[type];
+	l->kind = type == 1 ? 0 : cpp == 4 ? 2 : cpp - 1;
+	return 0;
 }
 
-/* fbmComputeBmap: base / 4096 in bits 31..17, tiles 16..5, format 4..2, kind 1..0 */
-static u32 visfx_bmap(u64 offset, u32 tiles, u32 fmt_bits, u32 kind_bits)
+u32 visfx_bmap(u64 offset, const struct visfx_layout *l)
 {
-	return (u32)(offset >> 12) << 17 | (tiles & 0xfff) << 5 | (fmt_bits & 7) << 2 |
-	       (kind_bits & 3);
+	return (u32)(offset >> 12) << 17 | (l->n & 0xfff) << 5 | (l->fmt & 7) << 2 | (l->kind & 3);
 }
 
-void visfx_card_mm_init(struct visfx_device *vfx)
+/* uAPI kinds as the X server's static buffers: type / bytes per pixel */
+static const struct {
+	u8 type, cpp;
+} visfx_kinds[] = {
+	[VISFX_SURF_IMAGE] = { 0, 4 },
+	[VISFX_SURF_OVERLAY] = { 0, 1 },
+	[VISFX_SURF_DEPTH] = { 2, 4 },
+};
+
+/*
+ * fbmSetupStaticBuffers: buffers 0..4 stacked downwards from the end of
+ * card memory, each at floor((top - size) / align) * align.
+ */
+static const struct {
+	u8 type, cpp;
+} visfx_statics[VISFX_NUM_STATIC] = {
+	{ 1, 1 }, { 0, 4 }, { 2, 4 }, { 0, 1 }, { 0, 4 },
+};
+
+static int visfx_static_buffers(struct visfx_device *vfx)
 {
+	u64 top = vfx->card_mem;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < VISFX_NUM_STATIC; i++) {
+		struct visfx_layout l;
+		u64 base;
+
+		ret = visfx_surface_layout(visfx_statics[i].type, visfx_statics[i].cpp,
+					   vfx->width, vfx->height, &l);
+		if (ret)
+			return ret;
+		if (top < l.size)
+			return -ENOSPC;
+		base = rounddown(top - l.size, l.align);
+		vfx->statics[i].start = base >> 12;
+		vfx->statics[i].size = l.size >> 12;
+		ret = drm_mm_reserve_node(&vfx->card_mm, &vfx->statics[i]);
+		if (ret)
+			return ret;
+		vfx->static_surf[i].bmap = visfx_bmap(base, &l);
+		top = base;
+	}
+	return 0;
+}
+
+int visfx_card_mm_init(struct visfx_device *vfx)
+{
+	unsigned int i;
+	int ret;
+
 	vfx->card_mem = (u64)visfx_card_mem_kb << 10;
 	drm_mm_init(&vfx->card_mm, 0, vfx->card_mem >> 12);
+	if (!vfx->card_mem)
+		return 0;
+	/* the frame buffer manager's free block starts at 2 */
+	vfx->mm_head.start = 0;
+	vfx->mm_head.size = 1;
+	ret = drm_mm_reserve_node(&vfx->card_mm, &vfx->mm_head);
+	if (ret)
+		return ret;
+	ret = visfx_static_buffers(vfx);
+	if (ret) {
+		drm_err(&vfx->drm, "static buffers do not fit %llu KB card memory\n",
+			vfx->card_mem >> 10);
+		return ret;
+	}
+	for (i = 0; i < VISFX_NUM_STATIC; i++)
+		drm_dbg_driver(&vfx->drm, "static buffer %u: 0x%08x\n", i, vfx->static_surf[i].bmap);
+	return 0;
 }
 
 void visfx_card_mm_fini(struct visfx_device *vfx)
 {
+	unsigned int i;
+
+	for (i = 0; i < VISFX_NUM_STATIC; i++)
+		if (drm_mm_node_allocated(&vfx->statics[i]))
+			drm_mm_remove_node(&vfx->statics[i]);
+	if (drm_mm_node_allocated(&vfx->mm_head))
+		drm_mm_remove_node(&vfx->mm_head);
 	drm_mm_takedown(&vfx->card_mm);
 }
 
@@ -75,13 +170,13 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 			     struct drm_visfx_gem_create *args)
 {
 	struct visfx_card_bo *bo;
-	u32 units, tiles, fmt;
+	struct visfx_layout l;
 	int ret;
 
-	if (!args->width || !args->height || args->width > 0x8000 || args->height > 0x8000)
+	if (args->kind >= ARRAY_SIZE(visfx_kinds))
 		return -EINVAL;
-	ret = visfx_surface_layout(vfx, args->kind, args->width, args->height,
-				   &units, &tiles, &fmt);
+	ret = visfx_surface_layout(visfx_kinds[args->kind].type, visfx_kinds[args->kind].cpp,
+				   args->width, args->height, &l);
 	if (ret)
 		return ret;
 
@@ -89,10 +184,11 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	if (!bo)
 		return -ENOMEM;
 	bo->base.funcs = &visfx_card_funcs;
-	drm_gem_private_object_init(&vfx->drm, &bo->base, (size_t)units << 12);
+	drm_gem_private_object_init(&vfx->drm, &bo->base, l.size);
 
 	mutex_lock(&vfx->mm_lock);
-	ret = drm_mm_insert_node(&vfx->card_mm, &bo->node, units);
+	ret = drm_mm_insert_node_generic(&vfx->card_mm, &bo->node, l.size >> 12,
+					 l.align >> 12, 0, DRM_MM_INSERT_BEST);
 	mutex_unlock(&vfx->mm_lock);
 	if (ret) {
 		drm_gem_object_release(&bo->base);
@@ -102,8 +198,9 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	bo->kind = args->kind;
 	bo->width = args->width;
 	bo->height = args->height;
-	bo->surf.fmt = fmt;
-	bo->surf.bmap = visfx_bmap(bo->node.start << 12, tiles, fmt, args->kind);
+	bo->surf.bmap = visfx_bmap((u64)bo->node.start << 12, &l);
+	/* 2D format per buffer (X priv 0xc70) is open beyond the screen's image kind */
+	bo->surf.fmt = args->kind == VISFX_SURF_IMAGE ? vfx->screen.fmt : 0;
 
 	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
 	drm_gem_object_put(&bo->base);

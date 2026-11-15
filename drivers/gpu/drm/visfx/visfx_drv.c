@@ -134,12 +134,16 @@ static int visfx_probe(struct platform_device *pdev)
 	drm_info(drm, "%s at %pR, STI %08x/%08x, %ux%u\n", DRIVER_DESC, &pd->resource[0],
 		 sti->graphics_id[0], sti->graphics_id[1], vfx->width, vfx->height);
 
-	visfx_screen_surface(vfx);
-	ret = visfx_hw_init(vfx);
+	ret = visfx_card_mm_init(vfx);
+	if (ret) {
+		visfx_card_mm_fini(vfx);
+		return ret;
+	}
+	ret = drmm_add_action_or_reset(drm, visfx_card_mm_release, vfx);
 	if (ret)
 		return ret;
-	visfx_card_mm_init(vfx);
-	ret = drmm_add_action_or_reset(drm, visfx_card_mm_release, vfx);
+	visfx_screen_surface(vfx);
+	ret = visfx_hw_init(vfx);
 	if (ret)
 		return ret;
 	ret = visfx_kms_init(vfx);

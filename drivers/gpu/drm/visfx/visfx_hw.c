@@ -80,20 +80,28 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 	return 0;
 }
 
+static int visfx_screen_buf = -1;
+module_param_named(screen_buf, visfx_screen_buf, int, 0444);
+MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 scanned out (bring-up, needs card_mem_kb; default -1: unknown)");
+
 /*
- * Visible screen buffer.  The X server takes it from its frame buffer
- * manager (fbmSetupStaticBuffers / fbmComputeBmap, hp-visualize
- * docs/x-server.md); the size and format rules are still being decoded
- * (docs/x-bufmap.md), so for now it comes from the module parameters.
+ * Visible screen buffer: one of the X server's static buffers (placement
+ * computed with card_mem_kb, hp-visualize docs/x-bufmap.md); which one is
+ * scanned out and its 2D format code are still open, hence the parameters.
  */
 int visfx_screen_surface(struct visfx_device *vfx)
 {
-	if (!visfx_screen_bmap) {
-		drm_warn(&vfx->drm, "screen buffer map unknown (screen_bmap=, screen_fmt=): display updates off\n");
-		return -ENODEV;
-	}
 	vfx->screen.bmap = visfx_screen_bmap;
 	vfx->screen.fmt = visfx_screen_fmt;
+	if (!vfx->screen.bmap && vfx->card_mem && visfx_screen_buf >= 0 &&
+	    visfx_screen_buf < VISFX_NUM_STATIC)
+		vfx->screen.bmap = vfx->static_surf[visfx_screen_buf].bmap;
+	if (!vfx->screen.bmap) {
+		drm_warn(&vfx->drm, "screen buffer unknown (screen_bmap= or card_mem_kb= screen_buf=): display updates off\n");
+		return -ENODEV;
+	}
+	drm_info(&vfx->drm, "screen buffer map 0x%08x, 2D format %u\n",
+		 vfx->screen.bmap, vfx->screen.fmt);
 	return 0;
 }
 
