@@ -21,7 +21,16 @@
 
 static bool visfx_pageflip;
 module_param_named(pageflip, visfx_pageflip, bool, 0444);
-MODULE_PARM_DESC(pageflip, "Hardware double buffer: image buffer B in 0x800324, flips by attribute entry 0 (xinit=1; inferred, default off)");
+MODULE_PARM_DESC(pageflip, "Hardware double buffer: image buffer B, flips by attribute entry 0 (xinit=1; default off)");
+
+static uint visfx_pageflip_reg = 0x800078;
+module_param_named(pageflip_reg, visfx_pageflip_reg, uint, 0444);
+MODULE_PARM_DESC(pageflip_reg, "Video register of the buffer B descriptor: 0x800078 (default, X's surface 5) or 0x80007c (surface 6)");
+
+u32 visfx_screen_b_reg(void)
+{
+	return visfx_pageflip_reg == 0x80007c ? 0x80007c : 0x800078;
+}
 
 static uint visfx_card_mem_kb;
 module_param_named(card_mem_kb, visfx_card_mem_kb, uint, 0444);
@@ -284,9 +293,10 @@ static int visfx_static_buffers(struct visfx_device *vfx)
 }
 
 /*
- * Image buffer B: a full screen image surface whose descriptor goes to the
- * sixth video descriptor 0x800324 (0 unless double buffering, X's table[5]);
- * the slot is a candidate from docs/dbuf.md, open until the card test.
+ * Image buffer B (docs/dbuf.md): legoRegisterWindow allocates a full screen
+ * 32 bpp type 0 surface once and writes its descriptor to 0x800078 by op 3
+ * (a second one to 0x80007c, role open); scanout of it for double buffer
+ * bit 1 is inferred.
  */
 static int visfx_screen_b_alloc(struct visfx_device *vfx)
 {

@@ -193,6 +193,7 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct visfx_layout *l);
 u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
 int visfx_card_mm_init(struct visfx_device *vfx);
+u32 visfx_screen_b_reg(void);
 void visfx_card_mm_fini(struct visfx_device *vfx);
 struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj);
 const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,

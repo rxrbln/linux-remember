@@ -321,11 +321,17 @@ static int visfx_init_misc(struct visfx_device *vfx)
 		return ret;
 	visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
 	ret = visfx_sti_reg_write(vfx, 0x800270, vfx->static_surf[4].bmap) ?:
-	      visfx_sti_reg_write(vfx, 0x800324, vfx->screen_b.bmap) ?:
+	      visfx_sti_reg_write(vfx, 0x800324, 0) ?:
 	      visfx_sti_reg_write(vfx, 0x800240, 0x81030002) ?:
 	      visfx_sti_reg_write(vfx, 0x800268, 0);
 	if (ret)
 		return ret;
+	/* legoRegisterWindow: image buffer B descriptor through op 3 (docs/dbuf.md) */
+	if (vfx->screen_b.bmap) {
+		ret = visfx_sti_reg_write(vfx, visfx_screen_b_reg(), vfx->screen_b.bmap);
+		if (ret)
+			return ret;
+	}
 	visfx_wr(vfx, VISFX_PLANE_MASK, 0xff);
 	visfx_wr(vfx, VISFX_VIDEO_CTRL, VISFX_VIDEO_ON);
 	return 0;
