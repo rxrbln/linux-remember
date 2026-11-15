@@ -113,6 +113,10 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 		mutex_unlock(&vfx->hw_lock);
 		return;
 	}
+	/* uploads land in image buffer A: show it again after a B front */
+	if (vfx->screen_b.bmap && old->fb && visfx_fb_is_screen(old->fb) &&
+	    !visfx_fifo_reserve(vfx, 1))
+		visfx_wr(vfx, VISFX_ATTR_DBUF, 0);
 	drm_atomic_helper_damage_iter_init(&iter, old, ps);
 	drm_atomic_for_each_plane_damage(&iter, &clip) {
 		const u8 *src = sps->data[0].vaddr;
