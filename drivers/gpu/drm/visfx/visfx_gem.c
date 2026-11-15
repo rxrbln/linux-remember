@@ -101,6 +101,13 @@ static void visfx_card_free(struct drm_gem_object *obj)
 	struct visfx_card_bo *bo = to_visfx_card_bo(obj);
 	struct visfx_device *vfx = to_visfx(obj->dev);
 
+	/* queued packets may still draw into it: idle before the space is reused */
+	if (drm_mm_node_allocated(&bo->node)) {
+		mutex_lock(&vfx->hw_lock);
+		if (!vfx->dead && vfx->screen.bmap && !visfx_direct_begin(vfx))
+			visfx_wait_idle(vfx);
+		mutex_unlock(&vfx->hw_lock);
+	}
 	mutex_lock(&vfx->mm_lock);
 	if (drm_mm_node_allocated(&bo->node))
 		drm_mm_remove_node(&bo->node);
