@@ -48,13 +48,15 @@ static const struct {
  * Kernel only inside the client ranges, at either window: 0x800000..0xbfffff
  * is a +0x400000 alias of 0xc00000..0xffffff (docs/pixel-pipe.md).  DMA
  * (0xaa0000 except the read byte lanes) and fault / read back control, the
- * 0x9c2000 input alias, the memory controller (0x9211f0..f8, 0x922008), the
+ * 0x9c2000 input block beyond the 9 retargeter unit inputs (0xdc2000 + 0x38 n:
+ * their words go where the unit's validated program words point), the memory
+ * controller (0x9211f0..f8, 0x922008), the
  * geometry / raster PLLs (0xcb4030 / 0xcb4038) and their drain 0xca8000.
  */
 static const struct {
 	u32 start, end;
 } visfx_kernel_holes[] = {
-	{ 0x9c2000, 0x9c3000 },
+	{ 0x9c2000 + 9 * 0x38, 0x9c3000 },
 	{ 0x9211f0, 0x921200 },
 	{ 0x922000, 0x922010 },
 	{ 0xa41000, 0xa4303c },
@@ -97,7 +99,7 @@ static bool visfx_client_range(u32 reg, u32 count)
 
 /*
  * Retargeter program memory (9 units of 0x38 bytes) and component registers
- * hold destination word addresses in bits 21..0 (0x00328c11 -> 0xca3044,
+ * hold destination word addresses: 0xc00000 | bits 19..0 << 2 (0x00328c11 -> 0xca3044,
  * docs/misc-final.md): the card stores later input words there, so each
  * destination must pass the same check.
  */
@@ -111,11 +113,14 @@ static bool visfx_rt_words_ok(u32 reg, const u32 *w, u32 count)
 {
 	u32 i;
 
-	for (i = 0; i < count; i++, reg += 4)
+	/* program word: bits 31..28 0, 27..20 field, 19..0 word address in the 0xc00000 block */
+	for (i = 0; i < count; i++, reg += 4) {
+		u32 dst = 0xc00000 | (w[i] & 0xfffff) << 2;
+
 		if (visfx_rt_addr_reg(reg) && w[i] &&
-		    (visfx_rt_addr_reg((w[i] & 0x3fffff) << 2) ||
-		     !visfx_client_range((w[i] & 0x3fffff) << 2, 1)))
+		    ((w[i] >> 28) || visfx_rt_addr_reg(dst) || !visfx_client_range(dst, 1)))
 			return false;
+	}
 	return true;
 }
 
@@ -128,8 +133,10 @@ static int visfx_validate(const u32 *w, u32 ndw)
 		u32 count = w[i] >> 27, flags = (w[i] >> 24) & 7, reg = w[i] & 0xffffff;
 
 		if (!count || (flags && flags != 2) || i + 1 + count > ndw ||
-		    !visfx_client_range(reg, count) || !visfx_rt_words_ok(reg, w + i + 1, count))
+		    !visfx_client_range(reg, count) || !visfx_rt_words_ok(reg, w + i + 1, count)) {
+			pr_warn_ratelimited("visfx: packet %u of %u rejected: 0x%08x\n", i, ndw, w[i]);
 			return -EINVAL;
+		}
 		i += 1 + count;
 	}
 	return 0;
