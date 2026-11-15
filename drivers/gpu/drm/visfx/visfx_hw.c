@@ -360,6 +360,42 @@ static int visfx_init_misc(struct visfx_device *vfx)
 }
 
 /*
+ * legoClipPlanePaint over the whole screen: bit 7 of every clip plane pixel
+ * gates all 2D writes (1 = writable); X never paints it, our fills found it
+ * random.  Boxes of up to 0x5f rows per store.
+ */
+static int visfx_clip_planes_paint(struct visfx_device *vfx, bool on)
+{
+	const struct visfx_surface *cp = &vfx->static_surf[VISFX_STATIC_CLIP];
+	u32 y, h;
+	int ret;
+
+	if (!cp->bmap)
+		return 0;
+	ret = visfx_fifo_reserve(vfx, 10);
+	if (ret)
+		return ret;
+	visfx_wr64(vfx, VISFX_CLIP_MIN, VISFX_XY(vfx->max_w, vfx->max_h));
+	visfx_wr(vfx, VISFX_PIX_OFFSET, 0);
+	visfx_wr(vfx, VISFX_CLIP_REC, 0);
+	visfx_wr(vfx, VISFX_ENGINE_CTRL, 0);
+	visfx_wr(vfx, VISFX_PMASK, cp->bmap & 3 ? VISFX_CLIP_BIT : VISFX_CLIP_BIT * 0x01010101u);
+	visfx_wr(vfx, VISFX_FG, on ? VISFX_CLIP_BIT : 0);
+	visfx_wr(vfx, VISFX_REG_9211E8, 0);
+	visfx_wr(vfx, VISFX_DST_BMAP, cp->bmap);
+	visfx_wr(vfx, VISFX_CMD, VISFX_CMD_CLIP_PAINT);
+	for (y = 0; y < vfx->max_h; y += h) {
+		h = min(vfx->max_h - y, (u32)VISFX_RECT_BOX_ROWS);
+		ret = visfx_fifo_reserve(vfx, 2);
+		if (ret)
+			return ret;
+		visfx_wr(vfx, VISFX_RECT_BOX, VISFX_XY(0, y));
+		visfx_wr(vfx, VISFX_RECT_BOX + 4, VISFX_XY(vfx->max_w, h));
+	}
+	return 0;
+}
+
+/*
  * legoInitializeAttributes and the root window (docs/x-attr.md section 7):
  * clear the 8 attribute table entries, attribute index 0 = 24 bit image on
  * LUT 0 showing buffer 0, attribute planes filled with nibble 0.
@@ -443,7 +479,7 @@ int visfx_hw_init(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x9211cc, 0);
 
 	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap) {
-		ret = visfx_init_attributes(vfx);
+		ret = visfx_clip_planes_paint(vfx, true) ?: visfx_init_attributes(vfx);
 		if (ret)
 			return ret;
 	}

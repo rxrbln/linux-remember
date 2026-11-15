@@ -89,7 +89,8 @@
 #define VISFX_OP_MARK		0x921114
 #define  VISFX_OP_BEGIN		0x80000001
 #define  VISFX_OP_CLIPBOX	0x80000000
-#define VISFX_CLIP_BMAP		0x92113c	/* static buffer 3 */
+#define VISFX_CLIP_BMAP		0x92113c	/* fbm 2, the clip planes */
+#define  VISFX_CLIP_BIT		0x80		/* bit 7 per pixel: 1 = writable */
 #define VISFX_BUF_DIST1		0x921194
 #define VISFX_FASTCLEAR_MODE	0x9211d8
 #define  VISFX_READ_MODE	0x00010000	/* host read back (legoFbToVm) */
@@ -99,6 +100,7 @@
 #define VISFX_CMD		0xa00808
 #define  VISFX_CMD_FMT(f)	(((f) & 7) << 24)
 #define  VISFX_CMD_SOLID	0x05000880
+#define  VISFX_CMD_CLIP_PAINT	0x05020880	/* fill into the clip plane buffer */
 #define  VISFX_FMT_IMAGE	0	/* source format codes (X priv 0xc70) */
 #define  VISFX_FMT_OVERLAY	2
 #define  VISFX_FMT_CONST	5
@@ -136,6 +138,8 @@
 #define VISFX_RECT_SRC		0xb3c010
 #define VISFX_START_ALIAS	0xc00		/* slot + 0xc00: store and start */
 #define VISFX_RECT_FILL		0xb24800	/* w << 16 | h, start (any height) */
+#define VISFX_RECT_BOX		0xb2c800	/* x << 16 | y, then w << 16 | h: start */
+#define  VISFX_RECT_BOX_ROWS	0x5f		/* taller boxes: HP's band callback */
 
 /* DMA, byte lanes, misc of setupHardware */
 #define VISFX_DMA_600		0xaa0600
