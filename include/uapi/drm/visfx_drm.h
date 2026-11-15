@@ -82,6 +82,8 @@ struct drm_visfx_gem_info {
 	__u64 size;		/* out */
 	__u32 bmap;		/* out */
 	__u32 fmt;		/* out */
+	__u32 width;		/* out, CARD: pixels (screen: current mode) */
+	__u32 height;		/* out */
 };
 
 /*

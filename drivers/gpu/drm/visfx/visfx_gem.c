@@ -358,8 +358,8 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	bo->width = args->width;
 	bo->height = args->height;
 	bo->surf.bmap = visfx_bmap((u64)bo->node.start << 12, &l);
-	/* 2D format per buffer (X priv 0xc70) is open beyond the screen's image kind */
-	bo->surf.fmt = args->kind == VISFX_SURF_IMAGE ? vfx->screen.fmt : 0;
+	/* X command templates (priv 0xc70): image windows format 0, overlay 2 */
+	bo->surf.fmt = args->kind == VISFX_SURF_OVERLAY ? VISFX_FMT_OVERLAY : VISFX_FMT_IMAGE;
 
 	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
 	drm_gem_object_put(&bo->base);
@@ -415,9 +415,11 @@ int visfx_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *fi
 	args->size = obj->size;
 	args->bmap = 0;
 	args->fmt = 0;
+	args->width = 0;
+	args->height = 0;
 	if (bo) {
-		u32 w, h;
-		const struct visfx_surface *surf = visfx_bo_surface(to_visfx(drm), bo, &w, &h);
+		const struct visfx_surface *surf = visfx_bo_surface(to_visfx(drm), bo,
+								  &args->width, &args->height);
 
 		args->bmap = surf->bmap;
 		args->fmt = surf->fmt;
