@@ -278,6 +278,13 @@ static int visfx_init_attributes(struct visfx_device *vfx)
 			      vfx->width, vfx->height, 0);
 	if (ret)
 		return ret;
+	/* legoInitColormapRegs, both screen options off */
+	ret = visfx_fifo_reserve(vfx, 3);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, 0x800264, 0x00010002);
+	visfx_wr(vfx, 0x800248, 0);
+	visfx_wr(vfx, 0x80024c, 0);
 	visfx_load_lut(vfx, 0, NULL, 256);
 	return 0;
 }
