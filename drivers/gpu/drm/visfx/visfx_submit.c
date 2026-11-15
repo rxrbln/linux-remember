@@ -161,9 +161,10 @@ int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *f
 }
 
 /*
- * legoFbToVm_FullDepthBlt per row: source offset, map and format, start
- * with width << 16, then 32 bit reads of the data window.  Polling the
- * read ready bit per row (as legoGieReadLut does per value) is ours.
+ * legoFbToVm_FullDepthBlt: source offset, map and format once, per row a
+ * start word row << 16, the pixels read from the fixed port 0xa60000.
+ * Where the width comes from is open: the corners are set as for uploads.
+ * Polling the read ready bit per row (legoGieReadLut polls per value) is ours.
  */
 static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surface *src,
 			       u32 x, u32 y, u32 w, u32 h, u8 *dst, u32 pitch)
@@ -174,15 +175,16 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
+	visfx_wr(vfx, VISFX_CLIP_MIN, VISFX_XY(x, y));
+	visfx_wr(vfx, VISFX_CLIP_MAX, VISFX_XY(x + w, y + h));
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y));
 	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
 	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
 	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
 	for (row = 0; row < h; row++) {
 		u32 *d = (u32 *)(dst + row * pitch);
-		u32 off = 0;
 
-		visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y + row));
-		visfx_wr(vfx, VISFX_HOST_READ, w << 16);
+		visfx_wr(vfx, VISFX_HOST_READ, row << 16);
 		visfx_wr(vfx, 0xa0085c, 0);
 		ret = readx_poll_timeout(__raw_readl, vfx->regs + VISFX_STATUS, st,
 					 st & VISFX_STATUS_READ_RDY, 1, 100000);
@@ -190,10 +192,8 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 			drm_err(&vfx->drm, "read back timeout, status 0x%08x\n", st);
 			return ret;
 		}
-		for (i = 0; i < w; i++) {
-			d[i] = visfx_rd(vfx, VISFX_HOST_DATA + off);
-			off = (off + 4) & (VISFX_HOST_DATA_SIZE - 1);
-		}
+		for (i = 0; i < w; i++)
+			d[i] = visfx_rd(vfx, VISFX_HOST_DATA);
 	}
 	return 0;
 }

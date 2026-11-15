@@ -89,11 +89,11 @@
 #define  VISFX_LANE_DEFAULT	0x1b1b1b1b
 #define  VISFX_LANE_24		0xe4e4e4e4
 #define VISFX_HOST_DATA		0xa60000
-#define VISFX_HOST_DATA_SIZE	0x80
-#define VISFX_HOST_WRITE	0xac1000	/* width << 16, starts a row */
-#define VISFX_HOST_READ		0xac1004
-#define VISFX_CLIP_MIN		0xac1050	/* x << 16 | y */
-#define VISFX_CLIP_MAX		0xac1054
+#define VISFX_HOST_DATA_SIZE	0x8000	/* bitmap port at 0xa68000 */
+#define VISFX_HOST_WRITE	0xac1000	/* row << 16, starts a row */
+#define VISFX_HOST_READ		0xac1004	/* row << 16 */
+#define VISFX_CLIP_MIN		0xac1050	/* x1 << 16 | y1 */
+#define VISFX_CLIP_MAX		0xac1054	/* x2 << 16 | y2, exclusive (inferred) */
 
 /* rectangle / copy engine */
 #define VISFX_ENGINE_CTRL	0xb08000
@@ -105,6 +105,10 @@
 
 /* DMA, byte lanes, misc of setupHardware */
 #define VISFX_DMA_600		0xaa0600
+
+/* ROM inq_conf: crt_configuration[0] = (0x2491a0 & 0x1f) << 25, FX5 if 0x2491c0 bits 31..26 == 1 */
+#define VISFX_MEM_CONFIG	0x2491a0
+#define VISFX_HW_CONFIG		0x2491c0
 
 /* interrupt block (sys-only region 4), bit roles inferred */
 #define VISFX_INT_CTRL		0x249000

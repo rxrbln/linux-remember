@@ -141,10 +141,7 @@ int visfx_hw_init(struct visfx_device *vfx)
 	return visfx_wait_idle(vfx);
 }
 
-/*
- * Clip extents in 0xac1050/0xac1054 as X BoxRec corners (x2/y2 exclusive);
- * whether the hardware takes the second corner inclusive is open.
- */
+/* clip extents in 0xac1050/0xac1054 straight from an X BoxRec */
 static void visfx_set_clip(struct visfx_device *vfx, u32 x, u32 y, u32 w, u32 h)
 {
 	visfx_wr64(vfx, VISFX_CLIP_MIN, ((u64)VISFX_XY(x, y) << 32) |
@@ -192,9 +189,8 @@ static inline u32 visfx_pixel(const void *p, u32 drm_format)
 }
 
 /*
- * legoVmToFb_FullDepthBlt: destination rectangle, then per row a start
- * write of width << 16 and the pixels as 64 bit stores cycling through
- * the 128 byte host data window.
+ * legoVmToFb_FullDepthBlt: destination corners, then per row a start word
+ * row << 16 and the row's pixels as 64 bit stores upward from 0xa60000.
  */
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		      u32 x, u32 y, u32 w, u32 h, const void *src, u32 pitch,
@@ -205,6 +201,8 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 
 	if (!w || !h)
 		return 0;
+	if (w * 4 > VISFX_HOST_DATA_SIZE)
+		return -EINVAL;
 	ret = visfx_fifo_reserve(vfx, 9);
 	if (ret)
 		return ret;
@@ -221,12 +219,11 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 
 	for (row = 0; row < h; row++) {
 		const u8 *s = src + row * pitch;
-		u32 off = 0;
 
 		ret = visfx_fifo_reserve(vfx, 1);
 		if (ret)
 			return ret;
-		visfx_wr(vfx, VISFX_HOST_WRITE, w << 16);
+		visfx_wr(vfx, VISFX_HOST_WRITE, row << 16);
 
 		for (i = 0; i < w; i += 2) {
 			u64 q = (u64)visfx_pixel(s + 4 * i, drm_format) << 32;
@@ -238,8 +235,7 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 				if (ret)
 					return ret;
 			}
-			visfx_wr64(vfx, VISFX_HOST_DATA + off, q);
-			off = (off + 8) & (VISFX_HOST_DATA_SIZE - 1);
+			visfx_wr64(vfx, VISFX_HOST_DATA + 4 * i, q);
 		}
 	}
 	return 0;

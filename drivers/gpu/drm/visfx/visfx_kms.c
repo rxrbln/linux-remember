@@ -27,8 +27,8 @@
 #include "visfx_drv.h"
 
 #define VISFX_GAMMA_SIZE	256
-/* image LUT of the TrueColor visual; which of the four is scanned out is open */
-#define VISFX_IMAGE_LUT		2
+/* image visuals use LUT 0 or 1, the default colormap LUT 0 (inferred) */
+#define VISFX_IMAGE_LUT		0
 
 static const u32 visfx_formats[] = {
 	DRM_FORMAT_XRGB8888,

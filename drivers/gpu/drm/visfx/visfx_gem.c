@@ -18,7 +18,7 @@
 
 static uint visfx_card_mem_kb;
 module_param_named(card_mem_kb, visfx_card_mem_kb, uint, 0444);
-MODULE_PARM_DESC(card_mem_kb, "Card memory for CARD objects in KB (bring-up; 0: none until the size is read from the card)");
+MODULE_PARM_DESC(card_mem_kb, "Card memory in KB (default 0: (0x2491a0 & 0x1f) << 25 as the ROM's inq_conf reports it)");
 
 static void visfx_card_free(struct drm_gem_object *obj)
 {
@@ -134,6 +134,14 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 	int ret;
 
 	vfx->card_mem = (u64)visfx_card_mem_kb << 10;
+	if (!vfx->card_mem) {
+		u32 cfg = visfx_rd(vfx, VISFX_MEM_CONFIG);
+
+		/* HP's frame buffer manager takes crt_configuration[0] as the size */
+		vfx->card_mem = (u64)(cfg & 0x1f) << 25;
+		drm_info(&vfx->drm, "card memory %llu MB (0x2491a0 = 0x%08x, 0x2491c0 = 0x%08x)\n",
+			 vfx->card_mem >> 20, cfg, visfx_rd(vfx, VISFX_HW_CONFIG));
+	}
 	drm_mm_init(&vfx->card_mm, 0, vfx->card_mem >> 12);
 	if (!vfx->card_mem)
 		return 0;
