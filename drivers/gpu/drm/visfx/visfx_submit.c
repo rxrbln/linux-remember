@@ -45,9 +45,11 @@ static const struct {
 };
 
 /*
- * Kernel only inside the client ranges: the 0x9c2000 alias (its redirect
- * table is not programmed), the memory controller (0x9211f0..f8, 0x922008),
- * the geometry / raster PLLs (0xcb4030 / 0xcb4038) and their drain 0xca8000.
+ * Kernel only inside the client ranges, at either window: 0x800000..0xbfffff
+ * is a +0x400000 alias of 0xc00000..0xffffff (docs/pixel-pipe.md).  DMA
+ * (0xaa0000 except the read byte lanes) and fault / read back control, the
+ * 0x9c2000 input alias, the memory controller (0x9211f0..f8, 0x922008), the
+ * geometry / raster PLLs (0xcb4030 / 0xcb4038) and their drain 0xca8000.
  */
 static const struct {
 	u32 start, end;
@@ -55,24 +57,66 @@ static const struct {
 	{ 0x9c2000, 0x9c3000 },
 	{ 0x9211f0, 0x921200 },
 	{ 0x922000, 0x922010 },
+	{ 0xa41000, 0xa4303c },
+	{ 0xa43040, 0xa60000 },
+	{ 0xaa0000, 0xaa0408 },
+	{ 0xaa040c, 0xab0000 },
 	{ 0xca8000, 0xca8010 },
 	{ 0xcb4030, 0xcb4040 },
 };
+
+#define VISFX_ALIAS		0x400000
+
+static bool visfx_hole_hit(u32 reg, u32 last)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_kernel_holes); i++) {
+		u32 s = visfx_kernel_holes[i].start, e = visfx_kernel_holes[i].end;
+		u32 as = s >= 0xc00000 ? s - VISFX_ALIAS : s + VISFX_ALIAS;
+
+		if ((reg < e && last >= s) ||
+		    (s >= 0x800000 && reg < as + (e - s) && last >= as))
+			return true;
+	}
+	return false;
+}
 
 static bool visfx_client_range(u32 reg, u32 count)
 {
 	u32 last = reg + 4 * (count - 1);
 	unsigned int i;
 
-	if (reg & 3)
+	if ((reg & 3) || visfx_hole_hit(reg, last))
 		return false;
-	for (i = 0; i < ARRAY_SIZE(visfx_kernel_holes); i++)
-		if (reg < visfx_kernel_holes[i].end && last >= visfx_kernel_holes[i].start)
-			return false;
 	for (i = 0; i < ARRAY_SIZE(visfx_client_ranges); i++)
 		if (reg >= visfx_client_ranges[i].start && last < visfx_client_ranges[i].end)
 			return true;
 	return false;
+}
+
+/*
+ * Retargeter program memory (9 units of 0x38 bytes) and component registers
+ * hold destination word addresses in bits 21..0 (0x00328c11 -> 0xca3044,
+ * docs/misc-final.md): the card stores later input words there, so each
+ * destination must pass the same check.
+ */
+static bool visfx_rt_addr_reg(u32 reg)
+{
+	return (reg >= 0xdc3000 && reg < 0xdc3000 + 9 * 0x38) ||
+	       (reg >= 0xdc4000 && reg < 0xdc4020);
+}
+
+static bool visfx_rt_words_ok(u32 reg, const u32 *w, u32 count)
+{
+	u32 i;
+
+	for (i = 0; i < count; i++, reg += 4)
+		if (visfx_rt_addr_reg(reg) && w[i] &&
+		    (visfx_rt_addr_reg((w[i] & 0x3fffff) << 2) ||
+		     !visfx_client_range((w[i] & 0x3fffff) << 2, 1)))
+			return false;
+	return true;
 }
 
 /* flags 0 and 2 are the only ones the HP drivers emit */
@@ -84,7 +128,7 @@ static int visfx_validate(const u32 *w, u32 ndw)
 		u32 count = w[i] >> 27, flags = (w[i] >> 24) & 7, reg = w[i] & 0xffffff;
 
 		if (!count || (flags && flags != 2) || i + 1 + count > ndw ||
-		    !visfx_client_range(reg, count))
+		    !visfx_client_range(reg, count) || !visfx_rt_words_ok(reg, w + i + 1, count))
 			return -EINVAL;
 		i += 1 + count;
 	}
