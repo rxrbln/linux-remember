@@ -21,11 +21,11 @@
 /* STI region 0: flash, monitor records at 0x40000 / 0x50000 / 0x60000 */
 #define VISFX_REGION0_SIZE	0x80000
 
-/* GL command FIFO window (32 KB, write only) and its wrap/flush word */
+/* GL command FIFO window (32 KB, write only) and its commit register */
 #define VISFX_FIFO_WINDOW	0x380000
 #define VISFX_FIFO_WINDOW_SIZE	0x8000
-#define VISFX_FIFO_FLUSH	0xe43038
-#define  VISFX_FIFO_FLUSH_WORD	0x04000000
+#define VISFX_FIFO_FLUSH	0xe43038	/* bits 18..0 valid bytes, or: */
+#define  VISFX_FIFO_FLUSH_WORD	0x04000000	/* consume all, restart at 0x380000 */
 
 /* status */
 #define VISFX_STATUS		0x641400

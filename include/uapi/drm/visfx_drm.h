@@ -88,7 +88,7 @@ struct drm_visfx_submit {
 	__u32 flags;		/* VISFX_SUBMIT_* */
 };
 
-/* flush the FIFO (0xe43038) after the stream, as glFlush */
+/* every submission is committed (0xe43038); kept for compatibility */
 #define VISFX_SUBMIT_FLUSH		0x1
 
 /*

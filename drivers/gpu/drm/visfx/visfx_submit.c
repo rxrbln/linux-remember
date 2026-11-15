@@ -5,9 +5,10 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * Client packets (count << 27 | flags << 24 | register) are range checked
- * and written to the 32 KB FIFO window at 0x380000 as the GL driver does:
- * before a packet, a pointer past the window end is reset to its start
- * after the wrap word 0x04000000 to 0xe43038 (hp-visualize docs/sync.md).
+ * and written to the 32 KB FIFO window at 0x380000 as the GL driver does.
+ * 0xe43038 commits the window (docs/gl-misc.md): 0x04000000 = consume all
+ * and restart at the window start, written at the window end and after
+ * every submission.
  */
 #include <linux/iopoll.h>
 #include <linux/iosys-map.h>
@@ -71,6 +72,12 @@ static int visfx_validate(const u32 *w, u32 ndw)
 	return 0;
 }
 
+static void visfx_fifo_commit(struct visfx_device *vfx)
+{
+	visfx_wr(vfx, VISFX_FIFO_FLUSH, VISFX_FIFO_FLUSH_WORD);
+	vfx->fifo_ptr = 0;
+}
+
 static int visfx_fifo_write(struct visfx_device *vfx, const u32 *w, u32 ndw)
 {
 	void __iomem *win = vfx->regs + VISFX_FIFO_WINDOW;
@@ -82,25 +89,23 @@ static int visfx_fifo_write(struct visfx_device *vfx, const u32 *w, u32 ndw)
 		ret = visfx_fifo_reserve(vfx, n + 1);
 		if (ret)
 			return ret;
-		if (vfx->fifo_ptr >= VISFX_FIFO_WINDOW_SIZE) {
-			visfx_wr(vfx, VISFX_FIFO_FLUSH, VISFX_FIFO_FLUSH_WORD);
-			vfx->fifo_ptr = 0;
-		}
+		if (vfx->fifo_ptr >= VISFX_FIFO_WINDOW_SIZE)
+			visfx_fifo_commit(vfx);
 		for (j = 0; j < n; j++, vfx->fifo_ptr += 4)
 			__raw_writel(w[i + j], win + vfx->fifo_ptr);
 		i += n;
 	}
+	visfx_fifo_commit(vfx);
 	vfx->stream_pending = true;
 	return 0;
 }
 
-/* glFinish order: wrap word, then idle */
+/* glFinish order: commit, then idle */
 static int visfx_stream_finish(struct visfx_device *vfx)
 {
 	if (!vfx->stream_pending)
 		return 0;
-	visfx_wr(vfx, VISFX_FIFO_FLUSH, VISFX_FIFO_FLUSH_WORD);
-	vfx->fifo_ptr = 0;
+	visfx_fifo_commit(vfx);
 	vfx->stream_pending = false;
 	return visfx_wait_idle(vfx);
 }
@@ -137,10 +142,6 @@ int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file
 
 	mutex_lock(&vfx->hw_lock);
 	ret = visfx_fifo_write(vfx, w, args->ndw);
-	if (!ret && (args->flags & VISFX_SUBMIT_FLUSH)) {
-		visfx_wr(vfx, VISFX_FIFO_FLUSH, VISFX_FIFO_FLUSH_WORD);
-		vfx->fifo_ptr = 0;
-	}
 	mutex_unlock(&vfx->hw_lock);
 out:
 	kvfree(w);
