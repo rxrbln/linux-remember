@@ -204,9 +204,9 @@ static int visfx_screen_buf = -1;
 module_param_named(screen_buf, visfx_screen_buf, int, 0444);
 MODULE_PARM_DESC(screen_buf, "fbm buffer 0..4 the screen is drawn to (default: 1, image A, with xinit=1, else the ROM's console surface)");
 
-static bool visfx_xinit;
+static bool visfx_xinit = true;
 module_param_named(xinit, visfx_xinit, bool, 0444);
-MODULE_PARM_DESC(xinit, "Set up the X server's 32 bpp layout: video buffer registers, attribute tables and planes, LUT 0 (default off: keep the ROM's 8 bpp console)");
+MODULE_PARM_DESC(xinit, "Set up the X server's 32 bpp layout: video buffer registers, attribute tables and planes, LUT 0 (default on; off: the ROM's 8 bpp console, uploads to it hang on the FX5)");
 
 /* monitor records in STI region 0 (docs/mode-setting.md) */
 static const u32 visfx_mon_records[VISFX_NUM_MON_RECORDS] = { 0x60000, 0x50000, 0x40000 };
