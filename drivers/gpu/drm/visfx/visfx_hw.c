@@ -11,6 +11,7 @@
  */
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 
 #include <video/sticore.h>
@@ -53,6 +54,23 @@ void visfx_fstd(void __iomem *addr, u64 val)
 		     "fstds %%fr22,0(%2)\n\t"
 		     "fldds 0(%0),%%fr22"
 		     : : "r" (&save), "r" (&v), "r" (addr) : "memory");
+	local_irq_restore(flags);
+}
+
+/* n doubleword stores to consecutive addresses, %fr22 saved once */
+void visfx_fstd_burst(void __iomem *addr, const u64 *q, unsigned int n)
+{
+	u64 save __aligned(8);
+	unsigned long flags;
+	unsigned int i;
+
+	local_irq_save(flags);
+	asm volatile("fstds %%fr22,0(%0)" : : "r" (&save) : "memory");
+	for (i = 0; i < n; i++)
+		asm volatile("fldds 0(%0),%%fr22\n\t"
+			     "fstds %%fr22,0(%1)"
+			     : : "r" (&q[i]), "r" (addr + 8 * i) : "memory");
+	asm volatile("fldds 0(%0),%%fr22" : : "r" (&save) : "memory");
 	local_irq_restore(flags);
 }
 #endif
@@ -165,6 +183,8 @@ static int visfx_hw_reset_once(struct visfx_device *vfx)
 	vfx->dead = false;
 	vfx->fifo_free = 0;
 	vfx->fifo_ptr = 0;
+	vfx->fifo_nq = 0;
+	vfx->fifo_half_valid = false;
 	vfx->stream_pending = false;
 	vfx->ctx_owner = NULL;
 	ret = visfx_hw_init(vfx);
@@ -185,9 +205,13 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 	if (vfx->dead)
 		return -EIO;
 	if (vfx->fifo_free < need) {
+		u64 t0 = ktime_get_ns();
+
 		ret = readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_FIFO_FREE,
 						free, free >= need, 1,
 						VISFX_FIFO_TIMEOUT_US);
+		vfx->st_waits++;
+		vfx->st_wait_ns += ktime_get_ns() - t0;
 		if (ret) {
 			drm_err(&vfx->drm, "FIFO full: %u free, %u needed, status 0x%08x\n",
 				free, need, visfx_rd(vfx, VISFX_STATUS));

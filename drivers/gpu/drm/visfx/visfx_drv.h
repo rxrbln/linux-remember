@@ -94,6 +94,13 @@ struct visfx_device {
 	u32 fifo_free;
 	u32 fifo_ptr;
 	bool stream_pending;
+	/* 64 bit window stores: words paired, bursts of them (store64 / 64 bit kernels) */
+	u64 fifo_q[64];
+	u32 fifo_nq, fifo_qptr;
+	u32 fifo_half;
+	bool fifo_half_valid;
+	/* submission statistics (debugfs visfx_status) */
+	u64 st_words, st_waits, st_wait_ns;
 	/* last client whose state the engine holds, NULL after kernel 2D work */
 	struct drm_file *ctx_owner;
 	bool dead;
@@ -165,6 +172,7 @@ static inline void visfx_wr_sys(struct visfx_device *vfx, u32 reg, u32 val)
 #ifndef CONFIG_64BIT
 extern bool visfx_store64;
 void visfx_fstd(void __iomem *addr, u64 val);
+void visfx_fstd_burst(void __iomem *addr, const u64 *q, unsigned int n);
 #endif
 
 static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)

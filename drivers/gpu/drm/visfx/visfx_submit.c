@@ -135,29 +135,94 @@ static int visfx_validate(const u32 *w, u32 ndw)
 	return 0;
 }
 
+static bool visfx_fifo_wide(void)
+{
+#ifdef CONFIG_64BIT
+	return true;
+#else
+	return visfx_store64;
+#endif
+}
+
+/* the queued doublewords to the window */
+static void visfx_fifo_drain(struct visfx_device *vfx)
+{
+	void __iomem *win = vfx->regs + VISFX_FIFO_WINDOW + vfx->fifo_qptr;
+
+	if (!vfx->fifo_nq)
+		return;
+#ifdef CONFIG_64BIT
+	{
+		u32 i;
+
+		for (i = 0; i < vfx->fifo_nq; i++)
+			__raw_writeq(vfx->fifo_q[i], win + 8 * i);
+	}
+#else
+	visfx_fstd_burst(win, vfx->fifo_q, vfx->fifo_nq);
+#endif
+	vfx->fifo_nq = 0;
+}
+
+/* one word; with 64 bit stores the window pointer advances when a pair completes */
+static void visfx_fifo_put(struct visfx_device *vfx, u32 v)
+{
+	if (!visfx_fifo_wide()) {
+		__raw_writel(v, vfx->regs + VISFX_FIFO_WINDOW + vfx->fifo_ptr);
+		vfx->fifo_ptr += 4;
+		return;
+	}
+	if (!vfx->fifo_half_valid) {
+		vfx->fifo_half = v;
+		vfx->fifo_half_valid = true;
+		return;
+	}
+	if (!vfx->fifo_nq)
+		vfx->fifo_qptr = vfx->fifo_ptr;
+	vfx->fifo_q[vfx->fifo_nq++] = (u64)vfx->fifo_half << 32 | v;
+	vfx->fifo_half_valid = false;
+	vfx->fifo_ptr += 8;
+	if (vfx->fifo_nq == ARRAY_SIZE(vfx->fifo_q))
+		visfx_fifo_drain(vfx);
+}
+
+/* between packets (each packet ends on a doubleword): all pairs go out */
+static void visfx_fifo_flush(struct visfx_device *vfx)
+{
+	if (vfx->fifo_half_valid)
+		visfx_fifo_put(vfx, 0);
+	visfx_fifo_drain(vfx);
+}
+
 static void visfx_fifo_commit(struct visfx_device *vfx)
 {
+	visfx_fifo_flush(vfx);
 	visfx_wr(vfx, VISFX_FIFO_FLUSH, VISFX_FIFO_FLUSH_WORD);
 	vfx->fifo_ptr = 0;
 }
 
 static int visfx_fifo_write(struct visfx_device *vfx, const u32 *w, u32 ndw)
 {
-	void __iomem *win = vfx->regs + VISFX_FIFO_WINDOW;
 	u32 i = 0, j, n;
 	int ret;
 
 	while (i < ndw) {
 		n = 1 + (w[i] >> 27);
 		ret = visfx_fifo_reserve(vfx, n + 1);
-		if (ret)
+		if (ret) {
+			visfx_fifo_flush(vfx);
 			return ret;
+		}
 		if (vfx->fifo_ptr >= VISFX_FIFO_WINDOW_SIZE)
 			visfx_fifo_commit(vfx);
-		for (j = 0; j < n; j++, vfx->fifo_ptr += 4)
-			__raw_writel(w[i + j], win + vfx->fifo_ptr);
+		/* 64 bit stores: no two packets share a doubleword, a zero header leads odd ones */
+		if (visfx_fifo_wide() && (n & 1))
+			visfx_fifo_put(vfx, 0);
+		for (j = 0; j < n; j++)
+			visfx_fifo_put(vfx, w[i + j]);
 		i += n;
 	}
+	vfx->st_words += ndw;
 	visfx_fifo_commit(vfx);
 	vfx->stream_pending = true;
 	return 0;

@@ -183,6 +183,13 @@ static void visfx_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_com
 
 	if (cs->color_mgmt_changed)
 		visfx_load_gamma(to_visfx(crtc->dev), cs->gamma_lut);
+	/* async flips: the attribute entry is written, the event goes now */
+	if (cs->async_flip && cs->event) {
+		spin_lock_irq(&crtc->dev->event_lock);
+		drm_crtc_send_vblank_event(crtc, cs->event);
+		spin_unlock_irq(&crtc->dev->event_lock);
+		cs->event = NULL;
+	}
 	/* uploads are done when the commit returns: events go with the next tick */
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
@@ -329,6 +336,8 @@ int visfx_kms_init(struct visfx_device *vfx)
 	drm->mode_config.min_width = 1;
 	drm->mode_config.min_height = 1;
 	drm->mode_config.max_width = vfx->max_w;
+	/* screen object A / B by attribute entry 0, events at once for async flips */
+	drm->mode_config.async_page_flip = true;
 	drm->mode_config.max_height = vfx->max_h;
 	drm->mode_config.preferred_depth = vfx->screen_cpp == 1 ? 8 : 24;
 	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
