@@ -38,9 +38,9 @@ module_param_named(recover, visfx_recover, bool, 0644);
 MODULE_PARM_DESC(recover, "Reset the chip as the ROM's excep_hdlr clr_be does after a fault or hang (default off)");
 
 #ifndef CONFIG_64BIT
-bool visfx_store64;
+bool visfx_store64 = true;
 module_param_named(store64, visfx_store64, bool, 0444);
-MODULE_PARM_DESC(store64, "32 bit kernels: 64 bit data port stores through an FP register, as HP's fstd,o (default off: two word stores)");
+MODULE_PARM_DESC(store64, "32 bit kernels: 64 bit FIFO window and data port stores through an FP register, as HP's fstd,o (default on; off: word stores)");
 
 /* one doubleword bus store; %fr22 of the interrupted context is kept */
 void visfx_fstd(void __iomem *addr, u64 val)
