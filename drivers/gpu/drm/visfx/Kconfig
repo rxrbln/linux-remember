@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_VISFX
 	tristate "HP VISUALIZE-FX5/FX10 graphics"
-	depends on DRM && PARISC && 64BIT && PCI && STI_CORE
+	depends on DRM && PARISC && PCI && STI_CORE
 	select DRM_CLIENT_SELECTION
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_KMS_HELPER

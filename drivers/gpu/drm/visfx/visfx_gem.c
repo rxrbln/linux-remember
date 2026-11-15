@@ -205,7 +205,7 @@ static int visfx_static_buffers(struct visfx_device *vfx)
 			return ret;
 		if (top < l.size)
 			return -ENOSPC;
-		base = rounddown(top - l.size, l.align);
+		base = ALIGN_DOWN(top - l.size, l.align);
 		vfx->statics[i].start = base >> 12;
 		vfx->statics[i].size = l.size >> 12;
 		ret = drm_mm_reserve_node(&vfx->card_mm, &vfx->statics[i]);

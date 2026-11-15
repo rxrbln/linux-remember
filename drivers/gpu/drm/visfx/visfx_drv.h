@@ -107,9 +107,15 @@ static inline void visfx_wr(struct visfx_device *vfx, u32 reg, u32 val)
 	__raw_writel(val, vfx->regs + reg);
 }
 
+/* 32 bit kernels: two ordered word stores, as X sends the port's edge words */
 static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
 {
+#ifdef CONFIG_64BIT
 	__raw_writeq(val, vfx->regs + reg);
+#else
+	__raw_writel(val >> 32, vfx->regs + reg);
+	__raw_writel(val, vfx->regs + reg + 4);
+#endif
 }
 
 /* visfx_hw.c */
