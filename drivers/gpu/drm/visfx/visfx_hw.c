@@ -433,7 +433,8 @@ static int visfx_init_attributes(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x800248, 0);
 	visfx_wr(vfx, 0x80024c, 0);
 	visfx_load_lut(vfx, 0, NULL, 256);
-	if (visfx_overlay_enabled(vfx))
+	/* the overlay planes are always scanned out on top: transparent */
+	if (vfx->static_surf[VISFX_STATIC_OVERLAY].bmap)
 		return visfx_overlay_hw_init(vfx);
 	return 0;
 }

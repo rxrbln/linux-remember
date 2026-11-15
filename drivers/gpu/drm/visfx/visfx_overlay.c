@@ -28,7 +28,7 @@ module_param_named(overlay, visfx_use_overlay, bool, 0444);
 MODULE_PARM_DESC(overlay, "KMS overlay plane on the 8 overlay planes (xinit=1; default off)");
 
 #define VISFX_OVERLAY_KEY	0xff
-#define VISFX_ATTR_KEY_MASK	0x88888888	/* attribute nibble bit 3 */
+#define VISFX_ATTR_KEY_MASK	0x88888888	/* attribute nibble bit 3: 0 = colour key on (card test) */
 
 static const u32 visfx_overlay_formats[] = { DRM_FORMAT_C8 };
 
@@ -46,7 +46,12 @@ static struct visfx_surface visfx_overlay_surf(struct visfx_device *vfx)
 	return s;
 }
 
-/* paintOverlaysTransparent for the whole screen and the key registers */
+/*
+ * paintOverlaysTransparent for the whole screen and the key registers; the
+ * scanout shows the overlay planes over the image whether or not the
+ * overlay KMS plane is enabled (random card memory otherwise).  On the card
+ * nibble bit 3 clear keys overlay pixel 255 out, set shows the overlay.
+ */
 int visfx_overlay_hw_init(struct visfx_device *vfx)
 {
 	struct visfx_surface ov = visfx_overlay_surf(vfx);
@@ -60,7 +65,7 @@ int visfx_overlay_hw_init(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x800264, 0x00010002);
 	return visfx_fill_rect(vfx, &ov, 0, 0, vfx->max_w, vfx->max_h, 0xffffffff) ?:
 	       visfx_fill_rect_mask(vfx, &vfx->static_surf[VISFX_STATIC_ATTR], 0, 0,
-				    vfx->max_w, vfx->max_h, 0xffffffff, VISFX_ATTR_KEY_MASK);
+				    vfx->max_w, vfx->max_h, 0, VISFX_ATTR_KEY_MASK);
 }
 
 void visfx_overlay_lut(struct visfx_device *vfx, const struct drm_color_lut *c, unsigned int n)
