@@ -119,6 +119,9 @@ int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file
 int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
 
+/* visfx_debugfs.c */
+void visfx_debugfs_init(struct visfx_device *vfx);
+
 /* visfx_kms.c */
 int visfx_kms_init(struct visfx_device *vfx);
 

@@ -59,7 +59,7 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	struct drm_rect clip;
 	int dx, dy;
 
-	if (!fb || !ps->visible)
+	if (!fb || !ps->visible || !vfx->screen.bmap)
 		return;
 	dx = ps->crtc_x - (ps->src.x1 >> 16);
 	dy = ps->crtc_y - (ps->src.y1 >> 16);

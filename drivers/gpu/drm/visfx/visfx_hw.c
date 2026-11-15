@@ -39,11 +39,13 @@ int visfx_wait_idle(struct visfx_device *vfx)
 
 	if (vfx->dead)
 		return -EIO;
+	/* as the ROM idle wait: a fault ends it with an error */
 	ret = readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_STATUS, st,
-					!(st & VISFX_STATUS_BUSY), 1,
-					VISFX_IDLE_TIMEOUT_US);
-	if (ret) {
-		drm_err(&vfx->drm, "engine busy, status 0x%08x\n", st);
+					!(st & VISFX_STATUS_BUSY) || (st & VISFX_STATUS_FAULT),
+					1, VISFX_IDLE_TIMEOUT_US);
+	if (ret || (st & VISFX_STATUS_FAULT)) {
+		drm_err(&vfx->drm, "engine %s, status 0x%08x\n",
+			ret ? "busy" : "fault", st);
 		vfx->dead = true;
 		return -EIO;
 	}
@@ -87,7 +89,7 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 int visfx_screen_surface(struct visfx_device *vfx)
 {
 	if (!visfx_screen_bmap) {
-		drm_err(&vfx->drm, "screen buffer map unknown, set screen_bmap= and screen_fmt=\n");
+		drm_warn(&vfx->drm, "screen buffer map unknown (screen_bmap=, screen_fmt=): display updates off\n");
 		return -ENODEV;
 	}
 	vfx->screen.bmap = visfx_screen_bmap;

@@ -18,6 +18,9 @@
 #define VISFX_FB_OFFSET		0x1000000
 #define VISFX_FB_SIZE		0x1000000
 
+/* STI region 0: flash, monitor records at 0x40000 / 0x50000 / 0x60000 */
+#define VISFX_REGION0_SIZE	0x80000
+
 /* GL command FIFO window (32 KB, write only) and its wrap/flush word */
 #define VISFX_FIFO_WINDOW	0x380000
 #define VISFX_FIFO_WINDOW_SIZE	0x8000
@@ -27,7 +30,7 @@
 /* status */
 #define VISFX_STATUS		0x641400
 #define  VISFX_STATUS_BUSY	0x01000000
-#define  VISFX_STATUS_FAULT	0x08000000	/* sync.md: fault, hw-init.md: busy; conflict open */
+#define  VISFX_STATUS_FAULT	0x08000000
 #define  VISFX_STATUS_READ_RDY	0x10000000
 #define  VISFX_STATUS_ERR_MASK	0x0003fc00
 #define VISFX_FIFO_FREE		0x641440	/* free FIFO words, ROM flow_ctrl */

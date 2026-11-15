@@ -134,9 +134,7 @@ static int visfx_probe(struct platform_device *pdev)
 	drm_info(drm, "%s at %pR, STI %08x/%08x, %ux%u\n", DRIVER_DESC, &pd->resource[0],
 		 sti->graphics_id[0], sti->graphics_id[1], vfx->width, vfx->height);
 
-	ret = visfx_screen_surface(vfx);
-	if (ret)
-		return ret;
+	visfx_screen_surface(vfx);
 	ret = visfx_hw_init(vfx);
 	if (ret)
 		return ret;
@@ -152,7 +150,10 @@ static int visfx_probe(struct platform_device *pdev)
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		return ret;
-	drm_client_setup(drm, NULL);
+	visfx_debugfs_init(vfx);
+	/* without the screen's buffer map sticon keeps the console */
+	if (vfx->screen.bmap)
+		drm_client_setup(drm, NULL);
 	return 0;
 }
 
