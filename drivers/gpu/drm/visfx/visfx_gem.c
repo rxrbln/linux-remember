@@ -25,11 +25,17 @@ MODULE_PARM_DESC(pageflip, "Hardware double buffer: image buffer B, flips by att
 
 static uint visfx_pageflip_reg = 0x800078;
 module_param_named(pageflip_reg, visfx_pageflip_reg, uint, 0444);
-MODULE_PARM_DESC(pageflip_reg, "Video register of the buffer B descriptor: 0x800078 (default, X's surface 5) or 0x80007c (surface 6)");
+MODULE_PARM_DESC(pageflip_reg, "Video register of the buffer B descriptor: 0x800078 (default, dbuf.md), 0x80007c or 0x800324 (stereo.md); conflicting RE, card test");
 
 u32 visfx_screen_b_reg(void)
 {
-	return visfx_pageflip_reg == 0x80007c ? 0x80007c : 0x800078;
+	switch (visfx_pageflip_reg) {
+	case 0x80007c:
+	case 0x800324:
+		return visfx_pageflip_reg;
+	default:
+		return 0x800078;
+	}
 }
 
 static uint visfx_card_mem_kb;
