@@ -76,22 +76,24 @@ static int visfx_timing_add(struct visfx_device *vfx, const struct visfx_timing 
 	return vfx->num_timings++;
 }
 
-/* factory table: header at user_data_addr, 0x60 byte blocks until width 0 */
+/* factory table: header at user_data_addr (0x54 bytes), 0x60 byte blocks */
 static void visfx_rom_timings(struct visfx_device *vfx)
 {
 	const struct sti_rom *raw = vfx->sti->rom ? vfx->sti->rom->raw : NULL;
 	const u8 *b;
-	u32 off;
+	u32 off, n;
 
 	if (!raw || !raw->user_data_addr)
 		return;
-	for (off = raw->user_data_addr + VISFX_ROM_TABLE_HDR;
-	     off + VISFX_BLOCK_SIZE <= raw->last_addr; off += VISFX_BLOCK_SIZE) {
+	/* num_mons bounds the table (blocks 4 / 5 are placeholders of width 0) */
+	for (n = 0, off = raw->user_data_addr + VISFX_ROM_TABLE_HDR;
+	     n < raw->num_mons && off + VISFX_BLOCK_SIZE <= raw->last_addr;
+	     n++, off += VISFX_BLOCK_SIZE) {
 		struct visfx_timing t = { .source = VISFX_TIMING_ROM };
 
 		b = (const u8 *)raw + off;
 		if (get_unaligned_be16(b) != VISFX_BLOCK_TAG || !get_unaligned_be16(b + 2))
-			break;
+			continue;
 		visfx_block_decode(b, &t);
 		visfx_timing_add(vfx, &t);
 	}

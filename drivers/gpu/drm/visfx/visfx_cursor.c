@@ -5,9 +5,9 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
- * ARGB8888 images are reduced to mask = alpha >= 0x80, source = luma >= 0x80
- * with white / black colours.  The pixel value table and the colour word
- * format are open, so the plane is opt-in (cursor=1).
+ * ARGB8888 images become mask = alpha >= 0x80 and source = nearer the
+ * brightest than the darkest opaque colour, those two as foreground /
+ * background; source bits outside the mask stay 0 (that pair is open).
  */
 #include <linux/module.h>
 
@@ -20,9 +20,9 @@
 
 #include "visfx_drv.h"
 
-static bool visfx_hw_cursor;
+static bool visfx_hw_cursor = true;
 module_param_named(cursor, visfx_hw_cursor, bool, 0444);
-MODULE_PARM_DESC(cursor, "Hardware cursor plane (default off: pixel table unverified)");
+MODULE_PARM_DESC(cursor, "Hardware cursor plane (default on)");
 
 #define VISFX_CURSOR_SIZE	64
 #define VISFX_CURSOR_PLANE_MASK	0x00
@@ -51,35 +51,62 @@ static u32 visfx_cursor_pos(int x, int y)
 	return v | (u32)min(x, 0xfff) << 16 | (u32)min(y, 0xfff);
 }
 
+static u32 visfx_luma(u32 px)
+{
+	return ((px >> 16 & 0xff) * 77 + (px >> 8 & 0xff) * 150 + (px & 0xff) * 29) >> 8;
+}
+
+static u32 visfx_cursor_px(const u8 *img, u32 pitch, u32 x, u32 y)
+{
+	return le32_to_cpup((const __le32 *)(img + y * pitch + 4 * x));
+}
+
+/* legoDisplayCursor: disable, mask plane, source plane, background, foreground */
 static void visfx_cursor_load(struct visfx_device *vfx, const u8 *img, u32 pitch)
 {
-	u32 plane, row, word, bit;
+	u32 fg = 0x00ffffff, bg = 0, fl = 0, bl = 255, plane, x, y, word;
+	bool seen = false;
+
+	for (y = 0; y < VISFX_CURSOR_SIZE; y++)
+		for (x = 0; x < VISFX_CURSOR_SIZE; x++) {
+			u32 px = visfx_cursor_px(img, pitch, x, y), l = visfx_luma(px);
+
+			if ((px >> 24) < 0x80)
+				continue;
+			if (!seen || l > fl) {
+				fl = l;
+				fg = px & 0x00ffffff;
+			}
+			if (!seen || l < bl) {
+				bl = l;
+				bg = px & 0x00ffffff;
+			}
+			seen = true;
+		}
 
 	visfx_wr(vfx, VISFX_CURSOR_POS, 0);
 	for (plane = 0; plane < 2; plane++) {
 		if (visfx_fifo_reserve(vfx, 1 + 2 * VISFX_CURSOR_SIZE))
 			return;
 		visfx_wr(vfx, VISFX_CURSOR_ADDR, plane ? VISFX_CURSOR_PLANE_SRC : VISFX_CURSOR_PLANE_MASK);
-		for (row = 0; row < VISFX_CURSOR_SIZE; row++) {
-			const u8 *p = img + row * pitch;
-
+		for (y = 0; y < VISFX_CURSOR_SIZE; y++)
 			for (word = 0; word < 2; word++) {
 				u32 v = 0;
 
-				for (bit = 0; bit < 32; bit++) {
-					u32 px = le32_to_cpup((const __le32 *)(p + 4 * (word * 32 + bit)));
-					u32 luma = ((px >> 16 & 0xff) * 77 + (px >> 8 & 0xff) * 150 +
-						    (px & 0xff) * 29) >> 8;
-					bool on = plane ? luma >= 0x80 : (px >> 24) >= 0x80;
+				for (x = 0; x < 32; x++) {
+					u32 px = visfx_cursor_px(img, pitch, word * 32 + x, y);
+					u32 l = visfx_luma(px);
+					bool on = (px >> 24) >= 0x80;
 
-					v |= (u32)on << (31 - bit);
+					if (plane)
+						on = on && fl - l < l - bl + 1;
+					v |= (u32)on << (31 - x);
 				}
 				visfx_wr(vfx, VISFX_CURSOR_DATA, v);
 			}
-		}
 	}
-	visfx_wr(vfx, VISFX_CURSOR_COLOR0, 0x00ffffff);
-	visfx_wr(vfx, VISFX_CURSOR_COLOR1, 0x00000000);
+	visfx_wr(vfx, VISFX_CURSOR_BG, bg);
+	visfx_wr(vfx, VISFX_CURSOR_FG, fg);
 }
 
 static int visfx_cursor_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
