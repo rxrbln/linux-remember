@@ -247,7 +247,7 @@ int visfx_hw_init(struct visfx_device *vfx)
 	return visfx_wait_idle(vfx);
 }
 
-/* clip extents in 0xac1050/0xac1054 straight from an X BoxRec */
+/* clip min / max corners 0xac1050 / 0xac1054, straight from an X BoxRec */
 static void visfx_set_clip(struct visfx_device *vfx, u32 x, u32 y, u32 w, u32 h)
 {
 	visfx_wr64(vfx, VISFX_CLIP_MIN, ((u64)VISFX_XY(x, y) << 32) |
@@ -342,8 +342,9 @@ static int visfx_upload_row32(struct visfx_device *vfx, const u8 *s, u32 w, u32 
 }
 
 /*
- * legoVmToFb_FullDepthBlt: destination corners, then per row a start word
- * row << 16 and the row's pixels as 64 bit stores upward from 0xa60000.
+ * legoVmToFb_FullDepthBlt: origin in 0xa00818, the rectangle as clip
+ * corners, then per row a start word row << 16 and the row's pixels as
+ * 64 bit stores upward from 0xa60000 (the engine streams from origin + row).
  */
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		      u32 x, u32 y, u32 w, u32 h, const void *src, u32 pitch,
@@ -357,13 +358,14 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		return 0;
 	if (round_up(w * cpp, 8) > VISFX_HOST_DATA_SIZE)
 		return -EINVAL;
-	ret = visfx_fifo_reserve(vfx, 9);
+	ret = visfx_fifo_reserve(vfx, 10);
 	if (ret)
 		return ret;
 
+	visfx_wr(vfx, VISFX_OP_MARK, VISFX_OP_BEGIN);
 	visfx_wr(vfx, VISFX_CMD, VISFX_CMD_FMT(dst->fmt));
 	visfx_wr(vfx, VISFX_PMASK, 0xffffffff);
-	visfx_wr(vfx, VISFX_PIX_OFFSET, 0);
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y));
 	visfx_wr(vfx, VISFX_CLIP_MIN, VISFX_XY(x, y));
 	visfx_wr(vfx, VISFX_CLIP_MAX, VISFX_XY(x + w, y + h));
 	visfx_wr(vfx, VISFX_CLIP_REC, 0);
@@ -383,7 +385,10 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		if (ret)
 			return ret;
 	}
-	return 0;
+	ret = visfx_fifo_reserve(vfx, 1);
+	if (!ret)
+		visfx_wr(vfx, VISFX_OP_MARK, 0);
+	return ret;
 }
 
 void visfx_set_video(struct visfx_device *vfx, u8 ctrl)

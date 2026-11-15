@@ -162,9 +162,8 @@ int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *f
 
 /*
  * legoFbToVm_FullDepthBlt: source offset, map and format once, per row a
- * start word row << 16, the pixels read from the fixed port 0xa60000.
- * Where the width comes from is open: the corners are set as for uploads.
- * Polling the read ready bit per row (legoGieReadLut polls per value) is ours.
+ * start word row << 16 and exactly the row's words read from the fixed port
+ * 0xa60000.  Polling the read ready bit per row is ours.
  */
 static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surface *src,
 			       u32 x, u32 y, u32 w, u32 h, u8 *dst, u32 pitch)
@@ -175,8 +174,6 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	visfx_wr(vfx, VISFX_CLIP_MIN, VISFX_XY(x, y));
-	visfx_wr(vfx, VISFX_CLIP_MAX, VISFX_XY(x + w, y + h));
 	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y));
 	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
 	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
