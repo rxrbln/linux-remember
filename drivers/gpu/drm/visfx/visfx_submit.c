@@ -89,7 +89,12 @@ static bool visfx_client_range(u32 reg, u32 count)
 	u32 last = reg + 4 * (count - 1);
 	unsigned int i;
 
-	if ((reg & 3) || visfx_hole_hit(reg, last))
+	if (reg & 3)
+		return false;
+	/* the vertex / geometry and rasterizer blocks: no hole, hole alias or retargeter word */
+	if ((reg >= 0xc80000 && last < 0xca8000) || (reg >= 0xec0000 && last < 0xef0000))
+		return true;
+	if (visfx_hole_hit(reg, last))
 		return false;
 	for (i = 0; i < ARRAY_SIZE(visfx_client_ranges); i++)
 		if (reg >= visfx_client_ranges[i].start && last < visfx_client_ranges[i].end)
@@ -111,7 +116,12 @@ static bool visfx_rt_addr_reg(u32 reg)
 
 static bool visfx_rt_words_ok(u32 reg, const u32 *w, u32 count)
 {
+	const u32 last = reg + 4 * count;
 	u32 i;
+
+	/* only packets reaching the retargeter address registers carry addresses */
+	if (last <= 0xdc3000 || reg >= 0xdc4020 || (reg >= 0xdc3000 + 9 * 0x38 && last <= 0xdc4000))
+		return true;
 
 	/* program word: bits 31..28 0, 27..20 field, 19..0 word address in the 0xc00000 block */
 	for (i = 0; i < count; i++, reg += 4) {
