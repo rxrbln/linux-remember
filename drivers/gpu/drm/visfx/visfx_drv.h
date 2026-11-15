@@ -54,6 +54,7 @@ struct visfx_timing {
 #define VISFX_CARD_MEM_MAX	(0x8000ULL << 12)
 #define VISFX_STATIC_ATTR	1
 #define VISFX_STATIC_IMAGE	2
+#define VISFX_STATIC_OVERLAY	4
 
 struct visfx_device {
 	struct drm_device drm;
@@ -101,6 +102,7 @@ struct visfx_device {
 
 	struct drm_plane primary;
 	struct drm_plane cursor;
+	struct drm_plane overlay;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -171,6 +173,8 @@ bool visfx_console_layout(struct visfx_device *vfx);
 bool visfx_xinit_wanted(void);
 int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		    u32 x, u32 y, u32 w, u32 h, u32 pixel);
+int visfx_fill_rect_mask(struct visfx_device *vfx, const struct visfx_surface *dst,
+			 u32 x, u32 y, u32 w, u32 h, u32 pixel, u32 pmask);
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		      u32 x, u32 y, u32 w, u32 h, const void *src, u32 pitch,
 		      u32 drm_format);
@@ -211,6 +215,12 @@ void visfx_dma_fini(struct visfx_device *vfx);
 bool visfx_dma_usable(struct visfx_device *vfx, const struct visfx_surface *src);
 int visfx_dma_download(struct visfx_device *vfx, const struct visfx_surface *src,
 		       u32 x, u32 y, u32 w, u32 h, u8 *dst, u32 pitch);
+
+/* visfx_overlay.c */
+bool visfx_overlay_enabled(struct visfx_device *vfx);
+int visfx_overlay_hw_init(struct visfx_device *vfx);
+int visfx_overlay_init(struct visfx_device *vfx);
+void visfx_overlay_lut(struct visfx_device *vfx, const struct drm_color_lut *c, unsigned int n);
 
 /* visfx_debugfs.c */
 void visfx_debugfs_init(struct visfx_device *vfx);

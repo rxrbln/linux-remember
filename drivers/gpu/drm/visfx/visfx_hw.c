@@ -369,6 +369,8 @@ static int visfx_init_attributes(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x800248, 0);
 	visfx_wr(vfx, 0x80024c, 0);
 	visfx_load_lut(vfx, 0, NULL, 256);
+	if (visfx_overlay_enabled(vfx))
+		return visfx_overlay_hw_init(vfx);
 	return 0;
 }
 
@@ -431,6 +433,12 @@ static void visfx_set_clip(struct visfx_device *vfx, u32 x, u32 y, u32 w, u32 h)
 int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		    u32 x, u32 y, u32 w, u32 h, u32 pixel)
 {
+	return visfx_fill_rect_mask(vfx, dst, x, y, w, h, pixel, 0xffffffff);
+}
+
+int visfx_fill_rect_mask(struct visfx_device *vfx, const struct visfx_surface *dst,
+			 u32 x, u32 y, u32 w, u32 h, u32 pixel, u32 pmask)
+{
 	int ret;
 
 	if (!w || !h)
@@ -440,7 +448,7 @@ int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		return ret;
 
 	visfx_wr(vfx, VISFX_OP_MARK, VISFX_OP_BEGIN);
-	visfx_wr(vfx, VISFX_PMASK, 0xffffffff);
+	visfx_wr(vfx, VISFX_PMASK, pmask);
 	visfx_wr(vfx, VISFX_FG, pixel);
 	visfx_wr(vfx, VISFX_REG_9211E8, 0);
 	visfx_wr(vfx, VISFX_DST_BMAP, dst->bmap);

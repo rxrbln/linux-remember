@@ -154,6 +154,7 @@ static void visfx_load_gamma(struct visfx_device *vfx, struct drm_property_blob 
 {
 	mutex_lock(&vfx->hw_lock);
 	visfx_load_lut(vfx, VISFX_IMAGE_LUT, blob ? blob->data : NULL, VISFX_GAMMA_SIZE);
+	visfx_overlay_lut(vfx, blob ? blob->data : NULL, VISFX_GAMMA_SIZE);
 	mutex_unlock(&vfx->hw_lock);
 }
 
@@ -336,6 +337,9 @@ int visfx_kms_init(struct visfx_device *vfx)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&vfx->crtc, &visfx_crtc_helper_funcs);
+	ret = visfx_overlay_init(vfx);
+	if (ret)
+		return ret;
 	drm_mode_crtc_set_gamma_size(&vfx->crtc, VISFX_GAMMA_SIZE);
 	drm_crtc_enable_color_mgmt(&vfx->crtc, 0, false, VISFX_GAMMA_SIZE);
 
