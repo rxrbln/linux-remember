@@ -98,6 +98,11 @@ static void visfx_card_mm_release(struct drm_device *drm, void *vfx)
 	visfx_card_mm_fini(vfx);
 }
 
+static void visfx_modes_release(struct drm_device *drm, void *vfx)
+{
+	visfx_modes_fini(vfx);
+}
+
 static void visfx_irq_release(struct drm_device *drm, void *vfx)
 {
 	visfx_irq_fini(vfx);
@@ -141,6 +146,13 @@ static int visfx_probe(struct platform_device *pdev)
 	drm_info(drm, "%s at %pR, STI %08x/%08x, %ux%u\n", DRIVER_DESC, &pd->resource[0],
 		 sti->graphics_id[0], sti->graphics_id[1], vfx->width, vfx->height);
 
+	visfx_find_mon_record(vfx);
+	ret = visfx_modes_init(vfx);
+	if (ret)
+		return ret;
+	ret = drmm_add_action_or_reset(drm, visfx_modes_release, vfx);
+	if (ret)
+		return ret;
 	ret = visfx_card_mm_init(vfx);
 	if (ret) {
 		visfx_card_mm_fini(vfx);

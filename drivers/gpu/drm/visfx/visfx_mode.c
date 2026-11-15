@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * HP VISUALIZE-FX5/FX10 mode setting: the timing blocks of the card ROM's
+ * factory table and of the flash monitor records, programmed as STI
+ * sti_util op 2 does (hp-visualize docs/outputs.md, timing-encoding.md,
+ * mode-setting.md).
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * The card computes no timing itself and the 0x800058 word is not decoded,
+ * so only these blocks are offered, never arbitrary modes.
+ */
+#include <linux/delay.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+
+#include <video/sticore.h>
+
+#include <drm/drm_modes.h>
+#include <drm/drm_print.h>
+
+#include "visfx_drv.h"
+
+#define VISFX_BLOCK_SIZE	0x60
+#define VISFX_BLOCK_TAG		0x0060
+#define VISFX_ROM_TABLE_HDR	0x54	/* user data: PLL config table first */
+#define VISFX_PLL_TRIES		999
+/* 0x31704 ticks of the 20.25 MHz reference (inferred unit) */
+#define VISFX_PLL_DELAY_MS	10
+#define  VISFX_PLL_STROBE	0x00010000
+#define  VISFX_PLL_LOCK		0x01000000
+
+/* one 0x60 byte timing block, big endian words */
+static void visfx_block_decode(const u8 *b, struct visfx_timing *t)
+{
+	t->w = get_unaligned_be16(b + 0x02);
+	t->h = get_unaligned_be16(b + 0x04);
+	t->pll0 = get_unaligned_be32(b + 0x08);
+	t->pll1 = get_unaligned_be32(b + 0x0c);
+	t->htim = get_unaligned_be32(b + 0x18);
+	t->vtim = get_unaligned_be32(b + 0x1c);
+	t->output = get_unaligned_be32(b + 0x20);
+	t->r58 = get_unaligned_be32(b + 0x24);
+	t->r48 = get_unaligned_be32(b + 0x2c);
+	t->attr_bmap = get_unaligned_be32(b + 0x30);
+	t->console_bmap = get_unaligned_be32(b + 0x34);
+}
+
+static bool visfx_timing_sane(const struct visfx_timing *t)
+{
+	return t->w >= 320 && t->w <= 4096 && t->h >= 200 && t->h <= 4096 &&
+	       (t->pll1 & 0xff00) && (t->pll1 & 0xff) != 0xff;
+}
+
+static bool visfx_timing_same(const struct visfx_timing *a, const struct visfx_timing *b)
+{
+	return a->w == b->w && a->h == b->h && a->pll1 == b->pll1 && a->htim == b->htim &&
+	       a->vtim == b->vtim && a->output == b->output && a->r58 == b->r58;
+}
+
+static int visfx_timing_add(struct visfx_device *vfx, const struct visfx_timing *t)
+{
+	struct visfx_timing *n;
+	unsigned int i;
+
+	if (!visfx_timing_sane(t))
+		return -1;
+	for (i = 0; i < vfx->num_timings; i++)
+		if (visfx_timing_same(&vfx->timings[i], t))
+			return i;
+	n = krealloc_array(vfx->timings, vfx->num_timings + 1, sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -1;
+	vfx->timings = n;
+	vfx->timings[vfx->num_timings] = *t;
+	return vfx->num_timings++;
+}
+
+/* factory table: header at user_data_addr, 0x60 byte blocks until width 0 */
+static void visfx_rom_timings(struct visfx_device *vfx)
+{
+	const struct sti_rom *raw = vfx->sti->rom ? vfx->sti->rom->raw : NULL;
+	const u8 *b;
+	u32 off;
+
+	if (!raw || !raw->user_data_addr)
+		return;
+	for (off = raw->user_data_addr + VISFX_ROM_TABLE_HDR;
+	     off + VISFX_BLOCK_SIZE <= raw->last_addr; off += VISFX_BLOCK_SIZE) {
+		struct visfx_timing t = { .source = VISFX_TIMING_ROM };
+
+		b = (const u8 *)raw + off;
+		if (get_unaligned_be16(b) != VISFX_BLOCK_TAG || !get_unaligned_be16(b + 2))
+			break;
+		visfx_block_decode(b, &t);
+		visfx_timing_add(vfx, &t);
+	}
+}
+
+/* flash records in STI region 0, timing block at record + 0x20 */
+static void visfx_flash_timings(struct visfx_device *vfx)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < VISFX_NUM_MON_RECORDS; i++) {
+		u32 rec = visfx_mon_record_addr(i);
+		struct visfx_timing t = { .source = VISFX_TIMING_FLASH };
+		u8 b[VISFX_BLOCK_SIZE];
+		int idx;
+
+		if (!visfx_mon_valid(vfx, rec))
+			continue;
+		for (j = 0; j < VISFX_BLOCK_SIZE; j += 4)
+			put_unaligned_be32(visfx_rd(vfx, rec + 0x20 + j), b + j);
+		visfx_block_decode(b, &t);
+		idx = visfx_timing_add(vfx, &t);
+		if (rec == vfx->mon_rec && idx >= 0)
+			vfx->cur_timing = idx;
+	}
+}
+
+int visfx_modes_init(struct visfx_device *vfx)
+{
+	unsigned int i;
+
+	vfx->cur_timing = -1;
+	visfx_flash_timings(vfx);
+	visfx_rom_timings(vfx);
+	vfx->max_w = vfx->width;
+	vfx->max_h = vfx->height;
+	for (i = 0; i < vfx->num_timings; i++) {
+		const struct visfx_timing *t = &vfx->timings[i];
+
+		vfx->max_w = max(vfx->max_w, t->w);
+		vfx->max_h = max(vfx->max_h, t->h);
+		if (vfx->cur_timing < 0 && t->w == vfx->width && t->h == vfx->height)
+			vfx->cur_timing = i;
+		drm_dbg_kms(&vfx->drm, "timing %u (%s): %ux%u pll 0x%08x 0x800044 0x%08x\n", i,
+			    t->source == VISFX_TIMING_ROM ? "ROM" : "flash", t->w, t->h,
+			    t->pll1, t->output);
+	}
+	drm_info(&vfx->drm, "%u timings, boot %d\n", vfx->num_timings, vfx->cur_timing);
+	return 0;
+}
+
+void visfx_modes_fini(struct visfx_device *vfx)
+{
+	kfree(vfx->timings);
+	vfx->timings = NULL;
+	vfx->num_timings = 0;
+}
+
+/* pixel clock 20.25 MHz * (M + 1) / (N + 1) from p1, porches and syncs - 1 */
+void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->clock = 20250 * ((t->pll1 >> 8 & 0xff) + 1) / ((t->pll1 & 0xff) + 1);
+	m->hdisplay = t->w;
+	m->hsync_start = m->hdisplay + (t->htim & 0x3ff) + 1;
+	m->hsync_end = m->hsync_start + (t->htim >> 10 & 0x3ff) + 1;
+	m->htotal = m->hsync_end + (t->htim >> 20 & 0x3ff) + 1;
+	m->vdisplay = t->h;
+	m->vsync_start = m->vdisplay + (t->vtim & 0xff) + 1;
+	m->vsync_end = m->vsync_start + (t->vtim >> 8 & 0xff) + 1;
+	m->vtotal = m->vsync_end + (t->vtim >> 16 & 0xff) + 1;
+	m->flags = (t->output & BIT(18) ? DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
+		   (t->output & BIT(19) ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
+	m->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(m);
+}
+
+int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < vfx->num_timings; i++) {
+		struct drm_display_mode t;
+
+		visfx_timing_to_mode(&vfx->timings[i], &t);
+		if (drm_mode_match(&t, m, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK |
+				   DRM_MODE_MATCH_FLAGS))
+			return i;
+	}
+	return -1;
+}
+
+/* ROM helper 0x1bc8: p0, p1, p0 | strobe with delays, until the lock bit */
+static int visfx_pll_program(struct visfx_device *vfx, u32 reg, u32 p0, u32 p1)
+{
+	unsigned int i;
+
+	for (i = 0; i < VISFX_PLL_TRIES; i++) {
+		visfx_wr(vfx, reg, p0);
+		msleep(VISFX_PLL_DELAY_MS);
+		visfx_wr(vfx, reg, p1);
+		msleep(VISFX_PLL_DELAY_MS);
+		visfx_wr(vfx, reg, p0 | VISFX_PLL_STROBE);
+		msleep(VISFX_PLL_DELAY_MS);
+		if (visfx_rd(vfx, reg) & VISFX_PLL_LOCK)
+			return 0;
+	}
+	drm_err(&vfx->drm, "PLL 0x%06x not locked (0x%08x / 0x%08x)\n", reg, p0, p1);
+	return -ETIMEDOUT;
+}
+
+/*
+ * sti_util op 2 with the timing generator stopped (0x800040 bit 25): PLL,
+ * 0x800060, 0x800068, 0x80005c, 0x800058, 0x800048.  The output type
+ * 0x800044 (op 2 leaves it) and, on the ROM's console layout, the
+ * init_graph video block with the new console surface are written while
+ * stopped as well; init_graph ends that block with 0x800040 = 0.
+ */
+int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console)
+{
+	const struct visfx_timing *t = &vfx->timings[idx];
+	unsigned int i;
+	u32 ctl;
+	int ret;
+
+	lockdep_assert_held(&vfx->hw_lock);
+	ret = visfx_direct_begin(vfx) ?: visfx_wait_idle(vfx);
+	if (ret)
+		return ret;
+	ctl = visfx_rd(vfx, VISFX_VIDEO_STATE);
+	if (!(ctl & VISFX_VIDEO_STATE_LATCH)) {
+		ret = visfx_sti_reg_write(vfx, VISFX_VIDEO_STATE, ctl | VISFX_VIDEO_STATE_LATCH);
+		if (ret)
+			return ret;
+	}
+
+	ret = visfx_pll_program(vfx, VISFX_PIXEL_PLL, t->pll0, t->pll1);
+	if (!ret) {
+		visfx_wr(vfx, VISFX_TIMING_H, t->htim);
+		visfx_wr(vfx, VISFX_TIMING_V, t->vtim);
+		visfx_wr(vfx, VISFX_TIMING_SIZE, (t->h - 1) << 16 | (t->w - 1));
+		visfx_wr(vfx, VISFX_TIMING_58, t->r58);
+		visfx_wr(vfx, VISFX_TIMING_48, t->r48);
+		/* inferred: bit 16 digital output, bits 19 / 18 sync polarity */
+		visfx_wr(vfx, VISFX_OUTPUT_CTRL, t->output);
+		if (console) {
+			visfx_wr(vfx, VISFX_VIDEO_SCREEN, t->console_bmap);
+			visfx_wr(vfx, 0x800288, 2);
+			visfx_wr(vfx, VISFX_SCREEN_BMAP, t->console_bmap);
+			for (i = 0; i < VISFX_ATTR_ENTRIES; i++) {
+				visfx_wr(vfx, VISFX_ATTR_DBUF + 4 * i, 0);
+				visfx_wr(vfx, VISFX_ATTR_TABLE + 4 * i, VISFX_ATTR_BOOT);
+			}
+			visfx_wr(vfx, 0x800240, 0);
+			visfx_wr(vfx, 0x800268, 0);
+			visfx_wr(vfx, VISFX_VIDEO_ATTR, t->attr_bmap);
+		}
+	}
+	visfx_wr(vfx, VISFX_VIDEO_STATE, console ? 0 : ctl);
+	if (ret)
+		return ret;
+
+	vfx->cur_timing = idx;
+	vfx->width = t->w;
+	vfx->height = t->h;
+	if (console)
+		vfx->screen.bmap = t->console_bmap;
+	return 0;
+}

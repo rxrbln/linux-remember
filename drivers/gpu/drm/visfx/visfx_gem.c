@@ -181,7 +181,8 @@ static const struct {
 
 /*
  * fbmSetupStaticBuffers: buffers 0..4 stacked downwards from the end of
- * card memory, each at floor((top - size) / align) * align.
+ * card memory, each at floor((top - size) / align) * align; sized for the
+ * largest mode, so mode changes keep them.
  */
 static const struct {
 	u8 type, cpp;
@@ -200,7 +201,7 @@ static int visfx_static_buffers(struct visfx_device *vfx)
 		u64 base;
 
 		ret = visfx_surface_layout(visfx_statics[i].type, visfx_statics[i].cpp,
-					   vfx->width, vfx->height, &l);
+					   vfx->max_w, vfx->max_h, &l);
 		if (ret)
 			return ret;
 		if (top < l.size)

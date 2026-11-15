@@ -40,6 +40,16 @@ struct visfx_layout {
 	u32 n, size, align, fmt, kind;
 };
 
+struct visfx_timing {
+	u32 w, h, pll0, pll1, htim, vtim, output, r58, r48;
+	u32 attr_bmap, console_bmap;
+	u8 source;
+};
+
+#define VISFX_TIMING_ROM	0
+#define VISFX_TIMING_FLASH	1
+#define VISFX_NUM_MON_RECORDS	3
+
 #define VISFX_NUM_STATIC	5
 #define VISFX_STATIC_ATTR	1
 #define VISFX_STATIC_IMAGE	2
@@ -53,7 +63,11 @@ struct visfx_device {
 	void __iomem *fbwin;	/* debug_regs=1 only */
 	resource_size_t fb_phys;
 
-	u16 width, height;
+	u16 width, height;	/* current mode */
+	u16 max_w, max_h;	/* largest mode, static buffer size */
+	struct visfx_timing *timings;
+	unsigned int num_timings;
+	int cur_timing;
 	struct visfx_surface screen;
 	u32 screen_cpp;
 	u32 mon_rec;		/* boot monitor record in STI region 0, 0: none */
@@ -126,7 +140,18 @@ int visfx_hw_init(struct visfx_device *vfx);
 int visfx_wait_idle(struct visfx_device *vfx);
 int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n);
 int visfx_screen_surface(struct visfx_device *vfx);
-bool visfx_mon_mode(struct visfx_device *vfx, struct drm_display_mode *m);
+u32 visfx_mon_record_addr(unsigned int i);
+bool visfx_mon_valid(struct visfx_device *vfx, u32 rec);
+void visfx_find_mon_record(struct visfx_device *vfx);
+int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val);
+
+/* visfx_mode.c */
+int visfx_modes_init(struct visfx_device *vfx);
+void visfx_modes_fini(struct visfx_device *vfx);
+void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode *m);
+int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
+int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
+bool visfx_console_layout(struct visfx_device *vfx);
 int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		    u32 x, u32 y, u32 w, u32 h, u32 pixel);
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,

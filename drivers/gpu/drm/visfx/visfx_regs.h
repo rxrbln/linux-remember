@@ -57,6 +57,16 @@
 #define  VISFX_VIDEO_SUSPEND	0x0e
 #define  VISFX_VIDEO_OFF	0x0f
 #define VISFX_HANDSHAKE		0x8000b8
+#define VISFX_PIXEL_PLL		0x8000a0
+#define VISFX_OUTPUT_CTRL	0x800044	/* timing block +0x20 */
+#define VISFX_TIMING_48		0x800048
+#define VISFX_TIMING_58		0x800058
+#define VISFX_TIMING_SIZE	0x80005c	/* (h - 1) << 16 | (w - 1) */
+#define VISFX_TIMING_H		0x800060
+#define VISFX_TIMING_V		0x800068
+#define VISFX_VIDEO_ATTR	0x800244	/* attribute buffer descriptor */
+#define VISFX_VIDEO_SCREEN	0x800320	/* image / console buffer descriptor */
+#define VISFX_SCREEN_BMAP	0xa008a0	/* 2D screen / aperture descriptor */
 #define VISFX_VIDEO_STATE	0x800040
 #define  VISFX_VIDEO_STATE_LATCH 0x02000000	/* also the 0x24b00c bit; role inferred */
 #define VISFX_VIDEO_WRITE_EN	0x24b00c	/* sys region, sti_util op 3 bracket */
@@ -64,6 +74,7 @@
 #define VISFX_ATTR_ENTRIES	8
 #define VISFX_ATTR_TABLE	0x800300	/* + 4 * index: attribute word */
 #define  VISFX_ATTR_IMAGE24_LUT0 0x08000000
+#define  VISFX_ATTR_BOOT	0x02000000	/* init_graph: LUT 0, every entry */
 #define VISFX_ATTR_DBUF		0x800340	/* + 4 * index: bit 0 = buffer shown */
 #define VISFX_ATTR_EXTRA	0x800360
 

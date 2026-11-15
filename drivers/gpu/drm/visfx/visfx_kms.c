@@ -110,11 +110,14 @@ static const struct drm_plane_funcs visfx_plane_funcs = {
 static int visfx_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct visfx_device *vfx = to_visfx(crtc->dev);
 
 	if (cs->gamma_lut && drm_color_lut_size(cs->gamma_lut) != VISFX_GAMMA_SIZE)
 		return -EINVAL;
 	if (!cs->enable)
 		return 0;
+	if (vfx->num_timings && visfx_mode_find(vfx, &cs->mode) < 0)
+		return -EINVAL;
 	return drm_atomic_helper_check_crtc_primary_plane(cs);
 }
 
@@ -137,9 +140,14 @@ static void visfx_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_com
 
 static void visfx_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 	struct visfx_device *vfx = to_visfx(crtc->dev);
+	int idx = visfx_mode_find(vfx, &cs->mode);
 
 	mutex_lock(&vfx->hw_lock);
+	if (idx >= 0 && idx != vfx->cur_timing &&
+	    visfx_mode_program(vfx, idx, visfx_console_layout(vfx)))
+		drm_err(&vfx->drm, "mode %s not programmed\n", cs->mode.name);
 	visfx_set_video(vfx, VISFX_VIDEO_ON);
 	mutex_unlock(&vfx->hw_lock);
 	drm_crtc_vblank_on(crtc);
@@ -198,16 +206,29 @@ static const struct drm_encoder_funcs visfx_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
-/* the boot timing from the monitor record, a CVT mode of that size without one */
+/* the ROM factory timings and flash records; the boot size alone without any */
 static int visfx_connector_get_modes(struct drm_connector *connector)
 {
 	struct visfx_device *vfx = to_visfx(connector->dev);
-	struct drm_display_mode boot, *m;
+	struct drm_display_mode *m;
+	unsigned int i;
+	int count = 0;
 
-	if (visfx_mon_mode(vfx, &boot))
-		m = drm_mode_duplicate(connector->dev, &boot);
-	else
-		m = drm_cvt_mode(connector->dev, vfx->width, vfx->height, 60, false, false, false);
+	for (i = 0; i < vfx->num_timings; i++) {
+		struct drm_display_mode t;
+
+		visfx_timing_to_mode(&vfx->timings[i], &t);
+		if ((int)i == vfx->cur_timing)
+			t.type |= DRM_MODE_TYPE_PREFERRED;
+		m = drm_mode_duplicate(connector->dev, &t);
+		if (!m)
+			continue;
+		drm_mode_probed_add(connector, m);
+		count++;
+	}
+	if (count)
+		return count;
+	m = drm_cvt_mode(connector->dev, vfx->width, vfx->height, 60, false, false, false);
 	if (!m)
 		return 0;
 	m->type |= DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
@@ -232,9 +253,11 @@ static enum drm_mode_status visfx_mode_valid(struct drm_device *drm,
 {
 	struct visfx_device *vfx = to_visfx(drm);
 
-	if (m->hdisplay != vfx->width || m->vdisplay != vfx->height)
-		return MODE_BAD;
-	return MODE_OK;
+	if (!vfx->num_timings)
+		return m->hdisplay == vfx->width && m->vdisplay == vfx->height ? MODE_OK : MODE_BAD;
+	if (m->hdisplay > vfx->max_w || m->vdisplay > vfx->max_h)
+		return MODE_MEM;
+	return visfx_mode_find(vfx, m) >= 0 ? MODE_OK : MODE_BAD;
 }
 
 static const struct drm_mode_config_funcs visfx_mode_config_funcs = {
@@ -252,10 +275,10 @@ int visfx_kms_init(struct visfx_device *vfx)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	drm->mode_config.min_width = vfx->width;
-	drm->mode_config.min_height = vfx->height;
-	drm->mode_config.max_width = vfx->width;
-	drm->mode_config.max_height = vfx->height;
+	drm->mode_config.min_width = 1;
+	drm->mode_config.min_height = 1;
+	drm->mode_config.max_width = vfx->max_w;
+	drm->mode_config.max_height = vfx->max_h;
 	drm->mode_config.preferred_depth = vfx->screen_cpp == 1 ? 8 : 24;
 	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
 	drm->mode_config.funcs = &visfx_mode_config_funcs;

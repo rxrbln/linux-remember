@@ -91,10 +91,15 @@ module_param_named(xinit, visfx_xinit, bool, 0444);
 MODULE_PARM_DESC(xinit, "Set up the X server's 32 bpp layout: video buffer registers, attribute tables and planes, LUT 0 (default off: keep the ROM's 8 bpp console)");
 
 /* monitor records in STI region 0 (docs/mode-setting.md) */
-static const u32 visfx_mon_records[] = { 0x60000, 0x50000, 0x40000 };
+static const u32 visfx_mon_records[VISFX_NUM_MON_RECORDS] = { 0x60000, 0x50000, 0x40000 };
 static const char visfx_mon_magic[] = "VALID USER HEADER";
 
-static bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
+u32 visfx_mon_record_addr(unsigned int i)
+{
+	return visfx_mon_records[i];
+}
+
+bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
 {
 	char magic[20];
 	unsigned int i;
@@ -105,7 +110,7 @@ static bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
 }
 
 /* the valid record of the boot size (+0x22 width, +0x24 height) */
-static void visfx_find_mon_record(struct visfx_device *vfx)
+void visfx_find_mon_record(struct visfx_device *vfx)
 {
 	unsigned int i;
 
@@ -123,46 +128,13 @@ static void visfx_find_mon_record(struct visfx_device *vfx)
 	drm_warn(&vfx->drm, "no valid monitor record for %ux%u\n", vfx->width, vfx->height);
 }
 
-/*
- * Boot mode from the record's timing block (docs/timing-encoding.md):
- * +0x2c pixel PLL p1 (20.25 MHz * (M + 1) / (N + 1)), +0x38 / +0x3c porch
- * and sync words of 0x800060 / 0x800068, +0x40 bits 18 / 19 positive syncs.
- */
-bool visfx_mon_mode(struct visfx_device *vfx, struct drm_display_mode *m)
-{
-	u32 pll, h, v, flags;
-
-	if (!vfx->mon_rec)
-		return false;
-	pll = visfx_rd(vfx, vfx->mon_rec + 0x2c);
-	h = visfx_rd(vfx, vfx->mon_rec + 0x38);
-	v = visfx_rd(vfx, vfx->mon_rec + 0x3c);
-	flags = visfx_rd(vfx, vfx->mon_rec + 0x40);
-	if (!(pll & 0xff00) || (pll & 0xff) == 0xff)
-		return false;
-
-	memset(m, 0, sizeof(*m));
-	m->clock = 20250 * ((pll >> 8 & 0xff) + 1) / ((pll & 0xff) + 1);
-	m->hdisplay = vfx->width;
-	m->hsync_start = m->hdisplay + (h & 0x3ff) + 1;
-	m->hsync_end = m->hsync_start + (h >> 10 & 0x3ff) + 1;
-	m->htotal = m->hsync_end + (h >> 20 & 0x3ff) + 1;
-	m->vdisplay = vfx->height;
-	m->vsync_start = m->vdisplay + (v & 0xff) + 1;
-	m->vsync_end = m->vsync_start + (v >> 8 & 0xff) + 1;
-	m->vtotal = m->vsync_end + (v >> 16 & 0xff) + 1;
-	m->flags = (flags & BIT(18) ? DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
-		   (flags & BIT(19) ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
-	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
-	drm_mode_set_name(m);
-	return true;
-}
-
 /* init_graph loads record +0x54 into 0x800320 / 0xa008a0: the console surface */
 static u32 visfx_console_bmap(struct visfx_device *vfx)
 {
 	u32 bmap;
 
+	if (vfx->cur_timing >= 0)
+		return vfx->timings[vfx->cur_timing].console_bmap;
 	if (!vfx->mon_rec)
 		return 0;
 	bmap = visfx_rd(vfx, vfx->mon_rec + 0x54);
@@ -180,7 +152,6 @@ int visfx_screen_surface(struct visfx_device *vfx)
 	static const u8 kind_cpp[4] = { 1, 2, 4, 0 };
 	int buf = visfx_screen_buf;
 
-	visfx_find_mon_record(vfx);
 	vfx->screen.fmt = visfx_screen_fmt;
 	vfx->screen.bmap = visfx_screen_bmap;
 	if (!vfx->screen.bmap) {
@@ -207,8 +178,13 @@ int visfx_screen_surface(struct visfx_device *vfx)
 	return 0;
 }
 
+bool visfx_console_layout(struct visfx_device *vfx)
+{
+	return !visfx_xinit && !visfx_screen_bmap && visfx_screen_buf < 0;
+}
+
 /* STI sti_util op 3: idle, bracket with 0x24b00c / 0xac1020 unless 0x800040 bit 25 */
-static int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val)
+int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val)
 {
 	bool bracket;
 	int ret;
@@ -275,7 +251,7 @@ static int visfx_init_attributes(struct visfx_device *vfx)
 	visfx_wr(vfx, VISFX_ATTR_DBUF, 0);
 	visfx_wr(vfx, VISFX_ATTR_EXTRA, 0);
 	ret = visfx_fill_rect(vfx, &vfx->static_surf[VISFX_STATIC_ATTR], 0, 0,
-			      vfx->width, vfx->height, 0);
+			      vfx->max_w, vfx->max_h, 0);
 	if (ret)
 		return ret;
 	/* legoInitColormapRegs, both screen options off */
