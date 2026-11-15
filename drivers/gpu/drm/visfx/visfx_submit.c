@@ -175,10 +175,11 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
+	visfx_wr(vfx, VISFX_OP_MARK, VISFX_OP_BEGIN);
 	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
 	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
-	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
+	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, VISFX_READ_MODE);
 	for (row = 0; row < h; row++) {
 		u32 *d = (u32 *)(dst + row * pitch);
 
@@ -188,12 +189,14 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 					 st & VISFX_STATUS_READ_RDY, 1, 100000);
 		if (ret) {
 			drm_err(&vfx->drm, "read back timeout, status 0x%08x\n", st);
-			return ret;
+			break;
 		}
 		for (i = 0; i < w; i++)
 			d[i] = visfx_rd(vfx, VISFX_HOST_DATA);
 	}
-	return 0;
+	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
+	visfx_wr(vfx, VISFX_OP_MARK, 0);
+	return ret;
 }
 
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)

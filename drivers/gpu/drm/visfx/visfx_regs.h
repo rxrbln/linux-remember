@@ -76,6 +76,7 @@
 #define VISFX_CLIP_BMAP		0x92113c	/* static buffer 3 */
 #define VISFX_BUF_DIST1		0x921194
 #define VISFX_FASTCLEAR_MODE	0x9211d8
+#define  VISFX_READ_MODE	0x00010000	/* host read back (legoFbToVm) */
 #define VISFX_REG_9211E8	0x9211e8
 
 /* 2D command and state */

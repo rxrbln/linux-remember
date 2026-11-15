@@ -50,6 +50,7 @@ struct visfx_device {
 	struct sti_struct *sti;
 
 	void __iomem *regs;
+	void __iomem *fbwin;	/* debug_regs=1 only */
 	resource_size_t fb_phys;
 
 	u16 width, height;

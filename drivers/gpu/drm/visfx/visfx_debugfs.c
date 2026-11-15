@@ -138,6 +138,51 @@ static const struct file_operations visfx_reg_fops = {
 	.llseek = default_llseek,
 };
 
+/*
+ * visfx_fbwin (debug_regs=1): the 16 MB frame buffer window, an aperture on
+ * the surface 0xa008a0 names (docs/fb-layout.md); read only, test W1.
+ */
+static ssize_t visfx_fbwin_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	struct visfx_device *vfx = f->private_data;
+	loff_t pos = *ppos & ~3;
+	size_t skip = *ppos & 3, done = 0;
+	__be32 *tmp;
+
+	if (*ppos >= VISFX_FB_SIZE)
+		return 0;
+	len = min_t(size_t, len, VISFX_FB_SIZE - *ppos);
+	tmp = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	while (done < len) {
+		size_t words = min_t(size_t, round_up(len - done + skip, 4), PAGE_SIZE) / 4, i, c;
+
+		mutex_lock(&vfx->hw_lock);
+		for (i = 0; i < words; i++)
+			tmp[i] = cpu_to_be32(__raw_readl(vfx->fbwin + pos + 4 * i));
+		mutex_unlock(&vfx->hw_lock);
+		c = min_t(size_t, words * 4 - skip, len - done);
+		if (copy_to_user(buf + done, (u8 *)tmp + skip, c)) {
+			kfree(tmp);
+			return -EFAULT;
+		}
+		done += c;
+		pos += words * 4;
+		skip = 0;
+	}
+	kfree(tmp);
+	*ppos += done;
+	return done;
+}
+
+static const struct file_operations visfx_fbwin_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = visfx_fbwin_read,
+	.llseek = default_llseek,
+};
+
 /* after drm_dev_register: the primary minor's debugfs root exists */
 void visfx_debugfs_init(struct visfx_device *vfx)
 {
@@ -147,6 +192,10 @@ void visfx_debugfs_init(struct visfx_device *vfx)
 		return;
 	debugfs_create_file("visfx_region0", 0400, root, vfx, &visfx_region0_fops);
 	debugfs_create_file("visfx_status", 0400, root, vfx, &visfx_status_fops);
-	if (visfx_debug_regs)
-		debugfs_create_file("visfx_reg", 0600, root, vfx, &visfx_reg_fops);
+	if (!visfx_debug_regs)
+		return;
+	debugfs_create_file("visfx_reg", 0600, root, vfx, &visfx_reg_fops);
+	vfx->fbwin = devm_ioremap(vfx->drm.dev, vfx->fb_phys, VISFX_FB_SIZE);
+	if (vfx->fbwin)
+		debugfs_create_file("visfx_fbwin", 0400, root, vfx, &visfx_fbwin_fops);
 }
