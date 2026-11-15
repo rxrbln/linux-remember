@@ -80,13 +80,15 @@ MODULE_PARM_DESC(debug_regs, "debugfs visfx_reg register peek/poke for the card 
 
 /*
  * visfx_reg: write "off" to read a register, "off=value" to write one;
- * reading the file returns the last access.  Aligned offsets below 16 MB.
+ * a value above 32 bits is one 64 bit store (visfx_wr64, store64=).
+ * Reading the file returns the last access.  Aligned offsets below 16 MB.
  */
 static ssize_t visfx_reg_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
 {
 	struct visfx_device *vfx = f->private_data;
 	char buf[40], *eq;
-	u32 off, val = 0;
+	u64 val = 0;
+	u32 off;
 	int ret;
 
 	if (len >= sizeof(buf))
@@ -97,18 +99,20 @@ static ssize_t visfx_reg_write(struct file *f, const char __user *ubuf, size_t l
 	eq = strchr(buf, '=');
 	if (eq) {
 		*eq = 0;
-		ret = kstrtou32(eq + 1, 0, &val);
+		ret = kstrtou64(eq + 1, 0, &val);
 		if (ret)
 			return ret;
 	}
 	ret = kstrtou32(strim(buf), 0, &off);
 	if (ret)
 		return ret;
-	if ((off & 3) || off >= VISFX_REG_SIZE)
+	if ((off & 3) || off >= VISFX_REG_SIZE || (val >> 32 && (off & 7)))
 		return -EINVAL;
 
 	mutex_lock(&vfx->hw_lock);
-	if (eq)
+	if (eq && val >> 32)
+		visfx_wr64(vfx, off, val);
+	else if (eq)
 		visfx_wr(vfx, off, val);
 	else
 		val = visfx_rd(vfx, off);
