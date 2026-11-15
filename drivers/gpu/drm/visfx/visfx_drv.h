@@ -52,6 +52,7 @@ struct visfx_device {
 
 	u16 width, height;
 	struct visfx_surface screen;
+	u32 screen_cpp;
 
 	/* serialises the 2D engine and the FIFO window between KMS and clients */
 	struct mutex hw_lock;

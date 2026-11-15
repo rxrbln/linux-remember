@@ -30,9 +30,14 @@
 /* image visuals use LUT 0 or 1, the default colormap LUT 0 (inferred) */
 #define VISFX_IMAGE_LUT		0
 
-static const u32 visfx_formats[] = {
+static const u32 visfx_formats32[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_BGRX8888,
+};
+
+/* the ROM's console surface: palette in the image LUT */
+static const u32 visfx_formats8[] = {
+	DRM_FORMAT_C8,
 };
 
 /* ---- primary plane */
@@ -74,7 +79,7 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 		const u8 *src = sps->data[0].vaddr;
 		int x = clip.x1 + dx, y = clip.y1 + dy;
 
-		src += fb->offsets[0] + clip.y1 * fb->pitches[0] + clip.x1 * 4;
+		src += fb->offsets[0] + clip.y1 * fb->pitches[0] + clip.x1 * fb->format->cpp[0];
 		if (visfx_upload_rect(vfx, &vfx->screen, x, y, drm_rect_width(&clip),
 				      drm_rect_height(&clip), src, fb->pitches[0],
 				      fb->format->format)) {
@@ -225,12 +230,14 @@ int visfx_kms_init(struct visfx_device *vfx)
 	drm->mode_config.min_height = vfx->height;
 	drm->mode_config.max_width = vfx->width;
 	drm->mode_config.max_height = vfx->height;
-	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.preferred_depth = vfx->screen_cpp == 1 ? 8 : 24;
 	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
 	drm->mode_config.funcs = &visfx_mode_config_funcs;
 
 	ret = drm_universal_plane_init(drm, &vfx->primary, 0, &visfx_plane_funcs,
-				       visfx_formats, ARRAY_SIZE(visfx_formats), NULL,
+				       vfx->screen_cpp == 1 ? visfx_formats8 : visfx_formats32,
+				       vfx->screen_cpp == 1 ? ARRAY_SIZE(visfx_formats8) :
+							      ARRAY_SIZE(visfx_formats32), NULL,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;

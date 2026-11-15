@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/unaligned.h>
 
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_fourcc.h>
@@ -80,34 +81,87 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 	return 0;
 }
 
-static int visfx_screen_buf = VISFX_STATIC_IMAGE;
+static int visfx_screen_buf = -1;
 module_param_named(screen_buf, visfx_screen_buf, int, 0444);
-MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 the screen is drawn to (default 2, image, 0x800320)");
-
-/*
- * Static buffer 2 is the scanned out image (0x800320), the STI console's
- * destination; at boot every attribute entry shows it (docs/x-attr.md).
- * Its 2D format 0 is inferred from the X command template table 0xc70.
- */
-int visfx_screen_surface(struct visfx_device *vfx)
-{
-	vfx->screen.bmap = visfx_screen_bmap;
-	vfx->screen.fmt = visfx_screen_fmt;
-	if (!vfx->screen.bmap && vfx->card_mem && visfx_screen_buf >= 0 &&
-	    visfx_screen_buf < VISFX_NUM_STATIC)
-		vfx->screen.bmap = vfx->static_surf[visfx_screen_buf].bmap;
-	if (!vfx->screen.bmap) {
-		drm_warn(&vfx->drm, "screen buffer unknown (screen_bmap= or card_mem_kb= screen_buf=): display updates off\n");
-		return -ENODEV;
-	}
-	drm_info(&vfx->drm, "screen buffer map 0x%08x, 2D format %u\n",
-		 vfx->screen.bmap, vfx->screen.fmt);
-	return 0;
-}
+MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 the screen is drawn to (default: 2 with xinit=1, else the ROM's console surface)");
 
 static bool visfx_xinit;
 module_param_named(xinit, visfx_xinit, bool, 0444);
 MODULE_PARM_DESC(xinit, "Program the video buffer registers with the computed static buffers as the X server does (default off: keep the ROM's)");
+
+/* monitor records in STI region 0 (docs/mode-setting.md) */
+static const u32 visfx_mon_records[] = { 0x60000, 0x50000, 0x40000 };
+static const char visfx_mon_magic[] = "VALID USER HEADER";
+
+static bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
+{
+	char magic[20];
+	unsigned int i;
+
+	for (i = 0; i < sizeof(magic); i += 4)
+		put_unaligned_be32(visfx_rd(vfx, rec + i), magic + i);
+	return !memcmp(magic, visfx_mon_magic, sizeof(visfx_mon_magic) - 1);
+}
+
+/*
+ * init_graph loads record +0x54 into 0x800320 / 0xa008a0: the console
+ * surface after boot (8 bpp at mode width).  Take the valid record of the
+ * boot size (+0x22 width, +0x24 height).
+ */
+static u32 visfx_console_bmap(struct visfx_device *vfx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_mon_records); i++) {
+		u32 rec = visfx_mon_records[i];
+
+		if (!visfx_mon_valid(vfx, rec))
+			continue;
+		if ((visfx_rd(vfx, rec + 0x20) & 0xffff) != vfx->width ||
+		    visfx_rd(vfx, rec + 0x24) >> 16 != vfx->height)
+			continue;
+		drm_info(&vfx->drm, "monitor record 0x%x: console surface 0x%08x\n",
+			 rec, visfx_rd(vfx, rec + 0x54));
+		return visfx_rd(vfx, rec + 0x54);
+	}
+	return 0;
+}
+
+/*
+ * The screen: the ROM's console surface (8 bpp) as long as the video buffer
+ * registers are the ROM's, static buffer 2 (the X server's 32 bpp image,
+ * 0x800320) with xinit=1.  2D format 0 is inferred for both.
+ */
+int visfx_screen_surface(struct visfx_device *vfx)
+{
+	static const u8 kind_cpp[4] = { 1, 2, 4, 0 };
+	int buf = visfx_screen_buf;
+
+	vfx->screen.fmt = visfx_screen_fmt;
+	vfx->screen.bmap = visfx_screen_bmap;
+	if (!vfx->screen.bmap) {
+		if (buf < 0 && visfx_xinit)
+			buf = VISFX_STATIC_IMAGE;
+		if (buf >= 0 && buf < VISFX_NUM_STATIC && vfx->card_mem)
+			vfx->screen.bmap = vfx->static_surf[buf].bmap;
+		else if (buf < 0)
+			vfx->screen.bmap = visfx_console_bmap(vfx);
+	}
+	if (!vfx->screen.bmap) {
+		drm_warn(&vfx->drm, "screen buffer unknown (screen_bmap=, screen_buf=): display updates off\n");
+		return -ENODEV;
+	}
+	vfx->screen_cpp = kind_cpp[vfx->screen.bmap & 3];
+	if (vfx->screen_cpp != 1 && vfx->screen_cpp != 4) {
+		drm_warn(&vfx->drm, "screen buffer map 0x%08x: %u bytes/pixel unsupported\n",
+			 vfx->screen.bmap, vfx->screen_cpp);
+		vfx->screen.bmap = 0;
+		return -ENODEV;
+	}
+	drm_info(&vfx->drm, "screen buffer map 0x%08x, %u bpp, 2D format %u\n",
+		 vfx->screen.bmap, vfx->screen_cpp * 8, vfx->screen.fmt);
+	return 0;
+}
 
 /* STI sti_util op 3: idle, bracket with 0x24b00c / 0xac1020 unless 0x800040 bit 25 */
 static int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val)
@@ -240,6 +294,53 @@ static inline u32 visfx_pixel(const void *p, u32 drm_format)
 	return le32_to_cpup(p) & 0x00ffffff;
 }
 
+/* 8 bpp rows as bytes, MSB first per 64 bit store; short tails zero padded */
+static int visfx_upload_row8(struct visfx_device *vfx, const u8 *s, u32 w)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < w; i += 8) {
+		u64 q;
+
+		if (!(i & 255)) {
+			ret = visfx_fifo_reserve(vfx, 64);
+			if (ret)
+				return ret;
+		}
+		if (i + 8 <= w) {
+			q = get_unaligned_be64(s + i);
+		} else {
+			u32 j;
+
+			for (q = 0, j = 0; j < 8; j++)
+				q = q << 8 | (i + j < w ? s[i + j] : 0);
+		}
+		visfx_wr64(vfx, VISFX_HOST_DATA + i, q);
+	}
+	return 0;
+}
+
+static int visfx_upload_row32(struct visfx_device *vfx, const u8 *s, u32 w, u32 drm_format)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < w; i += 2) {
+		u64 q = (u64)visfx_pixel(s + 4 * i, drm_format) << 32;
+
+		if (i + 1 < w)
+			q |= visfx_pixel(s + 4 * (i + 1), drm_format);
+		if (!(i & 31)) {
+			ret = visfx_fifo_reserve(vfx, 32);
+			if (ret)
+				return ret;
+		}
+		visfx_wr64(vfx, VISFX_HOST_DATA + 4 * i, q);
+	}
+	return 0;
+}
+
 /*
  * legoVmToFb_FullDepthBlt: destination corners, then per row a start word
  * row << 16 and the row's pixels as 64 bit stores upward from 0xa60000.
@@ -248,12 +349,13 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		      u32 x, u32 y, u32 w, u32 h, const void *src, u32 pitch,
 		      u32 drm_format)
 {
-	u32 row, i;
+	u32 cpp = drm_format == DRM_FORMAT_C8 ? 1 : 4;
+	u32 row;
 	int ret;
 
 	if (!w || !h)
 		return 0;
-	if (w * 4 > VISFX_HOST_DATA_SIZE)
+	if (round_up(w * cpp, 8) > VISFX_HOST_DATA_SIZE)
 		return -EINVAL;
 	ret = visfx_fifo_reserve(vfx, 9);
 	if (ret)
@@ -276,19 +378,10 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		if (ret)
 			return ret;
 		visfx_wr(vfx, VISFX_HOST_WRITE, row << 16);
-
-		for (i = 0; i < w; i += 2) {
-			u64 q = (u64)visfx_pixel(s + 4 * i, drm_format) << 32;
-
-			if (i + 1 < w)
-				q |= visfx_pixel(s + 4 * (i + 1), drm_format);
-			if (!(i & 31)) {
-				ret = visfx_fifo_reserve(vfx, 32);
-				if (ret)
-					return ret;
-			}
-			visfx_wr64(vfx, VISFX_HOST_DATA + 4 * i, q);
-		}
+		ret = cpp == 1 ? visfx_upload_row8(vfx, s, w) :
+				 visfx_upload_row32(vfx, s, w, drm_format);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
