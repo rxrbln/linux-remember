@@ -7,6 +7,8 @@
  */
 #include <linux/debugfs.h>
 #include <linux/fs.h>
+#include <linux/kstrtox.h>
+#include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -72,6 +74,70 @@ static int visfx_status_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(visfx_status);
 
+static bool visfx_debug_regs;
+module_param_named(debug_regs, visfx_debug_regs, bool, 0444);
+MODULE_PARM_DESC(debug_regs, "debugfs visfx_reg register peek/poke for the card tests (default off)");
+
+/*
+ * visfx_reg: write "off" to read a register, "off=value" to write one;
+ * reading the file returns the last access.  Aligned offsets below 16 MB.
+ */
+static ssize_t visfx_reg_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct visfx_device *vfx = f->private_data;
+	char buf[40], *eq;
+	u32 off, val = 0;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	eq = strchr(buf, '=');
+	if (eq) {
+		*eq = 0;
+		ret = kstrtou32(eq + 1, 0, &val);
+		if (ret)
+			return ret;
+	}
+	ret = kstrtou32(strim(buf), 0, &off);
+	if (ret)
+		return ret;
+	if ((off & 3) || off >= VISFX_REG_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&vfx->hw_lock);
+	if (eq)
+		visfx_wr(vfx, off, val);
+	else
+		val = visfx_rd(vfx, off);
+	vfx->dbg_off = off;
+	vfx->dbg_val = val;
+	vfx->dbg_write = eq;
+	mutex_unlock(&vfx->hw_lock);
+	return len;
+}
+
+static ssize_t visfx_reg_read(struct file *f, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct visfx_device *vfx = f->private_data;
+	char buf[40];
+	int n;
+
+	n = scnprintf(buf, sizeof(buf), "%c 0x%06x 0x%08x\n", vfx->dbg_write ? 'W' : 'R',
+		      vfx->dbg_off, vfx->dbg_val);
+	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static const struct file_operations visfx_reg_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = visfx_reg_read,
+	.write = visfx_reg_write,
+	.llseek = default_llseek,
+};
+
 /* after drm_dev_register: the primary minor's debugfs root exists */
 void visfx_debugfs_init(struct visfx_device *vfx)
 {
@@ -81,4 +147,6 @@ void visfx_debugfs_init(struct visfx_device *vfx)
 		return;
 	debugfs_create_file("visfx_region0", 0400, root, vfx, &visfx_region0_fops);
 	debugfs_create_file("visfx_status", 0400, root, vfx, &visfx_status_fops);
+	if (visfx_debug_regs)
+		debugfs_create_file("visfx_reg", 0600, root, vfx, &visfx_reg_fops);
 }

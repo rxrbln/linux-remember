@@ -66,6 +66,8 @@ struct visfx_device {
 	int irq;
 	spinlock_t irq_lock;
 	u8 video_ctrl;
+	u32 dbg_off, dbg_val;	/* debugfs visfx_reg, last access */
+	bool dbg_write;
 
 	/* card memory in 4 KB units */
 	struct mutex mm_lock;
