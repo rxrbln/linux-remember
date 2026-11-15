@@ -1,0 +1,114 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * HP VISUALIZE-FX5/FX10 ("Lego") register map, offsets from BAR0.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Derived from the HP-UX 11.11 driver analysis in hp-visualize/docs
+ * (registers.md, x-2d.md, x-server.md, sync.md, hw-init.md); roles marked
+ * "inferred" there are inferred here too.
+ */
+#ifndef VISFX_REGS_H
+#define VISFX_REGS_H
+
+#define VISFX_STI_GRAPHICS_ID	0x35acda30
+
+/* BAR0: lower 16 MB registers, upper 16 MB frame buffer (STI region 1) */
+#define VISFX_REG_SIZE		0x1000000
+#define VISFX_FB_OFFSET		0x1000000
+#define VISFX_FB_SIZE		0x1000000
+
+/* GL command FIFO window (32 KB, write only) and its wrap/flush word */
+#define VISFX_FIFO_WINDOW	0x380000
+#define VISFX_FIFO_WINDOW_SIZE	0x8000
+#define VISFX_FIFO_FLUSH	0xe43038
+#define  VISFX_FIFO_FLUSH_WORD	0x04000000
+
+/* status */
+#define VISFX_STATUS		0x641400
+#define  VISFX_STATUS_BUSY	0x01000000
+#define  VISFX_STATUS_FAULT	0x08000000	/* sync.md: fault, hw-init.md: busy; conflict open */
+#define  VISFX_STATUS_READ_RDY	0x10000000
+#define  VISFX_STATUS_ERR_MASK	0x0003fc00
+#define VISFX_FIFO_FREE		0x641440	/* free FIFO words, ROM flow_ctrl */
+
+/* cursor */
+#define VISFX_CURSOR_POS	0x400000
+#define  VISFX_CURSOR_ENABLE	0x80000000
+#define  VISFX_CURSOR_XNEG	0x10000000
+#define  VISFX_CURSOR_YNEG	0x00001000
+#define VISFX_CURSOR_ADDR	0x400004
+#define VISFX_CURSOR_DATA	0x400008
+#define VISFX_CURSOR_COLOR0	0x40000c
+#define VISFX_CURSOR_COLOR1	0x400010
+
+/* video, colour map */
+#define VISFX_PLANE_MASK	0x800018
+#define VISFX_LUT_CTRL		0x800020
+#define  VISFX_LUT_CTRL_WRITE	0x40000000
+#define  VISFX_LUT_SEL(n)	(((n) & 3) << 12)
+#define VISFX_LUT_DATA		0x800024
+#define VISFX_VIDEO_CTRL	0x80004c
+#define  VISFX_VIDEO_ON		0x0c
+#define  VISFX_VIDEO_STANDBY	0x0d
+#define  VISFX_VIDEO_SUSPEND	0x0e
+#define  VISFX_VIDEO_OFF	0x0f
+#define VISFX_HANDSHAKE		0x8000b8
+
+/* 2D raster control */
+#define VISFX_ROP		0x921110
+#define  VISFX_ROP_ENABLE	0x02000000
+#define VISFX_OP_MARK		0x921114
+#define  VISFX_OP_BEGIN		0x80000001
+#define  VISFX_OP_CLIPBOX	0x80000000
+#define VISFX_BUF_DIST1		0x921194
+#define VISFX_FASTCLEAR_MODE	0x9211d8
+#define VISFX_REG_9211E8	0x9211e8
+
+/* 2D command and state */
+#define VISFX_CMD		0xa00808
+#define  VISFX_CMD_FMT(f)	(((f) & 7) << 24)
+#define  VISFX_CMD_SOLID	0x05000880
+#define  VISFX_CMD_BUF2		0x00001000
+#define VISFX_SRC_FMT		0xa0080c
+#define VISFX_PIX_OFFSET	0xa00818
+#define VISFX_COPY_MASK		0xa0082c
+#define VISFX_FG		0xa0083c
+#define VISFX_BG		0xa00844
+#define VISFX_PMASK		0xa0084c
+#define VISFX_CLIP_REC		0xa0086c
+#define VISFX_DST_BMAP		0xa008a4
+#define VISFX_SRC_BMAP		0xa008a8
+
+/* host transfer */
+#define VISFX_BYTE_LANE_W	0xa4303c
+#define VISFX_BYTE_LANE_R	0xaa0408
+#define  VISFX_LANE_DEFAULT	0x1b1b1b1b
+#define  VISFX_LANE_24		0xe4e4e4e4
+#define VISFX_HOST_DATA		0xa60000
+#define VISFX_HOST_DATA_SIZE	0x80
+#define VISFX_HOST_WRITE	0xac1000	/* width << 16, starts a row */
+#define VISFX_HOST_READ		0xac1004
+#define VISFX_CLIP_MIN		0xac1050	/* x << 16 | y */
+#define VISFX_CLIP_MAX		0xac1054
+
+/* rectangle / copy engine */
+#define VISFX_ENGINE_CTRL	0xb08000
+#define VISFX_RECT_DST		0xb3c000	/* x << 16 | y */
+#define VISFX_RECT_SIZE		0xb3c008	/* w << 16 | h */
+#define VISFX_RECT_SRC		0xb3c010
+#define VISFX_START_ALIAS	0xc00		/* slot + 0xc00: store and start */
+#define VISFX_RECT_FILL		0xb24800	/* w << 16 | h, start (any height) */
+
+/* DMA, byte lanes, misc of setupHardware */
+#define VISFX_DMA_600		0xaa0600
+
+/* interrupt block (sys-only region 4), bit roles inferred */
+#define VISFX_INT_CTRL		0x249000
+#define  VISFX_INT_ENABLE	0x40000000
+#define  VISFX_INT_ACK		0x00400000
+#define VISFX_INT_SOURCE	0x2491c0
+
+#define VISFX_XY(x, y)		(((u32)(x) << 16) | ((u32)(y) & 0xffff))
+
+#endif

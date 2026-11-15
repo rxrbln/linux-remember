@@ -1,0 +1,125 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * HP VISUALIZE-FX5/FX10 DRM driver.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef VISFX_DRV_H
+#define VISFX_DRV_H
+
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_mm.h>
+#include <drm/drm_plane.h>
+
+#include "visfx_regs.h"
+
+#define DRIVER_NAME	"visfx"
+#define DRIVER_DESC	"HP VISUALIZE-FX5/FX10"
+
+struct drm_color_lut;
+struct sti_struct;
+
+/* a buffer map descriptor and the matching 2D source/destination format */
+struct visfx_surface {
+	u32 bmap;
+	u32 fmt;
+};
+
+struct visfx_device {
+	struct drm_device drm;
+	struct pci_dev *pdev;
+	struct sti_struct *sti;
+
+	void __iomem *regs;
+	resource_size_t fb_phys;
+
+	u16 width, height;
+	struct visfx_surface screen;
+
+	/* serialises the 2D engine and the FIFO window between KMS and clients */
+	struct mutex hw_lock;
+	u32 fifo_free;
+	u32 fifo_ptr;
+	bool stream_pending;
+	bool dead;
+	u8 video_ctrl;
+
+	/* card memory in 4 KB units */
+	struct mutex mm_lock;
+	struct drm_mm card_mm;
+	u64 card_mem;
+
+	struct drm_plane primary;
+	struct drm_crtc crtc;
+	struct drm_encoder encoder;
+	struct drm_connector connector;
+};
+
+struct visfx_card_bo {
+	struct drm_gem_object base;
+	struct drm_mm_node node;
+	struct visfx_surface surf;
+	u32 kind, width, height;
+};
+
+#define to_visfx_card_bo(obj)	container_of(obj, struct visfx_card_bo, base)
+
+static inline struct visfx_device *to_visfx(struct drm_device *drm)
+{
+	return container_of(drm, struct visfx_device, drm);
+}
+
+static inline u32 visfx_rd(struct visfx_device *vfx, u32 reg)
+{
+	return __raw_readl(vfx->regs + reg);
+}
+
+static inline void visfx_wr(struct visfx_device *vfx, u32 reg, u32 val)
+{
+	__raw_writel(val, vfx->regs + reg);
+}
+
+static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
+{
+	__raw_writeq(val, vfx->regs + reg);
+}
+
+/* visfx_hw.c */
+int visfx_hw_init(struct visfx_device *vfx);
+int visfx_wait_idle(struct visfx_device *vfx);
+int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n);
+int visfx_screen_surface(struct visfx_device *vfx);
+int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
+		    u32 x, u32 y, u32 w, u32 h, u32 pixel);
+int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
+		      u32 x, u32 y, u32 w, u32 h, const void *src, u32 pitch,
+		      u32 drm_format);
+void visfx_set_video(struct visfx_device *vfx, u8 ctrl);
+void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
+		    const struct drm_color_lut *c, unsigned int n);
+
+/* visfx_gem.c */
+void visfx_card_mm_init(struct visfx_device *vfx);
+void visfx_card_mm_fini(struct visfx_device *vfx);
+struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj);
+int visfx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
+int visfx_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* visfx_submit.c */
+int visfx_direct_begin(struct visfx_device *vfx);
+int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
+int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *file);
+int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* visfx_kms.c */
+int visfx_kms_init(struct visfx_device *vfx);
+
+#endif

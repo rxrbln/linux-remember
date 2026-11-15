@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_VISFX
+	tristate "HP VISUALIZE-FX5/FX10 graphics"
+	depends on DRM && PARISC && 64BIT && PCI && STI_CORE
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	help
+	  KMS driver for the HP VISUALIZE-FX5 and FX10 ("Lego", STI graphics
+	  ID 0x35acda30) PCI cards of PA-RISC workstations.  It keeps the
+	  video timing the card ROM set up at boot and uploads dumb buffers
+	  through the 2D engine's host data port (fbcon, modesetting X).
+
+	  The bring-up parameters screen_bmap and screen_fmt give the
+	  visible buffer's map descriptor until it is computed by the driver.
+
+	  If M is selected the module will be called visfx.

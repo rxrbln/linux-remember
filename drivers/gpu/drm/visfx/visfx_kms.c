@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * HP VISUALIZE-FX5/FX10 KMS: one CRTC in the video timing the STI ROM's
+ * init_graph set up at boot, a primary plane of system memory buffers
+ * uploaded through the 2D host data port on damage, one analog connector.
+ *
+ * Copyright 2026 René Rebe <rene@exactco.de>
+ *
+ * Native mode setting (PLLs 0x8000a0/0x8000b0, timing 0x800048..0x800068
+ * from the flash monitor records, hp-visualize docs/hw-init.md) follows
+ * once the records are read from a card.
+ */
+#include <linux/iosys-map.h>
+#include <linux/version.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_damage_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+
+#include "visfx_drv.h"
+
+#define VISFX_GAMMA_SIZE	256
+/* image LUT of the TrueColor visual; which of the four is scanned out is open */
+#define VISFX_IMAGE_LUT		2
+
+static const u32 visfx_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_BGRX8888,
+};
+
+/* ---- primary plane */
+
+static int visfx_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *cs = NULL;
+
+	if (ps->crtc)
+		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
+	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING, false, false);
+}
+
+static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct visfx_device *vfx = to_visfx(plane->dev);
+	struct drm_plane_state *ps = plane->state;
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_shadow_plane_state *sps = to_drm_shadow_plane_state(ps);
+	struct drm_framebuffer *fb = ps->fb;
+	struct drm_atomic_helper_damage_iter iter;
+	struct drm_rect clip;
+	int dx, dy;
+
+	if (!fb || !ps->visible)
+		return;
+	dx = ps->crtc_x - (ps->src.x1 >> 16);
+	dy = ps->crtc_y - (ps->src.y1 >> 16);
+
+	mutex_lock(&vfx->hw_lock);
+	if (visfx_direct_begin(vfx)) {
+		mutex_unlock(&vfx->hw_lock);
+		return;
+	}
+	drm_atomic_helper_damage_iter_init(&iter, old, ps);
+	drm_atomic_for_each_plane_damage(&iter, &clip) {
+		const u8 *src = sps->data[0].vaddr;
+		int x = clip.x1 + dx, y = clip.y1 + dy;
+
+		src += fb->offsets[0] + clip.y1 * fb->pitches[0] + clip.x1 * 4;
+		if (visfx_upload_rect(vfx, &vfx->screen, x, y, drm_rect_width(&clip),
+				      drm_rect_height(&clip), src, fb->pitches[0],
+				      fb->format->format)) {
+			drm_err_ratelimited(&vfx->drm, "damage upload failed\n");
+			break;
+		}
+	}
+	mutex_unlock(&vfx->hw_lock);
+}
+
+static const struct drm_plane_helper_funcs visfx_plane_helper_funcs = {
+	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.atomic_check = visfx_plane_atomic_check,
+	.atomic_update = visfx_plane_atomic_update,
+};
+
+static const struct drm_plane_funcs visfx_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
+/* ---- CRTC */
+
+static int visfx_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (cs->gamma_lut && drm_color_lut_size(cs->gamma_lut) != VISFX_GAMMA_SIZE)
+		return -EINVAL;
+	if (!cs->enable)
+		return 0;
+	return drm_atomic_helper_check_crtc_primary_plane(cs);
+}
+
+static void visfx_load_gamma(struct visfx_device *vfx, struct drm_property_blob *blob)
+{
+	mutex_lock(&vfx->hw_lock);
+	visfx_load_lut(vfx, VISFX_IMAGE_LUT, blob ? blob->data : NULL, VISFX_GAMMA_SIZE);
+	mutex_unlock(&vfx->hw_lock);
+}
+
+static void visfx_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (cs->color_mgmt_changed)
+		visfx_load_gamma(to_visfx(crtc->dev), cs->gamma_lut);
+}
+
+static void visfx_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct visfx_device *vfx = to_visfx(crtc->dev);
+
+	mutex_lock(&vfx->hw_lock);
+	visfx_set_video(vfx, VISFX_VIDEO_ON);
+	mutex_unlock(&vfx->hw_lock);
+}
+
+static void visfx_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct visfx_device *vfx = to_visfx(crtc->dev);
+
+	mutex_lock(&vfx->hw_lock);
+	visfx_set_video(vfx, VISFX_VIDEO_OFF);
+	mutex_unlock(&vfx->hw_lock);
+}
+
+static const struct drm_crtc_helper_funcs visfx_crtc_helper_funcs = {
+	.atomic_check = visfx_crtc_atomic_check,
+	.atomic_flush = visfx_crtc_atomic_flush,
+	.atomic_enable = visfx_crtc_atomic_enable,
+	.atomic_disable = visfx_crtc_atomic_disable,
+};
+
+static const struct drm_crtc_funcs visfx_crtc_funcs = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+#else
+	.reset = drm_atomic_helper_crtc_reset,
+#endif
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+};
+
+/* ---- encoder, connector */
+
+static const struct drm_encoder_funcs visfx_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
+/* the boot timing only; its refresh is not known to the driver */
+static int visfx_connector_get_modes(struct drm_connector *connector)
+{
+	struct visfx_device *vfx = to_visfx(connector->dev);
+	struct drm_display_mode *m;
+
+	m = drm_cvt_mode(connector->dev, vfx->width, vfx->height, 60, false, false, false);
+	if (!m)
+		return 0;
+	m->type |= DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
+	drm_mode_probed_add(connector, m);
+	return 1;
+}
+
+static const struct drm_connector_helper_funcs visfx_connector_helper_funcs = {
+	.get_modes = visfx_connector_get_modes,
+};
+
+static const struct drm_connector_funcs visfx_connector_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static enum drm_mode_status visfx_mode_valid(struct drm_device *drm,
+					     const struct drm_display_mode *m)
+{
+	struct visfx_device *vfx = to_visfx(drm);
+
+	if (m->hdisplay != vfx->width || m->vdisplay != vfx->height)
+		return MODE_BAD;
+	return MODE_OK;
+}
+
+static const struct drm_mode_config_funcs visfx_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create_with_dirty,
+	.mode_valid = visfx_mode_valid,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+int visfx_kms_init(struct visfx_device *vfx)
+{
+	struct drm_device *drm = &vfx->drm;
+	int ret;
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		return ret;
+	drm->mode_config.min_width = vfx->width;
+	drm->mode_config.min_height = vfx->height;
+	drm->mode_config.max_width = vfx->width;
+	drm->mode_config.max_height = vfx->height;
+	drm->mode_config.preferred_depth = 24;
+	drm->mode_config.quirk_addfb_prefer_host_byte_order = true;
+	drm->mode_config.funcs = &visfx_mode_config_funcs;
+
+	ret = drm_universal_plane_init(drm, &vfx->primary, 0, &visfx_plane_funcs,
+				       visfx_formats, ARRAY_SIZE(visfx_formats), NULL,
+				       DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&vfx->primary, &visfx_plane_helper_funcs);
+	drm_plane_enable_fb_damage_clips(&vfx->primary);
+
+	ret = drm_crtc_init_with_planes(drm, &vfx->crtc, &vfx->primary, NULL,
+					&visfx_crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&vfx->crtc, &visfx_crtc_helper_funcs);
+	drm_mode_crtc_set_gamma_size(&vfx->crtc, VISFX_GAMMA_SIZE);
+	drm_crtc_enable_color_mgmt(&vfx->crtc, 0, false, VISFX_GAMMA_SIZE);
+
+	ret = drm_encoder_init(drm, &vfx->encoder, &visfx_encoder_funcs,
+			       DRM_MODE_ENCODER_DAC, NULL);
+	if (ret)
+		return ret;
+	vfx->encoder.possible_crtcs = drm_crtc_mask(&vfx->crtc);
+
+	ret = drm_connector_init(drm, &vfx->connector, &visfx_connector_funcs,
+				 DRM_MODE_CONNECTOR_VGA);
+	if (ret)
+		return ret;
+	drm_connector_helper_add(&vfx->connector, &visfx_connector_helper_funcs);
+	ret = drm_connector_attach_encoder(&vfx->connector, &vfx->encoder);
+	if (ret)
+		return ret;
+
+	drm_mode_config_reset(drm);
+	return 0;
+}
