@@ -68,6 +68,7 @@ struct visfx_device {
 	u64 card_mem;
 
 	struct drm_plane primary;
+	struct drm_plane cursor;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -130,6 +131,10 @@ int visfx_direct_begin(struct visfx_device *vfx);
 int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* visfx_cursor.c */
+bool visfx_cursor_enabled(void);
+int visfx_cursor_init(struct visfx_device *vfx);
 
 /* visfx_debugfs.c */
 void visfx_debugfs_init(struct visfx_device *vfx);

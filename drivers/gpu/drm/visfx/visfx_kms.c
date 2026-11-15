@@ -237,7 +237,13 @@ int visfx_kms_init(struct visfx_device *vfx)
 	drm_plane_helper_add(&vfx->primary, &visfx_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&vfx->primary);
 
-	ret = drm_crtc_init_with_planes(drm, &vfx->crtc, &vfx->primary, NULL,
+	if (visfx_cursor_enabled()) {
+		ret = visfx_cursor_init(vfx);
+		if (ret)
+			return ret;
+	}
+	ret = drm_crtc_init_with_planes(drm, &vfx->crtc, &vfx->primary,
+					visfx_cursor_enabled() ? &vfx->cursor : NULL,
 					&visfx_crtc_funcs, NULL);
 	if (ret)
 		return ret;
