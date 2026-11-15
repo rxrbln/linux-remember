@@ -118,8 +118,8 @@ static int visfx_dma_block(struct visfx_device *vfx, u32 idx, u32 x, u32 y, u32 
 			rmb();
 			return 0;
 		}
-		drm_warn_ratelimited(&vfx->drm, "DMA block marker 0x%08x, status 0x%08x\n",
-				     ret ? 1 : m, visfx_rd(vfx, VISFX_STATUS));
+		drm_err_ratelimited(&vfx->drm, "DMA block marker 0x%08x, status 0x%08x\n",
+				    ret ? 1 : m, visfx_rd(vfx, VISFX_STATUS));
 		if (visfx_rd(vfx, VISFX_STATUS) & VISFX_STATUS_FAULT)
 			return -EIO;
 	}
