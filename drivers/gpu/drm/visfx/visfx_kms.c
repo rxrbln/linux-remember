@@ -23,6 +23,8 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
 
 #include "visfx_drv.h"
 
@@ -129,6 +131,8 @@ static void visfx_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_com
 
 	if (cs->color_mgmt_changed)
 		visfx_load_gamma(to_visfx(crtc->dev), cs->gamma_lut);
+	/* uploads are done when the commit returns: events go with the next tick */
+	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
 static void visfx_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -138,12 +142,14 @@ static void visfx_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_co
 	mutex_lock(&vfx->hw_lock);
 	visfx_set_video(vfx, VISFX_VIDEO_ON);
 	mutex_unlock(&vfx->hw_lock);
+	drm_crtc_vblank_on(crtc);
 }
 
 static void visfx_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct visfx_device *vfx = to_visfx(crtc->dev);
 
+	drm_crtc_vblank_off(crtc);
 	mutex_lock(&vfx->hw_lock);
 	visfx_set_video(vfx, VISFX_VIDEO_OFF);
 	mutex_unlock(&vfx->hw_lock);
@@ -167,6 +173,8 @@ static const struct drm_crtc_funcs visfx_crtc_funcs = {
 	.page_flip = drm_atomic_helper_page_flip,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	/* the retrace interrupt is an EIM, not routed yet (docs/irq-dma.md) */
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
 };
 
 /* ---- encoder, connector */
@@ -175,13 +183,16 @@ static const struct drm_encoder_funcs visfx_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
-/* the boot timing only; its refresh is not known to the driver */
+/* the boot timing from the monitor record, a CVT mode of that size without one */
 static int visfx_connector_get_modes(struct drm_connector *connector)
 {
 	struct visfx_device *vfx = to_visfx(connector->dev);
-	struct drm_display_mode *m;
+	struct drm_display_mode boot, *m;
 
-	m = drm_cvt_mode(connector->dev, vfx->width, vfx->height, 60, false, false, false);
+	if (visfx_mon_mode(vfx, &boot))
+		m = drm_mode_duplicate(connector->dev, &boot);
+	else
+		m = drm_cvt_mode(connector->dev, vfx->width, vfx->height, 60, false, false, false);
 	if (!m)
 		return 0;
 	m->type |= DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
@@ -273,6 +284,9 @@ int visfx_kms_init(struct visfx_device *vfx)
 	if (ret)
 		return ret;
 
+	ret = drm_vblank_init(drm, 1);
+	if (ret)
+		return ret;
 	drm_mode_config_reset(drm);
 	return 0;
 }

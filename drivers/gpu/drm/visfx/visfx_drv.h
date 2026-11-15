@@ -25,6 +25,7 @@
 #define DRIVER_DESC	"HP VISUALIZE-FX5/FX10"
 
 struct drm_color_lut;
+struct drm_display_mode;
 struct drm_mode_create_dumb;
 struct sti_struct;
 
@@ -53,6 +54,7 @@ struct visfx_device {
 	u16 width, height;
 	struct visfx_surface screen;
 	u32 screen_cpp;
+	u32 mon_rec;		/* boot monitor record in STI region 0, 0: none */
 
 	/* serialises the 2D engine and the FIFO window between KMS and clients */
 	struct mutex hw_lock;
@@ -112,6 +114,7 @@ int visfx_hw_init(struct visfx_device *vfx);
 int visfx_wait_idle(struct visfx_device *vfx);
 int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n);
 int visfx_screen_surface(struct visfx_device *vfx);
+bool visfx_mon_mode(struct visfx_device *vfx, struct drm_display_mode *m);
 int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		    u32 x, u32 y, u32 w, u32 h, u32 pixel);
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,

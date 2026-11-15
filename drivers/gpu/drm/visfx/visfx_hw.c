@@ -16,6 +16,7 @@
 
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_print.h>
 
 #include "visfx_drv.h"
@@ -103,12 +104,8 @@ static bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
 	return !memcmp(magic, visfx_mon_magic, sizeof(visfx_mon_magic) - 1);
 }
 
-/*
- * init_graph loads record +0x54 into 0x800320 / 0xa008a0: the console
- * surface after boot (8 bpp at mode width).  Take the valid record of the
- * boot size (+0x22 width, +0x24 height).
- */
-static u32 visfx_console_bmap(struct visfx_device *vfx)
+/* the valid record of the boot size (+0x22 width, +0x24 height) */
+static void visfx_find_mon_record(struct visfx_device *vfx)
 {
 	unsigned int i;
 
@@ -120,11 +117,57 @@ static u32 visfx_console_bmap(struct visfx_device *vfx)
 		if ((visfx_rd(vfx, rec + 0x20) & 0xffff) != vfx->width ||
 		    visfx_rd(vfx, rec + 0x24) >> 16 != vfx->height)
 			continue;
-		drm_info(&vfx->drm, "monitor record 0x%x: console surface 0x%08x\n",
-			 rec, visfx_rd(vfx, rec + 0x54));
-		return visfx_rd(vfx, rec + 0x54);
+		vfx->mon_rec = rec;
+		return;
 	}
-	return 0;
+	drm_warn(&vfx->drm, "no valid monitor record for %ux%u\n", vfx->width, vfx->height);
+}
+
+/*
+ * Boot mode from the record's timing block (docs/timing-encoding.md):
+ * +0x2c pixel PLL p1 (20.25 MHz * (M + 1) / (N + 1)), +0x38 / +0x3c porch
+ * and sync words of 0x800060 / 0x800068, +0x40 bits 18 / 19 positive syncs.
+ */
+bool visfx_mon_mode(struct visfx_device *vfx, struct drm_display_mode *m)
+{
+	u32 pll, h, v, flags;
+
+	if (!vfx->mon_rec)
+		return false;
+	pll = visfx_rd(vfx, vfx->mon_rec + 0x2c);
+	h = visfx_rd(vfx, vfx->mon_rec + 0x38);
+	v = visfx_rd(vfx, vfx->mon_rec + 0x3c);
+	flags = visfx_rd(vfx, vfx->mon_rec + 0x40);
+	if (!(pll & 0xff00) || (pll & 0xff) == 0xff)
+		return false;
+
+	memset(m, 0, sizeof(*m));
+	m->clock = 20250 * ((pll >> 8 & 0xff) + 1) / ((pll & 0xff) + 1);
+	m->hdisplay = vfx->width;
+	m->hsync_start = m->hdisplay + (h & 0x3ff) + 1;
+	m->hsync_end = m->hsync_start + (h >> 10 & 0x3ff) + 1;
+	m->htotal = m->hsync_end + (h >> 20 & 0x3ff) + 1;
+	m->vdisplay = vfx->height;
+	m->vsync_start = m->vdisplay + (v & 0xff) + 1;
+	m->vsync_end = m->vsync_start + (v >> 8 & 0xff) + 1;
+	m->vtotal = m->vsync_end + (v >> 16 & 0xff) + 1;
+	m->flags = (flags & BIT(18) ? DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
+		   (flags & BIT(19) ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
+	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	drm_mode_set_name(m);
+	return true;
+}
+
+/* init_graph loads record +0x54 into 0x800320 / 0xa008a0: the console surface */
+static u32 visfx_console_bmap(struct visfx_device *vfx)
+{
+	u32 bmap;
+
+	if (!vfx->mon_rec)
+		return 0;
+	bmap = visfx_rd(vfx, vfx->mon_rec + 0x54);
+	drm_info(&vfx->drm, "monitor record 0x%x: console surface 0x%08x\n", vfx->mon_rec, bmap);
+	return bmap;
 }
 
 /*
@@ -137,6 +180,7 @@ int visfx_screen_surface(struct visfx_device *vfx)
 	static const u8 kind_cpp[4] = { 1, 2, 4, 0 };
 	int buf = visfx_screen_buf;
 
+	visfx_find_mon_record(vfx);
 	vfx->screen.fmt = visfx_screen_fmt;
 	vfx->screen.bmap = visfx_screen_bmap;
 	if (!vfx->screen.bmap) {
