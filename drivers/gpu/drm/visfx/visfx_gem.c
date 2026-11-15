@@ -193,7 +193,7 @@ int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct vis
 	default:
 		return -EOPNOTSUPP;
 	}
-	if (l->n > 0xfff)
+	if (l->n > 0xfff || (u64)0x800 * l->n * down > VISFX_CARD_MEM_MAX)
 		return -EINVAL;
 	l->size = round_up(0x800 * l->n * down, 0x1000);
 	if (type == 2)
@@ -282,6 +282,8 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 		/* HP's frame buffer manager takes crt_configuration[0] as the size */
 		/* ROM memory probe code 1/2/4 = 32/64/128 MB; no flag bits below bit 25 */
 		vfx->card_mem = (u64)(cfg & 0x1f) << 25;
+		/* descriptor bases are 15 bits of 4 KB */
+		vfx->card_mem = min_t(u64, vfx->card_mem, VISFX_CARD_MEM_MAX);
 		drm_info(&vfx->drm, "card memory %llu MB (0x2491a0 = 0x%08x, 0x2491c0 = 0x%08x)\n",
 			 vfx->card_mem >> 20, cfg, visfx_rd(vfx, VISFX_HW_CONFIG));
 	}
@@ -296,9 +298,14 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 		return ret;
 	ret = visfx_static_buffers(vfx);
 	if (ret) {
-		drm_err(&vfx->drm, "static buffers do not fit %llu KB card memory\n",
-			vfx->card_mem >> 10);
-		return ret;
+		drm_warn(&vfx->drm, "static buffers for %ux%u do not fit %llu KB card memory\n",
+			 vfx->max_w, vfx->max_h, vfx->card_mem >> 10);
+		for (ret = 0; ret < VISFX_NUM_STATIC; ret++) {
+			if (drm_mm_node_allocated(&vfx->statics[ret]))
+				drm_mm_remove_node(&vfx->statics[ret]);
+			vfx->static_surf[ret].bmap = 0;
+		}
+		return visfx_xinit_wanted() ? -ENOSPC : 0;
 	}
 	for (i = 0; i < VISFX_NUM_STATIC; i++)
 		drm_dbg_driver(&vfx->drm, "static buffer %u: 0x%08x\n", i, vfx->static_surf[i].bmap);

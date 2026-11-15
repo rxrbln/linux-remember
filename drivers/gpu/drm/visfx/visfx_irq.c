@@ -44,6 +44,8 @@ static irqreturn_t visfx_irq_handler(int irq, void *arg)
 	spin_lock(&vfx->irq_lock);
 	ctrl = visfx_rd(vfx, VISFX_INT_CTRL);
 	pending = ctrl & VISFX_INT_PENDING;
+	if (!(ctrl & VISFX_INT_VBLANK_EN))
+		pending &= ~VISFX_INT_VBLANK_PEND;
 	if (!pending) {
 		spin_unlock(&vfx->irq_lock);
 		return IRQ_NONE;
@@ -56,7 +58,7 @@ static irqreturn_t visfx_irq_handler(int irq, void *arg)
 	st = visfx_rd(vfx, VISFX_STATUS);
 	if (st & VISFX_STATUS_FAULT)
 		drm_err_ratelimited(&vfx->drm, "fault, status 0x%08x\n", st);
-	if (pending & VISFX_INT_VBLANK_PEND)
+	if ((pending & VISFX_INT_VBLANK_PEND) && vfx->crtc.dev)
 		drm_crtc_handle_vblank(&vfx->crtc);
 	return IRQ_HANDLED;
 }
@@ -106,10 +108,19 @@ int visfx_irq_init(struct visfx_device *vfx)
 	/* write_eim: message address and the byte swapped data word */
 	visfx_wr_sys(vfx, VISFX_EIM_ADDR, (u32)addr);
 	visfx_wr_sys(vfx, VISFX_EIM_DATA, swab32(data));
-	visfx_int_update(vfx, VISFX_INT_ENABLES, VISFX_INT_GLOBAL);
 	vfx->irq = irq;
 	drm_info(&vfx->drm, "EIM interrupt %d, address 0x%lx\n", irq, addr);
 	return 0;
+}
+
+/* after the CRTC and vblank setup: stale pending bits cleared, global enable */
+void visfx_irq_enable(struct visfx_device *vfx)
+{
+	if (vfx->irq < 0)
+		return;
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, (visfx_rd(vfx, VISFX_INT_CTRL) &
+		     ~(VISFX_INT_ENABLES | VISFX_INT_EOI)) | VISFX_INT_PENDING);
+	visfx_int_update(vfx, VISFX_INT_ENABLES, VISFX_INT_GLOBAL);
 }
 
 void visfx_irq_fini(struct visfx_device *vfx)

@@ -84,12 +84,16 @@ static void visfx_cursor_load(struct visfx_device *vfx, const u8 *img, u32 pitch
 			seen = true;
 		}
 
+	if (visfx_fifo_reserve(vfx, 1))
+		return;
 	visfx_wr(vfx, VISFX_CURSOR_POS, 0);
 	for (plane = 0; plane < 2; plane++) {
-		if (visfx_fifo_reserve(vfx, 1 + 2 * VISFX_CURSOR_SIZE))
+		if (visfx_fifo_reserve(vfx, 1))
 			return;
 		visfx_wr(vfx, VISFX_CURSOR_ADDR, plane ? VISFX_CURSOR_PLANE_SRC : VISFX_CURSOR_PLANE_MASK);
-		for (y = 0; y < VISFX_CURSOR_SIZE; y++)
+		for (y = 0; y < VISFX_CURSOR_SIZE; y++) {
+			if (visfx_fifo_reserve(vfx, 2))
+				return;
 			for (word = 0; word < 2; word++) {
 				u32 v = 0;
 
@@ -104,7 +108,10 @@ static void visfx_cursor_load(struct visfx_device *vfx, const u8 *img, u32 pitch
 				}
 				visfx_wr(vfx, VISFX_CURSOR_DATA, v);
 			}
+		}
 	}
+	if (visfx_fifo_reserve(vfx, 2))
+		return;
 	visfx_wr(vfx, VISFX_CURSOR_BG, bg);
 	visfx_wr(vfx, VISFX_CURSOR_FG, fg);
 }
@@ -134,6 +141,8 @@ static void visfx_cursor_atomic_update(struct drm_plane *plane, struct drm_atomi
 	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
 	struct drm_shadow_plane_state *sps = to_drm_shadow_plane_state(ps);
 
+	if (!vfx->screen.bmap)
+		return;
 	mutex_lock(&vfx->hw_lock);
 	if (!ps->fb || !ps->visible) {
 		if (!visfx_fifo_reserve(vfx, 1))
@@ -152,6 +161,8 @@ static void visfx_cursor_atomic_disable(struct drm_plane *plane, struct drm_atom
 {
 	struct visfx_device *vfx = to_visfx(plane->dev);
 
+	if (!vfx->screen.bmap)
+		return;
 	mutex_lock(&vfx->hw_lock);
 	if (!visfx_fifo_reserve(vfx, 1))
 		visfx_wr(vfx, VISFX_CURSOR_POS, 0);

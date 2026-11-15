@@ -13,6 +13,9 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
+#include <linux/console.h>
+#include <linux/vt.h>
+
 #include <video/sticore.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -104,12 +107,29 @@ static void visfx_card_mm_release(struct drm_device *drm, void *vfx)
 	visfx_card_mm_fini(vfx);
 }
 
+/*
+ * sticon draws through the ROM's block_move on the same 2D engine, also from
+ * printk: hand its VTs to dummycon first; fbcon takes them over at fbdev setup.
+ */
+static void visfx_console_takeover(struct visfx_device *vfx)
+{
+	int ret;
+
+	if (sti_get_rom(0) != vfx->sti)
+		return;
+	console_lock();
+	ret = do_take_over_console(&dummy_con, 0, MAX_NR_CONSOLES - 1, 1);
+	console_unlock();
+	if (ret)
+		drm_warn(&vfx->drm, "console takeover from sticon: %d\n", ret);
+}
+
 static void visfx_modes_release(struct drm_device *drm, void *vfx)
 {
 	visfx_modes_fini(vfx);
 }
 
-static void visfx_irq_release(struct drm_device *drm, void *vfx)
+static void visfx_irq_release(void *vfx)
 {
 	visfx_irq_fini(vfx);
 }
@@ -168,18 +188,26 @@ static int visfx_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	visfx_screen_surface(vfx);
-	ret = visfx_hw_init(vfx);
-	if (ret)
-		return ret;
+	if (vfx->screen.bmap) {
+		visfx_console_takeover(vfx);
+		ret = visfx_hw_init(vfx);
+		if (ret)
+			return ret;
+	} else {
+		/* sticon keeps the card: the engine is left to the ROM */
+		drm_warn(drm, "no screen buffer: engine unused, debugfs read-outs only\n");
+	}
+	/* devm: the interrupt goes before the register unmap */
 	ret = visfx_irq_init(vfx);
 	if (ret)
 		return ret;
-	ret = drmm_add_action_or_reset(drm, visfx_irq_release, vfx);
+	ret = devm_add_action_or_reset(&pdev->dev, visfx_irq_release, vfx);
 	if (ret)
 		return ret;
 	ret = visfx_kms_init(vfx);
 	if (ret)
 		return ret;
+	visfx_irq_enable(vfx);
 
 	platform_set_drvdata(pdev, drm);
 	ret = drm_dev_register(drm, 0);

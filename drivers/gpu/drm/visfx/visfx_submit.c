@@ -13,6 +13,7 @@
 #include <linux/iopoll.h>
 #include <linux/iosys-map.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -43,6 +44,21 @@ static const struct {
 	{ 0xe50000, 0xef0000 },		/* (0xe43xxx FIFO control kernel only) rasterizer / texture */
 };
 
+/*
+ * Kernel only inside the client ranges: the 0x9c2000 alias (its redirect
+ * table is not programmed), the memory controller (0x9211f0..f8, 0x922008),
+ * the geometry / raster PLLs (0xcb4030 / 0xcb4038) and their drain 0xca8000.
+ */
+static const struct {
+	u32 start, end;
+} visfx_kernel_holes[] = {
+	{ 0x9c2000, 0x9c3000 },
+	{ 0x9211f0, 0x921200 },
+	{ 0x922000, 0x922010 },
+	{ 0xca8000, 0xca8010 },
+	{ 0xcb4030, 0xcb4040 },
+};
+
 static bool visfx_client_range(u32 reg, u32 count)
 {
 	u32 last = reg + 4 * (count - 1);
@@ -50,6 +66,9 @@ static bool visfx_client_range(u32 reg, u32 count)
 
 	if (reg & 3)
 		return false;
+	for (i = 0; i < ARRAY_SIZE(visfx_kernel_holes); i++)
+		if (reg < visfx_kernel_holes[i].end && last >= visfx_kernel_holes[i].start)
+			return false;
 	for (i = 0; i < ARRAY_SIZE(visfx_client_ranges); i++)
 		if (reg >= visfx_client_ranges[i].start && last < visfx_client_ranges[i].end)
 			return true;
@@ -153,6 +172,8 @@ int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file
 	u32 *w, *r = NULL;
 	int ret = 0;
 
+	if (!vfx->screen.bmap)
+		return -ENODEV;
 	if (!args->ndw || args->ndw > VISFX_MAX_SUBMIT_DW || (args->flags & ~VISFX_SUBMIT_FLUSH) ||
 	    args->restore_ndw > VISFX_MAX_SUBMIT_DW || args->pad)
 		return -EINVAL;
@@ -242,8 +263,11 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	u64 need;
 	int ret;
 
+	if (!vfx->screen.bmap)
+		return -ENODEV;
 	if (dir > VISFX_XFER_TO_HOST || !args->width || !args->height ||
-	    args->host_pitch < args->width * 4)
+	    args->host_pitch < args->width * 4 || (args->host_pitch & 3) ||
+	    (args->host_offset & 3))
 		return -EINVAL;
 
 	host = drm_gem_object_lookup(file, args->host_handle);
@@ -252,8 +276,9 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = -EINVAL;
 	if (visfx_card_bo(host))
 		goto put_host;
-	need = args->host_offset + (u64)(args->height - 1) * args->host_pitch + args->width * 4;
-	if (need > host->size)
+	if (check_mul_overflow((u64)(args->height - 1), (u64)args->host_pitch, &need) ||
+	    check_add_overflow(need, (u64)args->width * 4, &need) ||
+	    check_add_overflow(need, args->host_offset, &need) || need > host->size)
 		goto put_host;
 
 	if (args->card_handle) {
@@ -271,6 +296,10 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 	if ((u32)args->x + args->width > sw || (u32)args->y + args->height > sh)
 		goto put_card;
+	ret = -ENODEV;
+	if (!surf->bmap)
+		goto put_card;
+	ret = -EINVAL;
 
 	ret = drm_gem_vmap(host, &map);
 	if (ret)

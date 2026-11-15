@@ -27,9 +27,9 @@ static uint visfx_screen_bmap;
 module_param_named(screen_bmap, visfx_screen_bmap, uint, 0444);
 MODULE_PARM_DESC(screen_bmap, "Buffer map descriptor of the screen, overrides screen_buf");
 
-static uint visfx_screen_fmt;
-module_param_named(screen_fmt, visfx_screen_fmt, uint, 0444);
-MODULE_PARM_DESC(screen_fmt, "2D format code (command bits 26..24) of the screen buffer (default 0)");
+static int visfx_screen_fmt = -1;
+module_param_named(screen_fmt, visfx_screen_fmt, int, 0444);
+MODULE_PARM_DESC(screen_fmt, "2D format code (command bits 26..24) of the screen (default: 2 at 8 bpp, 0 at 32 bpp)");
 
 static bool visfx_recover;
 module_param_named(recover, visfx_recover, bool, 0644);
@@ -164,7 +164,7 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 		return -EIO;
 	if (vfx->fifo_free < need) {
 		ret = readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_FIFO_FREE,
-						free, free >= need, 0,
+						free, free >= need, 1,
 						VISFX_FIFO_TIMEOUT_US);
 		if (ret) {
 			drm_err(&vfx->drm, "FIFO full: %u free, %u needed, status 0x%08x\n",
@@ -248,12 +248,12 @@ int visfx_screen_surface(struct visfx_device *vfx)
 	static const u8 kind_cpp[4] = { 1, 2, 4, 0 };
 	int buf = visfx_screen_buf;
 
-	vfx->screen.fmt = visfx_screen_fmt;
+	vfx->screen.fmt = 0;
 	vfx->screen.bmap = visfx_screen_bmap;
 	if (!vfx->screen.bmap) {
 		if (buf < 0 && visfx_xinit)
 			buf = VISFX_STATIC_IMAGE;
-		if (buf >= 0 && buf < VISFX_NUM_STATIC && vfx->card_mem)
+		if (buf >= 0 && buf < VISFX_NUM_STATIC && vfx->static_surf[buf].bmap)
 			vfx->screen.bmap = vfx->static_surf[buf].bmap;
 		else if (buf < 0)
 			vfx->screen.bmap = visfx_console_bmap(vfx);
@@ -269,9 +269,19 @@ int visfx_screen_surface(struct visfx_device *vfx)
 		vfx->screen.bmap = 0;
 		return -ENODEV;
 	}
+	/* 1 byte per pixel takes X's 8 bit overlay path (format 2, packed), inferred */
+	if (visfx_screen_fmt >= 0)
+		vfx->screen.fmt = visfx_screen_fmt;
+	else
+		vfx->screen.fmt = vfx->screen_cpp == 1 ? VISFX_FMT_OVERLAY : VISFX_FMT_IMAGE;
 	drm_info(&vfx->drm, "screen buffer map 0x%08x, %u bpp, 2D format %u\n",
 		 vfx->screen.bmap, vfx->screen_cpp * 8, vfx->screen.fmt);
 	return 0;
+}
+
+bool visfx_xinit_wanted(void)
+{
+	return visfx_xinit;
 }
 
 bool visfx_console_layout(struct visfx_device *vfx)
@@ -369,7 +379,7 @@ int visfx_hw_init(struct visfx_device *vfx)
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	if (visfx_xinit && vfx->card_mem) {
+	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap) {
 		ret = visfx_init_misc(vfx);
 		if (ret)
 			return ret;
@@ -397,11 +407,11 @@ int visfx_hw_init(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x921120, 0x00080000);
 	visfx_wr(vfx, 0x8e5800, 0);
 	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
-	if (visfx_xinit && vfx->card_mem)
+	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap)
 		visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
 	visfx_wr(vfx, 0x9211cc, 0);
 
-	if (visfx_xinit && vfx->card_mem) {
+	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap) {
 		ret = visfx_init_attributes(vfx);
 		if (ret)
 			return ret;
@@ -468,8 +478,12 @@ static int visfx_upload_row8(struct visfx_device *vfx, const u8 *s, u32 w, bool 
 	u32 i, step = packed ? 8 : 2;
 	int ret;
 
-	if (packed)
+	if (packed) {
+		ret = visfx_fifo_reserve(vfx, 1);
+		if (ret)
+			return ret;
 		visfx_wr(vfx, VISFX_BYTE_LANE_W, VISFX_LANE_24);
+	}
 	for (i = 0; i < w; i += step) {
 		u64 q = 0;
 		u32 j;
@@ -565,6 +579,8 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 void visfx_set_video(struct visfx_device *vfx, u8 ctrl)
 {
 	vfx->video_ctrl = ctrl;
+	if (!vfx->screen.bmap)
+		return;
 	if (!visfx_fifo_reserve(vfx, 1))
 		visfx_wr(vfx, VISFX_VIDEO_CTRL, ctrl);
 }
@@ -576,6 +592,8 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 	unsigned int i;
 	u32 v;
 
+	if (!vfx->screen.bmap)
+		return;
 	for (i = 0; i < n; i++) {
 		if (visfx_fifo_reserve(vfx, 2))
 			return;

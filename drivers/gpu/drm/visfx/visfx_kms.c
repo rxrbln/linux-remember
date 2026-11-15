@@ -173,6 +173,8 @@ static void visfx_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_co
 	struct visfx_device *vfx = to_visfx(crtc->dev);
 	int idx = visfx_mode_find(vfx, &cs->mode);
 
+	if (!vfx->screen.bmap)
+		return;
 	mutex_lock(&vfx->hw_lock);
 	if (idx >= 0 && idx != vfx->cur_timing &&
 	    visfx_mode_program(vfx, idx, visfx_console_layout(vfx)))

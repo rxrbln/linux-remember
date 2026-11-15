@@ -24,7 +24,7 @@
 #define VISFX_BLOCK_SIZE	0x60
 #define VISFX_BLOCK_TAG		0x0060
 #define VISFX_ROM_TABLE_HDR	0x54	/* user data: PLL config table first */
-#define VISFX_PLL_TRIES		999
+#define VISFX_PLL_TRIES		30	/* the ROM tries 999 times */
 /* 0x31704 ticks of the 20.25 MHz reference (inferred unit) */
 #define VISFX_PLL_DELAY_MS	10
 #define  VISFX_PLL_STROBE	0x00010000
@@ -220,6 +220,8 @@ int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console)
 	int ret;
 
 	lockdep_assert_held(&vfx->hw_lock);
+	if (!vfx->screen.bmap)
+		return -ENODEV;
 	ret = visfx_direct_begin(vfx) ?: visfx_wait_idle(vfx);
 	if (ret)
 		return ret;

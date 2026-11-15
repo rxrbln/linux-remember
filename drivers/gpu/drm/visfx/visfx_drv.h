@@ -51,6 +51,7 @@ struct visfx_timing {
 #define VISFX_NUM_MON_RECORDS	3
 
 #define VISFX_NUM_STATIC	5
+#define VISFX_CARD_MEM_MAX	(0x8000ULL << 12)
 #define VISFX_STATIC_ATTR	1
 #define VISFX_STATIC_IMAGE	2
 
@@ -164,6 +165,7 @@ void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode 
 int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
 int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
 bool visfx_console_layout(struct visfx_device *vfx);
+bool visfx_xinit_wanted(void);
 int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		    u32 x, u32 y, u32 w, u32 h, u32 pixel);
 int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
@@ -205,6 +207,7 @@ void visfx_debugfs_init(struct visfx_device *vfx);
 /* visfx_irq.c */
 int visfx_irq_init(struct visfx_device *vfx);
 void visfx_irq_fini(struct visfx_device *vfx);
+void visfx_irq_enable(struct visfx_device *vfx);
 int visfx_enable_vblank(struct drm_crtc *crtc);
 void visfx_disable_vblank(struct drm_crtc *crtc);
 
