@@ -62,6 +62,8 @@ struct visfx_device {
 
 	void __iomem *regs;
 	void __iomem *fbwin;	/* debug_regs=1 only */
+	void *dma_buf;		/* dma=1: 4 KB read back buffer */
+	dma_addr_t dma_addr;
 	resource_size_t fb_phys;
 
 	u16 width, height;	/* current mode */
@@ -200,6 +202,13 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
 /* visfx_cursor.c */
 bool visfx_cursor_enabled(void);
 int visfx_cursor_init(struct visfx_device *vfx);
+
+/* visfx_dma.c */
+int visfx_dma_init(struct visfx_device *vfx);
+void visfx_dma_fini(struct visfx_device *vfx);
+bool visfx_dma_usable(struct visfx_device *vfx, const struct visfx_surface *src);
+int visfx_dma_download(struct visfx_device *vfx, const struct visfx_surface *src,
+		       u32 x, u32 y, u32 w, u32 h, u8 *dst, u32 pitch);
 
 /* visfx_debugfs.c */
 void visfx_debugfs_init(struct visfx_device *vfx);

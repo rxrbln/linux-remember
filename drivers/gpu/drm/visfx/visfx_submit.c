@@ -359,6 +359,9 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 						args->height, p, args->host_pitch,
 						args->direction & VISFX_XFER_RAW ? 0 :
 						DRM_FORMAT_BGRX8888);
+		else if (visfx_dma_usable(vfx, surf))
+			ret = visfx_dma_download(vfx, surf, args->x, args->y, args->width,
+						 args->height, p, args->host_pitch);
 		else
 			ret = visfx_download_rect(vfx, surf, args->x, args->y, args->width,
 						  args->height, p, args->host_pitch);

@@ -129,6 +129,11 @@ static void visfx_modes_release(struct drm_device *drm, void *vfx)
 	visfx_modes_fini(vfx);
 }
 
+static void visfx_dma_release(void *vfx)
+{
+	visfx_dma_fini(vfx);
+}
+
 static void visfx_irq_release(void *vfx)
 {
 	visfx_irq_fini(vfx);
@@ -208,6 +213,10 @@ static int visfx_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	visfx_irq_enable(vfx);
+	/* devm: the DMA window goes before the register unmap */
+	ret = visfx_dma_init(vfx) ?: devm_add_action_or_reset(&pdev->dev, visfx_dma_release, vfx);
+	if (ret)
+		return ret;
 
 	platform_set_drvdata(pdev, drm);
 	ret = drm_dev_register(drm, 0);

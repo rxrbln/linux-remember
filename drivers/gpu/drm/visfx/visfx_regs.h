@@ -130,6 +130,9 @@
 
 /* DMA, byte lanes, misc of setupHardware */
 #define VISFX_DMA_600		0xaa0600
+#define VISFX_DMA_KICK		0xaa007c	/* (words + 3) << 18 | block offset | 1 */
+#define VISFX_DMA_DATA		0xaa0080
+#define  VISFX_CMD_DMA_READ	0x00300000
 
 /* ROM inq_conf: crt_configuration[0] = (0x2491a0 & 0x1f) << 25, FX5 if 0x2491c0 bits 31..26 == 1 */
 #define VISFX_MEM_CONFIG	0x2491a0
