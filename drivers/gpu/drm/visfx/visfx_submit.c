@@ -258,41 +258,34 @@ int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *f
 }
 
 /*
- * legoFbToVm_FullDepthBlt: source offset, map and format once, per row a
- * start word row << 16 and exactly the row's words read from the fixed port
- * 0xa60000.  Polling the read ready bit per row is ours.
+ * legoFbToVm_FullDepthBlt: format, source offset, map, one idle wait, then
+ * per row a start word row << 16, 0xa0085c = 0 and exactly the row's words
+ * pulled from the fixed port 0xa60000 (no read ready poll, no length).
  */
 static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surface *src,
 			       u32 x, u32 y, u32 w, u32 h, u8 *dst, u32 pitch)
 {
-	u32 row, i, st;
+	u32 row, i;
 	int ret;
 
+	ret = visfx_wait_idle(vfx) ?: visfx_fifo_reserve(vfx, 3);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
+	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	visfx_wr(vfx, VISFX_OP_MARK, VISFX_OP_BEGIN);
-	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
-	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
-	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
-	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, VISFX_READ_MODE);
 	for (row = 0; row < h; row++) {
 		u32 *d = (u32 *)(dst + row * pitch);
 
 		visfx_wr(vfx, VISFX_HOST_READ, row << 16);
 		visfx_wr(vfx, 0xa0085c, 0);
-		ret = readx_poll_timeout(__raw_readl, vfx->regs + VISFX_STATUS, st,
-					 st & VISFX_STATUS_READ_RDY, 1, 100000);
-		if (ret) {
-			drm_err(&vfx->drm, "read back timeout, status 0x%08x\n", st);
-			break;
-		}
 		for (i = 0; i < w; i++)
 			d[i] = visfx_rd(vfx, VISFX_HOST_DATA);
 	}
-	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
-	visfx_wr(vfx, VISFX_OP_MARK, 0);
-	return ret;
+	return 0;
 }
 
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
