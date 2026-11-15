@@ -36,6 +36,27 @@ static bool visfx_recover;
 module_param_named(recover, visfx_recover, bool, 0644);
 MODULE_PARM_DESC(recover, "Reset the chip as the ROM's excep_hdlr clr_be does after a fault or hang (default off)");
 
+#ifndef CONFIG_64BIT
+bool visfx_store64;
+module_param_named(store64, visfx_store64, bool, 0444);
+MODULE_PARM_DESC(store64, "32 bit kernels: 64 bit data port stores through an FP register, as HP's fstd,o (default off: two word stores)");
+
+/* one doubleword bus store; %fr22 of the interrupted context is kept */
+void visfx_fstd(void __iomem *addr, u64 val)
+{
+	u64 save __aligned(8), v __aligned(8) = val;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	asm volatile("fstds %%fr22,0(%0)\n\t"
+		     "fldds 0(%1),%%fr22\n\t"
+		     "fstds %%fr22,0(%2)\n\t"
+		     "fldds 0(%0),%%fr22"
+		     : : "r" (&save), "r" (&v), "r" (addr) : "memory");
+	local_irq_restore(flags);
+}
+#endif
+
 /* ROM idle wait: 0x80000 polls; ROM flow_ctrl: 0xfffff polls */
 #define VISFX_IDLE_TIMEOUT_US	500000
 #define VISFX_FIFO_TIMEOUT_US	500000
