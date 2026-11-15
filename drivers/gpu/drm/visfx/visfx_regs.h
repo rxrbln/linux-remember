@@ -57,6 +57,10 @@
 #define  VISFX_VIDEO_SUSPEND	0x0e
 #define  VISFX_VIDEO_OFF	0x0f
 #define VISFX_HANDSHAKE		0x8000b8
+#define VISFX_VIDEO_STATE	0x800040
+#define  VISFX_VIDEO_STATE_LATCH 0x02000000	/* also the 0x24b00c bit; role inferred */
+#define VISFX_VIDEO_WRITE_EN	0x24b00c	/* sys region, sti_util op 3 bracket */
+#define VISFX_ATTR_UPDATE	0xac1020
 
 /* 2D raster control */
 #define VISFX_ROP		0x921110
@@ -64,6 +68,7 @@
 #define VISFX_OP_MARK		0x921114
 #define  VISFX_OP_BEGIN		0x80000001
 #define  VISFX_OP_CLIPBOX	0x80000000
+#define VISFX_CLIP_BMAP		0x92113c	/* static buffer 3 */
 #define VISFX_BUF_DIST1		0x921194
 #define VISFX_FASTCLEAR_MODE	0x9211d8
 #define VISFX_REG_9211E8	0x9211e8

@@ -138,6 +138,7 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 		u32 cfg = visfx_rd(vfx, VISFX_MEM_CONFIG);
 
 		/* HP's frame buffer manager takes crt_configuration[0] as the size */
+		/* ROM memory probe code 1/2/4 = 32/64/128 MB; no flag bits below bit 25 */
 		vfx->card_mem = (u64)(cfg & 0x1f) << 25;
 		drm_info(&vfx->drm, "card memory %llu MB (0x2491a0 = 0x%08x, 0x2491c0 = 0x%08x)\n",
 			 vfx->card_mem >> 20, cfg, visfx_rd(vfx, VISFX_HW_CONFIG));

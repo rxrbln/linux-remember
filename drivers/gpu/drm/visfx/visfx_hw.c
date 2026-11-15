@@ -21,11 +21,11 @@
 
 static uint visfx_screen_bmap;
 module_param_named(screen_bmap, visfx_screen_bmap, uint, 0444);
-MODULE_PARM_DESC(screen_bmap, "Buffer map descriptor of the visible screen buffer (bring-up, until computed)");
+MODULE_PARM_DESC(screen_bmap, "Buffer map descriptor of the screen, overrides screen_buf");
 
 static uint visfx_screen_fmt;
 module_param_named(screen_fmt, visfx_screen_fmt, uint, 0444);
-MODULE_PARM_DESC(screen_fmt, "2D format code (command bits 26..24) of the visible screen buffer");
+MODULE_PARM_DESC(screen_fmt, "2D format code (command bits 26..24) of the screen buffer (default 0)");
 
 /* ROM idle wait: 0x80000 polls; ROM flow_ctrl: 0xfffff polls */
 #define VISFX_IDLE_TIMEOUT_US	500000
@@ -80,14 +80,14 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 	return 0;
 }
 
-static int visfx_screen_buf = -1;
+static int visfx_screen_buf = VISFX_STATIC_IMAGE;
 module_param_named(screen_buf, visfx_screen_buf, int, 0444);
-MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 scanned out (bring-up, needs card_mem_kb; default -1: unknown)");
+MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 the screen is drawn to (default 2, image, 0x800320)");
 
 /*
- * Visible screen buffer: one of the X server's static buffers (placement
- * computed with card_mem_kb, hp-visualize docs/x-bufmap.md); which one is
- * scanned out and its 2D format code are still open, hence the parameters.
+ * Static buffer 2 is the scanned out image (0x800320), the STI console's
+ * destination; at boot every attribute entry shows it (docs/x-attr.md).
+ * Its 2D format 0 is inferred from the X command template table 0xc70.
  */
 int visfx_screen_surface(struct visfx_device *vfx)
 {
@@ -105,6 +105,51 @@ int visfx_screen_surface(struct visfx_device *vfx)
 	return 0;
 }
 
+static bool visfx_xinit;
+module_param_named(xinit, visfx_xinit, bool, 0444);
+MODULE_PARM_DESC(xinit, "Program the video buffer registers with the computed static buffers as the X server does (default off: keep the ROM's)");
+
+/* STI sti_util op 3: idle, bracket with 0x24b00c / 0xac1020 unless 0x800040 bit 25 */
+static int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val)
+{
+	bool bracket;
+	int ret;
+
+	ret = visfx_wait_idle(vfx);
+	if (ret)
+		return ret;
+	bracket = !(visfx_rd(vfx, VISFX_VIDEO_STATE) & VISFX_VIDEO_STATE_LATCH);
+	if (bracket) {
+		visfx_wr(vfx, VISFX_VIDEO_WRITE_EN, VISFX_VIDEO_STATE_LATCH);
+		visfx_wr(vfx, VISFX_ATTR_UPDATE, 1);
+	}
+	visfx_wr(vfx, reg, val);
+	if (bracket)
+		visfx_wr(vfx, VISFX_VIDEO_WRITE_EN, 0);
+	return 0;
+}
+
+/* LegoScreen::initMiscHardware register part, in its order */
+static int visfx_init_misc(struct visfx_device *vfx)
+{
+	int ret;
+
+	ret = visfx_sti_reg_write(vfx, 0x800244, vfx->static_surf[1].bmap) ?:
+	      visfx_sti_reg_write(vfx, 0x800320, vfx->static_surf[2].bmap);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
+	ret = visfx_sti_reg_write(vfx, 0x800270, vfx->static_surf[4].bmap) ?:
+	      visfx_sti_reg_write(vfx, 0x800324, 0) ?:
+	      visfx_sti_reg_write(vfx, 0x800240, 0x81030002) ?:
+	      visfx_sti_reg_write(vfx, 0x800268, 0);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, VISFX_PLANE_MASK, 0xff);
+	visfx_wr(vfx, VISFX_VIDEO_CTRL, VISFX_VIDEO_ON);
+	return 0;
+}
+
 /* constant part of LegoScreen::setupHardware */
 int visfx_hw_init(struct visfx_device *vfx)
 {
@@ -113,7 +158,12 @@ int visfx_hw_init(struct visfx_device *vfx)
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	ret = visfx_fifo_reserve(vfx, 18);
+	if (visfx_xinit && vfx->card_mem) {
+		ret = visfx_init_misc(vfx);
+		if (ret)
+			return ret;
+	}
+	ret = visfx_fifo_reserve(vfx, 19);
 	if (ret)
 		return ret;
 
@@ -136,6 +186,8 @@ int visfx_hw_init(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x921120, 0x00080000);
 	visfx_wr(vfx, 0x8e5800, 0);
 	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
+	if (visfx_xinit && vfx->card_mem)
+		visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
 	visfx_wr(vfx, 0x9211cc, 0);
 
 	return visfx_wait_idle(vfx);

@@ -38,6 +38,8 @@ struct visfx_layout {
 };
 
 #define VISFX_NUM_STATIC	5
+#define VISFX_STATIC_ATTR	1
+#define VISFX_STATIC_IMAGE	2
 
 struct visfx_device {
 	struct drm_device drm;
@@ -62,7 +64,7 @@ struct visfx_device {
 	struct mutex mm_lock;
 	struct drm_mm card_mm;
 	struct drm_mm_node mm_head;
-	/* fbmSetupStaticBuffers 0..4, registers 0x800244 0x800320 0x92113c 0x800270 for 1..4 */
+	/* fbmSetupStaticBuffers 0..4: control, attributes 0x800244, image 0x800320, clip planes 0x92113c, overlay 0x800270 */
 	struct drm_mm_node statics[VISFX_NUM_STATIC];
 	struct visfx_surface static_surf[VISFX_NUM_STATIC];
 	u64 card_mem;
