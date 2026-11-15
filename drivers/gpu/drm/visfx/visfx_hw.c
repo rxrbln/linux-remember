@@ -450,7 +450,9 @@ int visfx_fill_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
  */
 static inline u32 visfx_pixel(const void *p, u32 drm_format)
 {
-	/* BGRX8888 is XRGB in host (big endian) order */
+	/* BGRX8888 is XRGB in host (big endian) order; 0: raw words */
+	if (!drm_format)
+		return *(const u32 *)p;
 	if (drm_format == DRM_FORMAT_BGRX8888)
 		return *(const u32 *)p & 0x00ffffff;
 	return le32_to_cpup(p) & 0x00ffffff;

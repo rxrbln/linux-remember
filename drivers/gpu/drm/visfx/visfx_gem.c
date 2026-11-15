@@ -163,10 +163,12 @@ static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
  * n = pitch in 64 byte x 32 row tiles (0x800 bytes); the static buffers'
  * types (0 image / overlay, 1, 2 depth) and 4 (2D texture level).
  */
-int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l)
+int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct visfx_layout *l)
 {
 	static const u8 type_fmt[8] = { 0, 0, 1, 4, 5, 6, 5, 0 };
 	u32 down = DIV_ROUND_UP(h, 32);
+	/* fbmComputeSurfaceSize d = (req+0x14 + 2) / 2, req+0x14 read as depth - 1 */
+	u32 d3 = (depth + 1) / 2;
 
 	if (!w || !h || w > 0x8000 || h > 0x8000 || (cpp != 1 && cpp != 2 && cpp != 4))
 		return -EINVAL;
@@ -183,6 +185,11 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 	case 4:
 		l->n = DIV_ROUND_UP(w * cpp, 64);
 		break;
+	case 5:
+		/* as type 4 at 2w x d * roundup32(h): two slices per band (inferred) */
+		down = d3 * DIV_ROUND_UP(round_up(h, 32), 32);
+		l->n = DIV_ROUND_UP(2 * w * cpp, 64);
+		break;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -192,7 +199,7 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 	if (type == 2)
 		l->size = round_up(l->size, 0x4000);
 	/* types 3..6, non static requests */
-	if (type == 4) {
+	if (type == 4 || type == 5) {
 		if (l->size > 0x800)
 			l->size = round_up(l->size, 0x4000);
 		l->align = l->size > 0x4000 ? 0x4000 : 0x1000;
@@ -200,6 +207,11 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 	l->fmt = type_fmt[type];
 	l->kind = type == 1 ? 0 : cpp == 4 ? 2 : cpp - 1;
 	return 0;
+}
+
+int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l)
+{
+	return visfx_surface_layout3(type, cpp, w, h, 1, l);
 }
 
 u32 visfx_bmap(u64 offset, const struct visfx_layout *l)
@@ -215,6 +227,8 @@ static const struct {
 	[VISFX_SURF_OVERLAY] = { 0, 1 },
 	[VISFX_SURF_DEPTH] = { 2, 4 },
 	[VISFX_SURF_TEXTURE] = { 4, 0 },	/* cpp from the request */
+	[VISFX_SURF_SCREEN] = { 0, 0 },		/* not allocated here */
+	[VISFX_SURF_TEXTURE3D] = { 5, 0 },
 };
 
 /*
@@ -313,13 +327,15 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 
 	if (args->kind == VISFX_SURF_SCREEN)
 		return visfx_screen_create(vfx, file, args);
-	if (args->kind >= ARRAY_SIZE(visfx_kinds))
+	if (args->kind >= ARRAY_SIZE(visfx_kinds) || args->pad)
 		return -EINVAL;
 	cpp = visfx_kinds[args->kind].cpp ?: args->cpp;
 	if (visfx_kinds[args->kind].cpp && args->cpp)
 		return -EINVAL;
-	ret = visfx_surface_layout(visfx_kinds[args->kind].type, cpp,
-				   args->width, args->height, &l);
+	if ((args->kind == VISFX_SURF_TEXTURE3D) != !!args->depth || args->depth > 0x8000)
+		return -EINVAL;
+	ret = visfx_surface_layout3(visfx_kinds[args->kind].type, cpp, args->width,
+				    args->height, args->depth ?: 1, &l);
 	if (ret)
 		return ret;
 

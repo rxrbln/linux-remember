@@ -238,10 +238,11 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	const struct visfx_surface *surf = &vfx->screen;
 	struct iosys_map map;
 	u32 sw = vfx->width, sh = vfx->height;
+	u32 dir = args->direction & ~VISFX_XFER_RAW;
 	u64 need;
 	int ret;
 
-	if (args->direction > VISFX_XFER_TO_HOST || !args->width || !args->height ||
+	if (dir > VISFX_XFER_TO_HOST || !args->width || !args->height ||
 	    args->host_pitch < args->width * 4)
 		return -EINVAL;
 
@@ -280,9 +281,10 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (!ret) {
 		u8 *p = (u8 *)map.vaddr + args->host_offset;
 
-		if (args->direction == VISFX_XFER_TO_CARD)
+		if (dir == VISFX_XFER_TO_CARD)
 			ret = visfx_upload_rect(vfx, surf, args->x, args->y, args->width,
 						args->height, p, args->host_pitch,
+						args->direction & VISFX_XFER_RAW ? 0 :
 						DRM_FORMAT_BGRX8888);
 		else
 			ret = visfx_download_rect(vfx, surf, args->x, args->y, args->width,

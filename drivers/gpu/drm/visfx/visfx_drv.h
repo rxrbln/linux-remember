@@ -178,6 +178,7 @@ struct drm_gem_object *visfx_gem_create_object(struct drm_device *drm, size_t si
 int visfx_dumb_create(struct drm_file *file, struct drm_device *drm,
 		      struct drm_mode_create_dumb *args);
 int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l);
+int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct visfx_layout *l);
 u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
 int visfx_card_mm_init(struct visfx_device *vfx);
 void visfx_card_mm_fini(struct visfx_device *vfx);

@@ -59,6 +59,8 @@ struct drm_visfx_getparam {
 #define VISFX_SURF_TEXTURE		0x3	/* one 2D texture level, cpp 1 / 2 / 4 */
 /* the visible screen surface itself (no allocation, follows mode changes) */
 #define VISFX_SURF_SCREEN		0x4
+/* one 3D texture level of depth slices, cpp 1 / 2 / 4 (layout inferred) */
+#define VISFX_SURF_TEXTURE3D		0x5
 
 struct drm_visfx_gem_create {
 	__u32 domain;		/* VISFX_GEM_* */
@@ -69,7 +71,9 @@ struct drm_visfx_gem_create {
 	__u32 handle;		/* out */
 	__u32 bmap;		/* out, CARD: buffer map descriptor */
 	__u32 fmt;		/* out, CARD: 2D format code */
-	__u32 cpp;		/* in, VISFX_SURF_TEXTURE: bytes per texel, else 0 */
+	__u32 cpp;		/* in, VISFX_SURF_TEXTURE*: bytes per texel, else 0 */
+	__u32 depth;		/* in, VISFX_SURF_TEXTURE3D: slices, else 0 */
+	__u32 pad;
 };
 
 struct drm_visfx_gem_info {
@@ -106,6 +110,8 @@ struct drm_visfx_submit {
  */
 #define VISFX_XFER_TO_CARD		0x0
 #define VISFX_XFER_TO_HOST		0x1
+/* or'ed in: 32 bit words as they are (depth / stencil), no colour masking */
+#define VISFX_XFER_RAW			0x100
 
 struct drm_visfx_xfer {
 	__u32 direction;	/* VISFX_XFER_* */
