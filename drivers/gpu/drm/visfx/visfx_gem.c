@@ -8,6 +8,9 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
+#include <asm/cacheflush.h>
+
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -19,6 +22,82 @@
 static uint visfx_card_mem_kb;
 module_param_named(card_mem_kb, visfx_card_mem_kb, uint, 0444);
 MODULE_PARM_DESC(card_mem_kb, "Card memory in KB (default 0: (0x2491a0 & 0x1f) << 25 as the ROM's inq_conf reports it)");
+
+/*
+ * PA-RISC caches alias between the user mapping and the kernel's vmap of a
+ * shmem page: SYSTEM objects (dumb buffers, transfer staging) are mapped
+ * uncached on both sides, their pages pinned at creation and the cached
+ * kernel linear map lines (page zeroing) flushed before any mapping exists.
+ */
+static void visfx_shmem_free(struct drm_gem_object *obj)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+
+	if (refcount_read(&shmem->pages_pin_count))
+		drm_gem_shmem_unpin(shmem);
+	drm_gem_shmem_object_free(obj);
+}
+
+static const struct drm_gem_object_funcs visfx_shmem_funcs = {
+	.free = visfx_shmem_free,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = drm_gem_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = drm_gem_shmem_object_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
+struct drm_gem_object *visfx_gem_create_object(struct drm_device *drm, size_t size)
+{
+	struct drm_gem_shmem_object *shmem = kzalloc(sizeof(*shmem), GFP_KERNEL);
+
+	if (!shmem)
+		return ERR_PTR(-ENOMEM);
+	shmem->map_wc = true;
+	shmem->base.funcs = &visfx_shmem_funcs;
+	return &shmem->base;
+}
+
+static int visfx_shmem_prepare(struct drm_gem_shmem_object *shmem)
+{
+	int ret = drm_gem_shmem_pin(shmem);
+
+	/* PARISC only: the guard keeps host syntax builds going */
+#ifdef CONFIG_PARISC
+	if (!ret) {
+		size_t i;
+
+		for (i = 0; i < shmem->base.size >> PAGE_SHIFT; i++) {
+			unsigned long a = (unsigned long)page_address(shmem->pages[i]);
+
+			flush_kernel_dcache_range_asm(a, a + PAGE_SIZE);
+		}
+	}
+#endif
+	return ret;
+}
+
+int visfx_dumb_create(struct drm_file *file, struct drm_device *drm,
+		      struct drm_mode_create_dumb *args)
+{
+	struct drm_gem_shmem_object *shmem;
+	int ret;
+
+	ret = drm_mode_size_dumb(drm, args, SZ_64, 0);
+	if (ret)
+		return ret;
+	shmem = drm_gem_shmem_create(drm, args->size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	ret = visfx_shmem_prepare(shmem);
+	if (!ret)
+		ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
+	drm_gem_object_put(&shmem->base);
+	return ret;
+}
 
 static void visfx_card_free(struct drm_gem_object *obj)
 {
@@ -236,7 +315,9 @@ int visfx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *
 		shmem = drm_gem_shmem_create(drm, PAGE_ALIGN(args->size));
 		if (IS_ERR(shmem))
 			return PTR_ERR(shmem);
-		ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
+		ret = visfx_shmem_prepare(shmem);
+		if (!ret)
+			ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
 		drm_gem_object_put(&shmem->base);
 		if (ret)
 			return ret;

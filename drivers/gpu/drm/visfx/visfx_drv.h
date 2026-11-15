@@ -25,6 +25,7 @@
 #define DRIVER_DESC	"HP VISUALIZE-FX5/FX10"
 
 struct drm_color_lut;
+struct drm_mode_create_dumb;
 struct sti_struct;
 
 /* a buffer map descriptor and the matching 2D source/destination format */
@@ -120,6 +121,9 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 		    const struct drm_color_lut *c, unsigned int n);
 
 /* visfx_gem.c */
+struct drm_gem_object *visfx_gem_create_object(struct drm_device *drm, size_t size);
+int visfx_dumb_create(struct drm_file *file, struct drm_device *drm,
+		      struct drm_mode_create_dumb *args);
 int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l);
 u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
 int visfx_card_mm_init(struct visfx_device *vfx);
