@@ -338,29 +338,33 @@ static inline u32 visfx_pixel(const void *p, u32 drm_format)
 	return le32_to_cpup(p) & 0x00ffffff;
 }
 
-/* 8 bpp rows as bytes, MSB first per 64 bit store; short tails zero padded */
-static int visfx_upload_row8(struct visfx_device *vfx, const u8 *s, u32 w)
+/*
+ * 8 bpp rows (docs/x-2d.md): format 2 (overlay) destinations take 8 pixels
+ * per 64 bit store, leftmost in the MSB, under byte lanes 0xe4e4e4e4;
+ * others take one pixel per 32 bit word (bits 7..0), two per store.
+ */
+static int visfx_upload_row8(struct visfx_device *vfx, const u8 *s, u32 w, bool packed)
 {
-	u32 i;
+	u32 i, step = packed ? 8 : 2;
 	int ret;
 
-	for (i = 0; i < w; i += 8) {
-		u64 q;
+	if (packed)
+		visfx_wr(vfx, VISFX_BYTE_LANE_W, VISFX_LANE_24);
+	for (i = 0; i < w; i += step) {
+		u64 q = 0;
+		u32 j;
 
-		if (!(i & 255)) {
-			ret = visfx_fifo_reserve(vfx, 64);
+		if (!(i & (16 * step - 1))) {
+			ret = visfx_fifo_reserve(vfx, 32);
 			if (ret)
 				return ret;
 		}
-		if (i + 8 <= w) {
+		if (packed && i + 8 <= w)
 			q = get_unaligned_be64(s + i);
-		} else {
-			u32 j;
-
-			for (q = 0, j = 0; j < 8; j++)
-				q = q << 8 | (i + j < w ? s[i + j] : 0);
-		}
-		visfx_wr64(vfx, VISFX_HOST_DATA + i, q);
+		else
+			for (j = 0; j < step; j++)
+				q = q << (packed ? 8 : 32) | (i + j < w ? s[i + j] : 0);
+		visfx_wr64(vfx, VISFX_HOST_DATA + i * 8 / step, q);
 	}
 	return 0;
 }
@@ -400,7 +404,7 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 
 	if (!w || !h)
 		return 0;
-	if (round_up(w * cpp, 8) > VISFX_HOST_DATA_SIZE)
+	if (round_up(w * 4, 8) > VISFX_HOST_DATA_SIZE)
 		return -EINVAL;
 	ret = visfx_fifo_reserve(vfx, 10);
 	if (ret)
@@ -409,7 +413,7 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 	visfx_wr(vfx, VISFX_OP_MARK, VISFX_OP_BEGIN);
 	visfx_wr(vfx, VISFX_CMD, VISFX_CMD_FMT(dst->fmt));
 	visfx_wr(vfx, VISFX_PMASK, 0xffffffff);
-	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y));
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
 	visfx_wr(vfx, VISFX_CLIP_MIN, VISFX_XY(x, y));
 	visfx_wr(vfx, VISFX_CLIP_MAX, VISFX_XY(x + w, y + h));
 	visfx_wr(vfx, VISFX_CLIP_REC, 0);
@@ -424,15 +428,18 @@ int visfx_upload_rect(struct visfx_device *vfx, const struct visfx_surface *dst,
 		if (ret)
 			return ret;
 		visfx_wr(vfx, VISFX_HOST_WRITE, row << 16);
-		ret = cpp == 1 ? visfx_upload_row8(vfx, s, w) :
+		ret = cpp == 1 ? visfx_upload_row8(vfx, s, w, dst->fmt == VISFX_FMT_OVERLAY) :
 				 visfx_upload_row32(vfx, s, w, drm_format);
 		if (ret)
 			return ret;
 	}
-	ret = visfx_fifo_reserve(vfx, 1);
-	if (!ret)
-		visfx_wr(vfx, VISFX_OP_MARK, 0);
-	return ret;
+	ret = visfx_fifo_reserve(vfx, 2);
+	if (ret)
+		return ret;
+	if (cpp == 1 && dst->fmt == VISFX_FMT_OVERLAY)
+		visfx_wr(vfx, VISFX_BYTE_LANE_W, VISFX_LANE_DEFAULT);
+	visfx_wr(vfx, VISFX_OP_MARK, 0);
+	return 0;
 }
 
 void visfx_set_video(struct visfx_device *vfx, u8 ctrl)

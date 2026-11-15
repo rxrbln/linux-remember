@@ -77,9 +77,12 @@
 #define VISFX_CMD		0xa00808
 #define  VISFX_CMD_FMT(f)	(((f) & 7) << 24)
 #define  VISFX_CMD_SOLID	0x05000880
+#define  VISFX_FMT_IMAGE	0	/* source format codes (X priv 0xc70) */
+#define  VISFX_FMT_OVERLAY	2
+#define  VISFX_FMT_CONST	5
 #define  VISFX_CMD_BUF2		0x00001000
 #define VISFX_SRC_FMT		0xa0080c
-#define VISFX_PIX_OFFSET	0xa00818
+#define VISFX_PIX_OFFSET	0xa00818	/* y << 16 | x */
 #define VISFX_COPY_MASK		0xa0082c
 #define VISFX_FG		0xa0083c
 #define VISFX_BG		0xa00844
@@ -92,7 +95,7 @@
 #define VISFX_BYTE_LANE_W	0xa4303c
 #define VISFX_BYTE_LANE_R	0xaa0408
 #define  VISFX_LANE_DEFAULT	0x1b1b1b1b
-#define  VISFX_LANE_24		0xe4e4e4e4
+#define  VISFX_LANE_24		0xe4e4e4e4	/* 8 bit overlay uploads (docs/x-2d.md) */
 #define VISFX_HOST_DATA		0xa60000
 #define VISFX_HOST_DATA_SIZE	0x8000	/* bitmap port at 0xa68000 */
 #define VISFX_HOST_WRITE	0xac1000	/* row << 16, starts a row */
@@ -128,5 +131,6 @@
 #define VISFX_SYS_MIRROR	0x6415e0	/* the ROM mirrors sys region writes here */
 
 #define VISFX_XY(x, y)		(((u32)(x) << 16) | ((u32)(y) & 0xffff))
+#define VISFX_YX(x, y)		(((u32)(y) << 16) | ((u32)(x) & 0xffff))
 
 #endif

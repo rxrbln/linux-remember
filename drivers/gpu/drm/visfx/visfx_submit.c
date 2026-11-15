@@ -174,7 +174,7 @@ static int visfx_download_rect(struct visfx_device *vfx, const struct visfx_surf
 	ret = visfx_wait_idle(vfx);
 	if (ret)
 		return ret;
-	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_XY(x, y));
+	visfx_wr(vfx, VISFX_PIX_OFFSET, VISFX_YX(x, y));
 	visfx_wr(vfx, VISFX_SRC_BMAP, src->bmap);
 	visfx_wr(vfx, VISFX_SRC_FMT, VISFX_CMD_FMT(src->fmt));
 	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
