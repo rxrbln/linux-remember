@@ -73,6 +73,8 @@ struct visfx_device {
 	unsigned int num_timings;
 	int cur_timing;
 	struct visfx_surface screen;
+	struct visfx_surface screen_b;	/* pageflip=1: image buffer B */
+	struct drm_mm_node screen_b_node;
 	u32 screen_cpp;
 	u32 mon_rec;		/* boot monitor record in STI region 0, 0: none */
 
@@ -114,6 +116,7 @@ struct visfx_card_bo {
 	struct visfx_surface surf;
 	u32 kind, width, height;
 	bool screen;		/* VISFX_SURF_SCREEN: vfx->screen, no allocation */
+	bool screen_b;		/* VISFX_SURF_SCREEN_B: vfx->screen_b */
 };
 
 #define to_visfx_card_bo(obj)	container_of(obj, struct visfx_card_bo, base)

@@ -93,9 +93,18 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	struct drm_rect clip;
 	int dx, dy;
 
-	/* the screen object is the visible surface: X drew it on the card */
-	if (!fb || !ps->visible || !vfx->screen.bmap || visfx_fb_is_screen(fb))
+	if (!fb || !ps->visible || !vfx->screen.bmap)
 		return;
+	/* screen objects scan out as they are; A / B by attribute entry 0 */
+	if (visfx_fb_is_screen(fb)) {
+		if (vfx->screen_b.bmap) {
+			mutex_lock(&vfx->hw_lock);
+			if (!visfx_direct_begin(vfx) && !visfx_fifo_reserve(vfx, 1))
+				visfx_wr(vfx, VISFX_ATTR_DBUF, visfx_card_bo(fb->obj[0])->screen_b);
+			mutex_unlock(&vfx->hw_lock);
+		}
+		return;
+	}
 	dx = ps->crtc_x - (ps->src.x1 >> 16);
 	dy = ps->crtc_y - (ps->src.y1 >> 16);
 

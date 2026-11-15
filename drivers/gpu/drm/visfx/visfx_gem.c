@@ -19,6 +19,10 @@
 
 #include "visfx_drv.h"
 
+static bool visfx_pageflip;
+module_param_named(pageflip, visfx_pageflip, bool, 0444);
+MODULE_PARM_DESC(pageflip, "Hardware double buffer: image buffer B in 0x800324, flips by attribute entry 0 (xinit=1; inferred, default off)");
+
 static uint visfx_card_mem_kb;
 module_param_named(card_mem_kb, visfx_card_mem_kb, uint, 0444);
 MODULE_PARM_DESC(card_mem_kb, "Card memory in KB (default 0: (0x2491a0 & 0x1f) << 25 as the ROM's inq_conf reports it)");
@@ -131,7 +135,7 @@ const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,
 	if (bo->screen) {
 		*w = vfx->width;
 		*h = vfx->height;
-		return &vfx->screen;
+		return bo->screen_b ? &vfx->screen_b : &vfx->screen;
 	}
 	*w = bo->width;
 	*h = bo->height;
@@ -145,7 +149,8 @@ static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
 	struct visfx_card_bo *bo;
 	int ret;
 
-	if (!vfx->screen.bmap || args->cpp)
+	if (!vfx->screen.bmap || args->cpp ||
+	    (args->kind == VISFX_SURF_SCREEN_B && !vfx->screen_b.bmap))
 		return -ENODEV;
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
@@ -153,14 +158,15 @@ static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
 	bo->base.funcs = &visfx_card_funcs;
 	drm_gem_private_object_init(&vfx->drm, &bo->base,
 				    PAGE_ALIGN((size_t)vfx->max_w * vfx->max_h * vfx->screen_cpp));
-	bo->kind = VISFX_SURF_SCREEN;
+	bo->kind = args->kind;
 	bo->screen = true;
+	bo->screen_b = args->kind == VISFX_SURF_SCREEN_B;
 	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
 	drm_gem_object_put(&bo->base);
 	if (ret)
 		return ret;
 	args->size = bo->base.size;
-	args->bmap = vfx->screen.bmap;
+	args->bmap = bo->screen_b ? vfx->screen_b.bmap : vfx->screen.bmap;
 	args->fmt = vfx->screen.fmt;
 	return 0;
 }
@@ -277,6 +283,32 @@ static int visfx_static_buffers(struct visfx_device *vfx)
 	return 0;
 }
 
+/*
+ * Image buffer B: a full screen image surface whose descriptor goes to the
+ * sixth video descriptor 0x800324 (0 unless double buffering, X's table[5]);
+ * the slot is a candidate from docs/dbuf.md, open until the card test.
+ */
+static int visfx_screen_b_alloc(struct visfx_device *vfx)
+{
+	struct visfx_layout l;
+	int ret;
+
+	if (!visfx_pageflip || !visfx_xinit_wanted() || !vfx->static_surf[VISFX_STATIC_IMAGE].bmap)
+		return 0;
+	ret = visfx_surface_layout(0, 4, vfx->max_w, vfx->max_h, &l);
+	if (!ret)
+		ret = drm_mm_insert_node_generic(&vfx->card_mm, &vfx->screen_b_node, l.size >> 12,
+						 l.align >> 12, 0, DRM_MM_INSERT_HIGH);
+	if (ret) {
+		drm_warn(&vfx->drm, "no card memory for image buffer B: %d\n", ret);
+		return 0;
+	}
+	vfx->screen_b.bmap = visfx_bmap((u64)vfx->screen_b_node.start << 12, &l);
+	vfx->screen_b.fmt = VISFX_FMT_IMAGE;
+	drm_info(&vfx->drm, "image buffer B 0x%08x\n", vfx->screen_b.bmap);
+	return 0;
+}
+
 int visfx_card_mm_init(struct visfx_device *vfx)
 {
 	unsigned int i;
@@ -316,7 +348,7 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 	}
 	for (i = 0; i < VISFX_NUM_STATIC; i++)
 		drm_dbg_driver(&vfx->drm, "static buffer %u: 0x%08x\n", i, vfx->static_surf[i].bmap);
-	return 0;
+	return visfx_screen_b_alloc(vfx);
 }
 
 void visfx_card_mm_fini(struct visfx_device *vfx)
@@ -328,6 +360,8 @@ void visfx_card_mm_fini(struct visfx_device *vfx)
 			drm_mm_remove_node(&vfx->statics[i]);
 	if (drm_mm_node_allocated(&vfx->mm_head))
 		drm_mm_remove_node(&vfx->mm_head);
+	if (drm_mm_node_allocated(&vfx->screen_b_node))
+		drm_mm_remove_node(&vfx->screen_b_node);
 	drm_mm_takedown(&vfx->card_mm);
 }
 
@@ -339,7 +373,7 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	u32 cpp;
 	int ret;
 
-	if (args->kind == VISFX_SURF_SCREEN)
+	if (args->kind == VISFX_SURF_SCREEN || args->kind == VISFX_SURF_SCREEN_B)
 		return visfx_screen_create(vfx, file, args);
 	if (args->kind >= ARRAY_SIZE(visfx_kinds) || args->pad)
 		return -EINVAL;
