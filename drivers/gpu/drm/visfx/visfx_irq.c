@@ -25,13 +25,6 @@ static bool visfx_use_irq;
 module_param_named(irq, visfx_use_irq, bool, 0444);
 MODULE_PARM_DESC(irq, "Retrace interrupt by EIM (default off: vblank timer)");
 
-/* ROM: every write to the sys region is mirrored to 0x6415e0 */
-static void visfx_wr_sys(struct visfx_device *vfx, u32 reg, u32 val)
-{
-	visfx_wr(vfx, reg, val);
-	visfx_wr(vfx, VISFX_SYS_MIRROR, val);
-}
-
 static void visfx_int_update(struct visfx_device *vfx, u32 clear, u32 set)
 {
 	unsigned long flags;

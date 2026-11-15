@@ -12,6 +12,8 @@
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+
+#include <video/sticore.h>
 #include <linux/unaligned.h>
 
 #include <drm/drm_color_mgmt.h>
@@ -28,6 +30,10 @@ MODULE_PARM_DESC(screen_bmap, "Buffer map descriptor of the screen, overrides sc
 static uint visfx_screen_fmt;
 module_param_named(screen_fmt, visfx_screen_fmt, uint, 0444);
 MODULE_PARM_DESC(screen_fmt, "2D format code (command bits 26..24) of the screen buffer (default 0)");
+
+static bool visfx_recover;
+module_param_named(recover, visfx_recover, bool, 0644);
+MODULE_PARM_DESC(recover, "Reset the chip as the ROM's excep_hdlr clr_be does after a fault or hang (default off)");
 
 /* ROM idle wait: 0x80000 polls; ROM flow_ctrl: 0xfffff polls */
 #define VISFX_IDLE_TIMEOUT_US	500000
@@ -49,9 +55,99 @@ int visfx_wait_idle(struct visfx_device *vfx)
 		drm_err(&vfx->drm, "engine %s, status 0x%08x\n",
 			ret ? "busy" : "fault", st);
 		vfx->dead = true;
+		if (visfx_recover && !vfx->resetting)
+			visfx_hw_reset(vfx);
 		return -EIO;
 	}
 	return 0;
+}
+
+/*
+ * ROM helper 0x599c for the geometry / raster clocks: p0, p1, p0 | strobe,
+ * then per 0x2491c0 bits 31..26 an idle wait and three zero stores to
+ * 0xca8000 instead of a lock poll (the store target pattern is inferred).
+ */
+static void visfx_ga_pll(struct visfx_device *vfx, u32 reg, u32 p0, u32 p1)
+{
+	u32 i, n;
+
+	visfx_wr(vfx, reg, p0);
+	mdelay(10);
+	visfx_wr(vfx, reg, p1);
+	mdelay(10);
+	visfx_wr(vfx, reg, p0 | 0x10000);
+	mdelay(10);
+	n = visfx_rd(vfx, VISFX_HW_CONFIG) >> 26;
+	for (i = 0; i < n; i++) {
+		u32 st;
+
+		if (readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_STATUS, st,
+					      !(st & VISFX_STATUS_BUSY), 1, VISFX_IDLE_TIMEOUT_US))
+			return;
+		visfx_wr(vfx, 0xca8000, 0);
+		visfx_wr(vfx, 0xca8000, 0);
+		visfx_wr(vfx, 0xca8000, 0);
+	}
+}
+
+/*
+ * excep_hdlr clr_be: chip reset (ROM 0x5b34: 0x249000 = 0x100 until it
+ * reads back, 0x249080 = 0x30000, enables back without 0x2000, 0xa00818 = 0)
+ * and, if 0x2491c0 bits 15..12 are set, the 0xcb4038 / 0xcb4030 clocks again
+ * from the ROM's PLL config table (user data + 0x34 / + 0x44).
+ */
+static int visfx_hw_reset_once(struct visfx_device *vfx);
+
+int visfx_hw_reset(struct visfx_device *vfx)
+{
+	int ret;
+
+	if (vfx->resetting)
+		return -EBUSY;
+	vfx->resetting = true;
+	ret = visfx_hw_reset_once(vfx);
+	vfx->resetting = false;
+	return ret;
+}
+
+static int visfx_hw_reset_once(struct visfx_device *vfx)
+{
+	const struct sti_rom *raw = vfx->sti->rom ? vfx->sti->rom->raw : NULL;
+	u32 saved, v;
+	int ret;
+
+	drm_warn(&vfx->drm, "chip reset, status 0x%08x\n", visfx_rd(vfx, VISFX_STATUS));
+	saved = visfx_rd(vfx, VISFX_INT_CTRL) & ~(VISFX_INT_PENDING | VISFX_INT_EOI);
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, VISFX_INT_RESET);
+	ret = readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_INT_CTRL, v,
+					v & VISFX_INT_RESET, 1, VISFX_IDLE_TIMEOUT_US);
+	if (ret) {
+		drm_err(&vfx->drm, "chip reset not acknowledged\n");
+		return ret;
+	}
+	visfx_wr_sys(vfx, 0x249080, 0x30000);
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, saved & ~VISFX_INT_BE_ACTIVE);
+	visfx_wr(vfx, VISFX_PIX_OFFSET, 0);
+	if ((visfx_rd(vfx, VISFX_HW_CONFIG) & 0xf000) && raw && raw->user_data_addr) {
+		const u8 *t = (const u8 *)raw + raw->user_data_addr;
+
+		visfx_ga_pll(vfx, 0xcb4038, get_unaligned_be32(t + 0x34),
+			     get_unaligned_be32(t + 0x38));
+		visfx_ga_pll(vfx, 0xcb4030, get_unaligned_be32(t + 0x44),
+			     get_unaligned_be32(t + 0x48));
+	}
+	if (visfx_rd(vfx, VISFX_STATUS) & VISFX_STATUS_FAULT) {
+		drm_err(&vfx->drm, "fault persists after reset\n");
+		return -EIO;
+	}
+	vfx->dead = false;
+	vfx->fifo_free = 0;
+	vfx->fifo_ptr = 0;
+	vfx->stream_pending = false;
+	vfx->ctx_owner = NULL;
+	ret = visfx_hw_init(vfx);
+	drm_info(&vfx->drm, "chip reset %s\n", ret ? "failed" : "done");
+	return ret;
 }
 
 /*

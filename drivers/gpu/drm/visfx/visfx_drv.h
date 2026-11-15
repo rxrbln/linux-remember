@@ -80,6 +80,7 @@ struct visfx_device {
 	/* last client whose state the engine holds, NULL after kernel 2D work */
 	struct drm_file *ctx_owner;
 	bool dead;
+	bool resetting;
 	int irq;
 	spinlock_t irq_lock;
 	u8 video_ctrl;
@@ -127,6 +128,13 @@ static inline void visfx_wr(struct visfx_device *vfx, u32 reg, u32 val)
 	__raw_writel(val, vfx->regs + reg);
 }
 
+/* ROM: every write to the sys region is mirrored to 0x6415e0 */
+static inline void visfx_wr_sys(struct visfx_device *vfx, u32 reg, u32 val)
+{
+	visfx_wr(vfx, reg, val);
+	visfx_wr(vfx, VISFX_SYS_MIRROR, val);
+}
+
 /* 32 bit kernels: two ordered word stores, as X sends the port's edge words */
 static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
 {
@@ -140,6 +148,7 @@ static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
 
 /* visfx_hw.c */
 int visfx_hw_init(struct visfx_device *vfx);
+int visfx_hw_reset(struct visfx_device *vfx);
 int visfx_wait_idle(struct visfx_device *vfx);
 int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n);
 int visfx_screen_surface(struct visfx_device *vfx);

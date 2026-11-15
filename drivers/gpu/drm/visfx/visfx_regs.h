@@ -138,6 +138,8 @@
 /* interrupt block (sys-only region 4, docs/irq-dma.md), bit roles inferred */
 #define VISFX_INT_CTRL		0x249000
 #define  VISFX_INT_GLOBAL	0x40000000
+#define  VISFX_INT_BE_ACTIVE	0x00002000	/* bus error active (FX2/4/6 name) */
+#define  VISFX_INT_RESET	0x00000100
 #define  VISFX_INT_ENABLES	0x77000c00	/* per source enables */
 #define  VISFX_INT_VBLANK_EN	0x04000000
 #define  VISFX_INT_PENDING	0x003fc000	/* per source pending, write 1 to clear */

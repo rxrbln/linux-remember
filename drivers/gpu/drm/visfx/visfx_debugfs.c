@@ -183,6 +183,25 @@ static const struct file_operations visfx_fbwin_fops = {
 	.llseek = default_llseek,
 };
 
+/* visfx_reset: writing anything runs the ROM's chip reset sequence */
+static ssize_t visfx_reset_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct visfx_device *vfx = f->private_data;
+	int ret;
+
+	mutex_lock(&vfx->hw_lock);
+	ret = visfx_hw_reset(vfx);
+	mutex_unlock(&vfx->hw_lock);
+	return ret ?: len;
+}
+
+static const struct file_operations visfx_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = visfx_reset_write,
+	.llseek = noop_llseek,
+};
+
 /* after drm_dev_register: the primary minor's debugfs root exists */
 void visfx_debugfs_init(struct visfx_device *vfx)
 {
@@ -192,6 +211,7 @@ void visfx_debugfs_init(struct visfx_device *vfx)
 		return;
 	debugfs_create_file("visfx_region0", 0400, root, vfx, &visfx_region0_fops);
 	debugfs_create_file("visfx_status", 0400, root, vfx, &visfx_status_fops);
+	debugfs_create_file("visfx_reset", 0200, root, vfx, &visfx_reset_fops);
 	if (!visfx_debug_regs)
 		return;
 	debugfs_create_file("visfx_reg", 0600, root, vfx, &visfx_reg_fops);
