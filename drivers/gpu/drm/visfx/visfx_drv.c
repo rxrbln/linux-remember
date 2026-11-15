@@ -68,6 +68,9 @@ static int visfx_ioctl_getparam(struct drm_device *drm, void *data, struct drm_f
 	case VISFX_PARAM_PAGEFLIP:
 		args->value = !!vfx->screen_b.bmap;
 		break;
+	case VISFX_PARAM_STEREO_BUFFERS:
+		args->value = visfx_stereo_buffers(vfx);
+		break;
 	case VISFX_PARAM_STATIC_BMAP(0) ... VISFX_PARAM_STATIC_BMAP(VISFX_NUM_STATIC - 1):
 		args->value = vfx->static_surf[args->param - VISFX_PARAM_STATIC_BMAP(0)].bmap;
 		break;

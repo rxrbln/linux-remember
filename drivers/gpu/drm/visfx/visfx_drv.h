@@ -52,9 +52,19 @@ struct visfx_timing {
 
 #define VISFX_NUM_STATIC	5
 #define VISFX_CARD_MEM_MAX	(0x8000ULL << 12)
-#define VISFX_STATIC_ATTR	1
-#define VISFX_STATIC_IMAGE	2
-#define VISFX_STATIC_OVERLAY	4
+/* fbm table index (docs/buffer-index-map.md) */
+#define VISFX_STATIC_ATTR	0	/* 0x800244 */
+#define VISFX_STATIC_IMAGE	1	/* 0x800320, image A */
+#define VISFX_STATIC_CLIP	2	/* 0x92113c */
+#define VISFX_STATIC_OVERLAY	3	/* 0x800270 */
+#define VISFX_STATIC_IMAGE_B	4	/* 0x800324, image B */
+
+/* screen object ids: bit 0 = double buffer half, bit 1 = right eye */
+#define VISFX_SCREEN_A		0
+#define VISFX_SCREEN_B		1
+#define VISFX_SCREEN_RIGHT	2
+#define VISFX_SCREEN_RIGHT_B	3
+#define VISFX_NUM_SCREENS	4
 
 struct visfx_device {
 	struct drm_device drm;
@@ -73,8 +83,9 @@ struct visfx_device {
 	unsigned int num_timings;
 	int cur_timing;
 	struct visfx_surface screen;
-	struct visfx_surface screen_b;	/* pageflip=1: image buffer B */
-	struct drm_mm_node screen_b_node;
+	struct visfx_surface screen_b;	/* pageflip=1: image buffer B (fbm 4) */
+	struct visfx_surface right[2];	/* stereo_buffers=1: fbm 5 / 6, right eye A / B */
+	struct drm_mm_node right_node[2];
 	u32 screen_cpp;
 	u32 mon_rec;		/* boot monitor record in STI region 0, 0: none */
 
@@ -97,7 +108,7 @@ struct visfx_device {
 	struct mutex mm_lock;
 	struct drm_mm card_mm;
 	struct drm_mm_node mm_head;
-	/* fbmSetupStaticBuffers 0..4: control, attributes 0x800244, image 0x800320, clip planes 0x92113c, overlay 0x800270 */
+	/* fbmSetupStaticBuffers fbm 0..4: attributes, image A, clip planes, overlay, image B */
 	struct drm_mm_node statics[VISFX_NUM_STATIC];
 	struct visfx_surface static_surf[VISFX_NUM_STATIC];
 	u64 card_mem;
@@ -116,7 +127,7 @@ struct visfx_card_bo {
 	struct visfx_surface surf;
 	u32 kind, width, height;
 	bool screen;		/* VISFX_SURF_SCREEN: vfx->screen, no allocation */
-	bool screen_b;		/* VISFX_SURF_SCREEN_B: vfx->screen_b */
+	u8 screen_id;		/* VISFX_SCREEN_* of a screen object */
 };
 
 #define to_visfx_card_bo(obj)	container_of(obj, struct visfx_card_bo, base)
@@ -193,7 +204,8 @@ int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l
 int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct visfx_layout *l);
 u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
 int visfx_card_mm_init(struct visfx_device *vfx);
-u32 visfx_screen_b_reg(void);
+bool visfx_stereo_buffers(struct visfx_device *vfx);
+const struct visfx_surface *visfx_screen_by_id(struct visfx_device *vfx, unsigned int id);
 void visfx_card_mm_fini(struct visfx_device *vfx);
 struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj);
 const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,

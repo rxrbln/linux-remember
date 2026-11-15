@@ -21,22 +21,11 @@
 
 static bool visfx_pageflip;
 module_param_named(pageflip, visfx_pageflip, bool, 0444);
-MODULE_PARM_DESC(pageflip, "Hardware double buffer: image buffer B, flips by attribute entry 0 (xinit=1; default off)");
+MODULE_PARM_DESC(pageflip, "Hardware double buffer: image A / B (fbm 1 / 4) flip by attribute entry 0 (xinit=1; scanout of B inferred, default off)");
 
-static uint visfx_pageflip_reg = 0x800078;
-module_param_named(pageflip_reg, visfx_pageflip_reg, uint, 0444);
-MODULE_PARM_DESC(pageflip_reg, "Video register of the buffer B descriptor: 0x800078 (default, dbuf.md), 0x80007c or 0x800324 (stereo.md); conflicting RE, card test");
-
-u32 visfx_screen_b_reg(void)
-{
-	switch (visfx_pageflip_reg) {
-	case 0x80007c:
-	case 0x800324:
-		return visfx_pageflip_reg;
-	default:
-		return 0x800078;
-	}
-}
+static bool visfx_stereo_bufs;
+module_param_named(stereo_buffers, visfx_stereo_bufs, bool, 0444);
+MODULE_PARM_DESC(stereo_buffers, "Right eye image buffers fbm 5 / 6 in 0x800078 / 0x80007c (xinit=1; inferred, default off)");
 
 static uint visfx_card_mem_kb;
 module_param_named(card_mem_kb, visfx_card_mem_kb, uint, 0444);
@@ -150,7 +139,7 @@ const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,
 	if (bo->screen) {
 		*w = vfx->width;
 		*h = vfx->height;
-		return bo->screen_b ? &vfx->screen_b : &vfx->screen;
+		return visfx_screen_by_id(vfx, bo->screen_id);
 	}
 	*w = bo->width;
 	*h = bo->height;
@@ -164,8 +153,15 @@ static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
 	struct visfx_card_bo *bo;
 	int ret;
 
-	if (!vfx->screen.bmap || args->cpp ||
-	    (args->kind == VISFX_SURF_SCREEN_B && !vfx->screen_b.bmap))
+	static const u8 kind_id[] = {
+		[VISFX_SURF_SCREEN] = VISFX_SCREEN_A,
+		[VISFX_SURF_SCREEN_B] = VISFX_SCREEN_B,
+		[VISFX_SURF_SCREEN_RIGHT] = VISFX_SCREEN_RIGHT,
+		[VISFX_SURF_SCREEN_RIGHT_B] = VISFX_SCREEN_RIGHT_B,
+	};
+	u8 id = kind_id[args->kind];
+
+	if (!vfx->screen.bmap || args->cpp || !visfx_screen_by_id(vfx, id)->bmap)
 		return -ENODEV;
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
@@ -175,13 +171,13 @@ static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
 				    PAGE_ALIGN((size_t)vfx->max_w * vfx->max_h * vfx->screen_cpp));
 	bo->kind = args->kind;
 	bo->screen = true;
-	bo->screen_b = args->kind == VISFX_SURF_SCREEN_B;
+	bo->screen_id = id;
 	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
 	drm_gem_object_put(&bo->base);
 	if (ret)
 		return ret;
 	args->size = bo->base.size;
-	args->bmap = bo->screen_b ? vfx->screen_b.bmap : vfx->screen.bmap;
+	args->bmap = visfx_screen_by_id(vfx, id)->bmap;
 	args->fmt = vfx->screen.fmt;
 	return 0;
 }
@@ -298,30 +294,55 @@ static int visfx_static_buffers(struct visfx_device *vfx)
 	return 0;
 }
 
+bool visfx_stereo_buffers(struct visfx_device *vfx)
+{
+	return vfx->right[0].bmap && vfx->right[1].bmap;
+}
+
+const struct visfx_surface *visfx_screen_by_id(struct visfx_device *vfx, unsigned int id)
+{
+	switch (id) {
+	case VISFX_SCREEN_B:
+		return &vfx->screen_b;
+	case VISFX_SCREEN_RIGHT:
+		return &vfx->right[0];
+	case VISFX_SCREEN_RIGHT_B:
+		return &vfx->right[1];
+	default:
+		return &vfx->screen;
+	}
+}
+
 /*
- * Image buffer B (docs/dbuf.md): legoRegisterWindow allocates a full screen
- * 32 bpp type 0 surface once and writes its descriptor to 0x800078 by op 3
- * (a second one to 0x80007c, role open); scanout of it for double buffer
- * bit 1 is inferred.
+ * The X layout's image B is fbm 4 (0x800324); the right eye buffers are the
+ * full screen 32 bpp type 0 surfaces legoRegisterWindow allocates as fbm 5 / 6
+ * (0x800078 / 0x80007c).  That these registers feed scanout is inferred.
  */
-static int visfx_screen_b_alloc(struct visfx_device *vfx)
+static int visfx_flip_buffers(struct visfx_device *vfx)
 {
 	struct visfx_layout l;
+	unsigned int i;
 	int ret;
 
-	if (!visfx_pageflip || !visfx_xinit_wanted() || !vfx->static_surf[VISFX_STATIC_IMAGE].bmap)
+	if (!visfx_xinit_wanted() || !vfx->static_surf[VISFX_STATIC_IMAGE_B].bmap)
+		return 0;
+	if (visfx_pageflip)
+		vfx->screen_b = vfx->static_surf[VISFX_STATIC_IMAGE_B];
+	if (!visfx_stereo_bufs)
 		return 0;
 	ret = visfx_surface_layout(0, 4, vfx->max_w, vfx->max_h, &l);
-	if (!ret)
-		ret = drm_mm_insert_node_generic(&vfx->card_mm, &vfx->screen_b_node, l.size >> 12,
+	for (i = 0; !ret && i < 2; i++) {
+		ret = drm_mm_insert_node_generic(&vfx->card_mm, &vfx->right_node[i], l.size >> 12,
 						 l.align >> 12, 0, DRM_MM_INSERT_HIGH);
-	if (ret) {
-		drm_warn(&vfx->drm, "no card memory for image buffer B: %d\n", ret);
-		return 0;
+		if (!ret) {
+			vfx->right[i].bmap = visfx_bmap((u64)vfx->right_node[i].start << 12, &l);
+			vfx->right[i].fmt = VISFX_FMT_IMAGE;
+		}
 	}
-	vfx->screen_b.bmap = visfx_bmap((u64)vfx->screen_b_node.start << 12, &l);
-	vfx->screen_b.fmt = VISFX_FMT_IMAGE;
-	drm_info(&vfx->drm, "image buffer B 0x%08x\n", vfx->screen_b.bmap);
+	if (ret) {
+		drm_warn(&vfx->drm, "no card memory for the right eye buffers: %d\n", ret);
+		vfx->right[0].bmap = vfx->right[1].bmap = 0;
+	}
 	return 0;
 }
 
@@ -364,7 +385,7 @@ int visfx_card_mm_init(struct visfx_device *vfx)
 	}
 	for (i = 0; i < VISFX_NUM_STATIC; i++)
 		drm_dbg_driver(&vfx->drm, "static buffer %u: 0x%08x\n", i, vfx->static_surf[i].bmap);
-	return visfx_screen_b_alloc(vfx);
+	return visfx_flip_buffers(vfx);
 }
 
 void visfx_card_mm_fini(struct visfx_device *vfx)
@@ -376,8 +397,9 @@ void visfx_card_mm_fini(struct visfx_device *vfx)
 			drm_mm_remove_node(&vfx->statics[i]);
 	if (drm_mm_node_allocated(&vfx->mm_head))
 		drm_mm_remove_node(&vfx->mm_head);
-	if (drm_mm_node_allocated(&vfx->screen_b_node))
-		drm_mm_remove_node(&vfx->screen_b_node);
+	for (i = 0; i < 2; i++)
+		if (drm_mm_node_allocated(&vfx->right_node[i]))
+			drm_mm_remove_node(&vfx->right_node[i]);
 	drm_mm_takedown(&vfx->card_mm);
 }
 
@@ -389,7 +411,8 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	u32 cpp;
 	int ret;
 
-	if (args->kind == VISFX_SURF_SCREEN || args->kind == VISFX_SURF_SCREEN_B)
+	if (args->kind == VISFX_SURF_SCREEN || args->kind == VISFX_SURF_SCREEN_B ||
+	    args->kind == VISFX_SURF_SCREEN_RIGHT || args->kind == VISFX_SURF_SCREEN_RIGHT_B)
 		return visfx_screen_create(vfx, file, args);
 	if (args->kind >= ARRAY_SIZE(visfx_kinds) || args->pad)
 		return -EINVAL;

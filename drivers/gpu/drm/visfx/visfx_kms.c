@@ -100,7 +100,8 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 		if (vfx->screen_b.bmap) {
 			mutex_lock(&vfx->hw_lock);
 			if (!visfx_direct_begin(vfx) && !visfx_fifo_reserve(vfx, 1))
-				visfx_wr(vfx, VISFX_ATTR_DBUF, visfx_card_bo(fb->obj[0])->screen_b);
+				visfx_wr(vfx, VISFX_ATTR_DBUF,
+					 visfx_card_bo(fb->obj[0])->screen_id & VISFX_SCREEN_B);
 			mutex_unlock(&vfx->hw_lock);
 		}
 		return;

@@ -44,6 +44,7 @@ extern "C" {
 #define VISFX_PARAM_SCREEN_FMT		0x07	/* and 2D format code */
 #define VISFX_PARAM_XINIT		0x08	/* 1: the X server's 32 bpp layout (xinit=1) */
 #define VISFX_PARAM_PAGEFLIP		0x09	/* 1: screen objects A / B flip on the primary plane */
+#define VISFX_PARAM_STEREO_BUFFERS	0x0a	/* 1: right eye screen objects exist */
 /* descriptor of the X server's static buffer i = 0..4 (0 when not placed) */
 #define VISFX_PARAM_STATIC_BMAP(i)	(0x10 + (i))
 
@@ -67,6 +68,9 @@ struct drm_visfx_getparam {
 #define VISFX_SURF_SCREEN		0x4
 /* image buffer B of the hardware double buffer (pageflip=1), like the screen */
 #define VISFX_SURF_SCREEN_B		0x6
+/* right eye image buffers A / B (stereo_buffers=1, docs/buffer-index-map.md) */
+#define VISFX_SURF_SCREEN_RIGHT		0x7
+#define VISFX_SURF_SCREEN_RIGHT_B	0x8
 /* one 3D texture level of depth slices, cpp 1 / 2 / 4, two slices per band */
 #define VISFX_SURF_TEXTURE3D		0x5
 

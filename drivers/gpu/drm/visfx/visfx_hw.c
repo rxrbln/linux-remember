@@ -181,7 +181,7 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 
 static int visfx_screen_buf = -1;
 module_param_named(screen_buf, visfx_screen_buf, int, 0444);
-MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 the screen is drawn to (default: 2 with xinit=1, else the ROM's console surface)");
+MODULE_PARM_DESC(screen_buf, "fbm buffer 0..4 the screen is drawn to (default: 1, image A, with xinit=1, else the ROM's console surface)");
 
 static bool visfx_xinit;
 module_param_named(xinit, visfx_xinit, bool, 0444);
@@ -241,8 +241,8 @@ static u32 visfx_console_bmap(struct visfx_device *vfx)
 
 /*
  * The screen: the ROM's console surface (8 bpp) as long as the video buffer
- * registers are the ROM's, static buffer 2 (the X server's 32 bpp image,
- * 0x800320) with xinit=1.  2D format 0 is inferred for both.
+ * registers are the ROM's, fbm 1 (the X server's 32 bpp image A, 0x800320)
+ * with xinit=1.  2D format 0 is inferred for both.
  */
 int visfx_screen_surface(struct visfx_device *vfx)
 {
@@ -315,21 +315,21 @@ static int visfx_init_misc(struct visfx_device *vfx)
 {
 	int ret;
 
-	ret = visfx_sti_reg_write(vfx, 0x800244, vfx->static_surf[1].bmap) ?:
-	      visfx_sti_reg_write(vfx, 0x800320, vfx->static_surf[2].bmap);
+	ret = visfx_sti_reg_write(vfx, 0x800244, vfx->static_surf[VISFX_STATIC_ATTR].bmap) ?:
+	      visfx_sti_reg_write(vfx, 0x800320, vfx->static_surf[VISFX_STATIC_IMAGE].bmap);
 	if (ret)
 		return ret;
-	visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
-	ret = visfx_sti_reg_write(vfx, 0x800270, vfx->static_surf[4].bmap) ?:
-	      visfx_sti_reg_write(vfx, 0x800324, visfx_screen_b_reg() == 0x800324 ?
-				  vfx->screen_b.bmap : 0) ?:
+	visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[VISFX_STATIC_CLIP].bmap);
+	ret = visfx_sti_reg_write(vfx, 0x800270, vfx->static_surf[VISFX_STATIC_OVERLAY].bmap) ?:
+	      visfx_sti_reg_write(vfx, 0x800324, vfx->static_surf[VISFX_STATIC_IMAGE_B].bmap) ?:
 	      visfx_sti_reg_write(vfx, 0x800240, 0x81030002) ?:
 	      visfx_sti_reg_write(vfx, 0x800268, 0);
 	if (ret)
 		return ret;
-	/* legoRegisterWindow: image buffer B descriptor through op 3 (docs/dbuf.md) */
-	if (vfx->screen_b.bmap) {
-		ret = visfx_sti_reg_write(vfx, visfx_screen_b_reg(), vfx->screen_b.bmap);
+	/* legoRegisterWindow: right eye fbm 5 / 6 through op 3 */
+	if (visfx_stereo_buffers(vfx)) {
+		ret = visfx_sti_reg_write(vfx, 0x800078, vfx->right[0].bmap) ?:
+		      visfx_sti_reg_write(vfx, 0x80007c, vfx->right[1].bmap);
 		if (ret)
 			return ret;
 	}
@@ -418,7 +418,7 @@ int visfx_hw_init(struct visfx_device *vfx)
 	visfx_wr(vfx, 0x8e5800, 0);
 	visfx_wr(vfx, VISFX_FASTCLEAR_MODE, 0);
 	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap)
-		visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
+		visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[VISFX_STATIC_CLIP].bmap);
 	visfx_wr(vfx, 0x9211cc, 0);
 
 	if (visfx_xinit && vfx->static_surf[VISFX_STATIC_IMAGE].bmap) {
