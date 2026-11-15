@@ -105,7 +105,8 @@ static void visfx_card_free(struct drm_gem_object *obj)
 	struct visfx_device *vfx = to_visfx(obj->dev);
 
 	mutex_lock(&vfx->mm_lock);
-	drm_mm_remove_node(&bo->node);
+	if (drm_mm_node_allocated(&bo->node))
+		drm_mm_remove_node(&bo->node);
 	mutex_unlock(&vfx->mm_lock);
 	drm_gem_object_release(obj);
 	kfree(bo);
@@ -118,6 +119,46 @@ static const struct drm_gem_object_funcs visfx_card_funcs = {
 struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj)
 {
 	return obj->funcs == &visfx_card_funcs ? to_visfx_card_bo(obj) : NULL;
+}
+
+const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,
+					     const struct visfx_card_bo *bo, u32 *w, u32 *h)
+{
+	if (bo->screen) {
+		*w = vfx->width;
+		*h = vfx->height;
+		return &vfx->screen;
+	}
+	*w = bo->width;
+	*h = bo->height;
+	return &bo->surf;
+}
+
+/* the visible screen as a GEM object, for X drawing on the card */
+static int visfx_screen_create(struct visfx_device *vfx, struct drm_file *file,
+			       struct drm_visfx_gem_create *args)
+{
+	struct visfx_card_bo *bo;
+	int ret;
+
+	if (!vfx->screen.bmap || args->cpp)
+		return -ENODEV;
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo)
+		return -ENOMEM;
+	bo->base.funcs = &visfx_card_funcs;
+	drm_gem_private_object_init(&vfx->drm, &bo->base,
+				    PAGE_ALIGN((size_t)vfx->max_w * vfx->max_h * vfx->screen_cpp));
+	bo->kind = VISFX_SURF_SCREEN;
+	bo->screen = true;
+	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
+	drm_gem_object_put(&bo->base);
+	if (ret)
+		return ret;
+	args->size = bo->base.size;
+	args->bmap = vfx->screen.bmap;
+	args->fmt = vfx->screen.fmt;
+	return 0;
 }
 
 /*
@@ -273,6 +314,8 @@ static int visfx_card_create(struct visfx_device *vfx, struct drm_file *file,
 	u32 cpp;
 	int ret;
 
+	if (args->kind == VISFX_SURF_SCREEN)
+		return visfx_screen_create(vfx, file, args);
 	if (args->kind >= ARRAY_SIZE(visfx_kinds))
 		return -EINVAL;
 	cpp = visfx_kinds[args->kind].cpp ?: args->cpp;
@@ -357,8 +400,15 @@ int visfx_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *fi
 	bo = visfx_card_bo(obj);
 	args->domain = bo ? VISFX_GEM_CARD : VISFX_GEM_SYSTEM;
 	args->size = obj->size;
-	args->bmap = bo ? bo->surf.bmap : 0;
-	args->fmt = bo ? bo->surf.fmt : 0;
+	args->bmap = 0;
+	args->fmt = 0;
+	if (bo) {
+		u32 w, h;
+		const struct visfx_surface *surf = visfx_bo_surface(to_visfx(drm), bo, &w, &h);
+
+		args->bmap = surf->bmap;
+		args->fmt = surf->fmt;
+	}
 	drm_gem_object_put(obj);
 	return 0;
 }

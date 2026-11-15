@@ -117,33 +117,64 @@ static int visfx_stream_finish(struct visfx_device *vfx)
 int visfx_direct_begin(struct visfx_device *vfx)
 {
 	lockdep_assert_held(&vfx->hw_lock);
+	vfx->ctx_owner = NULL;
 	return visfx_stream_finish(vfx);
+}
+
+void visfx_ctx_forget(struct visfx_device *vfx, struct drm_file *file)
+{
+	mutex_lock(&vfx->hw_lock);
+	if (vfx->ctx_owner == file)
+		vfx->ctx_owner = NULL;
+	mutex_unlock(&vfx->hw_lock);
+}
+
+static u32 *visfx_copy_stream(u64 ptr, u32 ndw)
+{
+	u32 *w = kvmalloc_array(ndw, sizeof(*w), GFP_KERNEL);
+
+	if (!w)
+		return ERR_PTR(-ENOMEM);
+	if (copy_from_user(w, u64_to_user_ptr(ptr), ndw * sizeof(*w))) {
+		kvfree(w);
+		return ERR_PTR(-EFAULT);
+	}
+	if (visfx_validate(w, ndw)) {
+		kvfree(w);
+		return ERR_PTR(-EINVAL);
+	}
+	return w;
 }
 
 int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct visfx_device *vfx = to_visfx(drm);
 	struct drm_visfx_submit *args = data;
-	u32 *w;
-	int ret;
+	u32 *w, *r = NULL;
+	int ret = 0;
 
-	if (!args->ndw || args->ndw > VISFX_MAX_SUBMIT_DW || (args->flags & ~VISFX_SUBMIT_FLUSH))
+	if (!args->ndw || args->ndw > VISFX_MAX_SUBMIT_DW || (args->flags & ~VISFX_SUBMIT_FLUSH) ||
+	    args->restore_ndw > VISFX_MAX_SUBMIT_DW || args->pad)
 		return -EINVAL;
-	w = kvmalloc_array(args->ndw, sizeof(*w), GFP_KERNEL);
-	if (!w)
-		return -ENOMEM;
-	if (copy_from_user(w, u64_to_user_ptr(args->words), args->ndw * sizeof(*w))) {
-		ret = -EFAULT;
-		goto out;
+	w = visfx_copy_stream(args->words, args->ndw);
+	if (IS_ERR(w))
+		return PTR_ERR(w);
+	if (args->restore_ndw) {
+		r = visfx_copy_stream(args->restore, args->restore_ndw);
+		if (IS_ERR(r)) {
+			kvfree(w);
+			return PTR_ERR(r);
+		}
 	}
-	ret = visfx_validate(w, args->ndw);
-	if (ret)
-		goto out;
 
 	mutex_lock(&vfx->hw_lock);
-	ret = visfx_fifo_write(vfx, w, args->ndw);
+	if (r && vfx->ctx_owner != file)
+		ret = visfx_fifo_write(vfx, r, args->restore_ndw);
+	if (!ret)
+		ret = visfx_fifo_write(vfx, w, args->ndw);
+	vfx->ctx_owner = ret ? NULL : file;
 	mutex_unlock(&vfx->hw_lock);
-out:
+	kvfree(r);
 	kvfree(w);
 	return ret;
 }
@@ -235,9 +266,7 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 		bo = visfx_card_bo(card);
 		if (!bo)
 			goto put_card;
-		surf = &bo->surf;
-		sw = bo->width;
-		sh = bo->height;
+		surf = visfx_bo_surface(vfx, bo, &sw, &sh);
 	}
 	if ((u32)args->x + args->width > sw || (u32)args->y + args->height > sh)
 		goto put_card;

@@ -44,15 +44,42 @@ static const u32 visfx_formats8[] = {
 
 /* ---- primary plane */
 
+static bool visfx_fb_is_screen(struct drm_framebuffer *fb)
+{
+	struct visfx_card_bo *bo = fb ? visfx_card_bo(fb->obj[0]) : NULL;
+
+	return bo && bo->screen;
+}
+
 static int visfx_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *cs = NULL;
 
+	int ret;
+
 	if (ps->crtc)
 		cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
-	return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
-						   DRM_PLANE_NO_SCALING, false, false);
+	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING, false, false);
+	if (ret || !ps->visible || !visfx_fb_is_screen(ps->fb))
+		return ret;
+	if (ps->src.x1 || ps->src.y1 || ps->crtc_x || ps->crtc_y || ps->fb->offsets[0])
+		return -EINVAL;
+	return 0;
+}
+
+static int visfx_begin_fb_access(struct drm_plane *plane, struct drm_plane_state *ps)
+{
+	if (visfx_fb_is_screen(ps->fb))
+		return 0;
+	return drm_gem_begin_shadow_fb_access(plane, ps);
+}
+
+static void visfx_end_fb_access(struct drm_plane *plane, struct drm_plane_state *ps)
+{
+	if (!visfx_fb_is_screen(ps->fb))
+		drm_gem_end_shadow_fb_access(plane, ps);
 }
 
 static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
@@ -66,7 +93,8 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	struct drm_rect clip;
 	int dx, dy;
 
-	if (!fb || !ps->visible || !vfx->screen.bmap)
+	/* the screen object is the visible surface: X drew it on the card */
+	if (!fb || !ps->visible || !vfx->screen.bmap || visfx_fb_is_screen(fb))
 		return;
 	dx = ps->crtc_x - (ps->src.x1 >> 16);
 	dy = ps->crtc_y - (ps->src.y1 >> 16);
@@ -93,7 +121,8 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 }
 
 static const struct drm_plane_helper_funcs visfx_plane_helper_funcs = {
-	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
+	.begin_fb_access = visfx_begin_fb_access,
+	.end_fb_access = visfx_end_fb_access,
 	.atomic_check = visfx_plane_atomic_check,
 	.atomic_update = visfx_plane_atomic_update,
 };

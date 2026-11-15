@@ -75,11 +75,17 @@ static const struct drm_ioctl_desc visfx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VISFX_XFER, visfx_ioctl_xfer, DRM_AUTH),
 };
 
+static void visfx_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	visfx_ctx_forget(to_visfx(drm), file);
+}
+
 DEFINE_DRM_GEM_FOPS(visfx_fops);
 
 static const struct drm_driver visfx_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &visfx_fops,
+	.postclose = visfx_postclose,
 	.ioctls = visfx_ioctls,
 	.num_ioctls = ARRAY_SIZE(visfx_ioctls),
 	.gem_create_object = visfx_gem_create_object,

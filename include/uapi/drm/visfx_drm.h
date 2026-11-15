@@ -57,6 +57,8 @@ struct drm_visfx_getparam {
 #define VISFX_SURF_OVERLAY		0x1	/* 8 bpp */
 #define VISFX_SURF_DEPTH		0x2	/* Z / stencil */
 #define VISFX_SURF_TEXTURE		0x3	/* one 2D texture level, cpp 1 / 2 / 4 */
+/* the visible screen surface itself (no allocation, follows mode changes) */
+#define VISFX_SURF_SCREEN		0x4
 
 struct drm_visfx_gem_create {
 	__u32 domain;		/* VISFX_GEM_* */
@@ -81,11 +83,17 @@ struct drm_visfx_gem_info {
 /*
  * DRM_VISFX_SUBMIT: ndw words of packets; an invalid header or register
  * range fails the whole submission with -EINVAL before anything is written.
+ * The engine state is shared: when another client (or the kernel's own 2D
+ * work) used the card since this client's last submission, the kernel
+ * writes the restore stream (the client's full state, same grammar) first.
  */
 struct drm_visfx_submit {
 	__u64 words;		/* user pointer to __u32[ndw] */
 	__u32 ndw;
 	__u32 flags;		/* VISFX_SUBMIT_* */
+	__u64 restore;		/* user pointer to __u32[restore_ndw], may be 0 */
+	__u32 restore_ndw;
+	__u32 pad;
 };
 
 /* every submission is committed (0xe43038); kept for compatibility */

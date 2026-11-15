@@ -77,6 +77,8 @@ struct visfx_device {
 	u32 fifo_free;
 	u32 fifo_ptr;
 	bool stream_pending;
+	/* last client whose state the engine holds, NULL after kernel 2D work */
+	struct drm_file *ctx_owner;
 	bool dead;
 	int irq;
 	spinlock_t irq_lock;
@@ -105,6 +107,7 @@ struct visfx_card_bo {
 	struct drm_mm_node node;
 	struct visfx_surface surf;
 	u32 kind, width, height;
+	bool screen;		/* VISFX_SURF_SCREEN: vfx->screen, no allocation */
 };
 
 #define to_visfx_card_bo(obj)	container_of(obj, struct visfx_card_bo, base)
@@ -170,11 +173,14 @@ u32 visfx_bmap(u64 offset, const struct visfx_layout *l);
 int visfx_card_mm_init(struct visfx_device *vfx);
 void visfx_card_mm_fini(struct visfx_device *vfx);
 struct visfx_card_bo *visfx_card_bo(struct drm_gem_object *obj);
+const struct visfx_surface *visfx_bo_surface(struct visfx_device *vfx,
+					     const struct visfx_card_bo *bo, u32 *w, u32 *h);
 int visfx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_gem_info(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* visfx_submit.c */
 int visfx_direct_begin(struct visfx_device *vfx);
+void visfx_ctx_forget(struct visfx_device *vfx, struct drm_file *file);
 int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
