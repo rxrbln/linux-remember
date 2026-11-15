@@ -59,7 +59,7 @@ struct drm_visfx_getparam {
 #define VISFX_SURF_TEXTURE		0x3	/* one 2D texture level, cpp 1 / 2 / 4 */
 /* the visible screen surface itself (no allocation, follows mode changes) */
 #define VISFX_SURF_SCREEN		0x4
-/* one 3D texture level of depth slices, cpp 1 / 2 / 4 (layout inferred) */
+/* one 3D texture level of depth slices, cpp 1 / 2 / 4, two slices per band */
 #define VISFX_SURF_TEXTURE3D		0x5
 
 struct drm_visfx_gem_create {

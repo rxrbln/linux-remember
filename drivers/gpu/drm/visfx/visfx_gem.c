@@ -167,7 +167,7 @@ int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct vis
 {
 	static const u8 type_fmt[8] = { 0, 0, 1, 4, 5, 6, 5, 0 };
 	u32 down = DIV_ROUND_UP(h, 32);
-	/* fbmComputeSurfaceSize d = (req+0x14 + 2) / 2, req+0x14 read as depth - 1 */
+	/* fbmInt_allocateTextureSurface: d = (depth + 1) >> 1 bands of two slices */
 	u32 d3 = (depth + 1) / 2;
 
 	if (!w || !h || w > 0x8000 || h > 0x8000 || (cpp != 1 && cpp != 2 && cpp != 4))
@@ -186,7 +186,7 @@ int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct vis
 		l->n = DIV_ROUND_UP(w * cpp, 64);
 		break;
 	case 5:
-		/* as type 4 at 2w x d * roundup32(h): two slices per band (inferred) */
+		/* as type 4 at 2w x d * roundup32(h): two slices side by side per band */
 		down = d3 * DIV_ROUND_UP(round_up(h, 32), 32);
 		l->n = DIV_ROUND_UP(2 * w * cpp, 64);
 		break;
