@@ -108,6 +108,9 @@ static void visfx_overlay_update(struct drm_plane *plane, struct drm_atomic_comm
 		visfx_overlay_clear(vfx, &old->dst);
 	if (!fb || !ps->visible)
 		goto out;
+	visfx_shmem_sync(fb->obj[0], sps->data[0].vaddr,
+			 fb->offsets[0] + (ps->src.y1 >> 16) * fb->pitches[0],
+			 drm_rect_height(&ps->dst) * fb->pitches[0]);
 	src = (const u8 *)sps->data[0].vaddr + fb->offsets[0] +
 	      (ps->src.y1 >> 16) * fb->pitches[0] + (ps->src.x1 >> 16);
 	if (visfx_upload_rect(vfx, &ov, ps->dst.x1, ps->dst.y1, drm_rect_width(&ps->dst),

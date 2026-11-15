@@ -305,6 +305,7 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	u32 sw = vfx->width, sh = vfx->height;
 	u32 dir = args->direction & ~VISFX_XFER_RAW;
 	u64 need;
+	size_t span;
 	int ret;
 
 	if (!vfx->screen.bmap)
@@ -349,6 +350,8 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 	if (ret)
 		goto put_card;
 
+	span = need - args->host_offset;
+	visfx_shmem_sync(host, map.vaddr, args->host_offset, span);
 	mutex_lock(&vfx->hw_lock);
 	ret = visfx_direct_begin(vfx);
 	if (!ret) {
@@ -367,6 +370,8 @@ int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file)
 						  args->height, p, args->host_pitch);
 	}
 	mutex_unlock(&vfx->hw_lock);
+	if (dir == VISFX_XFER_TO_HOST)
+		visfx_shmem_sync(host, map.vaddr, args->host_offset, span);
 	drm_gem_vunmap(host, &map);
 put_card:
 	if (card)

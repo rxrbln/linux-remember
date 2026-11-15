@@ -90,7 +90,7 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	struct drm_shadow_plane_state *sps = to_drm_shadow_plane_state(ps);
 	struct drm_framebuffer *fb = ps->fb;
 	struct drm_atomic_helper_damage_iter iter;
-	struct drm_rect clip;
+	struct drm_rect clip, all;
 	int dx, dy;
 
 	if (!fb || !ps->visible || !vfx->screen.bmap)
@@ -108,6 +108,11 @@ static void visfx_plane_atomic_update(struct drm_plane *plane, struct drm_atomic
 	}
 	dx = ps->crtc_x - (ps->src.x1 >> 16);
 	dy = ps->crtc_y - (ps->src.y1 >> 16);
+	if (!drm_atomic_helper_damage_merged(old, ps, &all))
+		return;
+	visfx_shmem_sync(fb->obj[0], sps->data[0].vaddr,
+			 fb->offsets[0] + all.y1 * fb->pitches[0],
+			 drm_rect_height(&all) * fb->pitches[0]);
 
 	mutex_lock(&vfx->hw_lock);
 	if (visfx_direct_begin(vfx)) {

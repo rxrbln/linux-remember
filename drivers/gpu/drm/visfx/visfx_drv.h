@@ -205,6 +205,7 @@ void visfx_load_lut(struct visfx_device *vfx, unsigned int lut,
 
 /* visfx_gem.c */
 struct drm_gem_object *visfx_gem_create_object(struct drm_device *drm, size_t size);
+void visfx_shmem_sync(struct drm_gem_object *obj, void *vaddr, size_t off, size_t len);
 int visfx_dumb_create(struct drm_file *file, struct drm_device *drm,
 		      struct drm_mode_create_dumb *args);
 int visfx_surface_layout(u32 type, u32 cpp, u32 w, u32 h, struct visfx_layout *l);

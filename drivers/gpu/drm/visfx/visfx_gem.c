@@ -5,8 +5,12 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
+#include <linux/fs.h>
+#include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 
 #include <asm/cacheflush.h>
 
@@ -33,9 +37,11 @@ MODULE_PARM_DESC(card_mem_kb, "Card memory in KB (default 0: (0x2491a0 & 0x1f) <
 
 /*
  * PA-RISC caches alias between the user mapping and the kernel's vmap of a
- * shmem page: SYSTEM objects (dumb buffers, transfer staging) are mapped
- * uncached on both sides, their pages pinned at creation and the cached
- * kernel linear map lines (page zeroing) flushed before any mapping exists.
+ * shmem page, and PA 2.0 has no uncached RAM (only PA-7x00LC, asm/dma-mapping.h):
+ * SYSTEM objects are cached everywhere, pinned at creation with the kernel
+ * linear map lines (page zeroing) flushed, user mappings go through the shmem
+ * file so flush_dcache_folio() reaches them, and visfx_shmem_sync() runs
+ * around every kernel access.
  */
 static void visfx_shmem_free(struct drm_gem_object *obj)
 {
@@ -46,6 +52,31 @@ static void visfx_shmem_free(struct drm_gem_object *obj)
 	drm_gem_shmem_object_free(obj);
 }
 
+/* the shmem file's own mapping, in its rmap tree (drm_gem_mmap_obj's reference dropped) */
+static int visfx_shmem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	int ret;
+
+	if (drm_gem_is_imported(obj) || !obj->filp)
+		return drm_gem_shmem_object_mmap(obj, vma);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	if (vma_is_cow_mapping(vma))
+#else
+	if (is_cow_mapping(vma->vm_flags))
+#endif
+		return -EINVAL;
+	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+	vma->vm_private_data = NULL;
+	vma->vm_ops = NULL;
+	ret = vfs_mmap(obj->filp, vma);
+	if (ret)
+		return ret;
+	vma_set_file(vma, obj->filp);
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	drm_gem_object_put(obj);
+	return 0;
+}
+
 static const struct drm_gem_object_funcs visfx_shmem_funcs = {
 	.free = visfx_shmem_free,
 	.print_info = drm_gem_shmem_object_print_info,
@@ -54,7 +85,7 @@ static const struct drm_gem_object_funcs visfx_shmem_funcs = {
 	.get_sg_table = drm_gem_shmem_object_get_sg_table,
 	.vmap = drm_gem_shmem_object_vmap,
 	.vunmap = drm_gem_shmem_object_vunmap,
-	.mmap = drm_gem_shmem_object_mmap,
+	.mmap = visfx_shmem_mmap,
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
 
@@ -64,7 +95,6 @@ struct drm_gem_object *visfx_gem_create_object(struct drm_device *drm, size_t si
 
 	if (!shmem)
 		return ERR_PTR(-ENOMEM);
-	shmem->map_wc = true;
 	shmem->base.funcs = &visfx_shmem_funcs;
 	return &shmem->base;
 }
@@ -83,6 +113,27 @@ static int visfx_shmem_prepare(struct drm_gem_shmem_object *shmem)
 		}
 	}
 	return ret;
+}
+
+/*
+ * Kernel access to bytes [off, off + len) of a SYSTEM object through vaddr
+ * (its vmap): write back and drop the user and kernel lines of those pages,
+ * before the kernel reads them and again after it wrote them.
+ */
+void visfx_shmem_sync(struct drm_gem_object *obj, void *vaddr, size_t off, size_t len)
+{
+	struct drm_gem_shmem_object *shmem;
+	size_t i;
+
+	if (!len)
+		return;
+	shmem = obj->funcs == &visfx_shmem_funcs ? to_drm_gem_shmem_obj(obj) : NULL;
+	if (shmem && shmem->pages) {
+		for (i = off >> PAGE_SHIFT; i <= (off + len - 1) >> PAGE_SHIFT &&
+		     i < obj->size >> PAGE_SHIFT; i++)
+			flush_dcache_folio(page_folio(shmem->pages[i]));
+	}
+	flush_kernel_vmap_range(vaddr + off, len);
 }
 
 int visfx_dumb_create(struct drm_file *file, struct drm_device *drm,

@@ -148,9 +148,12 @@ static void visfx_cursor_atomic_update(struct drm_plane *plane, struct drm_atomi
 		if (!visfx_fifo_reserve(vfx, 1))
 			visfx_wr(vfx, VISFX_CURSOR_POS, 0);
 	} else {
-		if (ps->fb != old->fb || ps->fb_damage_clips)
+		if (ps->fb != old->fb || ps->fb_damage_clips) {
+			visfx_shmem_sync(ps->fb->obj[0], sps->data[0].vaddr, ps->fb->offsets[0],
+					 ps->fb->height * ps->fb->pitches[0]);
 			visfx_cursor_load(vfx, (const u8 *)sps->data[0].vaddr + ps->fb->offsets[0],
 					  ps->fb->pitches[0]);
+		}
 		if (!visfx_fifo_reserve(vfx, 1))
 			visfx_wr(vfx, VISFX_CURSOR_POS, visfx_cursor_pos(ps->crtc_x, ps->crtc_y));
 	}
