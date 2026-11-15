@@ -298,17 +298,15 @@ int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file
 	w = visfx_copy_stream(args->words, args->ndw);
 	if (IS_ERR(w))
 		return PTR_ERR(w);
-	if (args->restore_ndw) {
-		r = visfx_copy_stream(args->restore, args->restore_ndw);
-		if (IS_ERR(r)) {
-			kvfree(w);
-			return PTR_ERR(r);
-		}
-	}
 
 	mutex_lock(&vfx->hw_lock);
-	if (r && vfx->ctx_owner != file)
-		ret = visfx_fifo_write(vfx, r, args->restore_ndw);
+	/* the restore stream only when another file used the card since this one's last batch */
+	if (args->restore_ndw && vfx->ctx_owner != file) {
+		r = visfx_copy_stream(args->restore, args->restore_ndw);
+		ret = IS_ERR(r) ? PTR_ERR(r) : visfx_fifo_write(vfx, r, args->restore_ndw);
+		if (IS_ERR(r))
+			r = NULL;
+	}
 	if (!ret)
 		ret = visfx_fifo_write(vfx, w, args->ndw);
 	vfx->ctx_owner = ret ? NULL : file;
