@@ -88,7 +88,7 @@ MODULE_PARM_DESC(screen_buf, "Static buffer 0..4 the screen is drawn to (default
 
 static bool visfx_xinit;
 module_param_named(xinit, visfx_xinit, bool, 0444);
-MODULE_PARM_DESC(xinit, "Program the video buffer registers with the computed static buffers as the X server does (default off: keep the ROM's)");
+MODULE_PARM_DESC(xinit, "Set up the X server's 32 bpp layout: video buffer registers, attribute tables and planes, LUT 0 (default off: keep the ROM's 8 bpp console)");
 
 /* monitor records in STI region 0 (docs/mode-setting.md) */
 static const u32 visfx_mon_records[] = { 0x60000, 0x50000, 0x40000 };
@@ -248,6 +248,40 @@ static int visfx_init_misc(struct visfx_device *vfx)
 	return 0;
 }
 
+/*
+ * legoInitializeAttributes and the root window (docs/x-attr.md section 7):
+ * clear the 8 attribute table entries, attribute index 0 = 24 bit image on
+ * LUT 0 showing buffer 0, attribute planes filled with nibble 0.
+ */
+static int visfx_init_attributes(struct visfx_device *vfx)
+{
+	unsigned int i;
+	int ret;
+
+	ret = visfx_fifo_reserve(vfx, 3 * VISFX_ATTR_ENTRIES);
+	if (ret)
+		return ret;
+	for (i = 0; i < VISFX_ATTR_ENTRIES; i++) {
+		visfx_wr(vfx, VISFX_ATTR_EXTRA + 4 * i, 0);
+		visfx_wr(vfx, VISFX_ATTR_TABLE + 4 * i, 0);
+		visfx_wr(vfx, VISFX_ATTR_DBUF + 4 * i, 0);
+	}
+	ret = visfx_sti_reg_write(vfx, 0x800260, 0x02000000) ?: visfx_fifo_reserve(vfx, 5);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, 0x800264, 2);
+	visfx_wr(vfx, 0x80026c, 0);
+	visfx_wr(vfx, VISFX_ATTR_TABLE, VISFX_ATTR_IMAGE24_LUT0);
+	visfx_wr(vfx, VISFX_ATTR_DBUF, 0);
+	visfx_wr(vfx, VISFX_ATTR_EXTRA, 0);
+	ret = visfx_fill_rect(vfx, &vfx->static_surf[VISFX_STATIC_ATTR], 0, 0,
+			      vfx->width, vfx->height, 0);
+	if (ret)
+		return ret;
+	visfx_load_lut(vfx, 0, NULL, 256);
+	return 0;
+}
+
 /* constant part of LegoScreen::setupHardware */
 int visfx_hw_init(struct visfx_device *vfx)
 {
@@ -288,6 +322,11 @@ int visfx_hw_init(struct visfx_device *vfx)
 		visfx_wr(vfx, VISFX_CLIP_BMAP, vfx->static_surf[3].bmap);
 	visfx_wr(vfx, 0x9211cc, 0);
 
+	if (visfx_xinit && vfx->card_mem) {
+		ret = visfx_init_attributes(vfx);
+		if (ret)
+			return ret;
+	}
 	return visfx_wait_idle(vfx);
 }
 

@@ -61,6 +61,11 @@
 #define  VISFX_VIDEO_STATE_LATCH 0x02000000	/* also the 0x24b00c bit; role inferred */
 #define VISFX_VIDEO_WRITE_EN	0x24b00c	/* sys region, sti_util op 3 bracket */
 #define VISFX_ATTR_UPDATE	0xac1020
+#define VISFX_ATTR_ENTRIES	8
+#define VISFX_ATTR_TABLE	0x800300	/* + 4 * index: attribute word */
+#define  VISFX_ATTR_IMAGE24_LUT0 0x08000000
+#define VISFX_ATTR_DBUF		0x800340	/* + 4 * index: bit 0 = buffer shown */
+#define VISFX_ATTR_EXTRA	0x800360
 
 /* 2D raster control */
 #define VISFX_ROP		0x921110
