@@ -65,8 +65,6 @@ static int visfx_shmem_prepare(struct drm_gem_shmem_object *shmem)
 {
 	int ret = drm_gem_shmem_pin(shmem);
 
-	/* PARISC only: the guard keeps host syntax builds going */
-#ifdef CONFIG_PARISC
 	if (!ret) {
 		size_t i;
 
@@ -76,7 +74,6 @@ static int visfx_shmem_prepare(struct drm_gem_shmem_object *shmem)
 			flush_kernel_dcache_range_asm(a, a + PAGE_SIZE);
 		}
 	}
-#endif
 	return ret;
 }
 

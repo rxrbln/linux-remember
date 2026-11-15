@@ -8,7 +8,8 @@
  *
  * Source bits, write-1-to-clear pending and the end of interrupt bit are
  * inferred from the ROM, so the interrupt is opt-in (irq=1); it needs the
- * txn_alloc_* exports (patches/linux/parisc-export-txn-alloc.patch).
+ * txn_alloc_* exports (patches/linux/parisc-export-txn-alloc.patch) and
+ * CONFIG_DRM_VISFX_EIM.
  */
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -89,17 +90,18 @@ int visfx_irq_init(struct visfx_device *vfx)
 	if (!visfx_use_irq)
 		return 0;
 
-	/* PARISC only: the guard keeps host syntax builds going */
-#ifdef CONFIG_PARISC
+	/* the txn_alloc_* exports need patches/linux/parisc-export-txn-alloc.patch */
+#if IS_ENABLED(CONFIG_DRM_VISFX_EIM)
 	irq = txn_alloc_irq(8);
 #else
+	drm_warn(&vfx->drm, "built without DRM_VISFX_EIM, vblank timer\n");
 	irq = -1;
 #endif
 	if (irq < 0) {
 		drm_warn(&vfx->drm, "no CPU interrupt bit free, vblank timer\n");
 		return 0;
 	}
-#ifdef CONFIG_PARISC
+#if IS_ENABLED(CONFIG_DRM_VISFX_EIM)
 	addr = txn_alloc_addr(irq);
 	data = txn_alloc_data(irq);
 #endif

@@ -15,3 +15,12 @@ config DRM_VISFX
 	  visible buffer's map descriptor until it is computed by the driver.
 
 	  If M is selected the module will be called visfx.
+
+config DRM_VISFX_EIM
+	bool "VISUALIZE-FX retrace interrupt (needs txn_alloc exports)"
+	depends on DRM_VISFX
+	help
+	  The card signals interrupts as PA-RISC external interrupt messages;
+	  programming one needs txn_alloc_irq/addr/data, which mainline does
+	  not export to modules (patches/linux/parisc-export-txn-alloc.patch).
+	  Without this option the module uses the DRM vblank timer.
