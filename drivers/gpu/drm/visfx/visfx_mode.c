@@ -113,7 +113,7 @@ static void visfx_flash_timings(struct visfx_device *vfx)
 		if (!visfx_mon_valid(vfx, rec))
 			continue;
 		for (j = 0; j < VISFX_BLOCK_SIZE; j += 4)
-			put_unaligned_be32(visfx_rd(vfx, rec + 0x20 + j), b + j);
+			put_unaligned_be32(visfx_flash_rd(vfx, rec + 0x20 + j), b + j);
 		visfx_block_decode(b, &t);
 		idx = visfx_timing_add(vfx, &t);
 		if (rec == vfx->mon_rec && idx >= 0)

@@ -147,6 +147,13 @@ static inline void visfx_wr(struct visfx_device *vfx, u32 reg, u32 val)
 	__raw_writel(val, vfx->regs + reg);
 }
 
+/* region 0 flash: byte loads only, as the ROM reads it (ldb) */
+static inline u32 visfx_flash_rd(struct visfx_device *vfx, u32 off)
+{
+	return __raw_readb(vfx->regs + off) << 24 | __raw_readb(vfx->regs + off + 1) << 16 |
+	       __raw_readb(vfx->regs + off + 2) << 8 | __raw_readb(vfx->regs + off + 3);
+}
+
 /* ROM: every write to the sys region is mirrored to 0x6415e0 */
 static inline void visfx_wr_sys(struct visfx_device *vfx, u32 reg, u32 val)
 {

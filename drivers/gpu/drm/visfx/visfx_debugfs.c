@@ -17,7 +17,7 @@
 
 #include "visfx_drv.h"
 
-/* 32 bit reads in big endian byte order, as the ROM reads its records */
+/* byte reads, as the ROM reads its flash */
 static ssize_t visfx_region0_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
 {
 	struct visfx_device *vfx = f->private_data;
@@ -38,7 +38,7 @@ static ssize_t visfx_region0_read(struct file *f, char __user *buf, size_t len, 
 
 		mutex_lock(&vfx->hw_lock);
 		for (i = 0; i < words; i++)
-			tmp[i] = cpu_to_be32(visfx_rd(vfx, pos + 4 * i));
+			tmp[i] = cpu_to_be32(visfx_flash_rd(vfx, pos + 4 * i));
 		mutex_unlock(&vfx->hw_lock);
 		c = min_t(size_t, words * 4 - skip, len - done);
 		if (copy_to_user(buf + done, (u8 *)tmp + skip, c)) {

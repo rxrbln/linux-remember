@@ -202,7 +202,7 @@ bool visfx_mon_valid(struct visfx_device *vfx, u32 rec)
 	unsigned int i;
 
 	for (i = 0; i < sizeof(magic); i += 4)
-		put_unaligned_be32(visfx_rd(vfx, rec + i), magic + i);
+		put_unaligned_be32(visfx_flash_rd(vfx, rec + i), magic + i);
 	return !memcmp(magic, visfx_mon_magic, sizeof(visfx_mon_magic) - 1);
 }
 
@@ -216,8 +216,8 @@ void visfx_find_mon_record(struct visfx_device *vfx)
 
 		if (!visfx_mon_valid(vfx, rec))
 			continue;
-		if ((visfx_rd(vfx, rec + 0x20) & 0xffff) != vfx->width ||
-		    visfx_rd(vfx, rec + 0x24) >> 16 != vfx->height)
+		if ((visfx_flash_rd(vfx, rec + 0x20) & 0xffff) != vfx->width ||
+		    visfx_flash_rd(vfx, rec + 0x24) >> 16 != vfx->height)
 			continue;
 		vfx->mon_rec = rec;
 		return;
@@ -234,7 +234,7 @@ static u32 visfx_console_bmap(struct visfx_device *vfx)
 		return vfx->timings[vfx->cur_timing].console_bmap;
 	if (!vfx->mon_rec)
 		return 0;
-	bmap = visfx_rd(vfx, vfx->mon_rec + 0x54);
+	bmap = visfx_flash_rd(vfx, vfx->mon_rec + 0x54);
 	drm_info(&vfx->drm, "monitor record 0x%x: console surface 0x%08x\n", vfx->mon_rec, bmap);
 	return bmap;
 }
