@@ -79,6 +79,8 @@ void visfx_fstd_burst(void __iomem *addr, const u64 *q, unsigned int n)
 #define VISFX_IDLE_TIMEOUT_US	500000
 #define VISFX_FIFO_TIMEOUT_US	500000
 #define VISFX_FIFO_SLACK	10
+#define VISFX_FIFO_STRETCH	0x300	/* cycle stretch threshold 0x2cb028 */
+#define VISFX_FIFO_LOW_WATER	0x3e8	/* low water count 0x2cb020 */
 
 int visfx_wait_idle(struct visfx_device *vfx)
 {
@@ -198,7 +200,15 @@ static int visfx_hw_reset_once(struct visfx_device *vfx)
  */
 int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 {
-	u32 need = 2 * n + VISFX_FIFO_SLACK;
+	/*
+	 * 32 bit stores: 2 entries per word.  64 bit stores: 4 entries per doubleword and above
+	 * the cycle stretch threshold 0x2cb028, refilled to the low water 0x2cb020 (docs/sync.md):
+	 * a FIFO filled deeper latched the bus error on the C3700
+	 */
+	const bool wide = visfx_fifo_wide_stores();
+	u32 cost = wide ? 4 * DIV_ROUND_UP(n, 2) : 2 * n;
+	u32 need = cost + (wide ? VISFX_FIFO_STRETCH + VISFX_FIFO_SLACK : VISFX_FIFO_SLACK);
+	u32 refill = wide ? max(need, VISFX_FIFO_LOW_WATER + cost) : need;
 	u32 free;
 	int ret;
 
@@ -208,7 +218,7 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 		u64 t0 = ktime_get_ns();
 
 		ret = readx_poll_timeout_atomic(__raw_readl, vfx->regs + VISFX_FIFO_FREE,
-						free, free >= need, 1,
+						free, free >= refill, 1,
 						VISFX_FIFO_TIMEOUT_US);
 		vfx->st_waits++;
 		vfx->st_wait_ns += ktime_get_ns() - t0;
@@ -220,7 +230,7 @@ int visfx_fifo_reserve(struct visfx_device *vfx, unsigned int n)
 		}
 		vfx->fifo_free = free;
 	}
-	vfx->fifo_free -= 2 * n;
+	vfx->fifo_free -= cost;
 	return 0;
 }
 

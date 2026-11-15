@@ -175,6 +175,15 @@ void visfx_fstd(void __iomem *addr, u64 val);
 void visfx_fstd_burst(void __iomem *addr, const u64 *q, unsigned int n);
 #endif
 
+static inline bool visfx_fifo_wide_stores(void)
+{
+#ifdef CONFIG_64BIT
+	return true;
+#else
+	return visfx_store64;
+#endif
+}
+
 static inline void visfx_wr64(struct visfx_device *vfx, u32 reg, u64 val)
 {
 #ifdef CONFIG_64BIT

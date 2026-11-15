@@ -135,14 +135,6 @@ static int visfx_validate(const u32 *w, u32 ndw)
 	return 0;
 }
 
-static bool visfx_fifo_wide(void)
-{
-#ifdef CONFIG_64BIT
-	return true;
-#else
-	return visfx_store64;
-#endif
-}
 
 /* the queued doublewords to the window */
 static void visfx_fifo_drain(struct visfx_device *vfx)
@@ -167,7 +159,7 @@ static void visfx_fifo_drain(struct visfx_device *vfx)
 /* one word; with 64 bit stores the window pointer advances when a pair completes */
 static void visfx_fifo_put(struct visfx_device *vfx, u32 v)
 {
-	if (!visfx_fifo_wide()) {
+	if (!visfx_fifo_wide_stores()) {
 		__raw_writel(v, vfx->regs + VISFX_FIFO_WINDOW + vfx->fifo_ptr);
 		vfx->fifo_ptr += 4;
 		return;
@@ -216,7 +208,7 @@ static int visfx_fifo_write(struct visfx_device *vfx, const u32 *w, u32 ndw)
 		if (vfx->fifo_ptr >= VISFX_FIFO_WINDOW_SIZE)
 			visfx_fifo_commit(vfx);
 		/* 64 bit stores: no two packets share a doubleword, a zero header leads odd ones */
-		if (visfx_fifo_wide() && (n & 1))
+		if (visfx_fifo_wide_stores() && (n & 1))
 			visfx_fifo_put(vfx, 0);
 		for (j = 0; j < n; j++)
 			visfx_fifo_put(vfx, w[i + j]);
