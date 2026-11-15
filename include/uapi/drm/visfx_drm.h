@@ -32,6 +32,7 @@ extern "C" {
 #define DRM_VISFX_SUBMIT		0x03
 #define DRM_VISFX_WAIT_IDLE		0x04
 #define DRM_VISFX_XFER			0x05
+#define DRM_VISFX_READ_REGS		0x06
 
 #define VISFX_PARAM_STI_ID		0x01	/* STI graphics ID, 0x35acda30 */
 #define VISFX_PARAM_WIDTH		0x02	/* screen size of the boot mode */
@@ -124,12 +125,27 @@ struct drm_visfx_xfer {
 	__u16 x, y, width, height;
 };
 
+/*
+ * DRM_VISFX_READ_REGS: values of result registers, read back after the
+ * stream is idle (occlusion / visibility results 0xd21804..0xd21810,
+ * 0xd21840, counters 0xd21900..0xd2190c; others are refused).
+ */
+#define VISFX_READ_REGS_MAX		16
+
+struct drm_visfx_read_regs {
+	__u64 regs;		/* user pointer to __u32[count] register offsets */
+	__u64 values;		/* user pointer to __u32[count], out */
+	__u32 count;
+	__u32 pad;
+};
+
 #define DRM_IOCTL_VISFX_GETPARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GETPARAM, struct drm_visfx_getparam)
 #define DRM_IOCTL_VISFX_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GEM_CREATE, struct drm_visfx_gem_create)
 #define DRM_IOCTL_VISFX_GEM_INFO	DRM_IOWR(DRM_COMMAND_BASE + DRM_VISFX_GEM_INFO, struct drm_visfx_gem_info)
 #define DRM_IOCTL_VISFX_SUBMIT		DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_SUBMIT, struct drm_visfx_submit)
 #define DRM_IOCTL_VISFX_WAIT_IDLE	DRM_IO(DRM_COMMAND_BASE + DRM_VISFX_WAIT_IDLE)
 #define DRM_IOCTL_VISFX_XFER		DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_XFER, struct drm_visfx_xfer)
+#define DRM_IOCTL_VISFX_READ_REGS	DRM_IOW(DRM_COMMAND_BASE + DRM_VISFX_READ_REGS, struct drm_visfx_read_regs)
 
 #if defined(__cplusplus)
 }

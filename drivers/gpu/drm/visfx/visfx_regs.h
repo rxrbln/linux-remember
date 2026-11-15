@@ -113,6 +113,10 @@
 #define VISFX_BYTE_LANE_R	0xaa0408
 #define  VISFX_LANE_DEFAULT	0x1b1b1b1b
 #define  VISFX_LANE_24		0xe4e4e4e4	/* 8 bit overlay uploads (docs/x-2d.md) */
+#define VISFX_READBACK_SETUP	0xe00888
+#define VISFX_READBACK_MODE	0xa43030	/* 3 on, 2 off (inferred) */
+#define VISFX_READBACK_DATA	0xe41480	/* 3D alias of 0xa41480 */
+#define VISFX_READBACK_MARKER	0x66666666
 #define VISFX_HOST_DATA		0xa60000
 #define VISFX_HOST_DATA_SIZE	0x8000	/* bitmap port at 0xa68000 */
 #define VISFX_HOST_WRITE	0xac1000	/* row << 16, starts a row */

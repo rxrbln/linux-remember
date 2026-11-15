@@ -198,6 +198,7 @@ void visfx_ctx_forget(struct visfx_device *vfx, struct drm_file *file);
 int visfx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_wait_idle(struct drm_device *drm, void *data, struct drm_file *file);
 int visfx_ioctl_xfer(struct drm_device *drm, void *data, struct drm_file *file);
+int visfx_ioctl_read_regs(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* visfx_cursor.c */
 bool visfx_cursor_enabled(void);

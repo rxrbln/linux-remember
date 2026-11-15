@@ -76,6 +76,7 @@ static const struct drm_ioctl_desc visfx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VISFX_SUBMIT, visfx_ioctl_submit, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(VISFX_WAIT_IDLE, visfx_ioctl_wait_idle, DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(VISFX_XFER, visfx_ioctl_xfer, DRM_AUTH),
+	DRM_IOCTL_DEF_DRV(VISFX_READ_REGS, visfx_ioctl_read_regs, DRM_AUTH),
 };
 
 static void visfx_postclose(struct drm_device *drm, struct drm_file *file)

@@ -375,3 +375,66 @@ put_host:
 	drm_gem_object_put(host);
 	return ret;
 }
+
+/* result registers the read back may name (docs/gl-occlusion.md) */
+static bool visfx_result_reg(u32 reg)
+{
+	return (reg >= 0xd21804 && reg <= 0xd21810) || reg == 0xd21840 ||
+	       (reg >= 0xd21900 && reg <= 0xd2190c);
+}
+
+/*
+ * lego_saveState / read_dma_data: 0xe00888 = 0x01000001, kick with the word
+ * count, read back mode 0xa43030 = 3, the marker 0x66666666 to each read
+ * address, then one word from 0xe41480 per request whenever status bits
+ * 29..28 are 1 or 3, read back mode off.
+ */
+static int visfx_read_regs(struct visfx_device *vfx, const u32 *regs, u32 *vals, u32 n)
+{
+	u32 i, st;
+	int ret;
+
+	ret = visfx_stream_finish(vfx) ?: visfx_wait_idle(vfx) ?: visfx_fifo_reserve(vfx, 3 + n);
+	if (ret)
+		return ret;
+	visfx_wr(vfx, VISFX_READBACK_SETUP, 0x01000001);
+	visfx_wr(vfx, VISFX_DMA_KICK, n << 18 | 1);
+	visfx_wr(vfx, VISFX_READBACK_MODE, 3);
+	for (i = 0; i < n; i++)
+		visfx_wr(vfx, regs[i], VISFX_READBACK_MARKER);
+	for (i = 0; i < n && !ret; i++) {
+		ret = readx_poll_timeout(__raw_readl, vfx->regs + VISFX_STATUS, st,
+					 (st >> 28 & 3) == 1 || (st >> 28 & 3) == 3, 1, 100000);
+		if (!ret)
+			vals[i] = visfx_rd(vfx, VISFX_READBACK_DATA);
+	}
+	visfx_wr(vfx, VISFX_READBACK_MODE, 2);
+	vfx->ctx_owner = NULL;
+	if (ret)
+		drm_err(&vfx->drm, "register read back timeout, status 0x%08x\n", st);
+	return ret;
+}
+
+int visfx_ioctl_read_regs(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct visfx_device *vfx = to_visfx(drm);
+	struct drm_visfx_read_regs *args = data;
+	u32 regs[VISFX_READ_REGS_MAX], vals[VISFX_READ_REGS_MAX], i;
+	int ret;
+
+	if (!vfx->screen.bmap)
+		return -ENODEV;
+	if (!args->count || args->count > VISFX_READ_REGS_MAX || args->pad)
+		return -EINVAL;
+	if (copy_from_user(regs, u64_to_user_ptr(args->regs), args->count * sizeof(u32)))
+		return -EFAULT;
+	for (i = 0; i < args->count; i++)
+		if (!visfx_result_reg(regs[i]))
+			return -EINVAL;
+	mutex_lock(&vfx->hw_lock);
+	ret = visfx_read_regs(vfx, regs, vals, args->count);
+	mutex_unlock(&vfx->hw_lock);
+	if (!ret && copy_to_user(u64_to_user_ptr(args->values), vals, args->count * sizeof(u32)))
+		ret = -EFAULT;
+	return ret;
+}
