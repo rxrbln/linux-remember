@@ -8,7 +8,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * The card computes no timing itself and 0x800058 has no HP derivation: HP's
- * blocks by default, generated modes inside the fitted 0x800058 range with cvt_modes=1.
+ * blocks and, unless cvt_modes=0, generated modes inside the fitted 0x800058 range.
  */
 #include <linux/delay.h>
 #include <linux/module.h>
@@ -131,9 +131,9 @@ static void visfx_setmon_timings(struct visfx_device *vfx)
 	}
 }
 
-static bool visfx_cvt_modes;
+static bool visfx_cvt_modes = true;
 module_param_named(cvt_modes, visfx_cvt_modes, bool, 0444);
-MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule and VESA 640x480@60 (default off: HP blocks only)");
+MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule and VESA 640x480@60 (default on, 0: HP blocks only)");
 
 static unsigned int visfx_max_refresh = 90;
 module_param_named(max_refresh, visfx_max_refresh, uint, 0444);
