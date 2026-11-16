@@ -113,7 +113,7 @@ int visfx_irq_init(struct visfx_device *vfx)
 	return 0;
 }
 
-/* after the CRTC and vblank setup: stale pending bits cleared, global enable */
+/* after the CRTC and vblank setup: stale pending bits cleared, global enable, EOI */
 void visfx_irq_enable(struct visfx_device *vfx)
 {
 	if (vfx->irq < 0)
@@ -121,6 +121,8 @@ void visfx_irq_enable(struct visfx_device *vfx)
 	visfx_wr_sys(vfx, VISFX_INT_CTRL, (visfx_rd(vfx, VISFX_INT_CTRL) &
 		     ~(VISFX_INT_ENABLES | VISFX_INT_EOI)) | VISFX_INT_PENDING);
 	visfx_int_update(vfx, VISFX_INT_ENABLES, VISFX_INT_GLOBAL);
+	/* the message logic starts in service: no EIM message before a first EOI (measured) */
+	visfx_int_update(vfx, 0, VISFX_INT_EOI);
 }
 
 void visfx_irq_fini(struct visfx_device *vfx)

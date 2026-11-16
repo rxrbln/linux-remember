@@ -5,8 +5,10 @@
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
-#include <linux/math64.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/math64.h>
 #include <linux/fs.h>
 #include <linux/kstrtox.h>
 #include <linux/module.h>
@@ -192,6 +194,82 @@ static const struct file_operations visfx_fbwin_fops = {
 	.llseek = default_llseek,
 };
 
+/*
+ * visfx_vrefresh (irq=0 only): the pixel PLL lock bit and the refresh from 500 ms of vblank
+ * EIM messages (a write of the data word to the address, irq-dma.md) into a coherent word of
+ * our own, each acknowledged as the ISR does; EIM and enables restored after
+ */
+#define VISFX_VREFRESH_MS	500
+#define VISFX_EIM_PROBE_DATA	0x5a5a0001
+
+static int visfx_vrefresh_show(struct seq_file *m, void *unused)
+{
+	struct visfx_device *vfx = m->private;
+	u32 *word, ctrl, on, eim_a, eim_d, pll, pend = 0, msgs = 0;
+	u64 t0, now, first = 0, last = 0;
+	dma_addr_t bus;
+
+	if (vfx->irq >= 0)
+		return -EBUSY;
+	word = dma_alloc_coherent(&vfx->pdev->dev, PAGE_SIZE, &bus, GFP_KERNEL);
+	if (!word)
+		return -ENOMEM;
+	if (upper_32_bits(bus)) {
+		dma_free_coherent(&vfx->pdev->dev, PAGE_SIZE, word, bus);
+		return -ERANGE;
+	}
+	WRITE_ONCE(*word, 0);
+	wmb();
+	mutex_lock(&vfx->hw_lock);
+	pll = visfx_rd(vfx, VISFX_PIXEL_PLL);
+	eim_a = visfx_rd(vfx, VISFX_EIM_ADDR);
+	eim_d = visfx_rd(vfx, VISFX_EIM_DATA);
+	visfx_wr_sys(vfx, VISFX_EIM_ADDR, lower_32_bits(bus));
+	visfx_wr_sys(vfx, VISFX_EIM_DATA, swab32(VISFX_EIM_PROBE_DATA));
+	ctrl = visfx_rd(vfx, VISFX_INT_CTRL) &
+	       ~(VISFX_INT_ENABLES | VISFX_INT_GLOBAL | VISFX_INT_EOI | VISFX_INT_PENDING);
+	on = ctrl | VISFX_INT_GLOBAL | VISFX_INT_VBLANK_EN;
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, ctrl | VISFX_INT_PENDING);
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, on);
+	/* an EOI first: the message logic may start in service */
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, on | VISFX_INT_EOI);
+	t0 = ktime_get_ns();
+	while ((now = ktime_get_ns()) - t0 < VISFX_VREFRESH_MS * NSEC_PER_MSEC) {
+		const bool msg = READ_ONCE(*word) == VISFX_EIM_PROBE_DATA;
+
+		/* the pending field mirrored in the status word (irq-dma.md) */
+		pend += !!(visfx_rd(vfx, VISFX_STATUS) & VISFX_INT_VBLANK_PEND);
+		if (msg) {
+			if (!msgs++)
+				first = now;
+			last = now;
+			WRITE_ONCE(*word, 0);
+			/* as the ISR: pending written back, then EOI for the next message */
+			visfx_wr_sys(vfx, VISFX_INT_CTRL, on | VISFX_INT_VBLANK_PEND);
+			visfx_wr_sys(vfx, VISFX_INT_CTRL, on | VISFX_INT_EOI);
+		}
+		usleep_range(100, 200);
+	}
+	visfx_wr_sys(vfx, VISFX_INT_CTRL, ctrl | VISFX_INT_PENDING);
+	visfx_wr_sys(vfx, VISFX_EIM_ADDR, eim_a);
+	visfx_wr_sys(vfx, VISFX_EIM_DATA, eim_d);
+	mutex_unlock(&vfx->hw_lock);
+	dma_free_coherent(&vfx->pdev->dev, PAGE_SIZE, word, bus);
+
+	seq_printf(m, "pll 0x%08x %s, %u EIM messages in %u ms (status pending seen %u polls)",
+		   pll, pll & 0x01000000 ? "locked" : "NOT locked", msgs, VISFX_VREFRESH_MS, pend);
+	if (msgs > 1) {
+		u64 mhz = div64_u64((u64)(msgs - 1) * NSEC_PER_SEC * 1000, last - first);
+		u32 frac;
+		u64 hz = div_u64_rem(mhz, 1000, &frac);
+
+		seq_printf(m, ": %llu.%03u Hz", hz, frac);
+	}
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(visfx_vrefresh);
+
 /* visfx_reset: writing anything runs the ROM's chip reset sequence */
 static ssize_t visfx_reset_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
 {
@@ -221,6 +299,7 @@ void visfx_debugfs_init(struct visfx_device *vfx)
 	debugfs_create_file("visfx_region0", 0400, root, vfx, &visfx_region0_fops);
 	debugfs_create_file("visfx_status", 0400, root, vfx, &visfx_status_fops);
 	debugfs_create_file("visfx_reset", 0200, root, vfx, &visfx_reset_fops);
+	debugfs_create_file("visfx_vrefresh", 0400, root, vfx, &visfx_vrefresh_fops);
 	if (!visfx_debug_regs)
 		return;
 	debugfs_create_file("visfx_reg", 0600, root, vfx, &visfx_reg_fops);
