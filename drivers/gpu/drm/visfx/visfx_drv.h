@@ -49,7 +49,7 @@ struct visfx_timing {
 #define VISFX_TIMING_ROM	0
 #define VISFX_TIMING_FLASH	1
 #define VISFX_TIMING_SETMON	2
-#define VISFX_TIMING_CVT	3
+#define VISFX_TIMING_GEN	3
 #define VISFX_NUM_MON_RECORDS	3
 
 #define VISFX_NUM_STATIC	5
@@ -218,6 +218,7 @@ int visfx_sti_reg_write(struct visfx_device *vfx, u32 reg, u32 val);
 int visfx_modes_init(struct visfx_device *vfx);
 void visfx_modes_fini(struct visfx_device *vfx);
 void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode *m);
+bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh);
 int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
 int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
 bool visfx_console_layout(struct visfx_device *vfx);

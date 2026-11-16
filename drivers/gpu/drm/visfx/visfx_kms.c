@@ -282,6 +282,8 @@ static int visfx_connector_get_modes(struct drm_connector *connector)
 		struct drm_display_mode t;
 
 		visfx_timing_to_mode(&vfx->timings[i], &t);
+		if (!visfx_mode_listed(vfx, i, drm_mode_vrefresh(&t)))
+			continue;
 		if ((int)i == vfx->cur_timing)
 			t.type |= DRM_MODE_TYPE_PREFERRED;
 		m = drm_mode_duplicate(connector->dev, &t);

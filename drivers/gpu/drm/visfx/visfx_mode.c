@@ -8,7 +8,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * The card computes no timing itself and 0x800058 has no HP derivation: HP's
- * blocks by default, CVT modes inside the fitted 0x800058 range with cvt_modes=1.
+ * blocks by default, generated modes inside the fitted 0x800058 range with cvt_modes=1.
  */
 #include <linux/delay.h>
 #include <linux/module.h>
@@ -133,97 +133,119 @@ static void visfx_setmon_timings(struct visfx_device *vfx)
 
 static bool visfx_cvt_modes;
 module_param_named(cvt_modes, visfx_cvt_modes, bool, 0444);
-MODULE_PARM_DESC(cvt_modes, "Also offer CVT modes from the fitted 0x800058 rule (default off: HP blocks only)");
+MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule (default off: HP blocks only)");
+
+static unsigned int visfx_max_refresh = 90;
+module_param_named(max_refresh, visfx_max_refresh, uint, 0444);
+MODULE_PARM_DESC(max_refresh, "Highest refresh in Hz the connector lists, the boot timing always (default 90, 0: no limit)");
 
 /*
  * hp-visualize mode-640x480.md section 5, a fit (exact for HP's 12 blocks narrower than 1920),
- * not HP code: v = clock_kHz * 25 / 6000 - hblank in 0x800058 bits 11..0 over 0x00012000;
- * only CVT timings whose v lies in HP's range and whose clock the PLL reaches inside HP's
- * M / N ranges are offered
+ * not HP code: v = clock_kHz * 25 / 6000 - hblank in 0x800058 bits 11..0 over 0x00012000.
+ * The blanking time is therefore below 4.17 us; generated timings keep v in HP's range, the
+ * PLL inside HP's M / N ranges and CRT retraces of at least 2.9 us and 550 us.
  */
-#define VISFX_CVT_V_MIN		0x028
-#define VISFX_CVT_V_MAX		0x13b
-#define VISFX_CVT_CLOCK_MAX	202500	/* kHz, HP's fastest block */
-#define VISFX_CVT_HFREQ_MAX	108	/* kHz, HP's 1280x1024 at 100 Hz */
+#define VISFX_GEN_V_MIN		0x028
+#define VISFX_GEN_V_MAX		0x13b
+#define VISFX_GEN_CLOCK_MAX	202500	/* kHz, HP's fastest block */
+#define VISFX_GEN_HFREQ_MAX	108	/* kHz, HP's 1280x1024 at 100 Hz */
+#define VISFX_GEN_HBLANK_NS	2900
+#define VISFX_GEN_VBLANK_US	550
 #define VISFX_PLL_REF		20250	/* kHz */
 
-/* (M + 1) / (N + 1) within HP's p1 ranges closest to clock; false: off by more than 0.5 % */
-static bool visfx_pll_pick(u32 clock, u32 *p0, u32 *p1, u32 *actual)
+/* p1 (and p0, HP doubles M + 1 and N + 1 for M + 1 <= 40) of (M + 1) / (N + 1) */
+static void visfx_pll_words(u32 m, u32 n, u32 *p0, u32 *p1)
 {
-	u32 m, n, bm = 0, bn = 0, best = U32_MAX;
+	*p1 = 0x00520000 | (m - 1) << 8 | (n - 1);
+	*p0 = m <= 40 && 2 * n <= 18 ? 0x00520000 | (2 * m - 1) << 8 | (2 * n - 1) : *p1;
+}
+
+static u32 visfx_round8(u32 x)
+{
+	return max_t(u32, 8, DIV_ROUND_CLOSEST(x, 8) * 8);
+}
+
+/*
+ * The timing of w x h at rate Hz with the least vertical blanking, then the longest horizontal
+ * blanking, over the clocks the PLL reaches: sync about 1 us, front porch about 0.3 us, extra
+ * vertical blanking split between the porches
+ */
+static bool visfx_gen_timing(u32 w, u32 h, u32 rate, struct visfx_timing *t)
+{
+	const u32 vsw = w * 3 == h * 4 ? 4 : w * 9 == h * 16 ? 5 : 6;
+	u32 m, n, hb, best_vt = U32_MAX, best_hb = 0;
 
 	for (n = 4; n <= 18; n++)
 		for (m = 28; m <= 124; m++) {
-			u32 f = VISFX_PLL_REF * m / n, d = f > clock ? f - clock : clock - f;
+			const u32 clock = VISFX_PLL_REF * m / n;
 
-			if (d < best) {
-				best = d;
-				bm = m;
-				bn = n;
+			if (clock > VISFX_GEN_CLOCK_MAX)
+				continue;
+			for (hb = 400; hb >= 64; hb -= 8) {
+				const u32 ht = w + hb, vt = DIV_ROUND_CLOSEST(clock * 1000, ht * rate);
+				const u32 vmin = DIV_ROUND_UP(VISFX_GEN_VBLANK_US * clock, ht * 1000);
+				const int v = (int)(clock * 25 / 6000) - (int)hb;
+				u32 hfp, hsw, vfp;
+
+				if (hb * 1000000 < VISFX_GEN_HBLANK_NS * clock)
+					break;
+				if (v < VISFX_GEN_V_MIN || v > VISFX_GEN_V_MAX ||
+				    clock / ht > VISFX_GEN_HFREQ_MAX || vt < h + vmin || vt > h * 3 / 2 ||
+				    vt > best_vt || (vt == best_vt && hb <= best_hb))
+					continue;
+				hfp = visfx_round8(clock * 3 / 10000);
+				hsw = visfx_round8(clock / 1000);
+				if (hfp + hsw + 8 > hb || hb - hfp - hsw > 1024)
+					continue;
+				vfp = 3 + (vt - h - vmin) / 2;
+				if (vfp + vsw + 1 > vt - h || vfp > 256 || vt - h - vfp - vsw > 256)
+					continue;
+				best_vt = vt;
+				best_hb = hb;
+				t->w = w;
+				t->h = h;
+				visfx_pll_words(m, n, &t->pll0, &t->pll1);
+				t->htim = (hb - hfp - hsw - 1) << 20 | (hsw - 1) << 10 | (hfp - 1);
+				t->vtim = (vt - h - vfp - vsw - 1) << 16 | (vsw - 1) << 8 | (vfp - 1);
+				t->r58 = 0x00012000 | v;
 			}
 		}
-	if (!bm || best * 200 > clock)
-		return false;
-	*p1 = 0x00520000 | (bm - 1) << 8 | (bn - 1);
-	/* HP's p0 doubles M + 1 and N + 1 exactly when p1 has M + 1 <= 40 */
-	*p0 = bm <= 40 && 2 * bn <= 18 ? 0x00520000 | (2 * bm - 1) << 8 | (2 * bn - 1) : *p1;
-	*actual = VISFX_PLL_REF * bm / bn;
-	return true;
+	return best_vt != U32_MAX;
 }
 
-static void visfx_cvt_timings(struct visfx_device *vfx)
+static void visfx_gen_timings(struct visfx_device *vfx)
 {
 	static const u16 sizes[][2] = { { 640, 480 }, { 800, 600 }, { 1280, 720 } };
-	static const u8 rates[] = { 60, 70, 72, 75, 85, 90, 100, 110, 120, 140, 160 };
+	static const u8 rates[] = { 60, 72, 75, 85 };
 	unsigned int i, j;
 
 	if (!visfx_cvt_modes)
 		return;
 	for (i = 0; i < ARRAY_SIZE(sizes); i++)
 		for (j = 0; j < ARRAY_SIZE(rates); j++) {
-			struct drm_display_mode *m = drm_cvt_mode(&vfx->drm, sizes[i][0], sizes[i][1],
-								  rates[j], false, false, false);
-			struct visfx_timing t = { .source = VISFX_TIMING_CVT };
-			u32 hfp, hsw, hbp, vfp, vsw, vbp, actual, w, h;
-			int v;
+			struct visfx_timing t = { .source = VISFX_TIMING_GEN };
+			const u32 w = sizes[i][0], h = sizes[i][1];
 
-			if (!m)
+			if (visfx_max_refresh && rates[j] > visfx_max_refresh)
 				continue;
-			w = m->hdisplay;
-			h = m->vdisplay;
-			hfp = m->hsync_start - w;
-			hsw = m->hsync_end - m->hsync_start;
-			hbp = m->htotal - m->hsync_end;
-			vfp = m->vsync_start - h;
-			vsw = m->vsync_end - m->vsync_start;
-			vbp = m->vtotal - m->vsync_end;
-			v = m->clock * 25 / 6000 - (m->htotal - w);
-			if (v < VISFX_CVT_V_MIN || v > VISFX_CVT_V_MAX || m->clock > VISFX_CVT_CLOCK_MAX ||
-			    m->clock / m->htotal > VISFX_CVT_HFREQ_MAX || !hfp || !hsw || !hbp ||
-			    hfp > 1024 || hsw > 1024 || hbp > 1024 || !vfp || !vsw || !vbp ||
-			    vfp > 256 || vsw > 256 || vbp > 256 ||
-			    !visfx_pll_pick(m->clock, &t.pll0, &t.pll1, &actual)) {
-				drm_mode_destroy(&vfx->drm, m);
+			if (!visfx_gen_timing(w, h, rates[j], &t)) {
+				drm_dbg_kms(&vfx->drm, "no timing for %ux%u@%u\n", w, h, rates[j]);
 				continue;
 			}
-			t.w = w;
-			t.h = h;
-			t.htim = (hbp - 1) << 20 | (hsw - 1) << 10 | (hfp - 1);
-			t.vtim = (vbp - 1) << 16 | (vsw - 1) << 8 | (vfp - 1);
-			/* CVT: hsync negative, vsync positive (bit 19), analog */
-			t.output = m->flags & DRM_MODE_FLAG_PVSYNC ? BIT(19) : 0;
-			t.output |= m->flags & DRM_MODE_FLAG_PHSYNC ? BIT(18) : 0;
-			t.r58 = 0x00012000 | v;
+			/* CVT polarity: hsync negative, vsync positive (bit 19), analog */
+			t.output = BIT(19);
 			t.r48 = 0;
 			/* HP's size rules (mode-640x480.md section 3) */
 			t.attr_bmap = DIV_ROUND_UP(w, 128) << 5;
 			t.console_bmap = (round_up(DIV_ROUND_UP(w, 128) * 64 * round_up(h, 32), 0x8000) /
 					  0x800) << 16 | DIV_ROUND_UP(w, 64) << 5;
-			drm_dbg_kms(&vfx->drm, "CVT %ux%u@%u: %u kHz (PLL %u), 0x800058 0x%08x\n", w, h,
-				    rates[j], m->clock, actual, t.r58);
-			drm_mode_destroy(&vfx->drm, m);
 			visfx_timing_add(vfx, &t);
 		}
+}
+
+bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh)
+{
+	return !visfx_max_refresh || vrefresh <= visfx_max_refresh || (int)idx == vfx->cur_timing;
 }
 
 /* flash records in STI region 0, timing block at record + 0x20 */
@@ -256,7 +278,7 @@ int visfx_modes_init(struct visfx_device *vfx)
 	visfx_flash_timings(vfx);
 	visfx_rom_timings(vfx);
 	visfx_setmon_timings(vfx);
-	visfx_cvt_timings(vfx);
+	visfx_gen_timings(vfx);
 	vfx->max_w = vfx->width;
 	vfx->max_h = vfx->height;
 	for (i = 0; i < vfx->num_timings; i++) {
@@ -269,7 +291,7 @@ int visfx_modes_init(struct visfx_device *vfx)
 		drm_dbg_kms(&vfx->drm, "timing %u (%s): %ux%u pll 0x%08x 0x800044 0x%08x\n", i,
 			    t->source == VISFX_TIMING_ROM ? "ROM" :
 			    t->source == VISFX_TIMING_SETMON ? "setmon" :
-			    t->source == VISFX_TIMING_CVT ? "CVT" : "flash", t->w, t->h,
+			    t->source == VISFX_TIMING_GEN ? "generated" : "flash", t->w, t->h,
 			    t->pll1, t->output);
 	}
 	drm_info(&vfx->drm, "%u timings, boot %d\n", vfx->num_timings, vfx->cur_timing);
@@ -364,6 +386,10 @@ int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console)
 	}
 
 	ret = visfx_pll_program(vfx, VISFX_PIXEL_PLL, t->pll0, t->pll1);
+	/* a clock that does not lock: the previous timing's PLL back, the mode set fails */
+	if (ret && vfx->cur_timing >= 0)
+		visfx_pll_program(vfx, VISFX_PIXEL_PLL, vfx->timings[vfx->cur_timing].pll0,
+				  vfx->timings[vfx->cur_timing].pll1);
 	if (!ret) {
 		visfx_wr(vfx, VISFX_TIMING_H, t->htim);
 		visfx_wr(vfx, VISFX_TIMING_V, t->vtim);
