@@ -73,8 +73,9 @@ struct visfx_device {
 
 	void __iomem *regs;
 	void __iomem *fbwin;	/* debug_regs=1 only */
-	void *dma_buf;		/* dma=1: 4 KB read back buffer */
+	void *dma_buf;		/* 32 KB DMA read back ring (dma=0: none) */
 	dma_addr_t dma_addr;
+	bool dma_failed;		/* a DMA read back failed: PIO from then on */
 	resource_size_t fb_phys;
 
 	u16 width, height;	/* current mode */
