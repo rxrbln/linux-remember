@@ -1200,6 +1200,9 @@ static int mga_pkt_blit(struct mga_submit *s, const u32 *data)
 	    (!mga_storm_pitch_ok(pkt.dst_pitch) || pkt.dst_offset % 512))
 		return MGA_REJECT(s, "blit pitch %u offset 0x%x", pkt.dst_pitch,
 				  pkt.dst_offset);
+	/* PITCH takes multiples of 32 pixels: others land every row on the first */
+	if (!mga_is_storm(mdev) && pkt.dst_pitch % 32)
+		return MGA_REJECT(s, "blit pitch %u", pkt.dst_pitch);
 	ret = mga_check_rect(s, pkt.dst_bo, pkt.dst_offset, pkt.dst_pitch,
 			     pkt.cpp, pkt.dst_x, pkt.dst_y, pkt.width,
 			     pkt.height, MGA_SUBMIT_BO_WRITE, &dst);
