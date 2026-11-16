@@ -291,21 +291,13 @@ static void mga_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_mga_bo(gem)->tbo);
 }
 
-/* CPU access to a buffer in video memory with valid system pages moves it
- * there without a copy, the access goes to cached memory; a pinned one
- * loses the system copy
+/* CPU access to a buffer in video memory goes there, often to a part of
+ * it: the system copy is out of date then
  */
 static void mga_bo_cpu_access(struct ttm_buffer_object *tbo)
 {
-	static const struct ttm_place sys = { .mem_type = TTM_PL_SYSTEM };
-	struct ttm_placement placement = { .num_placement = 1, .placement = &sys };
-	struct ttm_operation_ctx ctx = { .interruptible = false };
-	struct mga_bo *bo = ttm_to_mga_bo(tbo);
-
-	if (!bo->sys_valid || tbo->resource->mem_type != TTM_PL_VRAM)
-		return;
-	if (tbo->pin_count || ttm_bo_validate(tbo, &placement, &ctx))
-		bo->sys_valid = false;
+	if (tbo->resource->mem_type == TTM_PL_VRAM)
+		ttm_to_mga_bo(tbo)->sys_valid = false;
 }
 
 static vm_fault_t mga_gem_fault(struct vm_fault *vmf)

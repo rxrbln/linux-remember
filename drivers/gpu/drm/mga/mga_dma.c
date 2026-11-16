@@ -44,6 +44,7 @@
 #include <linux/uaccess.h>
 
 #include <drm/drm_debugfs.h>
+#include <drm/ttm/ttm_resource.h>
 
 #include "mga_drv.h"
 
@@ -792,6 +793,8 @@ static int mga_stats_show(struct seq_file *m, void *data)
 	seq_printf(m, "evictions %lld\n", atomic64_read(&st->evictions));
 	seq_printf(m, "scanout_pins %u\n", READ_ONCE(mdev->scanout_nr));
 	seq_printf(m, "evict_nocopy %lld\n", atomic64_read(&st->evict_nocopy));
+	seq_printf(m, "vram_used %llu\n",
+		   ttm_resource_manager_usage(ttm_manager_type(&mdev->bdev, TTM_PL_VRAM)));
 	return 0;
 }
 
