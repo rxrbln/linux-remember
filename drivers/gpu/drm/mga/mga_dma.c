@@ -333,6 +333,7 @@ static void mga_dma_started(struct mga_device *mdev, u64 seq)
 		mdev->starved_since = 0;
 	}
 	mdev->dma_started = true;
+	mdev->dma_ended = false;
 	mdev->seq_emitted = seq;
 	mdev->last_progress = jiffies;
 	atomic64_inc(&mdev->stats.batches);

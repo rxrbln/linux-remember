@@ -130,6 +130,7 @@ struct mga_device {
 	struct mga_prim_slot prim[MGA_PRIM_SLOTS];
 	u32 prim_tail;		/* fill of the slot being built */
 	bool dma_started;	/* primary DMA ran since init or reset */
+	bool dma_ended;	/* soft trap of the running batch seen, fence_lock */
 	bool pio;		/* batches written to DMAWIN by the CPU */
 	bool storm_flush;	/* 051a/051b: 8 MACCESS writes before idle waits */
 	u32 storm_fastblt;	/* 2164W WRAM fast bitblt below this, 0: none */

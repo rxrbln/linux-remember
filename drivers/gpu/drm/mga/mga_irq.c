@@ -113,9 +113,12 @@ static bool __mga_fence_process(struct mga_device *mdev)
 	if (mdev->seq_retired == mdev->seq_queued && !mdev->starved_since)
 		mdev->starved_since = ktime_get();
 	/* The soft trap interrupt can arrive before the tag, keep looking,
-	 * the storm list starts queued batches once the DMA ended
+	 * the storm list starts queued batches once the DMA ended.  Batches
+	 * with a soft trap are polled from its interrupt on, for the engine
+	 * to go idle.
 	 */
-	poll = mdev->seq_retired != mdev->seq_queued;
+	poll = mdev->seq_retired != mdev->seq_queued &&
+	       (mga_is_storm(mdev) || mdev->pio || mdev->dma_ended);
 
 	list_for_each_entry_safe(f, tmp, &mdev->fence_list, node) {
 		if (f->base.seqno > mdev->seq_retired)
@@ -251,6 +254,15 @@ bool mga_softrap_ack(struct mga_device *mdev)
 	return pending;
 }
 
+static void mga_dma_ended(struct mga_device *mdev)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mdev->fence_lock, flags);
+	mdev->dma_ended = true;
+	spin_unlock_irqrestore(&mdev->fence_lock, flags);
+}
+
 static irqreturn_t mga_irq_handler(int irq, void *arg)
 {
 	struct mga_device *mdev = arg;
@@ -258,6 +270,7 @@ static irqreturn_t mga_irq_handler(int irq, void *arg)
 	if (!mga_softrap_ack(mdev))
 		return IRQ_NONE;
 
+	mga_dma_ended(mdev);
 	mga_fence_process(mdev);
 	return IRQ_HANDLED;
 }
@@ -267,7 +280,8 @@ static void mga_fence_timer(struct timer_list *t)
 {
 	struct mga_device *mdev = timer_container_of(mdev, t, fence_timer);
 
-	mga_softrap_ack(mdev);
+	if (mga_softrap_ack(mdev))
+		mga_dma_ended(mdev);
 	mga_fence_process(mdev);
 
 	if (READ_ONCE(mdev->seq_retired) == READ_ONCE(mdev->seq_emitted))
