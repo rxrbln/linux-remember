@@ -48,6 +48,7 @@ struct visfx_timing {
 
 #define VISFX_TIMING_ROM	0
 #define VISFX_TIMING_FLASH	1
+#define VISFX_TIMING_SETMON	2
 #define VISFX_NUM_MON_RECORDS	3
 
 #define VISFX_NUM_STATIC	5

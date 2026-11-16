@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * HP VISUALIZE-FX5/FX10 mode setting: the timing blocks of the card ROM's
- * factory table and of the flash monitor records, programmed as STI
- * sti_util op 2 does (hp-visualize docs/outputs.md, timing-encoding.md,
- * mode-setting.md).
+ * factory table, of the flash monitor records and setmon's pre-encoded
+ * blocks, programmed as STI sti_util op 2 does (hp-visualize docs/outputs.md,
+ * timing-encoding.md, mode-setting.md, data/timing-setmon-blocks.txt).
  *
  * Copyright 2026 René Rebe <rene@exactco.de>
  *
  * The card computes no timing itself and the 0x800058 word is not decoded,
- * so only these blocks are offered, never arbitrary modes.
+ * so only these HP blocks are offered, never arbitrary modes.
  */
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -99,6 +99,37 @@ static void visfx_rom_timings(struct visfx_device *vfx)
 	}
 }
 
+/*
+ * setmon's FX5 blocks (PHSS_32939 file 0x69708..): the 'U' records setmon writes to the
+ * flash unchanged, decoded (w, h, p0, p1, 0x800060, 0x800068, 0x800044, 0x800058,
+ * 0x800048, attribute and console descriptors)
+ */
+static const struct visfx_timing visfx_setmon_blocks[] = {
+	{ 1600, 1200, 0x00524f07, 0x00522703, 0x12f2fc3f, 0x002d0200, 0x000c0000, 0x0001211b, 0x00000000, 0x000001a0, 0x01f00320 },	/* 202.5 MHz, setmon 0x69708 */
+	{ 1600, 1024, 0x00522904, 0x00522904, 0x12f27c1f, 0x00270202, 0x00000000, 0x000120d6, 0x00000000, 0x000001a0, 0x01a00320 },	/* 170.1 MHz, setmon 0x69768 */
+	{ 1920, 1200, 0x00527b0c, 0x00527b0c, 0x14f33c7f, 0x00250200, 0x00000000, 0x00012260, 0x00000000, 0x000001e0, 0x024003c0 },	/* 193.2 MHz, setmon 0x697c8 */
+	{ 1920, 1080, 0x00525708, 0x00525708, 0x14f33c7f, 0x00260200, 0x00000000, 0x00012260, 0x00000000, 0x000001e0, 0x020003c0 },	/* 198.0 MHz, setmon 0x69828 */
+	{ 1280, 1024, 0x00524106, 0x00524106, 0x0ef23c5f, 0x00380200, 0x00080000, 0x0001213b, 0x00000000, 0x00000140, 0x01400280 },	/* 190.9 MHz, setmon 0x69888 */
+	{ 1024,  768, 0x00522f06, 0x00522f06, 0x0bf1bc4f, 0x00320200, 0x00080000, 0x000120c3, 0x00000000, 0x00000100, 0x00c00200 },	/* 138.9 MHz, setmon 0x698e8 */
+	{ 1280, 1024, 0x00524508, 0x00524508, 0x0df27c3f, 0x002b0200, 0x000c0000, 0x000120d0, 0x00000000, 0x00000140, 0x01400280 },	/* 157.5 MHz, setmon 0x69948 */
+	{ 1024,  768, 0x0052370b, 0x00521b05, 0x0cf17c2f, 0x00230200, 0x000c0000, 0x00012029, 0x00000000, 0x00000100, 0x00c00200 },	/* 94.5 MHz, setmon 0x699a8 */
+	{ 1280, 1024, 0x00524f0b, 0x00522705, 0x0f723c0f, 0x00250200, 0x00010000, 0x0001209a, 0x00000000, 0x00000140, 0x01400280 },	/* 135.0 MHz, setmon 0x69a08 */
+	{ 1600, 1200, 0x00523f07, 0x00521f03, 0x12f2fc3f, 0x002d0200, 0x000d0000, 0x00012073, 0x00000000, 0x000001a0, 0x01f00320 },	/* 162.0 MHz, setmon 0x69a68 */
+	{ 1920, 1200, 0x00524b09, 0x00522504, 0x04f07c2f, 0x00190502, 0x00050000, 0x00012260, 0x00000000, 0x000001e0, 0x024003c0 },	/* 153.9 MHz, setmon 0x69ac8 */
+};
+
+static void visfx_setmon_timings(struct visfx_device *vfx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_setmon_blocks); i++) {
+		struct visfx_timing t = visfx_setmon_blocks[i];
+
+		t.source = VISFX_TIMING_SETMON;
+		visfx_timing_add(vfx, &t);
+	}
+}
+
 /* flash records in STI region 0, timing block at record + 0x20 */
 static void visfx_flash_timings(struct visfx_device *vfx)
 {
@@ -128,6 +159,7 @@ int visfx_modes_init(struct visfx_device *vfx)
 	vfx->cur_timing = -1;
 	visfx_flash_timings(vfx);
 	visfx_rom_timings(vfx);
+	visfx_setmon_timings(vfx);
 	vfx->max_w = vfx->width;
 	vfx->max_h = vfx->height;
 	for (i = 0; i < vfx->num_timings; i++) {
@@ -138,7 +170,8 @@ int visfx_modes_init(struct visfx_device *vfx)
 		if (vfx->cur_timing < 0 && t->w == vfx->width && t->h == vfx->height)
 			vfx->cur_timing = i;
 		drm_dbg_kms(&vfx->drm, "timing %u (%s): %ux%u pll 0x%08x 0x800044 0x%08x\n", i,
-			    t->source == VISFX_TIMING_ROM ? "ROM" : "flash", t->w, t->h,
+			    t->source == VISFX_TIMING_ROM ? "ROM" :
+			    t->source == VISFX_TIMING_SETMON ? "setmon" : "flash", t->w, t->h,
 			    t->pll1, t->output);
 	}
 	drm_info(&vfx->drm, "%u timings, boot %d\n", vfx->num_timings, vfx->cur_timing);
