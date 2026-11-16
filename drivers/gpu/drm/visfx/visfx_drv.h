@@ -225,6 +225,7 @@ void visfx_modes_fini(struct visfx_device *vfx);
 void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode *m);
 bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh);
 int visfx_ddc_init(struct visfx_device *vfx);
+bool visfx_ddc_enabled(void);
 int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
 int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
 bool visfx_console_layout(struct visfx_device *vfx);

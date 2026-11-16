@@ -9,6 +9,7 @@
  */
 #include <linux/i2c.h>
 #include <linux/i2c-algo-bit.h>
+#include <linux/module.h>
 
 #include <drm/drm_print.h>
 
@@ -20,6 +21,15 @@
 #define  VISFX_DDC_SCL_REG	BIT(1)		/* 1: released, 0: driven low */
 #define  VISFX_DDC_SDA_REG	BIT(0)
 #define VISFX_CFG_VMS		BIT(9)		/* B2_CFG 0x800044 */
+
+static bool visfx_use_ddc;
+module_param_named(ddc, visfx_use_ddc, bool, 0444);
+MODULE_PARM_DESC(ddc, "Read the EDID over DDC (default off: the C3700 reset during a read with a monitor attached)");
+
+bool visfx_ddc_enabled(void)
+{
+	return visfx_use_ddc;
+}
 
 static void visfx_ddc_drive(struct visfx_device *vfx, u32 bit, int state)
 {
@@ -84,6 +94,8 @@ int visfx_ddc_init(struct visfx_device *vfx)
 	struct i2c_adapter *adap = &vfx->ddc;
 	int ret;
 
+	if (!visfx_use_ddc)
+		return 0;
 	bit->data = vfx;
 	bit->setsda = visfx_ddc_setsda;
 	bit->setscl = visfx_ddc_setscl;

@@ -275,7 +275,7 @@ static const struct drm_encoder_funcs visfx_encoder_funcs = {
 static int visfx_connector_get_modes(struct drm_connector *connector)
 {
 	struct visfx_device *vfx = to_visfx(connector->dev);
-	const struct drm_edid *edid = drm_edid_read(connector);
+	const struct drm_edid *edid = connector->ddc ? drm_edid_read(connector) : NULL;
 	struct drm_display_mode *m;
 	unsigned int i;
 	int count = 0;
@@ -401,7 +401,8 @@ int visfx_kms_init(struct visfx_device *vfx)
 	if (ret)
 		return ret;
 	ret = drm_connector_init_with_ddc(drm, &vfx->connector, &visfx_connector_funcs,
-					  DRM_MODE_CONNECTOR_VGA, &vfx->ddc);
+					  DRM_MODE_CONNECTOR_VGA,
+					  visfx_ddc_enabled() ? &vfx->ddc : NULL);
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&vfx->connector, &visfx_connector_helper_funcs);
