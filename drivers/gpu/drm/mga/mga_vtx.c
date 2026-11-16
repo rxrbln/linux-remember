@@ -84,8 +84,9 @@ int mga_vtx_create(struct mga_device *mdev, u64 size, struct drm_file *file, u32
 	vo->base.funcs = &mga_vtx_funcs;
 	drm_gem_private_object_init(dev, &vo->base, size);
 
-	/* the engine addresses 32 bits */
-	vo->page = dma_alloc_pages(dev->dev, size, &vo->bus, DMA_TO_DEVICE, GFP_KERNEL);
+	/* no compaction stalls: the client falls back to a smaller buffer */
+	vo->page = dma_alloc_pages(dev->dev, size, &vo->bus, DMA_TO_DEVICE,
+				   GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
 	if (!vo->page) {
 		drm_gem_object_release(&vo->base);
 		kfree(vo);
