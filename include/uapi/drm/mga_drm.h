@@ -104,6 +104,7 @@ extern "C" {
 #define MGA_PARAM_AGP_SIZE	6	/* bytes of AGP memory for textures, 0 without */
 #define MGA_PARAM_APERTURE_SWAP	7	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define MGA_PARAM_VRAM_AVAIL	8	/* VRAM_SIZE minus the scanout reservation */
+#define MGA_PARAM_VERTEX_BO	9	/* MGA_GEM_DOMAIN_VERTEX and MGA_PKT_VERTEX_BO available */
 
 struct drm_mga_getparam {
 	__u32 param;
@@ -114,6 +115,12 @@ struct drm_mga_getparam {
 /* Placement domain of a buffer object */
 #define MGA_GEM_DOMAIN_VRAM	0x0	/* GPU usable, evicted to system memory */
 #define MGA_GEM_DOMAIN_SYSTEM	0x1	/* CPU only staging memory */
+/* Vertex data the engine fetches by DMA, CPU mapped and cached: contiguous,
+ * at most MGA_VTX_BO_MAX bytes, holding little-endian 32-bit words (the
+ * engine's byte order, unlike the inline MGA_PKT_VERTEX payload).
+ */
+#define MGA_GEM_DOMAIN_VERTEX	0x2
+#define MGA_VTX_BO_MAX		(256 * 1024)
 
 struct drm_mga_gem_create {
 	__u64 size;
@@ -174,6 +181,7 @@ struct drm_mga_gem_wait {
 #define MGA_PKT_CLEAR		0x6	/* struct drm_mga_pkt_clear */
 #define MGA_PKT_BLIT		0x7	/* struct drm_mga_pkt_blit */
 #define MGA_PKT_DRAW		0x8	/* 1064SG/2164W register blocks, see below */
+#define MGA_PKT_VERTEX_BO	0x9	/* struct drm_mga_pkt_vertex_bo */
 
 #define MGA_NO_BO		0xffffffff
 
@@ -225,6 +233,20 @@ struct drm_mga_pkt_texture {
 
 struct drm_mga_pkt_pipe {
 	__u32 pipe;		/* MGA_WARP_* */
+};
+
+/* WARP vertex data from a MGA_GEM_DOMAIN_VERTEX buffer: offset a multiple
+ * of MGA_VTX_ALIGN (a cache line), size a multiple of 4 bytes and at most
+ * MGA_PARAM_VERTEX_MAX, the buffer listed with MGA_SUBMIT_BO_READ.  The
+ * client must not write the range again before the batch retired
+ * (DRM_IOCTL_MGA_GEM_WAIT).
+ */
+#define MGA_VTX_ALIGN		32
+
+struct drm_mga_pkt_vertex_bo {
+	__u32 bo;
+	__u32 offset;
+	__u32 size;		/* bytes */
 };
 
 /* Clip rectangle for following vertex packets, exclusive x2/y2 */

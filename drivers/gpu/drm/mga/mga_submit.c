@@ -48,7 +48,9 @@
 #define MGA_UPLOAD_TEX1		0x4
 
 struct mga_submit_bo {
-	struct mga_bo *bo;
+	struct drm_gem_object *gem;
+	struct mga_bo *bo;		/* NULL for a vertex buffer object */
+	struct mga_vtx_obj *vtx;	/* MGA_GEM_DOMAIN_VERTEX */
 	u32 flags;
 	u32 offset;		/* VRAM or AGP bus address once validated */
 	bool agp;		/* placed in AGP memory */
@@ -446,6 +448,8 @@ static int mga_check_bo(struct mga_submit *s, u32 index, u32 offset,
 		return MGA_REJECT(s, "bo index %u of %u", index, s->nr_bos);
 
 	sbo = &s->bos[index];
+	if (!sbo->bo)
+		return MGA_REJECT(s, "bo %u is a vertex bo", index);
 	if (!(sbo->flags & flags))
 		return MGA_REJECT(s, "bo %u flags 0x%x, need 0x%x", index,
 				  sbo->flags, flags);
@@ -905,6 +909,45 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	return 0;
 }
 
+/* Vertices from a vertex buffer object, fetched over PCI in place */
+static int mga_pkt_vertex_bo(struct mga_submit *s, const u32 *data, u32 ndw)
+{
+	struct drm_mga_pkt_vertex_bo pkt;
+	struct mga_device *mdev = s->mdev;
+	struct mga_submit_bo *sbo;
+	u32 addr;
+	int ret;
+
+	if (!s->ctx_valid || mga_is_storm(mdev))
+		return MGA_REJECT(s, "vertex bo packet without context");
+	memcpy(&pkt, data, sizeof(pkt));
+	if (pkt.bo >= s->nr_bos || !s->bos[pkt.bo].vtx)
+		return MGA_REJECT(s, "vertex bo index %u", pkt.bo);
+	sbo = &s->bos[pkt.bo];
+	if (pkt.offset % MGA_VTX_ALIGN || !pkt.size || pkt.size % 4 ||
+	    pkt.size > MGA_VTX_CHUNK_SIZE || (u64)pkt.offset + pkt.size > sbo->gem->size)
+		return MGA_REJECT(s, "vertex bo %u range 0x%x+0x%x of 0x%zx", pkt.bo,
+				  pkt.offset, pkt.size, sbo->gem->size);
+	if (!s->emit)
+		return 0;
+
+	atomic64_add(pkt.size, &mdev->stats.vtx_bytes);
+	mga_vtx_sync_for_device(sbo->vtx, pkt.offset, pkt.size);
+	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
+	if (ret)
+		return ret;
+	mga_emit_state(s);
+	mga_emit_clip_rect(s);
+
+	/* system memory over PCI: no PAGPXFER (mga_vtx_supported excludes AGP) */
+	addr = sbo->vtx->bus + pkt.offset;
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_SECADDRESS, addr | MGA_DMA_VERTEX,
+		  MGA_SECEND, addr + pkt.size);
+	return 0;
+}
+
 /* Registers of MGA_PKT_DRAW, origins, pitch and clipping stay kernel owned */
 static bool mga_storm_draw_reg(u32 reg)
 {
@@ -1251,6 +1294,7 @@ static const u32 mga_pkt_size[] = {
 	[MGA_PKT_CLIP] = sizeof(struct drm_mga_pkt_clip) / 4,
 	[MGA_PKT_CLEAR] = sizeof(struct drm_mga_pkt_clear) / 4,
 	[MGA_PKT_BLIT] = sizeof(struct drm_mga_pkt_blit) / 4,
+	[MGA_PKT_VERTEX_BO] = sizeof(struct drm_mga_pkt_vertex_bo) / 4,
 };
 
 static void mga_submit_reset_state(struct mga_submit *s)
@@ -1299,6 +1343,9 @@ static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case MGA_PKT_VERTEX:
 			ret = mga_pkt_vertex(s, data, len);
+			break;
+		case MGA_PKT_VERTEX_BO:
+			ret = mga_pkt_vertex_bo(s, data, len);
 			break;
 		case MGA_PKT_CLEAR:
 			ret = mga_pkt_clear(s, data);
@@ -1352,6 +1399,8 @@ static int mga_submit_place(struct mga_submit *s, struct ttm_operation_ctx *ctx)
 	for (i = 0; i < s->nr_bos; i++) {
 		struct mga_bo *bo = s->bos[i].bo;
 
+		if (!bo)
+			continue;
 		if (s->bos[i].vram_only)
 			mga_bo_placement(bo, MGA_GEM_DOMAIN_VRAM);
 		else
@@ -1371,6 +1420,8 @@ static int mga_submit_place(struct mga_submit *s, struct ttm_operation_ctx *ctx)
 	for (i = 0; i < s->nr_bos; i++) {
 		struct mga_bo *bo = s->bos[i].bo;
 
+		if (!bo)
+			continue;
 		s->bos[i].agp = mga_bo_in_agp(bo);
 		s->bos[i].offset = s->bos[i].agp ? mdev->agp_base +
 			(bo->tbo.resource->start << PAGE_SHIFT) :
@@ -1413,12 +1464,19 @@ static void mga_submit_fence_bos(struct mga_submit *s, struct dma_fence *fence)
 	u32 i;
 
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].bo->submit_flags = 0;
+		if (s->bos[i].bo)
+			s->bos[i].bo->submit_flags = 0;
 	for (i = 0; i < s->nr_bos; i++)
-		s->bos[i].bo->submit_flags |= s->bos[i].flags;
+		if (s->bos[i].bo)
+			s->bos[i].bo->submit_flags |= s->bos[i].flags;
 	for (i = 0; i < s->nr_bos; i++) {
 		struct mga_bo *bo = s->bos[i].bo;
 
+		/* the engine only reads vertex buffers, a duplicate replaces its fence */
+		if (!bo) {
+			dma_resv_add_fence(s->bos[i].gem->resv, fence, DMA_RESV_USAGE_READ);
+			continue;
+		}
 		if (!bo->submit_flags)
 			continue;
 		dma_resv_add_fence(bo->tbo.base.resv, fence,
@@ -1484,8 +1542,13 @@ static void mga_job_free(struct drm_ttm_vram_prime_job *base)
 	u32 i;
 
 	for (i = 0; i < job->s.nr_bos; i++) {
-		struct ttm_buffer_object *tbo = &job->s.bos[i].bo->tbo;
+		struct ttm_buffer_object *tbo;
 
+		if (!job->s.bos[i].bo) {
+			drm_gem_object_put(job->s.bos[i].gem);
+			continue;
+		}
+		tbo = &job->s.bos[i].bo->tbo;
 		ttm_bo_reserve(tbo, false, false, NULL);
 		ttm_bo_unpin(tbo);
 		ttm_bo_unreserve(tbo);
@@ -1526,7 +1589,7 @@ static bool mga_submit_must_queue(struct mga_submit *s)
 		return true;
 	for (i = 0; i < s->nr_bos; i++)
 		if (drm_ttm_vram_prime_queue_waits(mdev->prime_queue,
-						   &s->bos[i].bo->tbo.base,
+						   s->bos[i].gem,
 						   mdev->fence_context,
 						   s->bos[i].flags & MGA_SUBMIT_BO_WRITE))
 			return true;
@@ -1547,7 +1610,7 @@ static int mga_submit_queue(struct mga_submit *s, u32 **cmds, u32 ndw)
 		return -ENOMEM;
 	ret = drm_ttm_vram_prime_job_init(mdev->prime_queue, &job->base);
 	for (i = 0; !ret && i < s->nr_bos; i++)
-		ret = drm_ttm_vram_prime_job_add_deps(&job->base, &s->bos[i].bo->tbo.base,
+		ret = drm_ttm_vram_prime_job_add_deps(&job->base, s->bos[i].gem,
 						      mdev->fence_context,
 						      s->bos[i].flags & MGA_SUBMIT_BO_WRITE);
 	if (ret) {
@@ -1557,7 +1620,8 @@ static int mga_submit_queue(struct mga_submit *s, u32 **cmds, u32 ndw)
 	}
 
 	for (i = 0; i < s->nr_bos; i++)
-		ttm_bo_pin(&s->bos[i].bo->tbo);
+		if (s->bos[i].bo)
+			ttm_bo_pin(&s->bos[i].bo->tbo);
 	job->s = *s;
 	job->cmds = *cmds;
 	job->ndw = ndw;
@@ -1622,9 +1686,18 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 			ret = -ENOENT;
 			goto out_put;
 		}
-		s.bos[s.nr_bos].bo = to_mga_bo(gem);
+		s.bos[s.nr_bos].gem = gem;
 		s.bos[s.nr_bos].flags = ubos[i].flags;
 		s.nr_bos++;
+		if (mga_is_vtx(gem)) {
+			s.bos[s.nr_bos - 1].vtx = to_mga_vtx(gem);
+			if (ubos[i].flags != MGA_SUBMIT_BO_READ) {
+				ret = MGA_REJECT(&s, "vertex bo %u flags 0x%x", i, ubos[i].flags);
+				goto out_put;
+			}
+			continue;
+		}
+		s.bos[s.nr_bos - 1].bo = to_mga_bo(gem);
 		if (to_mga_bo(gem)->domain != MGA_GEM_DOMAIN_VRAM) {
 			ret = MGA_REJECT(&s, "bo %u is a system memory bo", i);
 			goto out_put;
@@ -1648,7 +1721,7 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 	drm_exec_until_all_locked(&exec) {
 		for (i = 0; i < s.nr_bos; i++) {
 			ret = drm_exec_prepare_obj(&exec,
-						   &s.bos[i].bo->tbo.base, 1);
+						   s.bos[i].gem, 1);
 			drm_exec_retry_on_contention(&exec);
 			if (ret)
 				goto out_unlock;
@@ -1664,11 +1737,14 @@ int mga_submit_ioctl(struct drm_device *dev, void *data,
 
 	/* Any non texture use of a buffer listed twice keeps it in VRAM */
 	for (i = 0; i < s.nr_bos; i++)
-		s.bos[i].bo->submit_vram_only = false;
+		if (s.bos[i].bo)
+			s.bos[i].bo->submit_vram_only = false;
 	for (i = 0; i < s.nr_bos; i++)
-		s.bos[i].bo->submit_vram_only |= s.bos[i].vram_only;
+		if (s.bos[i].bo)
+			s.bos[i].bo->submit_vram_only |= s.bos[i].vram_only;
 	for (i = 0; i < s.nr_bos; i++)
-		s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
+		if (s.bos[i].bo)
+			s.bos[i].vram_only = s.bos[i].bo->submit_vram_only;
 
 	ret = mga_submit_place(&s, &ctx);
 	if (ret)
@@ -1693,7 +1769,7 @@ out_unlock:
 	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &mdev->stats.submit_ns);
 out_put:
 	for (i = 0; i < s.nr_bos; i++)
-		drm_gem_object_put(&s.bos[i].bo->tbo.base);
+		drm_gem_object_put(s.bos[i].gem);
 out_free:
 	kvfree(s.bos);
 	kvfree(ubos);

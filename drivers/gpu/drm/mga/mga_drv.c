@@ -85,6 +85,9 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 			(mdev->reserve_bo ? mdev->reserve_bo->tbo.base.size : 0);
 		mutex_unlock(&mdev->submit_lock);
 		break;
+	case MGA_PARAM_VERTEX_BO:
+		args->value = mga_vtx_supported(mdev);
+		break;
 	default:
 		return -EINVAL;
 	}

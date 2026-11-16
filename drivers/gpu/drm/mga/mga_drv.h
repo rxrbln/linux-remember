@@ -232,6 +232,23 @@ static inline struct mga_bo *to_mga_bo(struct drm_gem_object *gem)
 	return container_of(gem, struct mga_bo, tbo.base);
 }
 
+/* MGA_GEM_DOMAIN_VERTEX: contiguous cached memory, not a TTM object */
+struct mga_vtx_obj {
+	struct drm_gem_object base;
+	struct page *page;
+	dma_addr_t bus;
+};
+
+static inline struct mga_vtx_obj *to_mga_vtx(struct drm_gem_object *gem)
+{
+	return container_of(gem, struct mga_vtx_obj, base);
+}
+
+bool mga_is_vtx(const struct drm_gem_object *gem);
+bool mga_vtx_supported(struct mga_device *mdev);
+int mga_vtx_create(struct mga_device *mdev, u64 size, struct drm_file *file, u32 *handle);
+void mga_vtx_sync_for_device(struct mga_vtx_obj *vo, u32 offset, u32 size);
+
 static inline struct mga_bo *ttm_to_mga_bo(struct ttm_buffer_object *tbo)
 {
 	return container_of(tbo, struct mga_bo, tbo);

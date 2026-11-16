@@ -585,6 +585,11 @@ int mga_scanout_ioctl(struct drm_device *dev, void *data,
 		ret = -ENOENT;
 		goto out;
 	}
+	if (mga_is_vtx(gem)) {
+		drm_gem_object_put(gem);
+		ret = -EINVAL;
+		goto out;
+	}
 	bo = to_mga_bo(gem);
 
 	list_for_each_entry(pin, &mdev->scanout_pins, node)
@@ -666,6 +671,8 @@ int mga_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct mga_bo *bo;
 	int ret;
 
+	if (args->flags == MGA_GEM_DOMAIN_VERTEX)
+		return mga_vtx_create(mdev, args->size, file_priv, &args->handle);
 	if (args->flags & ~MGA_GEM_DOMAIN_SYSTEM)
 		return -EINVAL;
 
