@@ -110,7 +110,8 @@ int mga_warp_install_microcode(struct mga_device *mdev)
 		mdev->warp_pipe_phys[where] = pcbase;
 		src_size = be16_to_cpu(rec->len);
 		dst_size = WARP_UCODE_SIZE(src_size);
-		memcpy(vcbase, rec->data, src_size);
+		/* coherent memory is uncached on non-coherent hosts: no ppc dcbz */
+		memcpy_toio((void __iomem *)vcbase, rec->data, src_size);
 		pcbase += dst_size;
 		vcbase += dst_size;
 		where++;

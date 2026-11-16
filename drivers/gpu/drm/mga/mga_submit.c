@@ -885,7 +885,8 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 			dst[i] = cpu_to_le32(data[i]);
 	}
 #else
-	memcpy(chunk->cpu, data, bytes);
+	/* coherent memory is uncached on non-coherent hosts: no ppc dcbz */
+	memcpy_toio((void __iomem *)chunk->cpu, data, bytes);
 #endif
 	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), tc)), &mdev->stats.copy_ns);
 

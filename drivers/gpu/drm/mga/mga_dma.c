@@ -657,28 +657,21 @@ int mga_dma_init(struct mga_device *mdev)
 			mdev->prim[i].bus = bus;
 		}
 
-		/* VERTEX-mode secondary DMA is VRAM-relative without AGP (like
-		 * the WARP), so the vertex chunks must live in video memory. */
+		/*
+		 * Without AGP, VERTEX-mode secondary DMA reads system memory over
+		 * PCI (SECEND without PAGPXFER), as the DRI1 driver's PCI mode
+		 * (mga_do_pci_dma_bootstrap, drm_legacy_addbufs_pci) did.
+		 */
 		if (!mga_is_storm(mdev)) {
-			u32 vtx_bytes = MGA_VTX_CHUNKS * MGA_VTX_CHUNK_SIZE;
-			void __iomem *vbase;
-			u32 voff;
-
-			ret = mga_bo_create_pinned_anywhere(mdev, vtx_bytes,
-							    &mdev->vtx_bo);
-			if (ret)
-				return ret;
-			voff = mga_bo_vram_offset(mdev->vtx_bo);
-			vbase = ioremap_wc(mdev->fb_base + voff, vtx_bytes);
-			if (!vbase) {
-				mga_bo_put(mdev->vtx_bo);
-				mdev->vtx_bo = NULL;
-				return -ENOMEM;
-			}
+			/* one allocation per chunk: no high order block needed */
 			for (i = 0; i < MGA_VTX_CHUNKS; i++) {
-				mdev->vtx[i].cpu = (void __force *)
-					(vbase + i * MGA_VTX_CHUNK_SIZE);
-				mdev->vtx[i].bus = voff + i * MGA_VTX_CHUNK_SIZE;
+				dma_addr_t bus;
+
+				mdev->vtx[i].cpu = dmam_alloc_coherent(dev, MGA_VTX_CHUNK_SIZE, &bus,
+								       GFP_KERNEL);
+				if (!mdev->vtx[i].cpu)
+					return -ENOMEM;
+				mdev->vtx[i].bus = bus;
 				mdev->vtx[i].seqno = 0;
 			}
 		}
@@ -703,25 +696,18 @@ int mga_dma_init(struct mga_device *mdev)
 		mdev->warp_cpu = mdev->agp_dma_cpu + MGA_AGP_DMA_WARP_OFS;
 		mdev->warp_bus = mdev->agp_dma_bus + MGA_AGP_DMA_WARP_OFS;
 	} else {
-		/* Without AGP the WARP reads its microcode from local video
-		 * memory (WMODE has no WAGP bit set), so WIADDR is a VRAM
-		 * offset: keep the microcode in a pinned VRAM buffer, not in
-		 * system memory (which the WARP cannot reach over PCI). */
-		void __iomem *vcpu;
+		/*
+		 * Without AGP the WARP fetches its microcode from system memory
+		 * over PCI (WIADDR without WAGP): the DRI1 driver's PCI mode kept
+		 * it in consistent memory at its bus address. Page aligned.
+		 */
+		dma_addr_t bus;
 
-		ret = mga_bo_create_pinned_anywhere(mdev, MGA_WARP_UCODE_SIZE,
-						    &mdev->warp_bo);
-		if (ret)
-			return ret;
-		mdev->warp_bus = mga_bo_vram_offset(mdev->warp_bo);
-		vcpu = ioremap_wc(mdev->fb_base + mdev->warp_bus,
-				  MGA_WARP_UCODE_SIZE);
-		if (!vcpu) {
-			mga_bo_put(mdev->warp_bo);
-			mdev->warp_bo = NULL;
+		mdev->warp_cpu = dmam_alloc_coherent(dev, MGA_WARP_UCODE_SIZE, &bus,
+						     GFP_KERNEL);
+		if (!mdev->warp_cpu)
 			return -ENOMEM;
-		}
-		mdev->warp_cpu = (void __force *)vcpu;
+		mdev->warp_bus = bus;
 	}
 
 	ret = mga_warp_install_microcode(mdev);
@@ -764,17 +750,6 @@ void mga_dma_fini(struct mga_device *mdev)
 	if (mdev->pio_wq) {
 		destroy_workqueue(mdev->pio_wq);
 		mdev->pio_wq = NULL;
-	}
-	if (mdev->warp_bo) {
-		iounmap((void __iomem *)mdev->warp_cpu);
-		mdev->warp_cpu = NULL;
-		mga_bo_put(mdev->warp_bo);
-		mdev->warp_bo = NULL;
-	}
-	if (mdev->vtx_bo) {
-		iounmap((void __iomem *)mdev->vtx[0].cpu);
-		mga_bo_put(mdev->vtx_bo);
-		mdev->vtx_bo = NULL;
 	}
 }
 

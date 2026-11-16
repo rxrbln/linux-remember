@@ -121,8 +121,6 @@ struct mga_device {
 	/* WARP microcode, bus addresses of the pipes */
 	void *warp_cpu;
 	u32 warp_bus;
-	struct mga_bo *warp_bo;	/* WARP microcode in VRAM for PCI DMA (no AGP) */
-	struct mga_bo *vtx_bo;	/* vertex chunks in VRAM for PCI DMA (no AGP) */
 	u32 wagp_enable;	/* MGA_WAGP_ENABLE for microcode in AGP */
 	u32 warp_pipe_phys[MGA_MAX_WARP_PIPES];
 	unsigned int warp_pipe;	/* currently loaded pipe, ~0 if unknown */
