@@ -339,7 +339,10 @@ void mga_irq_fini(struct mga_device *mdev)
 	if (mdev->irq_requested)
 		free_irq(pdev->irq, mdev);
 	mdev->irq_requested = false;
-	timer_delete_sync(&mdev->fence_timer);
-	hrtimer_cancel(&mdev->idle_timer);
+	/* The idle poll and the reset re-arm the fence timer, which queues the
+	 * reset: shut the timer down for good first, then flush the others
+	 */
+	timer_shutdown_sync(&mdev->fence_timer);
 	cancel_work_sync(&mdev->reset_work);
+	hrtimer_cancel(&mdev->idle_timer);
 }
