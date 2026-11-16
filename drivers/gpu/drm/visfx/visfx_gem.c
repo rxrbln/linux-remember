@@ -261,7 +261,7 @@ int visfx_surface_layout3(u32 type, u32 cpp, u32 w, u32 h, u32 depth, struct vis
 		l->n = DIV_ROUND_UP(w * cpp, 64);
 		break;
 	case 5:
-		/* as type 4 at 2w x d * roundup32(h): two slices side by side per band */
+		/* as type 4 at 2w x d * roundup32(h): two slices per band, texels interleaved */
 		down = d3 * DIV_ROUND_UP(round_up(h, 32), 32);
 		l->n = DIV_ROUND_UP(2 * w * cpp, 64);
 		break;
