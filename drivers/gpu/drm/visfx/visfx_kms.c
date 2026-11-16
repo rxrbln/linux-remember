@@ -282,6 +282,9 @@ static int visfx_connector_get_modes(struct drm_connector *connector)
 
 	/* the EDID property and display info; modes stay the timings the card can be given */
 	drm_edid_connector_update(connector, edid);
+	/* no monitor answered on the analog DDC: a digital one as HP's FlatPanelEnable */
+	if (connector->ddc && !edid)
+		visfx_outputs_add(vfx, VISFX_CFG_FP_EN);
 	if (edid) {
 		char name[16] = "";
 

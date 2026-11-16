@@ -8,6 +8,7 @@
  * Copyright 2026 René Rebe <rene@exactco.de>
  */
 #include <linux/i2c.h>
+#include <linux/delay.h>
 #include <linux/i2c-algo-bit.h>
 #include <linux/module.h>
 
@@ -22,9 +23,24 @@
 #define  VISFX_DDC_SDA_REG	BIT(0)
 #define VISFX_CFG_VMS		BIT(9)		/* B2_CFG 0x800044 */
 
-static bool visfx_use_ddc;
+static bool visfx_use_ddc = true;
 module_param_named(ddc, visfx_use_ddc, bool, 0444);
-MODULE_PARM_DESC(ddc, "Read the EDID over DDC (default off: the C3700 reset during a read with a monitor attached)");
+MODULE_PARM_DESC(ddc, "Read the EDID over DDC (default on, 0: no DDC)");
+
+/*
+ * Two unpaced EDID reads (50 kHz, thousands of bit operations in one burst) reset the C3700
+ * with no oops; every read with a pause every 128 bit operations ran clean. Cause open; the
+ * reads stay paced so (25 kHz, 2 ms every 128 operations).
+ */
+#define VISFX_DDC_UDELAY	20
+#define VISFX_DDC_BURST		128
+#define VISFX_DDC_PAUSE_US	2000
+
+static void visfx_ddc_pace(struct visfx_device *vfx)
+{
+	if (!(++vfx->ddc_ops % VISFX_DDC_BURST))
+		usleep_range(VISFX_DDC_PAUSE_US, VISFX_DDC_PAUSE_US + 500);
+}
 
 bool visfx_ddc_enabled(void)
 {
@@ -35,6 +51,7 @@ static void visfx_ddc_drive(struct visfx_device *vfx, u32 bit, int state)
 {
 	u32 v = visfx_rd(vfx, VISFX_DDC) & (VISFX_DDC_SCL_REG | VISFX_DDC_SDA_REG);
 
+	visfx_ddc_pace(vfx);
 	visfx_wr(vfx, VISFX_DDC, state ? v | bit : v & ~bit);
 }
 
@@ -50,11 +67,13 @@ static void visfx_ddc_setscl(void *data, int state)
 
 static int visfx_ddc_getsda(void *data)
 {
+	visfx_ddc_pace(data);
 	return !!(visfx_rd(data, VISFX_DDC) & VISFX_DDC_SDA_PIN);
 }
 
 static int visfx_ddc_getscl(void *data)
 {
+	visfx_ddc_pace(data);
 	return !!(visfx_rd(data, VISFX_DDC) & VISFX_DDC_SCL_PIN);
 }
 
@@ -103,7 +122,7 @@ int visfx_ddc_init(struct visfx_device *vfx)
 	bit->getscl = visfx_ddc_getscl;
 	bit->pre_xfer = visfx_ddc_pre_xfer;
 	bit->post_xfer = visfx_ddc_post_xfer;
-	bit->udelay = 10;		/* 50 kHz */
+	bit->udelay = VISFX_DDC_UDELAY;
 	bit->timeout = usecs_to_jiffies(2200);
 	adap->owner = THIS_MODULE;
 	adap->algo_data = bit;

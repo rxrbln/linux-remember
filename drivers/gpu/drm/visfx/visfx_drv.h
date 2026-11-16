@@ -87,6 +87,7 @@ struct visfx_device {
 	struct visfx_timing *timings;
 	unsigned int num_timings;
 	int cur_timing;
+	u32 cfg_boot, cfg_outputs;	/* B2_CFG at load, the output bits kept */
 	struct visfx_surface screen;
 	struct visfx_surface screen_b;	/* pageflip=1: image buffer B (fbm 4) */
 	struct visfx_surface right[2];	/* stereo_buffers=1: fbm 5 / 6, right eye A / B */
@@ -134,7 +135,7 @@ struct visfx_device {
 	struct drm_connector connector;
 	struct i2c_adapter ddc;
 	struct i2c_algo_bit_data ddc_bit;
-	u32 ddc_cfg;
+	u32 ddc_cfg, ddc_ops;
 };
 
 struct visfx_card_bo {
@@ -226,6 +227,9 @@ void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode 
 bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh);
 int visfx_ddc_init(struct visfx_device *vfx);
 bool visfx_ddc_enabled(void);
+void visfx_outputs_add(struct visfx_device *vfx, u32 bits);
+#define VISFX_CFG_FP_EN		BIT(16)
+#define VISFX_CFG_DUAL_MON	BIT(17)
 int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
 int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
 bool visfx_console_layout(struct visfx_device *vfx);

@@ -135,6 +135,10 @@ static bool visfx_cvt_modes = true;
 module_param_named(cvt_modes, visfx_cvt_modes, bool, 0444);
 MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule and VESA 640x480@60 (default on, 0: HP blocks only)");
 
+static bool visfx_dvi;
+module_param_named(dvi, visfx_dvi, bool, 0444);
+MODULE_PARM_DESC(dvi, "Digital (DVI) output on: B2_CFG FP_EN as HP's Linux FlatPanelEnable (default off: analog only)");
+
 static unsigned int visfx_max_refresh = 90;
 module_param_named(max_refresh, visfx_max_refresh, uint, 0444);
 MODULE_PARM_DESC(max_refresh, "Highest refresh in Hz the connector lists, the boot timing always (default 90, 0: no limit)");
@@ -242,6 +246,7 @@ static const struct visfx_dmt {
 	u8 m, n;	/* (M + 1) / (N + 1) */
 } visfx_dmt_timings[] = {
 	{ 25175, 640, 480, 16, 96, 48, 10, 2, 33, 20, 16 },	/* PLL 25.3125 MHz */
+	{ 65000, 1024, 768, 24, 136, 160, 3, 6, 29, 45, 14 },	/* PLL 65.089 MHz, panels */
 };
 
 static void visfx_dmt_add(struct visfx_device *vfx)
@@ -297,6 +302,19 @@ static void visfx_gen_timings(struct visfx_device *vfx)
 	visfx_dmt_add(vfx);
 }
 
+/* output enables on top of every timing's B2_CFG word, applied to the running one at once */
+void visfx_outputs_add(struct visfx_device *vfx, u32 bits)
+{
+	if ((vfx->cfg_outputs & bits) == bits)
+		return;
+	mutex_lock(&vfx->hw_lock);
+	vfx->cfg_outputs |= bits;
+	if (!visfx_direct_begin(vfx) && !visfx_wait_idle(vfx))
+		visfx_wr(vfx, VISFX_OUTPUT_CTRL, visfx_rd(vfx, VISFX_OUTPUT_CTRL) | bits);
+	mutex_unlock(&vfx->hw_lock);
+	drm_info(&vfx->drm, "B2_CFG outputs 0x%08x\n", vfx->cfg_outputs);
+}
+
 bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh)
 {
 	return !visfx_max_refresh || vrefresh <= visfx_max_refresh || (int)idx == vfx->cur_timing;
@@ -329,6 +347,9 @@ int visfx_modes_init(struct visfx_device *vfx)
 	unsigned int i;
 
 	vfx->cur_timing = -1;
+	vfx->cfg_boot = visfx_rd(vfx, VISFX_OUTPUT_CTRL);
+	vfx->cfg_outputs = (vfx->cfg_boot & (VISFX_CFG_FP_EN | VISFX_CFG_DUAL_MON)) |
+			   (visfx_dvi ? VISFX_CFG_FP_EN : 0);
 	visfx_flash_timings(vfx);
 	visfx_rom_timings(vfx);
 	visfx_setmon_timings(vfx);
@@ -348,7 +369,9 @@ int visfx_modes_init(struct visfx_device *vfx)
 			    t->source == VISFX_TIMING_GEN ? "generated" : "flash", t->w, t->h,
 			    t->pll1, t->output);
 	}
-	drm_info(&vfx->drm, "%u timings, boot %d\n", vfx->num_timings, vfx->cur_timing);
+	drm_info(&vfx->drm, "%u timings, boot %d, B2_CFG 0x%08x%s\n", vfx->num_timings,
+		 vfx->cur_timing, vfx->cfg_boot,
+		 vfx->cfg_outputs & VISFX_CFG_FP_EN ? ", digital output on" : "");
 	return 0;
 }
 
@@ -451,7 +474,8 @@ int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console)
 		visfx_wr(vfx, VISFX_TIMING_58, t->r58);
 		visfx_wr(vfx, VISFX_TIMING_48, t->r48);
 		/* inferred: bit 16 digital output, bits 19 / 18 sync polarity */
-		visfx_wr(vfx, VISFX_OUTPUT_CTRL, t->output);
+		/* the outputs the ROM enabled at boot stay on (its block may have the digital one) */
+		visfx_wr(vfx, VISFX_OUTPUT_CTRL, t->output | vfx->cfg_outputs);
 		if (console) {
 			visfx_wr(vfx, VISFX_VIDEO_SCREEN, t->console_bmap);
 			visfx_wr(vfx, 0x800288, 2);
