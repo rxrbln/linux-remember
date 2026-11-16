@@ -5,6 +5,8 @@ config DRM_VISFX
 	select DRM_CLIENT_SELECTION
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_KMS_HELPER
+	select I2C
+	select I2C_ALGOBIT
 	help
 	  KMS driver for the HP VISUALIZE-FX5 and FX10 ("Lego", STI graphics
 	  ID 0x35acda30) PCI cards of PA-RISC workstations.  It keeps the

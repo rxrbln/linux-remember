@@ -11,6 +11,8 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/spinlock.h>
+#include <linux/i2c.h>
+#include <linux/i2c-algo-bit.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -130,6 +132,9 @@ struct visfx_device {
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
+	struct i2c_adapter ddc;
+	struct i2c_algo_bit_data ddc_bit;
+	u32 ddc_cfg;
 };
 
 struct visfx_card_bo {
@@ -219,6 +224,7 @@ int visfx_modes_init(struct visfx_device *vfx);
 void visfx_modes_fini(struct visfx_device *vfx);
 void visfx_timing_to_mode(const struct visfx_timing *t, struct drm_display_mode *m);
 bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh);
+int visfx_ddc_init(struct visfx_device *vfx);
 int visfx_mode_find(struct visfx_device *vfx, const struct drm_display_mode *m);
 int visfx_mode_program(struct visfx_device *vfx, unsigned int idx, bool console);
 bool visfx_console_layout(struct visfx_device *vfx);

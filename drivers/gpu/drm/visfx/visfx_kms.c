@@ -15,6 +15,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_fourcc.h>
@@ -274,9 +275,20 @@ static const struct drm_encoder_funcs visfx_encoder_funcs = {
 static int visfx_connector_get_modes(struct drm_connector *connector)
 {
 	struct visfx_device *vfx = to_visfx(connector->dev);
+	const struct drm_edid *edid = drm_edid_read(connector);
 	struct drm_display_mode *m;
 	unsigned int i;
 	int count = 0;
+
+	/* the EDID property and display info; modes stay the timings the card can be given */
+	drm_edid_connector_update(connector, edid);
+	if (edid) {
+		char name[16] = "";
+
+		drm_edid_get_monitor_name(drm_edid_raw(edid), name, sizeof(name));
+		drm_dbg_kms(connector->dev, "EDID: %s\n", name);
+		drm_edid_free(edid);
+	}
 
 	for (i = 0; i < vfx->num_timings; i++) {
 		struct drm_display_mode t;
@@ -385,8 +397,11 @@ int visfx_kms_init(struct visfx_device *vfx)
 		return ret;
 	vfx->encoder.possible_crtcs = drm_crtc_mask(&vfx->crtc);
 
-	ret = drm_connector_init(drm, &vfx->connector, &visfx_connector_funcs,
-				 DRM_MODE_CONNECTOR_VGA);
+	ret = visfx_ddc_init(vfx);
+	if (ret)
+		return ret;
+	ret = drm_connector_init_with_ddc(drm, &vfx->connector, &visfx_connector_funcs,
+					  DRM_MODE_CONNECTOR_VGA, &vfx->ddc);
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&vfx->connector, &visfx_connector_helper_funcs);
