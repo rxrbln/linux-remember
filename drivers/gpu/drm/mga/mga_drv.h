@@ -105,6 +105,7 @@ struct mga_stats {
 	atomic64_t move_bytes[3][3];
 	atomic64_t move_pair_ns[3][3];
 	atomic64_t evictions;
+	atomic64_t evict_nocopy;	/* evictions to a valid system copy */
 };
 
 struct mga_device {
@@ -209,6 +210,8 @@ struct mga_bo {
 	struct ttm_place places[2];
 	u32 domain;
 	bool submit_vram_only;	/* scratch of the submission holding the lock */
+	bool sys_valid;		/* in VRAM: the system pages hold the same data */
+	bool gpu_written;	/* the engine wrote it: no system copy is kept */
 	u32 submit_flags;	/* same, combined MGA_SUBMIT_BO_* of duplicates */
 };
 

@@ -1482,6 +1482,10 @@ static void mga_submit_fence_bos(struct mga_submit *s, struct dma_fence *fence)
 		dma_resv_add_fence(bo->tbo.base.resv, fence,
 				   (bo->submit_flags & MGA_SUBMIT_BO_WRITE) ?
 				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
+		if (bo->submit_flags & MGA_SUBMIT_BO_WRITE) {
+			bo->gpu_written = true;
+			bo->sys_valid = false;
+		}
 		bo->submit_flags = 0;
 	}
 }

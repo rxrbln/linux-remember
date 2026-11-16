@@ -791,6 +791,7 @@ static int mga_stats_show(struct seq_file *m, void *data)
 					   atomic64_read(&st->move_pair_ns[i][j]));
 	seq_printf(m, "evictions %lld\n", atomic64_read(&st->evictions));
 	seq_printf(m, "scanout_pins %u\n", READ_ONCE(mdev->scanout_nr));
+	seq_printf(m, "evict_nocopy %lld\n", atomic64_read(&st->evict_nocopy));
 	return 0;
 }
 

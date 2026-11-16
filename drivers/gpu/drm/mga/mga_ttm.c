@@ -6,6 +6,9 @@
  */
 
 #include <linux/dma-resv.h>
+#include <linux/highmem.h>
+#include <linux/io.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 
 #include <drm/drm_gem_ttm_helper.h>
@@ -71,6 +74,35 @@ static void mga_agp_tt_release(struct ttm_tt *tt)
 }
 #endif
 
+/* Buffers the engine never wrote keep their system pages in video memory:
+ * an eviction then drops the video memory copy instead of reading it back
+ */
+static bool mga_keep_sys_copy = true;
+module_param_named(keep_sys_copy, mga_keep_sys_copy, bool, 0644);
+MODULE_PARM_DESC(keep_sys_copy, "Keep the system copy of unwritten buffers moved into VRAM");
+
+static int mga_bo_copy_to_vram(struct ttm_buffer_object *bo,
+			       struct ttm_resource *new_mem)
+{
+	struct mga_device *mdev = bdev_to_mga(bo->bdev);
+	struct ttm_tt *tt = bo->ttm;
+	void __iomem *dst;
+	pgoff_t i;
+
+	dst = ioremap_wc(mdev->fb_base + (new_mem->start << PAGE_SHIFT),
+			 (size_t)tt->num_pages << PAGE_SHIFT);
+	if (!dst)
+		return -ENOMEM;
+	for (i = 0; i < tt->num_pages; i++) {
+		void *src = kmap_local_page(tt->pages[i]);
+
+		memcpy_toio(dst + (i << PAGE_SHIFT), src, PAGE_SIZE);
+		kunmap_local(src);
+	}
+	iounmap(dst);
+	return 0;
+}
+
 static int mga_bo_move_mem(struct ttm_buffer_object *bo, bool evict,
 			   struct ttm_operation_ctx *ctx,
 			   struct ttm_resource *new_mem,
@@ -105,6 +137,24 @@ static int mga_bo_move_mem(struct ttm_buffer_object *bo, bool evict,
 	ret = ttm_bo_wait_ctx(bo, ctx);
 	if (ret)
 		return ret;
+
+	if (old_mem->mem_type == TTM_PL_SYSTEM && new_mem->mem_type == TTM_PL_VRAM &&
+	    mga_keep_sys_copy && !ttm_to_mga_bo(bo)->gpu_written &&
+	    bo->ttm && ttm_tt_is_populated(bo->ttm)) {
+		ret = mga_bo_copy_to_vram(bo, new_mem);
+		if (ret)
+			return ret;
+		ttm_bo_move_null(bo, new_mem);
+		ttm_to_mga_bo(bo)->sys_valid = true;
+		return 0;
+	}
+	if (old_mem->mem_type == TTM_PL_VRAM && new_mem->mem_type != TTM_PL_VRAM &&
+	    ttm_to_mga_bo(bo)->sys_valid && bo->ttm && ttm_tt_is_populated(bo->ttm)) {
+		ttm_bo_move_null(bo, new_mem);
+		ttm_to_mga_bo(bo)->sys_valid = false;
+		atomic64_inc(&bdev_to_mga(bo->bdev)->stats.evict_nocopy);
+		return 0;
+	}
 
 	/* Never populated: nothing to copy, but into VRAM the copy clears */
 	if (old_mem->mem_type == TTM_PL_SYSTEM && !bo->ttm &&
@@ -241,11 +291,70 @@ static void mga_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_mga_bo(gem)->tbo);
 }
 
+/* CPU access to a buffer in video memory with valid system pages moves it
+ * there without a copy, the access goes to cached memory; a pinned one
+ * loses the system copy
+ */
+static void mga_bo_cpu_access(struct ttm_buffer_object *tbo)
+{
+	static const struct ttm_place sys = { .mem_type = TTM_PL_SYSTEM };
+	struct ttm_placement placement = { .num_placement = 1, .placement = &sys };
+	struct ttm_operation_ctx ctx = { .interruptible = false };
+	struct mga_bo *bo = ttm_to_mga_bo(tbo);
+
+	if (!bo->sys_valid || tbo->resource->mem_type != TTM_PL_VRAM)
+		return;
+	if (tbo->pin_count || ttm_bo_validate(tbo, &placement, &ctx))
+		bo->sys_valid = false;
+}
+
+static vm_fault_t mga_gem_fault(struct vm_fault *vmf)
+{
+	struct ttm_buffer_object *tbo = vmf->vma->vm_private_data;
+	vm_fault_t ret;
+
+	ret = ttm_bo_vm_reserve(tbo, vmf);
+	if (ret)
+		return ret;
+
+	mga_bo_cpu_access(tbo);
+
+	ret = ttm_bo_vm_fault_reserved(vmf, vmf->vma->vm_page_prot,
+				       TTM_BO_VM_NUM_PREFAULT);
+	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
+		return ret;
+
+	dma_resv_unlock(tbo->base.resv);
+	return ret;
+}
+
+static int mga_gem_access(struct vm_area_struct *vma, unsigned long addr,
+			  void *buf, int len, int write)
+{
+	struct ttm_buffer_object *tbo = vma->vm_private_data;
+
+	if (write) {
+		if (dma_resv_lock_interruptible(tbo->base.resv, NULL))
+			return -EINTR;
+		ttm_to_mga_bo(tbo)->sys_valid = false;
+		dma_resv_unlock(tbo->base.resv);
+	}
+	return ttm_bo_vm_access(vma, addr, buf, len, write);
+}
+
+static const struct vm_operations_struct mga_gem_vm_ops = {
+	.fault = mga_gem_fault,
+	.open = ttm_bo_vm_open,
+	.close = ttm_bo_vm_close,
+	.access = mga_gem_access,
+};
+
 static const struct drm_gem_object_funcs mga_gem_funcs = {
 	.free = mga_gem_free,
 	.export = mga_gem_prime_export,
 	.mmap = drm_gem_ttm_mmap,
 	.print_info = drm_gem_ttm_print_info,
+	.vm_ops = &mga_gem_vm_ops,
 };
 
 static void mga_bo_destroy(struct ttm_buffer_object *tbo)
