@@ -1484,7 +1484,10 @@ static void mga_submit_fence_bos(struct mga_submit *s, struct dma_fence *fence)
 				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 		if (bo->submit_flags & MGA_SUBMIT_BO_WRITE) {
 			bo->gpu_written = true;
-			bo->sys_valid = false;
+			if (bo->sys_valid) {
+				mga_bo_set_sys_valid(bo, false);
+				ttm_bo_move_to_lru_tail_unlocked(&bo->tbo);
+			}
 		}
 		bo->submit_flags = 0;
 	}

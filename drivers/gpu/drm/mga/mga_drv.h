@@ -253,9 +253,20 @@ bool mga_vtx_supported(struct mga_device *mdev);
 int mga_vtx_create(struct mga_device *mdev, u64 size, struct drm_file *file, u32 *handle);
 void mga_vtx_sync_for_device(struct mga_vtx_obj *vo, u32 offset, u32 size);
 
+/* Buffers with a valid system copy are evicted first, without a copy */
+#define MGA_BO_PRIO_SYS_COPY	0
+#define MGA_BO_PRIO		1
+
 static inline struct mga_bo *ttm_to_mga_bo(struct ttm_buffer_object *tbo)
 {
 	return container_of(tbo, struct mga_bo, tbo);
+}
+
+/* Reserved: the LRU list follows the priority at the next touch */
+static inline void mga_bo_set_sys_valid(struct mga_bo *bo, bool valid)
+{
+	bo->sys_valid = valid;
+	bo->tbo.priority = valid ? MGA_BO_PRIO_SYS_COPY : MGA_BO_PRIO;
 }
 
 /* Video memory address of a buffer validated into VRAM */

@@ -145,13 +145,13 @@ static int mga_bo_move_mem(struct ttm_buffer_object *bo, bool evict,
 		if (ret)
 			return ret;
 		ttm_bo_move_null(bo, new_mem);
-		ttm_to_mga_bo(bo)->sys_valid = true;
+		mga_bo_set_sys_valid(ttm_to_mga_bo(bo), true);
 		return 0;
 	}
 	if (old_mem->mem_type == TTM_PL_VRAM && new_mem->mem_type != TTM_PL_VRAM &&
 	    ttm_to_mga_bo(bo)->sys_valid && bo->ttm && ttm_tt_is_populated(bo->ttm)) {
 		ttm_bo_move_null(bo, new_mem);
-		ttm_to_mga_bo(bo)->sys_valid = false;
+		mga_bo_set_sys_valid(ttm_to_mga_bo(bo), false);
 		atomic64_inc(&bdev_to_mga(bo->bdev)->stats.evict_nocopy);
 		return 0;
 	}
@@ -296,8 +296,10 @@ static void mga_gem_free(struct drm_gem_object *gem)
  */
 static void mga_bo_cpu_access(struct ttm_buffer_object *tbo)
 {
-	if (tbo->resource->mem_type == TTM_PL_VRAM)
-		ttm_to_mga_bo(tbo)->sys_valid = false;
+	if (tbo->resource->mem_type == TTM_PL_VRAM && ttm_to_mga_bo(tbo)->sys_valid) {
+		mga_bo_set_sys_valid(ttm_to_mga_bo(tbo), false);
+		ttm_bo_move_to_lru_tail_unlocked(tbo);
+	}
 }
 
 static vm_fault_t mga_gem_fault(struct vm_fault *vmf)
@@ -328,7 +330,8 @@ static int mga_gem_access(struct vm_area_struct *vma, unsigned long addr,
 	if (write) {
 		if (dma_resv_lock_interruptible(tbo->base.resv, NULL))
 			return -EINTR;
-		ttm_to_mga_bo(tbo)->sys_valid = false;
+		mga_bo_set_sys_valid(ttm_to_mga_bo(tbo), false);
+		ttm_bo_move_to_lru_tail_unlocked(tbo);
 		dma_resv_unlock(tbo->base.resv);
 	}
 	return ttm_bo_vm_access(vma, addr, buf, len, write);
@@ -406,6 +409,7 @@ int mga_bo_create(struct mga_device *mdev, u64 size, u32 domain,
 	/* Created in system memory, moved into VRAM on first GPU use */
 	bo->domain = domain;
 	bo->tbo.bdev = &mdev->bdev;
+	bo->tbo.priority = MGA_BO_PRIO;
 	mga_bo_placement(bo, MGA_GEM_DOMAIN_SYSTEM);
 
 	/* On failure mga_bo_destroy() releases the object */
