@@ -133,7 +133,7 @@ static void visfx_setmon_timings(struct visfx_device *vfx)
 
 static bool visfx_cvt_modes;
 module_param_named(cvt_modes, visfx_cvt_modes, bool, 0444);
-MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule (default off: HP blocks only)");
+MODULE_PARM_DESC(cvt_modes, "Also offer generated 640x480, 800x600, 1280x720 modes from the fitted 0x800058 rule and VESA 640x480@60 (default off: HP blocks only)");
 
 static unsigned int visfx_max_refresh = 90;
 module_param_named(max_refresh, visfx_max_refresh, uint, 0444);
@@ -213,6 +213,42 @@ static bool visfx_gen_timing(u32 w, u32 h, u32 rate, struct visfx_timing *t)
 	return best_vt != U32_MAX;
 }
 
+/*
+ * VESA DMT timings whose blanking is longer than the fit allows: v = 0, the lead the whole
+ * horizontal blanking (6.32 us, inside the 4.17..6.63 us of HP's own blocks, mode-640x480.md
+ * section 8); the PLL setting is below HP's M + 1 range, the lock bit decides
+ */
+static const struct visfx_dmt {
+	u16 w, h, hfp, hsw, hbp, vfp, vsw, vbp;
+	u8 m, n;	/* (M + 1) / (N + 1) */
+} visfx_dmt_timings[] = {
+	{ 640, 480, 16, 96, 48, 10, 2, 33, 20, 16 },	/* 25.175 MHz -> 25.3125 MHz */
+};
+
+static void visfx_dmt_add(struct visfx_device *vfx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(visfx_dmt_timings); i++) {
+		const struct visfx_dmt *d = &visfx_dmt_timings[i];
+		const u32 clock = VISFX_PLL_REF * d->m / d->n, hb = d->hfp + d->hsw + d->hbp;
+		const int fit = (int)(clock * 25 / 6000) - (int)hb;
+		struct visfx_timing t = { .source = VISFX_TIMING_GEN, .w = d->w, .h = d->h };
+
+		visfx_pll_words(d->m, d->n, &t.pll0, &t.pll1);
+		t.htim = (d->hbp - 1) << 20 | (d->hsw - 1) << 10 | (d->hfp - 1);
+		t.vtim = (d->vbp - 1) << 16 | (d->vsw - 1) << 8 | (d->vfp - 1);
+		/* DMT: both syncs negative, analog */
+		t.output = 0;
+		t.r58 = 0x00012000 | max(fit, 0);
+		t.r48 = 0;
+		t.attr_bmap = DIV_ROUND_UP(d->w, 128) << 5;
+		t.console_bmap = (round_up(DIV_ROUND_UP(d->w, 128) * 64 * round_up(d->h, 32), 0x8000) /
+				  0x800) << 16 | DIV_ROUND_UP(d->w, 64) << 5;
+		visfx_timing_add(vfx, &t);
+	}
+}
+
 static void visfx_gen_timings(struct visfx_device *vfx)
 {
 	static const u16 sizes[][2] = { { 640, 480 }, { 800, 600 }, { 1280, 720 } };
@@ -241,6 +277,7 @@ static void visfx_gen_timings(struct visfx_device *vfx)
 					  0x800) << 16 | DIV_ROUND_UP(w, 64) << 5;
 			visfx_timing_add(vfx, &t);
 		}
+	visfx_dmt_add(vfx);
 }
 
 bool visfx_mode_listed(const struct visfx_device *vfx, unsigned int idx, int vrefresh)
