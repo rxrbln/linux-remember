@@ -647,10 +647,20 @@ void impact_ge_fence_clear(struct impact_device *p)
 
 int impact_ge_fence_wait(struct impact_device *p)
 {
-	int ret = impact_wait_reg(p, p->chip->flags, 0x20000, 0x20000, "GE fence");
+	return impact_ge_answer(p, NULL);
+}
 
-	if (!ret)
-		imp_rd32(p, IMP4_GE_DIAG1);
+/* flag bit 17 set by the GE, then its answer at 0x28004 (__Mgr_ReturnMode [T]) */
+int impact_ge_answer(struct impact_device *p, u32 *v)
+{
+	int ret = impact_wait_reg(p, p->chip->flags, 0x20000, 0x20000, "GE fence");
+	u32 a;
+
+	if (!ret) {
+		a = imp_rd32(p, IMP4_GE_DIAG1);
+		if (v)
+			*v = a;
+	}
 	return ret;
 }
 

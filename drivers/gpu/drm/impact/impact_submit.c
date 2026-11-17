@@ -91,6 +91,7 @@ struct impact_parse {
 	struct impact_sel sel[IMPACT_DATA_SELECTORS + 1];
 	u32 pitch, off, start, rows, bpr, pix_bpr, pix_rows;
 	u32 dma_set;		/* unit 0x08 registers set in this submission (BIT(op)) */
+	u32 *answers, nr_answers, nanswers;	/* the client's GE query answers */
 	struct impact_ctx *ctx;	/* the GE context of the submission, NULL: none */
 	struct impact_file *file;	/* its command lists, NULL: no exec packets */
 	u32 *x_rss;		/* the X shadow when the master draws in an X-role context, else NULL */
@@ -891,7 +892,11 @@ static int impact_run_sync_kind(struct impact_device *p, struct impact_parse *ps
 			impact_ge_fence_clear(p);
 		return 0;
 	case SYNC_GE_FENCE_WAIT:
-		return p->chip->xio ? impact_ge_fence_wait(p) : 0;
+		if (!p->chip->xio)
+			return 0;
+		if (ps->answers && ps->nanswers < ps->nr_answers)
+			return impact_ge_answer(p, &ps->answers[ps->nanswers++]);
+		return impact_ge_fence_wait(p);
 	case SYNC_GE_WINDOW:
 		/* IRIX's window entries followed 0x0600 in the client's own list (3D §2.6) */
 		return impact_ge_window(p, ps->ctx, true);
@@ -1267,7 +1272,8 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	int ret;
 
 	if (!args->ndw || args->ndw > IMPACT_SUBMIT_MAX_DW || args->nr_bos > IMPACT_MAX_BOS ||
-	    args->flags & ~(IMPACT_SUBMIT_FLUSH | IMPACT_SUBMIT_HOLD))
+	    args->flags & ~(IMPACT_SUBMIT_FLUSH | IMPACT_SUBMIT_HOLD) ||
+	    args->nr_answers > IMPACT_SUBMIT_MAX_DW / 4 || args->nanswers)
 		return -EINVAL;
 	if (args->ctx) {
 		ctx = xa_load(&f->ctxs, args->ctx);
@@ -1284,7 +1290,11 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	if (p->ring && READ_ONCE(impact_cmd_dma) && ctx && !ctx->ge.x && !ps.master)
 		pool = kmalloc_array(IMPACT_NPOOL, sizeof(*pool), GFP_KERNEL);
 	job = kzalloc_flex(*job, objs, args->nr_bos);
-	if (!buf || !ps.sync || !job) {
+	if (args->nr_answers) {
+		ps.answers = kvcalloc(args->nr_answers, sizeof(u32), GFP_KERNEL);
+		ps.nr_answers = args->nr_answers;
+	}
+	if (!buf || !ps.sync || !job || (args->nr_answers && !ps.answers)) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -1442,6 +1452,11 @@ int impact_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *fil
 	impact_hw_unlock(p);
 	if (ret)
 		drm_dbg_driver(drm, "submission %llu stopped: %d\n", args->seq, ret);
+	/* the queries ran inside the stream: their answers are complete */
+	args->nanswers = ps.nanswers;
+	if (ps.nanswers && copy_to_user(u64_to_user_ptr(args->answers), ps.answers,
+					ps.nanswers * sizeof(u32)) && !ret)
+		ret = -EFAULT;
 
 out:
 	if (job) {
@@ -1452,6 +1467,7 @@ out:
 	}
 	kvfree(ubos);
 	kvfree(ps.sync);
+	kvfree(ps.answers);
 	kfree(pool);
 	kvfree(buf);
 	return ret;

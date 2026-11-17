@@ -152,6 +152,14 @@ struct drm_impact_submit {
 	__u32 ctx;		/* GE context from CTX_CREATE, 0: none (2D only) */
 	__u32 flags;
 	__u64 seq;		/* out: sequence number of this submission */
+	/*
+	 * Answers of the client's GE queries 0xa20c in stream order (the 32-bit
+	 * word the GE returns, IRIX __Mgr_ReturnMode), up to nr_answers into
+	 * the user array answers; nanswers: out, the number of queries answered
+	 */
+	__u64 answers;
+	__u32 nr_answers;
+	__u32 nanswers;
 };
 
 /* WAIT: for a sequence number, or (handle != 0) until the object is idle */
