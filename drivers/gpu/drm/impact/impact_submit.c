@@ -1475,7 +1475,7 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 	int ret;
 
 	if (!args->did || args->did > p->num_dids ||
-	    args->flags & ~(IMPACT_DID_SET_MODE | IMPACT_DID_SET_CID) ||
+	    args->flags & ~(IMPACT_DID_SET_MODE | IMPACT_DID_SET_CID | IMPACT_DID_SET_BANK0) ||
 	    args->nr_rects > IMPACT_MAX_RECTS || args->pad)
 		return -EINVAL;
 	if (args->flags & IMPACT_DID_SET_CID ? !args->cid || args->cid > IMPACT_NUM_CIDS : args->cid)
@@ -1497,6 +1497,25 @@ int impact_ioctl_did_set(struct drm_device *drm, void *data, struct drm_file *fi
 
 	d = &p->did[args->did];
 	impact_hw_lock(p);
+	/* single-buffered GL draws buffer A only (DrawBuffer {1, 1, 0} [T]): a new window starts there */
+	if (args->flags & IMPACT_DID_SET_BANK0) {
+		unsigned long flags;
+
+		ret = 0;
+		spin_lock_irqsave(&p->swap_lock, flags);
+		if (d->swap_pending)
+			ret = -EBUSY;
+		else if (d->bank & 1) {
+			d->bank = 0;
+			__impact_did_show(p, 7);
+		}
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		if (ret) {
+			impact_hw_unlock(p);
+			kfree(rects);
+			return ret;
+		}
+	}
 	swap(d->rects, rects);
 	d->nr_rects = args->nr_rects;
 	d->x = args->x;

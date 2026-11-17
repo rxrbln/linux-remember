@@ -197,6 +197,8 @@ struct drm_impact_rect {
 
 #define IMPACT_DID_SET_MODE		0x1
 #define IMPACT_DID_SET_CID		0x2
+/* the display ID shows bank 0 (buffer A) from now: a new window's, as IRIX sets up a window's DID; -EBUSY with a swap pending */
+#define IMPACT_DID_SET_BANK0		0x4
 
 struct drm_impact_did_set {
 	__u32 did;
