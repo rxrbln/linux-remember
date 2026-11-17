@@ -31,10 +31,17 @@ static bool submit_log;
 module_param(submit_log, bool, 0644);
 MODULE_PARM_DESC(submit_log, "Diagnostic: log each X server submission (words, objects, DMA direction, wait kinds) (default off)");
 
-/* opt-in until board-verified: the first board run with it locked at the first readback */
-static bool read_prologue;
+/*
+ * mgrasReadPixels' polls before each readback set-up [T-dis, irixemu].  Off
+ * since its one lock on 2026-11-08, which ran before the 0x40070 credit
+ * return fix of that day (PIO reads stalled the XIO fabric under load);
+ * without the polls a readback set up while the RSS still drains the last
+ * one returns wrong pixels and the next read stalls (0x20200 = 0xa08):
+ * H17 on the MXI after a few hundred copies, at once on the 1-RSS SI
+ */
+static bool read_prologue = true;
 module_param(read_prologue, bool, 0644);
-MODULE_PARM_DESC(read_prologue, "mgrasReadPixels' DMA, RSS and RE idle polls before the X server's readback CONFIG (default off)");
+MODULE_PARM_DESC(read_prologue, "mgrasReadPixels' DMA, RSS and RE idle polls before the X server's readback CONFIG (default on)");
 
 enum impact_sync_kind {
 	SYNC_FLAG_CLEAR,	/* host->board start follows: clear the bit-16 flag */
@@ -334,7 +341,7 @@ static int impact_check_payload(struct impact_parse *ps)
 		 * irixemu xcopy order]; a wait between its set-up and trigger
 		 * stalled the read DMA (0xa08)
 		 */
-		if (read_prologue && (v & ~1u) == 0xca4)
+		if (read_prologue && (v & ~3u) == 0xca4)
 			impact_parse_sync(ps, ps->hdr_pos, SYNC_READ_PROLOGUE);
 		return 0;
 	}
