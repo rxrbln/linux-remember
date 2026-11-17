@@ -545,9 +545,10 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	for (i = 0; i < IMPACT_HW_DIDS; i++)
 		atomic64_inc(&p->did[i].gen);
 	impact_rss_init(p);
-	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words\n",
+	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words, DB32 %u Z %u, %u visible of %u banks\n",
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
-		 t->o.nline, t->o.nframe);
+		 t->o.nline, t->o.nframe, !!(t->o.flag & BIT(17)), !!(t->o.flag & BIT(16)),
+		 t->o.visible_banks, t->o.total_banks);
 	return 0;
 }
 
@@ -654,6 +655,9 @@ int impact_mode_boot_timing(struct impact_device *p)
 	if (t)
 		ret = impact_mode_compile(p, &prom, &t->o, true, true);
 	if (!ret) {
+		drm_info(&p->drm, "PROM mode %ux%u layout: DB32 %u Z %u, %u visible of %u banks\n",
+			 prom.hdisplay, prom.vdisplay, !!(t->o.flag & BIT(17)), !!(t->o.flag & BIT(16)),
+			 t->o.visible_banks, t->o.total_banks);
 		t->pixclk = prom.clock * 1000;
 		t->width = prom.hdisplay;
 		t->height = prom.vdisplay;
