@@ -56,6 +56,11 @@ extern "C" {
 #define IMPACT_PARAM_GE_UCODE_SET	0x0e	/* IMPACT_UCODE_*: microcode set loaded */
 #define IMPACT_PARAM_NUM_CIDS		0x0f	/* clip IDs 1..n for DID_SET; 0 is the screen */
 #define IMPACT_PARAM_CMD_LISTS		0x10	/* 1: LIST_CREATE / LIST_DESTROY and their exec packet */
+#define IMPACT_PARAM_FB_LAYOUT		0x11	/* RDRAM layout of the current mode: IMPACT_LAYOUT_* */
+/* visible banks (2 with DB32: a display ID shows bank 0 or 1), DB32, Z bank */
+#define IMPACT_LAYOUT_VISIBLE(v)	((v) & 0xff)
+#define IMPACT_LAYOUT_DB32		(1 << 8)
+#define IMPACT_LAYOUT_Z			(1 << 9)
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 /* bank display ID n shows now (0 or 1), n <= NUM_DIDS */

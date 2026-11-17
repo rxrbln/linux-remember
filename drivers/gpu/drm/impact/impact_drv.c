@@ -235,6 +235,9 @@ static int impact_ioctl_getparam(struct drm_device *drm, void *data, struct drm_
 	case IMPACT_PARAM_FB_BANKS:
 		args->value = impact_mode_banks(p);
 		break;
+	case IMPACT_PARAM_FB_LAYOUT:
+		args->value = impact_mode_layout(p);
+		break;
 	case IMPACT_PARAM_TEX_MEM:
 		args->value = p->tex_mem;
 		break;

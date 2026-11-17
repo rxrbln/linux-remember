@@ -544,6 +544,8 @@ int impact_mode_set(struct impact_device *p, const struct drm_display_mode *m)
 	/* the window words of every DID follow the new screen: GE contexts load them again */
 	for (i = 0; i < IMPACT_HW_DIDS; i++)
 		atomic64_inc(&p->did[i].gen);
+	/* default DID modes follow the new layout (DB32 or not) at the next table update */
+	p->did_moded = 0;
 	impact_rss_init(p);
 	drm_info(&p->drm, "mode %ux%u %u kHz: PLL %02x %02x %02x, %u/%u table words, DB32 %u Z %u, %u visible of %u banks\n",
 		 t->width, t->height, m->clock, t->o.pll[0], t->o.pll[1], t->o.pll[2],
@@ -600,6 +602,40 @@ u32 impact_mode_prom_drb(struct impact_device *p)
 		drb = o->drb_main;
 	kfree(o);
 	return drb;
+}
+
+/*
+ * IMPACT_PARAM_FB_LAYOUT of the current mode (the PROM mode's before a mode
+ * set): one visible bank without DB32 (1 RSS at 1280x1024 [T hw]); boards
+ * without timing tables keep the 2-RSS layout [I]
+ */
+u32 impact_mode_layout(struct impact_device *p)
+{
+	struct drm_display_mode prom;
+	struct impact_vfc_out *o;
+	unsigned long flags;
+	u32 v = 2 | IMPACT_LAYOUT_DB32 | IMPACT_LAYOUT_Z;
+
+	spin_lock_irqsave(&p->swap_lock, flags);
+	if (p->mode_tables) {
+		o = &p->mode_tables->o;
+		v = o->visible_banks | (o->flag & BIT(17) ? IMPACT_LAYOUT_DB32 : 0) |
+		    (o->flag & BIT(16) ? IMPACT_LAYOUT_Z : 0);
+		spin_unlock_irqrestore(&p->swap_lock, flags);
+		return v;
+	}
+	spin_unlock_irqrestore(&p->swap_lock, flags);
+	if (!p->chip->timing)
+		return v;
+	o = kmalloc_obj(*o);
+	if (!o)
+		return v;
+	impact_prom_mode(p, &prom);
+	if (!impact_mode_compile(p, &prom, o, false, true))
+		v = o->visible_banks | (o->flag & BIT(17) ? IMPACT_LAYOUT_DB32 : 0) |
+		    (o->flag & BIT(16) ? IMPACT_LAYOUT_Z : 0);
+	kfree(o);
+	return v;
 }
 
 u32 impact_mode_banks(struct impact_device *p)

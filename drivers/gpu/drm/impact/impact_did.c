@@ -27,7 +27,7 @@ MODULE_PARM_DESC(screen_mode, "XMAP mode word of the screen's display ID 0, writ
 
 static unsigned int did_mode;
 module_param(did_mode, uint, 0444);
-MODULE_PARM_DESC(did_mode, "XMAP mode word of a GL window's display ID; 0: TrueColor 24 (pixel mode 0x15) | 0x400 in the colormap bank of display ID 0 [I], 0x7b5 with screen_mode 0x7a4 = IRIX reserved DID 9 [T value] (default 0)");
+MODULE_PARM_DESC(did_mode, "XMAP mode word of a GL window's display ID; 0: TrueColor 24 (pixel mode 0x15 with DB32, 0x04 without) | 0x400 in the colormap bank of display ID 0 [I], 0x7b5 with screen_mode 0x7a4 = IRIX reserved DID 9 [T value] (default 0)");
 
 #define VC3_SRAM_END		0x8000	/* vc3Init heap end [S] */
 #define DID_RUN(x, did)		((u16)((x) << 5 | (did)))
@@ -35,7 +35,8 @@ MODULE_PARM_DESC(did_mode, "XMAP mode word of a GL window's display ID; 0: TrueC
 
 #define DID_MODE_BANK		(0x1f << 5)	/* colormap bank [S sll 5] */
 #define DID_MODE_MAIN		0x400		/* main-plane visual [S] */
-#define DID_MODE_TC24		0x15		/* pixel mode of the 24-bit TrueColor visuals [T] */
+#define DID_MODE_TC24		0x15		/* pixel mode of the 24-bit TrueColor visuals with DB32 [T] */
+#define DID_MODE_TC24_SB	0x04		/* without DB32: 1-RSS reserved DID 0x7a4 [T irixemu octane-si] */
 
 struct impact_did_rect {
 	s16 x1, y1, x2, y2;
@@ -75,15 +76,23 @@ void impact_did_init(struct impact_device *p)
 		p->did0_mode = screen_mode;
 	}
 	/* the PROM's screen mode is taken to be the fbdev value [I] */
-	p->did_mode = did_mode ? did_mode : DID_MODE_MAIN | DID_MODE_TC24 |
+	p->did_mode = did_mode ? did_mode : DID_MODE_MAIN |
 		      ((screen_mode ? screen_mode : 0x7a4) & DID_MODE_BANK);
 }
 
-/* DID_SET mode words: the IRIX main-plane pixel modes [T X §9a], bank 9:5, bit 10 */
+/* A client DID's default mode: did_mode=, else 24-bit TrueColor of the mode's layout */
+static u32 impact_did_default_mode(struct impact_device *p)
+{
+	if (did_mode)
+		return did_mode;
+	return p->did_mode | (impact_mode_layout(p) & IMPACT_LAYOUT_DB32 ? DID_MODE_TC24 : DID_MODE_TC24_SB);
+}
+
+/* DID_SET mode words: the IRIX main-plane pixel modes [T X §9a, 0x04 octane-si], bank 9:5, bit 10 */
 bool impact_did_mode_valid(u32 mode)
 {
 	switch (mode & 0x1f) {
-	case 0x01: case 0x03: case 0x05: case 0x07: case 0x15:
+	case 0x01: case 0x03: case 0x04: case 0x05: case 0x07: case 0x15:
 		break;
 	default:
 		return false;
@@ -404,7 +413,7 @@ int impact_did_update(struct impact_device *p)
 	/* IRIX order: RRM_LoadDisplayMode before vc3LoadDIDTable, a DID shows only with its mode [S] */
 	for (d = 1; d <= p->num_dids; d++) {
 		if (p->did[d].nr_rects && !(p->did_moded & BIT(d))) {
-			impact_did_set_mode(p, d, p->did[d].mode ? p->did[d].mode : p->did_mode);
+			impact_did_set_mode(p, d, p->did[d].mode ? p->did[d].mode : impact_did_default_mode(p));
 			p->did_moded |= BIT(d);
 		}
 	}
