@@ -287,6 +287,16 @@ static void mga_fence_timer(struct timer_list *t)
 	if (READ_ONCE(mdev->seq_retired) == READ_ONCE(mdev->seq_emitted))
 		return;
 
+	/* A long batch (full screen fills) still moves through its primary list */
+	if (time_after(jiffies, mdev->last_progress + MGA_LOCKUP_TIMEOUT) && !mdev->pio) {
+		const u32 addr = MGA_READ(MGA_PRIMADDRESS) & ~3u;
+
+		if (addr != mdev->progress_addr) {
+			mdev->progress_addr = addr;
+			mdev->last_progress = jiffies;
+		}
+	}
+
 	if (time_after(jiffies, mdev->last_progress + MGA_LOCKUP_TIMEOUT))
 		schedule_work(&mdev->reset_work);
 	else

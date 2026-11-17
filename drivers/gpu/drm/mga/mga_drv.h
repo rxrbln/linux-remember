@@ -182,6 +182,7 @@ struct mga_device {
 	struct timer_list fence_timer;
 	struct hrtimer idle_timer;	/* polls the drawing engine after the tag */
 	unsigned long last_progress;
+	u32 progress_addr;		/* PRIMADDRESS at the last progress check */
 	struct work_struct reset_work;
 	spinlock_t hw_lock;	/* PRIMEND/ICLEAR access from irq */
 	bool irq_requested;
