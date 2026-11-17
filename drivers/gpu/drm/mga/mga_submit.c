@@ -379,6 +379,23 @@ static void mga_g400_emit_pipe(struct mga_submit *s)
 /* Worst case number of DMA blocks emitted by mga_emit_state() */
 #define MGA_STATE_BLOCKS	(10 + 5 + 6 + 5)
 
+/* The G200 WARP starts a pipe only on an idle engine (WIADDR start mode):
+ * a pipe change ends the batch and waits for it first
+ */
+static int mga_pipe_ready(struct mga_submit *s)
+{
+	struct mga_device *mdev = s->mdev;
+	int ret;
+
+	if (!s->emit || mga_is_storm(mdev) || mga_is_g400(mdev) ||
+	    s->pipe == mdev->warp_pipe || mdev->warp_pipe == ~0u)
+		return 0;
+	ret = mga_ring_kick(mdev);
+	if (ret)
+		return ret;
+	return mga_wait_idle_locked(mdev);
+}
+
 static void mga_emit_state(struct mga_submit *s)
 {
 	struct mga_device *mdev = s->mdev;
@@ -874,6 +891,9 @@ static int mga_pkt_vertex(struct mga_submit *s, const u32 *data, u32 ndw)
 	if (!s->emit)
 		return 0;
 
+	ret = mga_pipe_ready(s);
+	if (ret)
+		return ret;
 	ret = mga_vtx_alloc(mdev, &chunk);
 	if (ret)
 		return ret;
@@ -931,6 +951,12 @@ static int mga_pkt_vertex_bo(struct mga_submit *s, const u32 *data, u32 ndw)
 	if (!s->emit)
 		return 0;
 
+	ret = mga_pipe_ready(s);
+	if (ret)
+		return ret;
+	ret = mga_vtx_fetch(mdev, pkt.size);
+	if (ret)
+		return ret;
 	atomic64_add(pkt.size, &mdev->stats.vtx_bytes);
 	mga_vtx_sync_for_device(sbo->vtx, pkt.offset, pkt.size);
 	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
@@ -945,6 +971,105 @@ static int mga_pkt_vertex_bo(struct mga_submit *s, const u32 *data, u32 ndw)
 		  MGA_DMAPAD, 0x00000000,
 		  MGA_SECADDRESS, addr | MGA_DMA_VERTEX,
 		  MGA_SECEND, addr + pkt.size);
+	return 0;
+}
+
+/* Room for a setup DMA list of bytes: lists share a chunk until it is full,
+ * the chunk is stamped with each batch reading it.  Lists start 32 byte
+ * aligned, as the vendor HAL places them (unaligned starts misdraw).
+ */
+static int mga_setup_list(struct mga_device *mdev, u32 bytes,
+			  struct mga_vtx_chunk **chunk, u32 *offset)
+{
+	struct mga_vtx_chunk *c;
+	int ret;
+
+	if (!mdev->list_chunk || mdev->list_used + bytes > MGA_VTX_CHUNK_SIZE) {
+		ret = mga_vtx_alloc(mdev, &c);
+		if (ret)
+			return ret;
+		mdev->list_chunk = c;
+		mdev->list_used = 0;
+	}
+	*chunk = mdev->list_chunk;
+	*offset = mdev->list_used;
+	mdev->list_used = ALIGN(mdev->list_used + bytes, 32);
+	return 0;
+}
+
+/* Indexed triangles by the setup DMA channel (G200 spec 4.1.9.3): each
+ * entry of a list built here from the indices is the bus address of one
+ * vertex, fetched as WVRTXSZ + 1 dwords.  Indices are checked as they are
+ * read, a vertex out of range becomes vertex 0.
+ */
+static int mga_pkt_vertex_indexed(struct mga_submit *s, const u32 *data, u32 ndw)
+{
+	struct drm_mga_pkt_vertex_indexed pkt;
+	struct mga_device *mdev = s->mdev;
+	const u32 stride = mga_vtx_indexed_stride(mdev);
+	struct mga_vtx_chunk *chunk;
+	struct mga_submit_bo *sbo;
+	const u16 *idx;
+	__le32 *list;
+	u32 vbase, i, bad = 0, loff;
+	int ret;
+
+	if (!s->ctx_valid || !stride)
+		return MGA_REJECT(s, "indexed vertex packet, context %d", s->ctx_valid);
+	memcpy(&pkt, data, sizeof(pkt));
+	if (pkt.bo >= s->nr_bos || !s->bos[pkt.bo].vtx)
+		return MGA_REJECT(s, "indexed vertex bo index %u", pkt.bo);
+	sbo = &s->bos[pkt.bo];
+	if (pkt.vtx_offset % MGA_VTX_ALIGN || !pkt.vtx_count || pkt.vtx_count > 0x10000 ||
+	    (u64)pkt.vtx_offset + (u64)pkt.vtx_count * stride > sbo->gem->size ||
+	    pkt.idx_offset % 2 || !pkt.idx_count || pkt.idx_count % 3 ||
+	    pkt.idx_count > MGA_VTX_IDX_MAX ||
+	    (u64)pkt.idx_offset + pkt.idx_count * 2 > sbo->gem->size)
+		return MGA_REJECT(s, "indexed vertices %u at 0x%x, indices %u at 0x%x of 0x%zx",
+				  pkt.vtx_count, pkt.vtx_offset, pkt.idx_count,
+				  pkt.idx_offset, sbo->gem->size);
+	if (!s->emit)
+		return 0;
+
+	ret = mga_vtx_fetch(mdev, (u64)pkt.idx_count * stride);
+	if (ret)
+		return ret;
+	ret = mga_pipe_ready(s);
+	if (ret)
+		return ret;
+	ret = mga_setup_list(mdev, pkt.idx_count * 4, &chunk, &loff);
+	if (ret)
+		return ret;
+	idx = mga_vtx_vaddr(sbo->vtx) + pkt.idx_offset;
+	list = chunk->cpu + loff;
+	vbase = sbo->vtx->bus + pkt.vtx_offset;
+	for (i = 0; i < pkt.idx_count; i++) {
+		u32 v = READ_ONCE(idx[i]);
+
+		if (unlikely(v >= pkt.vtx_count)) {
+			v = 0;
+			bad++;
+		}
+		list[i] = cpu_to_le32(vbase + v * stride);
+	}
+	if (bad)
+		drm_dbg_driver(&mdev->drm, "indexed vertices: %u of %u indices out of range\n",
+			       bad, pkt.idx_count);
+
+	atomic64_add((u64)pkt.vtx_count * stride + pkt.idx_count * 4, &mdev->stats.vtx_bytes);
+	mga_vtx_sync_for_device(sbo->vtx, pkt.vtx_offset, pkt.vtx_count * stride);
+	ret = mga_ring_begin(mdev, MGA_STATE_BLOCKS + 3);
+	if (ret)
+		return ret;
+	chunk->seqno = mdev->seq_queued + 1;
+	mga_emit_state(s);
+	mga_emit_clip_rect(s);
+
+	/* setupmod 00: vertex fixed length list; PCI only (no setupagpxfer) */
+	DMA_BLOCK(MGA_DMAPAD, 0x00000000,
+		  MGA_DMAPAD, 0x00000000,
+		  MGA_SETUPADDRESS, chunk->bus + loff,
+		  MGA_SETUPEND, chunk->bus + loff + pkt.idx_count * 4);
 	return 0;
 }
 
@@ -1298,6 +1423,7 @@ static const u32 mga_pkt_size[] = {
 	[MGA_PKT_CLEAR] = sizeof(struct drm_mga_pkt_clear) / 4,
 	[MGA_PKT_BLIT] = sizeof(struct drm_mga_pkt_blit) / 4,
 	[MGA_PKT_VERTEX_BO] = sizeof(struct drm_mga_pkt_vertex_bo) / 4,
+	[MGA_PKT_VERTEX_INDEXED] = sizeof(struct drm_mga_pkt_vertex_indexed) / 4,
 };
 
 static void mga_submit_reset_state(struct mga_submit *s)
@@ -1349,6 +1475,9 @@ static int mga_submit_parse(struct mga_submit *s, const u32 *cmds, u32 ndw)
 			break;
 		case MGA_PKT_VERTEX_BO:
 			ret = mga_pkt_vertex_bo(s, data, len);
+			break;
+		case MGA_PKT_VERTEX_INDEXED:
+			ret = mga_pkt_vertex_indexed(s, data, len);
 			break;
 		case MGA_PKT_CLEAR:
 			ret = mga_pkt_clear(s, data);

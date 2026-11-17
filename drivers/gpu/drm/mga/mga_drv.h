@@ -152,6 +152,12 @@ struct mga_device {
 
 	struct mga_vtx_chunk vtx[MGA_VTX_CHUNKS];
 	unsigned int vtx_next;
+	/* setup DMA lists packed into list_chunk up to list_used bytes */
+	struct mga_vtx_chunk *list_chunk;
+	u32 list_used;
+	/* vertex bytes fetched by reference in batch fetch_seq, see mga_vtx_fetch */
+	u64 fetch_seq;
+	u64 fetch_bytes;
 
 	/* AGP: DMA buffers at the top of the aperture, texturing below */
 	struct agp_bridge_data *agp_bridge;
@@ -253,6 +259,9 @@ bool mga_is_vtx(const struct drm_gem_object *gem);
 bool mga_vtx_supported(struct mga_device *mdev);
 int mga_vtx_create(struct mga_device *mdev, u64 size, struct drm_file *file, u32 *handle);
 void mga_vtx_sync_for_device(struct mga_vtx_obj *vo, u32 offset, u32 size);
+const void *mga_vtx_vaddr(struct mga_vtx_obj *vo);
+u32 mga_vtx_indexed_stride(struct mga_device *mdev);
+int mga_vtx_fetch(struct mga_device *mdev, u64 bytes);
 
 /* Buffers with a valid system copy are evicted first, without a copy */
 #define MGA_BO_PRIO_SYS_COPY	0

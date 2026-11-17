@@ -608,6 +608,9 @@ int mga_vtx_alloc(struct mga_device *mdev, struct mga_vtx_chunk **chunk)
 	}
 
 	mdev->vtx_next = (mdev->vtx_next + 1) % MGA_VTX_CHUNKS;
+	/* the setup lists start a new chunk */
+	if (c == mdev->list_chunk)
+		mdev->list_chunk = NULL;
 	*chunk = c;
 	return 0;
 }

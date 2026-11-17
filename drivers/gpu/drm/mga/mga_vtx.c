@@ -100,6 +100,42 @@ int mga_vtx_create(struct mga_device *mdev, u64 size, struct drm_file *file, u32
 	return ret;
 }
 
+/* Kernel view of the object, for reading indices (lowmem pages, GFP_KERNEL) */
+const void *mga_vtx_vaddr(struct mga_vtx_obj *vo)
+{
+	return page_address(vo->page);
+}
+
+/* Bytes per vertex of MGA_PKT_VERTEX_INDEXED: WVRTXSZ 7 of the G200 pipes */
+u32 mga_vtx_indexed_stride(struct mga_device *mdev)
+{
+	return mga_vtx_supported(mdev) && mdev->chipset == MGA_CARD_TYPE_G200 ? 32 : 0;
+}
+
+/* A batch fetches at most the vertex bytes of the inline chunk ring, as
+ * inline vertex packets do: batches by reference end earlier, so a busy
+ * engine always retires one within the lockup timeout.
+ */
+int mga_vtx_fetch(struct mga_device *mdev, u64 bytes)
+{
+	const u64 budget = (u64)MGA_VTX_CHUNKS * MGA_VTX_CHUNK_SIZE;
+	int ret;
+
+	if (mdev->fetch_seq != mdev->seq_queued + 1) {
+		mdev->fetch_seq = mdev->seq_queued + 1;
+		mdev->fetch_bytes = 0;
+	}
+	if (mdev->fetch_bytes && mdev->fetch_bytes + bytes > budget) {
+		ret = mga_ring_kick(mdev);
+		if (ret)
+			return ret;
+		mdev->fetch_seq = mdev->seq_queued + 1;
+		mdev->fetch_bytes = 0;
+	}
+	mdev->fetch_bytes += bytes;
+	return 0;
+}
+
 /* The CPU's writes of [offset, offset + size) reach memory before the engine reads them */
 void mga_vtx_sync_for_device(struct mga_vtx_obj *vo, u32 offset, u32 size)
 {

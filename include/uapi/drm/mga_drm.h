@@ -105,6 +105,7 @@ extern "C" {
 #define MGA_PARAM_APERTURE_SWAP	7	/* aperture byte swap unit: 0, 2 or 4 bytes */
 #define MGA_PARAM_VRAM_AVAIL	8	/* VRAM_SIZE minus the scanout reservation */
 #define MGA_PARAM_VERTEX_BO	9	/* MGA_GEM_DOMAIN_VERTEX and MGA_PKT_VERTEX_BO available */
+#define MGA_PARAM_VERTEX_INDEXED 10	/* MGA_PKT_VERTEX_INDEXED vertex stride in bytes, 0: none */
 
 struct drm_mga_getparam {
 	__u32 param;
@@ -182,6 +183,7 @@ struct drm_mga_gem_wait {
 #define MGA_PKT_BLIT		0x7	/* struct drm_mga_pkt_blit */
 #define MGA_PKT_DRAW		0x8	/* 1064SG/2164W register blocks, see below */
 #define MGA_PKT_VERTEX_BO	0x9	/* struct drm_mga_pkt_vertex_bo */
+#define MGA_PKT_VERTEX_INDEXED	0xa	/* struct drm_mga_pkt_vertex_indexed */
 
 #define MGA_NO_BO		0xffffffff
 
@@ -247,6 +249,22 @@ struct drm_mga_pkt_vertex_bo {
 	__u32 bo;
 	__u32 offset;
 	__u32 size;		/* bytes */
+};
+
+/* An indexed triangle list (G200 setup DMA): vtx_count vertices of the
+ * MGA_PARAM_VERTEX_INDEXED stride at vtx_offset (MGA_VTX_ALIGN aligned)
+ * and idx_count host-endian __u16 indices into them at idx_offset (2 byte
+ * aligned), three per triangle, both in one MGA_GEM_DOMAIN_VERTEX buffer.
+ * At most MGA_VTX_IDX_MAX indices per packet.
+ */
+#define MGA_VTX_IDX_MAX		16384
+
+struct drm_mga_pkt_vertex_indexed {
+	__u32 bo;
+	__u32 vtx_offset;
+	__u32 vtx_count;
+	__u32 idx_offset;
+	__u32 idx_count;
 };
 
 /* Clip rectangle for following vertex packets, exclusive x2/y2 */

@@ -88,6 +88,9 @@ static int mga_getparam_ioctl(struct drm_device *dev, void *data,
 	case MGA_PARAM_VERTEX_BO:
 		args->value = mga_vtx_supported(mdev);
 		break;
+	case MGA_PARAM_VERTEX_INDEXED:
+		args->value = mga_vtx_indexed_stride(mdev);
+		break;
 	default:
 		return -EINVAL;
 	}
