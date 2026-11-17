@@ -61,6 +61,9 @@ extern "C" {
 #define IMPACT_LAYOUT_VISIBLE(v)	((v) & 0xff)
 #define IMPACT_LAYOUT_DB32		(1 << 8)
 #define IMPACT_LAYOUT_Z			(1 << 9)
+/* XMAP mode word of the screen's display ID 0 (its scanout format): pixel
+ * mode 4:0 0x04 / 0x15 24-bit TrueColor, 0x07 15-bit, 0x05 12-bit, 0x01 C8 */
+#define IMPACT_PARAM_SCREEN_MODE	0x12
 /* RDRAM pointer of bank n (DRB_banks[n] & 0x3ff) of the current mode, n < FB_BANKS */
 #define IMPACT_PARAM_DRB_BANK(n)	(0x100 + (n))
 /* bank display ID n shows now (0 or 1), n <= NUM_DIDS */

@@ -683,6 +683,7 @@ void impact_vc3_load(struct impact_device *p, u16 addr, const u16 *w, u32 n);
 void impact_vc3_fill(struct impact_device *p, u16 addr, u16 v, u32 n, u16 term);
 u32 impact_mode_banks(struct impact_device *p);
 u32 impact_mode_layout(struct impact_device *p);
+u32 impact_did_screen_mode(struct impact_device *p);
 u32 impact_mode_prom_drb(struct impact_device *p);
 u32 impact_mode_drb_banks(struct impact_device *p, u32 banks[6]);
 void impact_set_blank(struct impact_device *p, bool blank);

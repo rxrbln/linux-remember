@@ -80,11 +80,25 @@ void impact_did_init(struct impact_device *p)
 		      ((screen_mode ? screen_mode : 0x7a4) & DID_MODE_BANK);
 }
 
-/* A client DID's default mode: did_mode=, else 24-bit TrueColor of the mode's layout */
+/* DID 0's mode word, the screen's scanout format; the fbdev value before any [I] */
+u32 impact_did_screen_mode(struct impact_device *p)
+{
+	return p->did0_mode ? p->did0_mode : screen_mode ? screen_mode : 0x7a4;
+}
+
+/*
+ * A client DID's default mode: did_mode=, else the screen's TrueColor class
+ * double buffered in the pixel (15-bit 0x07, 12-bit 0x05, IRIX's reserved
+ * DIDs 0x7a7 / 0x7a5 [T]), else 24-bit TrueColor of the mode's layout
+ */
 static u32 impact_did_default_mode(struct impact_device *p)
 {
+	const u32 px = impact_did_screen_mode(p) & 0x1f;
+
 	if (did_mode)
 		return did_mode;
+	if (px == 0x07 || px == 0x05)
+		return p->did_mode | px;
 	return p->did_mode | (impact_mode_layout(p) & IMPACT_LAYOUT_DB32 ? DID_MODE_TC24 : DID_MODE_TC24_SB);
 }
 
@@ -130,6 +144,8 @@ void impact_did_screen_format(struct impact_device *p, u32 format)
 	if (mode && mode != p->did0_mode) {
 		impact_did_set_mode(p, 0, mode);
 		p->did0_mode = mode;
+		/* client DIDs' default modes follow the screen's class */
+		p->did_moded = 0;
 	}
 }
 
