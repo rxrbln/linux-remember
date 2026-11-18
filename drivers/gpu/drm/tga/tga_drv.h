@@ -60,6 +60,21 @@ struct tga_device {
 
 	u32 trap_ring;			/* next TGA2 scan line word slot */
 
+	/* VRAM buffers, whose CPU mappings DMA zaps; faults wait meanwhile */
+	struct mutex vram_lock;
+	struct list_head vram_bos;
+	struct rw_semaphore dma_sem;
+
+	/* Page flips, see tga_flip.c */
+	spinlock_t flip_lock;
+	wait_queue_head_t flip_queue;
+	struct tga_bo *scanout_bo;	/* shown, NULL: the screen at base 0 */
+	struct tga_bo *flip_prev_bo;	/* shown before until the flip happens */
+	u32 flip_base;
+	unsigned int flip_tries;
+	bool flip_pending;
+	bool flip_irq;			/* end of frame interrupt works */
+
 	/* Submission fences, see tga_fence.c */
 	spinlock_t fence_lock;
 	struct list_head fence_pending;
@@ -78,6 +93,8 @@ struct tga_bo {
 	struct ttm_placement placement;
 	struct ttm_place place;
 	u32 domain;
+	bool scanout;			/* TGA_GEM_SCANOUT, pinned */
+	struct list_head vram_node;	/* tdev->vram_bos while in VRAM */
 };
 
 static inline struct tga_device *to_tga(struct drm_device *dev)
@@ -158,6 +175,19 @@ int tga_engine_ioctl(struct drm_device *dev, void *data,
 		     struct drm_file *file_priv);
 void tga_engine_release(struct tga_device *tdev, struct drm_file *file_priv);
 int tga_wait_idle(struct tga_device *tdev);
+int tga_engine_wait(struct tga_device *tdev, struct drm_file *file_priv);
+
+				/* tga_dma.c */
+int tga_dma_ioctl(struct drm_device *dev, void *data,
+		  struct drm_file *file_priv);
+
+				/* tga_flip.c */
+int tga_flip_init(struct tga_device *tdev, struct pci_dev *pdev);
+int tga_flip_base(struct tga_device *tdev, struct tga_bo *bo, u32 offset,
+		  u32 *base);
+void tga_flip_queue(struct tga_device *tdev, struct tga_bo *bo, u32 base);
+void tga_flip_wait(struct tga_device *tdev);
+void tga_flip_forget(struct tga_device *tdev, struct tga_bo *bo);
 
 				/* tga_fence.c */
 void tga_fence_init(struct tga_device *tdev);

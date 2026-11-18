@@ -31,10 +31,12 @@
 #define TGA_RASTEROP			0x034
 #define  TGA_ROP_COPY			0x03
 #define  TGA_ROP_BPP24			0x300
+#define  TGA_MODE_DMA_READ_COPY	0x17		/* host to video memory */
 #define TGA_PIXELSHIFT			0x038
 #define TGA_ADDRESS			0x03c
 #define TGA_CONTINUE			0x04c
 #define TGA_DEEP			0x050
+#define  TGA_DEEP_HALF_BASE		0x00000200	/* video base unit 2048 pixels */
 #define TGA_REVISION			0x054		/* TGA2 */
 #define TGA_STENCIL_MODE		0x058
 #define TGA_HORIZ			0x064
@@ -42,11 +44,16 @@
 #define  TGA_HORIZ_ACT_MSB		0x30000000	/* pixels / 4 bits 10:9 */
 #define TGA_VERT			0x068
 #define  TGA_VERT_ACTIVE		0x000007ff
+#define TGA_BASE_ADDR			0x06c		/* video base, VVBR */
+#define TGA_INTR_STAT			0x07c		/* SISR, as NetBSD tga.c uses it */
+#define  TGA_INTR_EOF			0x00000001	/* end of frame, write 1 clears */
+#define  TGA_INTR_EOF_ENABLE		0x00010000
 #define TGA_DATA			0x080
 #define TGA_RED_INCR			0x084
 #define TGA_GREEN_INCR			0x088
 #define TGA_BLUE_INCR			0x08c
 #define TGA_Z_INCR_LO			0x090
+#define TGA_DMA_BASE			0x098		/* bus address of DMA transfers */
 #define TGA_BRES_WIDTH			0x09c
 #define TGA_Z_VALUE_LO			0x0a0
 #define TGA_Z_ADDR			0x0a8

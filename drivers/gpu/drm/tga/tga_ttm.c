@@ -10,6 +10,7 @@
 #include <linux/dma-resv.h>
 #include <linux/slab.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
@@ -51,6 +52,20 @@ static void tga_evict_flags(struct ttm_buffer_object *bo,
 	placement->placement = &sys;
 }
 
+/* The VRAM list follows the placement; called with the bo reserved */
+static void tga_bo_track(struct ttm_buffer_object *tbo, bool vram)
+{
+	struct tga_device *tdev = bdev_to_tga(tbo->bdev);
+	struct tga_bo *bo = ttm_to_tga_bo(tbo);
+
+	mutex_lock(&tdev->vram_lock);
+	if (vram && list_empty(&bo->vram_node))
+		list_add_tail(&bo->vram_node, &tdev->vram_bos);
+	else if (!vram && !list_empty(&bo->vram_node))
+		list_del_init(&bo->vram_node);
+	mutex_unlock(&tdev->vram_lock);
+}
+
 static int tga_bo_move(struct ttm_buffer_object *bo, bool evict,
 		       struct ttm_operation_ctx *ctx,
 		       struct ttm_resource *new_mem, struct ttm_place *hop)
@@ -88,7 +103,10 @@ static int tga_bo_move(struct ttm_buffer_object *bo, bool evict,
 		ttm_bo_move_null(bo, new_mem);
 		return 0;
 	}
-	return ttm_bo_move_memcpy(bo, ctx, new_mem);
+	ret = ttm_bo_move_memcpy(bo, ctx, new_mem);
+	if (!ret)
+		tga_bo_track(bo, new_mem->mem_type == TTM_PL_VRAM);
+	return ret;
 }
 
 static int tga_io_mem_reserve(struct ttm_device *bdev, struct ttm_resource *mem)
@@ -151,16 +169,51 @@ static void tga_gem_free(struct drm_gem_object *gem)
 	ttm_bo_fini(&to_tga_bo(gem)->tbo);
 }
 
+/* A DMA in progress zapped the VRAM mappings: faults wait for its end, as
+ * stores into video memory in DMA mode would be taken as DMA commands */
+static vm_fault_t tga_bo_vm_fault(struct vm_fault *vmf)
+{
+	struct ttm_buffer_object *tbo = vmf->vma->vm_private_data;
+	struct tga_device *tdev = bdev_to_tga(tbo->bdev);
+	vm_fault_t ret;
+
+	down_read(&tdev->dma_sem);
+	ret = ttm_bo_vm_fault(vmf);
+	up_read(&tdev->dma_sem);
+	return ret;
+}
+
+static const struct vm_operations_struct tga_bo_vm_ops = {
+	.fault = tga_bo_vm_fault,
+	.open = ttm_bo_vm_open,
+	.close = ttm_bo_vm_close,
+	.access = ttm_bo_vm_access,
+};
+
+static int tga_gem_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	int ret = drm_gem_ttm_mmap(gem, vma);
+
+	if (!ret)
+		vma->vm_ops = &tga_bo_vm_ops;
+	return ret;
+}
+
 static const struct drm_gem_object_funcs tga_gem_funcs = {
 	.free = tga_gem_free,
-	.mmap = drm_gem_ttm_mmap,
+	.mmap = tga_gem_mmap,
 	.print_info = drm_gem_ttm_print_info,
 };
 
 static void tga_bo_destroy(struct ttm_buffer_object *tbo)
 {
 	struct tga_bo *bo = ttm_to_tga_bo(tbo);
+	struct tga_device *tdev = bdev_to_tga(tbo->bdev);
 
+	tga_flip_forget(tdev, bo);
+	mutex_lock(&tdev->vram_lock);
+	list_del(&bo->vram_node);
+	mutex_unlock(&tdev->vram_lock);
 	drm_gem_object_release(&tbo->base);
 	kfree(bo);
 }
@@ -189,6 +242,7 @@ int tga_bo_create(struct tga_device *tdev, u64 size, u32 domain,
 	if (!bo)
 		return -ENOMEM;
 
+	INIT_LIST_HEAD(&bo->vram_node);
 	gem = &bo->tbo.base;
 	gem->funcs = &tga_gem_funcs;
 	ret = drm_gem_object_init(&tdev->drm, gem, size);
@@ -213,9 +267,15 @@ int tga_bo_create(struct tga_device *tdev, u64 size, u32 domain,
 	return 0;
 }
 
-/* Pinned at the start of video memory (scanout, console) */
-static int tga_bo_create_pinned(struct tga_device *tdev, u64 size,
-				struct tga_bo **pbo)
+/*
+ * Pinned in VRAM: at the start of video memory (the reservation) or, for
+ * scanout buffers, anywhere at a 16 KiB display base boundary (the larger
+ * video base unit, 4096 pixels at 32 bpp)
+ */
+#define TGA_SCANOUT_ALIGN		SZ_16K
+
+static int tga_bo_pin_vram(struct tga_device *tdev, u64 size, bool at_start,
+			   struct tga_bo **pbo)
 {
 	struct ttm_operation_ctx ctx = { .interruptible = true };
 	struct tga_bo *bo;
@@ -230,8 +290,13 @@ static int tga_bo_create_pinned(struct tga_device *tdev, u64 size,
 		goto err_put;
 
 	tga_bo_placement(bo, TGA_GEM_DOMAIN_VRAM);
-	bo->place.fpfn = 0;
-	bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+	if (at_start) {
+		bo->place.fpfn = 0;
+		bo->place.lpfn = bo->tbo.base.size >> PAGE_SHIFT;
+	} else {
+		bo->tbo.page_alignment = max_t(u32, 1, TGA_SCANOUT_ALIGN >> PAGE_SHIFT);
+		bo->scanout = true;
+	}
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 	if (!ret)
 		ttm_bo_pin(&bo->tbo);
@@ -278,7 +343,7 @@ int tga_reserve_console(struct tga_device *tdev)
 	if (size == SZ_16K || size > tdev->vram_size)
 		size = tdev->vram_size / 2;
 
-	ret = tga_bo_create_pinned(tdev, PAGE_ALIGN(size), &tdev->reserve_bo);
+	ret = tga_bo_pin_vram(tdev, PAGE_ALIGN(size), true, &tdev->reserve_bo);
 	if (ret) {
 		drm_err(&tdev->drm, "failed to reserve console memory: %d\n", ret);
 		return ret;
@@ -324,7 +389,7 @@ int tga_fb_reserve_ioctl(struct drm_device *dev, void *data,
 		goto out;
 	}
 
-	ret = tga_bo_create_pinned(tdev, args->size, &bo);
+	ret = tga_bo_pin_vram(tdev, args->size, true, &bo);
 	if (ret) {
 		tga_reserve_console(tdev);
 		goto out;
@@ -367,10 +432,18 @@ int tga_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct tga_bo *bo;
 	int ret;
 
-	if (args->flags & ~TGA_GEM_DOMAIN_SYSTEM)
+	if (args->flags & ~(TGA_GEM_DOMAIN_SYSTEM | TGA_GEM_SCANOUT) ||
+	    args->flags == (TGA_GEM_DOMAIN_SYSTEM | TGA_GEM_SCANOUT))
 		return -EINVAL;
-
-	ret = tga_bo_create(tdev, args->size, args->flags, &bo);
+	if (args->flags & TGA_GEM_SCANOUT) {
+		if (!drm_is_current_master(file_priv))
+			return -EACCES;
+		mutex_lock(&tdev->submit_lock);
+		ret = tga_bo_pin_vram(tdev, args->size, false, &bo);
+		mutex_unlock(&tdev->submit_lock);
+	} else {
+		ret = tga_bo_create(tdev, args->size, args->flags, &bo);
+	}
 	if (ret)
 		return ret;
 

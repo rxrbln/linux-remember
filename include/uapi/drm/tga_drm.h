@@ -40,6 +40,7 @@ extern "C" {
 #define DRM_TGA_SUBMIT		0x04
 #define DRM_TGA_FB_RESERVE	0x05
 #define DRM_TGA_ENGINE		0x06
+#define DRM_TGA_DMA		0x07
 
 #define DRM_IOCTL_TGA_GETPARAM   DRM_IOWR(DRM_COMMAND_BASE + DRM_TGA_GETPARAM, struct drm_tga_getparam)
 #define DRM_IOCTL_TGA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_TGA_GEM_CREATE, struct drm_tga_gem_create)
@@ -48,6 +49,7 @@ extern "C" {
 #define DRM_IOCTL_TGA_SUBMIT     DRM_IOW(DRM_COMMAND_BASE + DRM_TGA_SUBMIT, struct drm_tga_submit)
 #define DRM_IOCTL_TGA_FB_RESERVE DRM_IOWR(DRM_COMMAND_BASE + DRM_TGA_FB_RESERVE, struct drm_tga_fb_reserve)
 #define DRM_IOCTL_TGA_ENGINE     DRM_IOW(DRM_COMMAND_BASE + DRM_TGA_ENGINE, struct drm_tga_engine)
+#define DRM_IOCTL_TGA_DMA        DRM_IOW(DRM_COMMAND_BASE + DRM_TGA_DMA, struct drm_tga_dma)
 
 #define TGA_PARAM_CHIP_ID		1	/* PCI device id: 0x0004 TGA, 0x000d TGA2 */
 #define TGA_PARAM_REVISION		2	/* PCI revision */
@@ -56,6 +58,8 @@ extern "C" {
 #define TGA_PARAM_VRAM_AVAIL		5	/* VRAM_SIZE minus the pinned display area */
 #define TGA_PARAM_DISPLAY_CPP		6	/* bytes per pixel of the display: 1 or 4 */
 #define TGA_PARAM_TRAP			7	/* 1: TGA_PKT_TRAP accepted */
+#define TGA_PARAM_DMA			8	/* 1: DRM_IOCTL_TGA_DMA available */
+#define TGA_PARAM_FLIP			9	/* 1: flips at the end of frame, 0: at once */
 
 /* Board type as tgafb and the X driver name it */
 #define TGA_BOARD_8PLANE		0	/* 8 bpp */
@@ -71,6 +75,8 @@ struct drm_tga_getparam {
 /* Placement domain of a buffer object */
 #define TGA_GEM_DOMAIN_VRAM		0x0	/* GPU usable, evicted to system memory */
 #define TGA_GEM_DOMAIN_SYSTEM		0x1	/* CPU only (CPU Z buffer, staging) */
+/* DRM master only: pinned in VRAM at a display base boundary, TGA_PKT_FLIP */
+#define TGA_GEM_SCANOUT			0x2
 
 struct drm_tga_gem_create {
 	__u64 size;
@@ -117,6 +123,7 @@ struct drm_tga_gem_wait {
 #define TGA_PKT_TRAP			0x4	/* struct drm_tga_pkt_trap + scan lines */
 #define TGA_PKT_FILL			0x5	/* struct drm_tga_pkt_fill */
 #define TGA_PKT_COPY			0x6	/* struct drm_tga_pkt_copy */
+#define TGA_PKT_FLIP			0x7	/* struct drm_tga_pkt_flip */
 
 #define TGA_NO_BO			0xffffffff
 
@@ -300,6 +307,20 @@ struct drm_tga_pkt_copy {
 	__u32 width, height;	/* x + width, y + height <= TGA_MAX_COORD */
 };
 
+/*
+ * DRM master only: display start at a TGA_GEM_SCANOUT buffer or at offset
+ * 0 of the reservation (the screen), after the preceding packets: the new
+ * start is written at the first end of frame with the engine idle.  The
+ * buffer shown before stays on screen until then; later submissions
+ * writing it wait for the flip.  The offset is a multiple of the video
+ * base unit (2048 or 4096 pixels, DEEP bit 9), the buffer has the
+ * display's pitch.
+ */
+struct drm_tga_pkt_flip {
+	__u32 bo;
+	__u32 offset;
+};
+
 #define TGA_SUBMIT_BO_READ		0x1
 #define TGA_SUBMIT_BO_WRITE		0x2
 
@@ -337,6 +358,26 @@ struct drm_tga_fb_reserve {
 struct drm_tga_engine {
 	__u32 op;
 	__u32 pad;
+};
+
+/*
+ * DRM master only, TGA2: host to video memory copy by bus master DMA as
+ * the vendor driver does it (DMA read copy mode, one transfer per source
+ * page, at most 8 KiB).  The rectangle at x, y of the buffer object gets
+ * height rows of width pixels from user memory; the call returns when the
+ * transfer is done.  -EINVAL for a first destination longword the
+ * alignment shift would move below video memory.
+ */
+struct drm_tga_dma {
+	__u64 src;		/* user pointer */
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 format;		/* TGA_FMT_* */
+	__u32 x, y;
+	__u32 width, height;
+	__u32 flags;		/* must be zero */
 };
 
 #if defined(__cplusplus)

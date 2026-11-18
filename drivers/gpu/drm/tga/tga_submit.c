@@ -50,6 +50,10 @@ struct tga_submit {
 	u32 mode;		/* register value */
 	u32 rop;		/* register value */
 	u32 zhi_or;		/* stencil reference in the Z value high word */
+
+	bool master;		/* may flip */
+	struct tga_bo *flip_bo;	/* flipped to after this submission */
+	u32 flip_base;
 };
 
 /* Rejections name the failed check, enable with drm.debug=0x2 */
@@ -801,6 +805,21 @@ static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
 	return 0;
 }
 
+static int tga_pkt_flip(struct tga_submit *s, const u32 *data)
+{
+	struct drm_tga_pkt_flip p;
+
+	memcpy(&p, data, sizeof(p));
+	if (!s->master)
+		return TGA_REJECT(s, "flip by a client");
+	if (p.bo >= s->nr_bos)
+		return TGA_REJECT(s, "flip bo index %u of %u", p.bo, s->nr_bos);
+	if (tga_flip_base(s->tdev, s->bos[p.bo].bo, p.offset, &s->flip_base))
+		return TGA_REJECT(s, "flip to bo %u offset 0x%x", p.bo, p.offset);
+	s->flip_bo = s->bos[p.bo].bo;
+	return 0;
+}
+
 static int tga_submit_parse(struct tga_submit *s, const u32 *cmds, u32 ndw)
 {
 	u32 pos = 0;
@@ -840,6 +859,11 @@ static int tga_submit_parse(struct tga_submit *s, const u32 *cmds, u32 ndw)
 			      tga_pkt_copy(s, data) :
 			      TGA_REJECT(s, "copy packet of %u dwords", len);
 			break;
+		case TGA_PKT_FLIP:
+			ret = len == sizeof(struct drm_tga_pkt_flip) / 4 ?
+			      tga_pkt_flip(s, data) :
+			      TGA_REJECT(s, "flip packet of %u dwords", len);
+			break;
 		default:
 			ret = TGA_REJECT(s, "packet type 0x%x", type);
 			break;
@@ -854,7 +878,7 @@ static int tga_submit_parse(struct tga_submit *s, const u32 *cmds, u32 ndw)
  */
 
 /* Returns with submit_lock held */
-static int tga_engine_wait(struct tga_device *tdev, struct drm_file *file_priv)
+int tga_engine_wait(struct tga_device *tdev, struct drm_file *file_priv)
 {
 	int ret;
 
@@ -970,9 +994,16 @@ int tga_submit_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < s.nr_bos; i++)
 		s.bos[i].offset = tga_bo_vram_offset(s.bos[i].bo);
 
+	/* the buffer still on display until the queued flip is not drawn */
+	for (i = 0; READ_ONCE(tdev->flip_pending) && i < s.nr_bos; i++)
+		if ((s.bos[i].flags & TGA_SUBMIT_BO_WRITE) &&
+		    s.bos[i].bo == tdev->flip_prev_bo)
+			tga_flip_wait(tdev);
+
 	/* client stores into the buffers land before the engine reads them */
 	wmb();
 
+	s.master = drm_is_current_master(file_priv);
 	ret = tga_submit_parse(&s, cmds, args->cmds_size / 4);
 	tga_engine_reset_state(tdev);
 
@@ -992,6 +1023,8 @@ int tga_submit_ioctl(struct drm_device *dev, void *data,
 		if (idle && !ret)
 			ret = idle;
 	}
+	if (!ret && s.flip_bo)
+		tga_flip_queue(tdev, s.flip_bo, s.flip_base);
 
 out_unlock:
 	drm_exec_fini(&exec);

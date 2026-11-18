@@ -11,6 +11,7 @@
  * follows the vendor NT driver (docs/tga/).
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 
@@ -55,6 +56,12 @@ static int tga_getparam_ioctl(struct drm_device *dev, void *data,
 	case TGA_PARAM_TRAP:
 		args->value = tga_has_trap(tdev);
 		break;
+	case TGA_PARAM_DMA:
+		args->value = tdev->fb != NULL;
+		break;
+	case TGA_PARAM_FLIP:
+		args->value = READ_ONCE(tdev->flip_irq);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -69,6 +76,7 @@ static const struct drm_ioctl_desc tga_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(TGA_SUBMIT, tga_submit_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(TGA_FB_RESERVE, tga_fb_reserve_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(TGA_ENGINE, tga_engine_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(TGA_DMA, tga_dma_ioctl, DRM_MASTER),
 };
 
 static void tga_postclose(struct drm_device *dev, struct drm_file *file_priv)
@@ -177,6 +185,9 @@ static int tga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	tdev->chip = pdev->device;
 	tdev->revision = pdev->revision;
 	mutex_init(&tdev->submit_lock);
+	mutex_init(&tdev->vram_lock);
+	INIT_LIST_HEAD(&tdev->vram_bos);
+	init_rwsem(&tdev->dma_sem);
 	init_waitqueue_head(&tdev->engine_queue);
 	tga_fence_init(tdev);
 
@@ -193,7 +204,17 @@ static int tga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 					    tdev->vram_size);
 		if (IS_ERR(tdev->fb))
 			return PTR_ERR(tdev->fb);
+
+		/* DMA: the bus address register holds 32 bits */
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+		if (ret)
+			return ret;
+		pci_set_master(pdev);
 	}
+
+	ret = tga_flip_init(tdev, pdev);
+	if (ret)
+		return ret;
 
 	ret = tga_ttm_init(tdev);
 	if (ret)
