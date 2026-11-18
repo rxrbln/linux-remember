@@ -116,6 +116,7 @@ struct drm_tga_gem_wait {
 #define TGA_PKT_LINES			0x3	/* struct drm_tga_pkt_lines + lines */
 #define TGA_PKT_TRAP			0x4	/* struct drm_tga_pkt_trap + scan lines */
 #define TGA_PKT_FILL			0x5	/* struct drm_tga_pkt_fill */
+#define TGA_PKT_COPY			0x6	/* struct drm_tga_pkt_copy */
 
 #define TGA_NO_BO			0xffffffff
 
@@ -273,6 +274,26 @@ struct drm_tga_pkt_fill {
 	__u32 width, height;	/* x + width, y + height <= TGA_MAX_COORD */
 	__u32 color;
 	__u32 planemask;
+};
+
+/*
+ * Screen to screen copy in copy mode, line by line in 32 (16) pixel chunks
+ * as the X driver copies forwards.  Source and destination must not
+ * overlap; no destination line may start in the first 8 bytes of video
+ * memory unless its alignment within 8 bytes is at least the source's
+ * (the residue priming store lands 8 bytes before it).
+ */
+struct drm_tga_pkt_copy {
+	__u32 src_bo;
+	__u32 src_offset;
+	__u32 src_pitch;	/* bytes */
+	__u32 dst_bo;
+	__u32 dst_offset;
+	__u32 dst_pitch;	/* bytes */
+	__u32 format;		/* TGA_FMT_* */
+	__u32 src_x, src_y;
+	__u32 dst_x, dst_y;
+	__u32 width, height;	/* x + width, y + height <= TGA_MAX_COORD */
 };
 
 #define TGA_SUBMIT_BO_READ		0x1

@@ -678,6 +678,125 @@ static int tga_pkt_fill(struct tga_submit *s, const u32 *data)
 	return 0;
 }
 
+/*
+ * One line forwards, TGACopyLineForwards() of xf86-video-tga: per chunk
+ * the pixel shift, the source mask at the 8 byte aligned source and the
+ * destination mask at the aligned destination; a destination less aligned
+ * than its source primes the residue with a store 8 bytes earlier.  TGA2
+ * takes the masks as frame buffer stores (the vendor and X driver), TGA
+ * through the address and continue registers.
+ */
+static void tga_copy_store(struct tga_submit *s, u32 addr, u32 mask)
+{
+	if (s->tdev->fb) {
+		__raw_writel(mask, s->tdev->fb + addr);
+		s->writes++;
+	} else {
+		tga_out(s, TGA_ADDRESS, addr);
+		wmb();
+		tga_out(s, TGA_CONTINUE, mask);
+	}
+	wmb();
+}
+
+static void tga_copy_line(struct tga_submit *s, u32 src, u32 dst, u32 w,
+			  u32 cpp, u32 cando)
+{
+	const u32 cando_mask = cando == 32 ? 0xffffffff : 0xffff;
+	u32 read = 0;
+
+	while (read < w) {
+		u32 ms = cando_mask, md, sa, da, shift;
+
+		md = w - read >= cando ? cando_mask : cando_mask >> (cando - (w - read));
+
+		sa = src & 7;
+		src -= sa;
+		ms <<= sa / cpp;
+
+		da = dst & 7;
+		dst -= da;
+		md <<= da / cpp;
+
+		if (da >= sa) {
+			shift = da - sa;
+		} else {
+			shift = 8 - (sa - da);
+			dst -= 8;
+			md <<= 8 / cpp;
+			md &= cando_mask;
+		}
+
+		tga_out(s, TGA_PIXELSHIFT, shift);
+		wmb();
+		tga_copy_store(s, src, ms);
+		tga_copy_store(s, dst, md);
+
+		src += (cando - shift / cpp) * cpp;
+		dst += cando * cpp;
+		read += cando - da / cpp;
+		if (da < sa)
+			read -= 8 / cpp;
+	}
+}
+
+static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
+{
+	struct tga_device *tdev = s->tdev;
+	struct drm_tga_pkt_copy p;
+	u32 src, dst, cpp, cando, bpp, i;
+	int ret;
+
+	memcpy(&p, data, sizeof(p));
+	cpp = tga_format_cpp(s, p.format);
+	if (!cpp || !p.width || !p.height ||
+	    (u64)p.src_x + p.width > TGA_MAX_COORD ||
+	    (u64)p.src_y + p.height > TGA_MAX_COORD ||
+	    (u64)p.dst_x + p.width > TGA_MAX_COORD ||
+	    (u64)p.dst_y + p.height > TGA_MAX_COORD)
+		return TGA_REJECT(s, "copy %ux%u format %u", p.width, p.height,
+				  p.format);
+	ret = tga_check_surface(s, p.src_bo, p.src_offset, p.src_pitch, cpp,
+				p.src_x + p.width, p.src_y + p.height,
+				TGA_SUBMIT_BO_READ, &src);
+	if (!ret)
+		ret = tga_check_surface(s, p.dst_bo, p.dst_offset, p.dst_pitch,
+					cpp, p.dst_x + p.width,
+					p.dst_y + p.height, TGA_SUBMIT_BO_WRITE,
+					&dst);
+	if (ret)
+		return ret;
+
+	src += p.src_y * p.src_pitch + p.src_x * cpp;
+	dst += p.dst_y * p.dst_pitch + p.dst_x * cpp;
+
+	/* byte ranges of the two rectangles, overlapping ones are refused */
+	if (src < dst + (p.height - 1) * p.dst_pitch + p.width * cpp &&
+	    dst < src + (p.height - 1) * p.src_pitch + p.width * cpp)
+		return TGA_REJECT(s, "copy overlaps");
+	if (dst < 8 && (dst & 7) < (src & 7))
+		return TGA_REJECT(s, "copy primes below video memory");
+
+	/* 16 pixel masks at 32 bpp on TGA and TGA2 before rev 0x21 */
+	cando = cpp == 4 && (tdev->chip == TGA_DEV_TGA || tdev->revision < 0x21) ?
+		16 : 32;
+	bpp = cpp == 4 ? TGA_MODE_BPP24 : 0;
+
+	tga_out(s, TGA_MODE, TGA_MODE_COPY | bpp);
+	tga_out(s, TGA_RASTEROP, TGA_ROP_COPY | bpp);
+	tga_out(s, TGA_PLANEMASK, 0xffffffff);
+	wmb();
+	for (i = 0; i < p.height; i++) {
+		tga_copy_line(s, src + i * p.src_pitch, dst + i * p.dst_pitch,
+			      p.width, cpp, cando);
+		tga_maybe_resched(s);
+	}
+	tga_out(s, TGA_MODE, TGA_MODE_SIMPLE | bpp);
+	wmb();
+	s->state_lost = true;
+	return 0;
+}
+
 static int tga_submit_parse(struct tga_submit *s, const u32 *cmds, u32 ndw)
 {
 	u32 pos = 0;
@@ -711,6 +830,11 @@ static int tga_submit_parse(struct tga_submit *s, const u32 *cmds, u32 ndw)
 			ret = len == sizeof(struct drm_tga_pkt_fill) / 4 ?
 			      tga_pkt_fill(s, data) :
 			      TGA_REJECT(s, "fill packet of %u dwords", len);
+			break;
+		case TGA_PKT_COPY:
+			ret = len == sizeof(struct drm_tga_pkt_copy) / 4 ?
+			      tga_pkt_copy(s, data) :
+			      TGA_REJECT(s, "copy packet of %u dwords", len);
 			break;
 		default:
 			ret = TGA_REJECT(s, "packet type 0x%x", type);

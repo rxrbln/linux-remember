@@ -188,6 +188,13 @@ static int tga_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		return ret;
 
+	if (tdev->chip == TGA_DEV_TGA2) {
+		tdev->fb = pcim_iomap_range(pdev, 0, tdev->vram_size,
+					    tdev->vram_size);
+		if (IS_ERR(tdev->fb))
+			return PTR_ERR(tdev->fb);
+	}
+
 	ret = tga_ttm_init(tdev);
 	if (ret)
 		return ret;

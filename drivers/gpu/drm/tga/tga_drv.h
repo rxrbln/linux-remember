@@ -41,6 +41,7 @@ struct tga_device {
 	struct ttm_device bdev;
 
 	void __iomem *regs;		/* core registers, card + 0x100000 */
+	void __iomem *fb;		/* video memory, for copy mode stores */
 	resource_size_t vram_base;	/* bus address of video memory */
 	resource_size_t vram_size;
 	u16 chip;

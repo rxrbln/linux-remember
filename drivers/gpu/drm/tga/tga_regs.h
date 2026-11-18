@@ -25,11 +25,13 @@
 #define TGA_PIXELMASK			0x02c
 #define TGA_MODE			0x030
 #define  TGA_MODE_SIMPLE		0x00
+#define  TGA_MODE_COPY			0x07
 #define  TGA_MODE_BLOCK_FILL		0x2d
 #define  TGA_MODE_BPP24			0x300
 #define TGA_RASTEROP			0x034
 #define  TGA_ROP_COPY			0x03
 #define  TGA_ROP_BPP24			0x300
+#define TGA_PIXELSHIFT			0x038
 #define TGA_ADDRESS			0x03c
 #define TGA_CONTINUE			0x04c
 #define TGA_DEEP			0x050
