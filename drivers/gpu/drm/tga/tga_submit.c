@@ -112,7 +112,7 @@ static void tga_engine_reset_state(struct tga_device *tdev)
 	tga_write(tdev, TGA_MODE, TGA_MODE_SIMPLE | tdev->display_bpp_bits);
 	tga_write(tdev, TGA_RASTEROP, TGA_ROP_COPY | tdev->display_bpp_bits);
 	tga_write(tdev, TGA_PLANEMASK, 0xffffffff);
-	wmb();
+	tga_wmb();
 }
 
 /* ================================================================
@@ -215,7 +215,7 @@ static void tga_emit_state(struct tga_submit *s)
 	tga_out(s, TGA_FOREGROUND, s->st.fg);
 	tga_out(s, TGA_DATA, s->st.data);
 	tga_out(s, TGA_BRES_WIDTH, zpitch_px << 16 | (s->cpitch / s->cpp));
-	wmb();
+	tga_wmb();
 	s->state_lost = false;
 }
 
@@ -325,26 +325,26 @@ static void tga_emit_span(struct tga_submit *s, u32 flags, const u32 *w,
 	}
 	if (flags & TGA_SPANS_DATA)
 		tga_out(s, TGA_DATA, *w++);
-	wmb();
+	tga_wmb();
 
 	if (flags & TGA_SPANS_MASK) {
 		tga_out(s, TGA_NOSLOPE(TGA_OCT_LTR), n);
-		wmb();
+		tga_wmb();
 		chunks = DIV_ROUND_UP(n, 16);
 		for (k = 0; k < chunks; k++) {
 			tga_out(s, TGA_CONTINUE,
 				0xffff0000 | ((w[k / 2] >> (16 * (k & 1))) & 0xffff));
-			wmb();
+			tga_wmb();
 		}
 		return;
 	}
 
 	tga_out(s, TGA_SPAN_WIDTH, n);
-	wmb();
+	tga_wmb();
 	while (n > 16) {
 		n -= 16;
 		tga_out(s, TGA_CONTINUE, 0xffffffff);
-		wmb();
+		tga_wmb();
 	}
 }
 
@@ -486,17 +486,17 @@ static int tga_pkt_lines(struct tga_submit *s, const u32 *data, u32 ndw)
 		}
 		if (p.flags & TGA_LINES_Z)
 			tga_out64(s, TGA_Z_INCR_LO, w[2], w[3] & 0xf);
-		wmb();
+		tga_wmb();
 
 		oct = (xmajor ? 4 : 0) | (dx >= 0 ? 2 : 0) | (dy >= 0 ? 1 : 0);
 		tga_out(s, TGA_SLOPE(oct), ady << 16 | adx);
 		rem = len - (((len - 1) & 15) + 1);
 		while (rem) {
-			wmb();
+			tga_wmb();
 			tga_out(s, TGA_CONTINUE, 0xffff);
 			rem -= 16;
 		}
-		wmb();
+		tga_wmb();
 		tga_maybe_resched(s);
 	}
 	return 0;
@@ -612,7 +612,7 @@ static int tga_pkt_trap(struct tga_submit *s, const u32 *data, u32 ndw)
 	}
 	tga_out(s, TGA_NOSLOPE(dir > 0 ? TGA_OCT_LTR : TGA_OCT_RTL),
 		(p.flags & TGA_TRAP_CARRY ? 1 : 0) + 1);
-	wmb();
+	tga_wmb();
 
 	for (i = 0; i < p.nlines; i++) {
 		u32 code = lines[i] >> 28, n = lines[i] & 0x0fffffff;
@@ -668,20 +668,20 @@ static int tga_pkt_fill(struct tga_submit *s, const u32 *data)
 	tga_out(s, TGA_RASTEROP, TGA_ROP_COPY | bpp);
 	tga_out(s, TGA_MODE, TGA_MODE_BLOCK_FILL | bpp);
 	tga_out(s, TGA_PLANEMASK, pm);
-	wmb();
+	tga_wmb();
 
 	addr += p.y * p.pitch + p.x * cpp;
 	for (i = 0; i < p.height; i++, addr += p.pitch) {
 		tga_out(s, TGA_ADDRESS, addr);
-		wmb();
+		tga_wmb();
 		tga_out(s, TGA_CONTINUE, p.width - 1);
-		wmb();
+		tga_wmb();
 		tga_maybe_resched(s);
 	}
 
 	tga_out(s, TGA_MODE, TGA_MODE_SIMPLE | bpp);
 	tga_out(s, TGA_PLANEMASK, 0xffffffff);
-	wmb();
+	tga_wmb();
 	s->state_lost = true;
 	return 0;
 }
@@ -701,14 +701,14 @@ static void tga_copy_store(struct tga_submit *s, u32 addr, u32 mask)
 		s->writes++;
 	} else {
 		tga_out(s, TGA_ADDRESS, addr);
-		wmb();
+		tga_wmb();
 		tga_out(s, TGA_CONTINUE, mask);
 	}
-	wmb();
+	tga_wmb();
 }
 
 static void tga_copy_line(struct tga_submit *s, u32 src, u32 dst, u32 w,
-			  u32 cpp, u32 cando)
+			  u32 cpp, u32 cando, u32 *last_shift)
 {
 	const u32 cando_mask = cando == 32 ? 0xffffffff : 0xffff;
 	u32 read = 0;
@@ -735,8 +735,11 @@ static void tga_copy_line(struct tga_submit *s, u32 src, u32 dst, u32 w,
 			md &= cando_mask;
 		}
 
-		tga_out(s, TGA_PIXELSHIFT, shift);
-		wmb();
+		if (shift != *last_shift) {
+			tga_out(s, TGA_PIXELSHIFT, shift);
+			tga_wmb();
+			*last_shift = shift;
+		}
 		tga_copy_store(s, src, ms);
 		tga_copy_store(s, dst, md);
 
@@ -752,7 +755,7 @@ static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
 {
 	struct tga_device *tdev = s->tdev;
 	struct drm_tga_pkt_copy p;
-	u32 src, dst, cpp, cando, bpp, i;
+	u32 src, dst, cpp, cando, bpp, i, shift = ~0u;
 	int ret;
 
 	memcpy(&p, data, sizeof(p));
@@ -793,14 +796,14 @@ static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
 	tga_out(s, TGA_MODE, TGA_MODE_COPY | bpp);
 	tga_out(s, TGA_RASTEROP, TGA_ROP_COPY | bpp);
 	tga_out(s, TGA_PLANEMASK, 0xffffffff);
-	wmb();
+	tga_wmb();
 	for (i = 0; i < p.height; i++) {
 		tga_copy_line(s, src + i * p.src_pitch, dst + i * p.dst_pitch,
-			      p.width, cpp, cando);
+			      p.width, cpp, cando, &shift);
 		tga_maybe_resched(s);
 	}
 	tga_out(s, TGA_MODE, TGA_MODE_SIMPLE | bpp);
-	wmb();
+	tga_wmb();
 	s->state_lost = true;
 	return 0;
 }

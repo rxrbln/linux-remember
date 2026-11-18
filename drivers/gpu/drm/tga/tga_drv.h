@@ -128,6 +128,17 @@ static inline bool tga_has_trap(struct tga_device *tdev)
 	return tdev->chip == TGA_DEV_TGA2 && tdev->revision >= 0x20;
 }
 
+/*
+ * The vendor orders engine stores with Alpha write barriers (its write
+ * buffer merges and reorders); uncached MMIO stores stay in order on x86,
+ * where a locked operation per barrier (CPUs without SSE) only costs time
+ */
+#ifdef CONFIG_X86
+#define tga_wmb()	barrier()
+#else
+#define tga_wmb()	wmb()
+#endif
+
 /* Raw stores: the vendor orders them with explicit barriers only */
 static inline void tga_write(struct tga_device *tdev, u32 reg, u32 val)
 {
