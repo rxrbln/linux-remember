@@ -38,9 +38,9 @@ static bool retrace_irq;
 module_param(retrace_irq, bool, 0444);
 MODULE_PARM_DESC(retrace_irq, "Vblank from the VC3 retrace interrupt; off: the DRM vblank timer, no VC3 access from the vblank path (default off)");
 
-static bool cursor;
+static bool cursor = true;
 module_param(cursor, bool, 0444);
-MODULE_PARM_DESC(cursor, "VC3 hardware cursor (sequence T, position transform S; colours with cmap=1, ARGB to two colours I) (default off)");
+MODULE_PARM_DESC(cursor, "VC3 hardware cursor (sequence T, position transform S, ARGB to two colours I) (default on)");
 
 /*
  * XRGB8888 and BGRX8888 (big-endian host order) converted on upload; RGBX8888
@@ -295,7 +295,8 @@ static void impact_cursor_load(struct impact_device *p, const void *argb, u32 pi
 	p->cursor_ctl = 3;
 	imp_wr32(p, p->chip->vc3 + IMP_VC3_INDEXDATA, (u32)IMP_VC3_CURSOR_CTL << 24 | 0x0003 << 8);
 	spin_unlock_irqrestore(&p->swap_lock, flags);
-	if (p->cmap)
+	/* the colours are part of mgrasDisplayCursor's sequence, not of cmap= */
+	if (p->chip->cmap)
 		impact_cmap_write(p, IMPACT_CMAP_CURSOR << 8 | 0xfd, rgb, 3);
 	impact_hw_unlock(p);
 }
