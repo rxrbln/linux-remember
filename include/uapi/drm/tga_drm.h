@@ -199,6 +199,7 @@ struct drm_tga_pkt_state {
 #define TGA_SPANS_SMOOTH		0x2
 #define TGA_SPANS_DATA			0x4
 #define TGA_SPANS_MASK			0x8
+#define TGA_SPANS_FG			0x10	/* fg: the flat colour of these spans */
 
 struct drm_tga_pkt_spans {
 	__u32 flags;		/* TGA_SPANS_* */
@@ -206,6 +207,7 @@ struct drm_tga_pkt_spans {
 	__s32 drdx, dgdx, dbdx;	/* 8.12, TGA_SPANS_SMOOTH */
 	__u32 dzdx_lo;		/* 36-bit 24.12, TGA_SPANS_Z */
 	__u32 dzdx_hi;
+	__u32 fg;		/* TGA_SPANS_FG */
 };
 
 /*
@@ -222,10 +224,12 @@ struct drm_tga_pkt_spans {
  */
 #define TGA_LINES_Z			0x1
 #define TGA_LINES_SMOOTH		0x2
+#define TGA_LINES_FG			0x4	/* fg: the flat colour of these lines */
 
 struct drm_tga_pkt_lines {
 	__u32 flags;		/* TGA_LINES_* */
 	__u32 count;
+	__u32 fg;		/* TGA_LINES_FG */
 };
 
 /*

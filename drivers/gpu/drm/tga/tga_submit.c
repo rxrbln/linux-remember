@@ -348,7 +348,7 @@ static int tga_pkt_spans(struct tga_submit *s, const u32 *data, u32 ndw)
 {
 	const u32 hdr = sizeof(struct drm_tga_pkt_spans) / 4;
 	const u32 known = TGA_SPANS_Z | TGA_SPANS_SMOOTH | TGA_SPANS_DATA |
-			  TGA_SPANS_MASK;
+			  TGA_SPANS_MASK | TGA_SPANS_FG;
 	struct drm_tga_pkt_spans p;
 	u32 i, pos = hdr;
 	int ret;
@@ -367,6 +367,8 @@ static int tga_pkt_spans(struct tga_submit *s, const u32 *data, u32 ndw)
 		return TGA_REJECT(s, "spans flags 0x%x, mode 0x%x", p.flags,
 				  s->st.mode);
 
+	if (p.flags & TGA_SPANS_FG)
+		tga_out(s, TGA_FOREGROUND, p.fg);
 	if (p.flags & TGA_SPANS_SMOOTH) {
 		tga_out(s, TGA_RED_INCR, p.drdx);
 		if (!tga_seq(s)) {
@@ -420,7 +422,7 @@ static int tga_pkt_lines(struct tga_submit *s, const u32 *data, u32 ndw)
 	ret = tga_need_state(s);
 	if (ret)
 		return ret;
-	if (p.flags & ~(TGA_LINES_Z | TGA_LINES_SMOOTH) ||
+	if (p.flags & ~(TGA_LINES_Z | TGA_LINES_SMOOTH | TGA_LINES_FG) ||
 	    !(p.flags & TGA_LINES_Z) != !(s->st.mode & TGA_MODE_Z) ||
 	    !(p.flags & TGA_LINES_SMOOTH) != !tga_smooth(s))
 		return TGA_REJECT(s, "lines flags 0x%x, mode 0x%x", p.flags,
@@ -430,6 +432,8 @@ static int tga_pkt_lines(struct tga_submit *s, const u32 *data, u32 ndw)
 		 (p.flags & TGA_LINES_SMOOTH ? 6 : 0);
 	if ((u64)p.count * len_dw != ndw - hdr)
 		return TGA_REJECT(s, "%u lines in %u dwords", p.count, ndw);
+	if (p.flags & TGA_LINES_FG)
+		tga_out(s, TGA_FOREGROUND, p.fg);
 
 	for (i = 0; i < p.count; i++, pos += len_dw) {
 		const u32 *w = data + pos + 2;
