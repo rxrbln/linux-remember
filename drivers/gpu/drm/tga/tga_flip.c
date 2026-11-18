@@ -87,12 +87,15 @@ int tga_flip_base(struct tga_device *tdev, struct tga_bo *bo, u32 offset,
 {
 	const u32 unit = ((tga_read(tdev, TGA_DEEP) & TGA_DEEP_HALF_BASE) ?
 			  2048 : 4096) * tdev->display_cpp;
-	u64 addr;
+	u32 addr;
 
 	if (bo != tdev->reserve_bo && !bo->scanout)
 		return -EINVAL;
-	addr = (u64)tga_bo_vram_offset(bo) + offset;
-	if (offset >= bo->tbo.base.size || addr % unit)
+	if (offset >= bo->tbo.base.size)
+		return -EINVAL;
+	/* VRAM offsets are below 16 MiB: no 64-bit division on 32-bit hosts */
+	addr = tga_bo_vram_offset(bo) + offset;
+	if (addr % unit)
 		return -EINVAL;
 	*base = addr / unit;
 	return 0;

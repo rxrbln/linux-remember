@@ -37,6 +37,7 @@
 #define TGA_CONTINUE			0x04c
 #define TGA_DEEP			0x050
 #define  TGA_DEEP_HALF_BASE		0x00000200	/* video base unit 2048 pixels */
+#define  TGA2_DEEP_INIT			0x00010400	/* tga2.sys HwInitialize */
 #define TGA_REVISION			0x054		/* TGA2 */
 #define TGA_STENCIL_MODE		0x058
 #define TGA_HORIZ			0x064

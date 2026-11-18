@@ -144,6 +144,16 @@ static int tga_probe_board(struct tga_device *tdev, struct pci_dev *pdev)
 		}
 		tdev->board = val;
 	} else {
+		/* no SRM console (PCs): the core is unconfigured and video memory
+		 * holds nothing until the miniport's HwInitialize (0x10e80) */
+		if (!tga_read(tdev, TGA_DEEP)) {
+			tga_write(tdev, TGA_DEEP, TGA2_DEEP_INIT);
+			tga_write(tdev, TGA_PLANEMASK, 0xffffffff);
+			tga_write(tdev, TGA_MODE, TGA_MODE_SIMPLE);
+			wmb();
+			drm_info(&tdev->drm, "TGA2 core initialised (DEEP 0x%x)\n",
+				 TGA2_DEEP_INIT);
+		}
 		val = tga_read(tdev, TGA_REVISION);
 		tdev->vram_size = (resource_size_t)tga2_mib[(val >> 21) & 3] * SZ_1M;
 		if (!(tga_read(tdev, TGA_DEEP) & 1))
