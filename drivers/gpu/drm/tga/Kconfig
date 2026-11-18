@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_TGA
+	tristate "DEC TGA / TGA2 3D acceleration"
+	depends on DRM && PCI
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_EXEC
+	help
+	  Render-only DRM driver providing GEM/TTM managed video memory and
+	  command submission for the span, line and trapezoid engine of the
+	  DEC 21030 TGA (ZLXp-E) and 21130 TGA2 (PowerStorm 3D30 / 4D20),
+	  used by the Mesa tga DRI2 driver.  Display is left to the X driver.
+
+	  tgafb claims the TGA (21030) PCI ID too, only one of the two
+	  drivers can bind to a card.
+
+	  If M is selected, the module will be called tga.

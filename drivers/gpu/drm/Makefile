@@ -251,6 +251,7 @@ obj-$(CONFIG_DRM_ASPEED_GFX) += aspeed/
 obj-$(CONFIG_DRM_MCDE) += mcde/
 obj-$(CONFIG_DRM_TIDSS) += tidss/
 obj-$(CONFIG_DRM_TRIDENT) += trident/
+obj-$(CONFIG_DRM_TGA) += tga/
 obj-$(CONFIG_DRM_WILDCAT2) += wildcat2/
 obj-y			+= xlnx/
 obj-y			+= gud/
