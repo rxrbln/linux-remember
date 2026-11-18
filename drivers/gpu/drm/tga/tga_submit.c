@@ -785,7 +785,7 @@ static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
 	if (src < dst + (p.height - 1) * p.dst_pitch + p.width * cpp &&
 	    dst < src + (p.height - 1) * p.src_pitch + p.width * cpp)
 		return TGA_REJECT(s, "copy overlaps");
-	if (dst < 8 && (dst & 7) < (src & 7))
+	if (dst < 8 && (dst & 7) < (src & 7) && !tdev->fb)
 		return TGA_REJECT(s, "copy primes below video memory");
 
 	/* 16 pixel masks at 32 bpp on TGA and TGA2 before rev 0x21 */
@@ -798,8 +798,29 @@ static int tga_pkt_copy(struct tga_submit *s, const u32 *data)
 	tga_out(s, TGA_PLANEMASK, 0xffffffff);
 	tga_wmb();
 	for (i = 0; i < p.height; i++) {
-		tga_copy_line(s, src + i * p.src_pitch, dst + i * p.dst_pitch,
-			      p.width, cpp, cando, &shift);
+		u32 ls = src + i * p.src_pitch, ld = dst + i * p.dst_pitch;
+		u32 w = p.width, k, j;
+
+		/* the priming store would land below video memory: the CPU
+		 * copies up to the first 8 byte aligned destination */
+		if (ld < 8 && (ld & 7) < (ls & 7)) {
+			k = min(8 - ld, w * cpp);
+			tga_out(s, TGA_MODE, TGA_MODE_SIMPLE | bpp);
+			tga_wmb();
+			ret = tga_wait_idle(tdev);
+			if (ret)
+				return ret;
+			for (j = 0; j < k; j++)
+				writeb(readb(tdev->fb + ls + j), tdev->fb + ld + j);
+			tga_out(s, TGA_MODE, TGA_MODE_COPY | bpp);
+			tga_wmb();
+			w -= k / cpp;
+			ls += k;
+			ld += k;
+			if (!w)
+				continue;
+		}
+		tga_copy_line(s, ls, ld, w, cpp, cando, &shift);
 		tga_maybe_resched(s);
 	}
 	tga_out(s, TGA_MODE, TGA_MODE_SIMPLE | bpp);
