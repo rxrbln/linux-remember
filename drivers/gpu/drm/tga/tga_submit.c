@@ -214,7 +214,7 @@ static void tga_emit_state(struct tga_submit *s)
 	tga_out(s, TGA_STENCIL_MODE, s->st.stencil);
 	tga_out(s, TGA_FOREGROUND, s->st.fg);
 	tga_out(s, TGA_DATA, s->st.data);
-	tga_out(s, TGA_BRES_WIDTH, zpitch_px << 16 | (s->cpitch / s->cpp));
+	tga_out(s, TGA_BRES_WIDTH, zpitch_px << 16 | (s->cpitch >> (s->cpp == 4 ? 2 : 0)));
 	tga_wmb();
 	s->state_lost = false;
 }
@@ -384,7 +384,7 @@ static int tga_pkt_spans(struct tga_submit *s, const u32 *data, u32 ndw)
 		tga_out64(s, TGA_Z_INCR_LO, p.dzdx_lo, p.dzdx_hi & 0xf);
 
 	for (i = 0; i < p.count; i++) {
-		u32 x, y, n, zhi, len;
+		u32 x, y, n, zhi, len, flags;
 
 		if (ndw - pos < 2)
 			return TGA_REJECT(s, "span %u truncated", i);
@@ -392,13 +392,19 @@ static int tga_pkt_spans(struct tga_submit *s, const u32 *data, u32 ndw)
 		y = data[pos] >> 16;
 		n = data[pos + 1] & 0xffff;
 		zhi = data[pos + 1] >> 16;
+		/* a masked packet's span of only passing pixels: no masks */
+		flags = p.flags;
+		if ((flags & TGA_SPANS_MASK) && (n & TGA_SPAN_FULL)) {
+			flags &= ~TGA_SPANS_MASK;
+			n &= ~TGA_SPAN_FULL;
+		}
 		if (!n || x + n > s->st.width || y >= s->st.height || zhi > 0xf)
 			return TGA_REJECT(s, "span %u,%u n %u zhi 0x%x", x, y, n, zhi);
-		len = tga_span_ndw(p.flags, n);
+		len = tga_span_ndw(flags, n);
 		if (len > ndw - pos)
 			return TGA_REJECT(s, "span %u truncated", i);
 
-		tga_emit_span(s, p.flags, data + pos + 2, x, y, n, zhi);
+		tga_emit_span(s, flags, data + pos + 2, x, y, n, zhi);
 		pos += len;
 		tga_maybe_resched(s);
 	}

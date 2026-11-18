@@ -30,7 +30,7 @@
 #define DRIVER_DESC		"DEC TGA / TGA2 3D"
 
 #define DRIVER_MAJOR		1
-#define DRIVER_MINOR		0
+#define DRIVER_MINOR		1
 #define DRIVER_PATCHLEVEL	0
 
 #define TGA_MAX_SUBMIT_BOS		65536

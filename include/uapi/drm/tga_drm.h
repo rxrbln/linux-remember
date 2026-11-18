@@ -197,6 +197,9 @@ struct drm_tga_pkt_state {
  *                          the first ((n - 1) & 15) + 1 pixels, each later
  *                          one 16 (CPU Z test, a mode without Z)
  *
+ * In a TGA_SPANS_MASK packet, n | TGA_SPAN_FULL is a span of n passing
+ * pixels without mask words (driver 1.1).
+ *
  * Colour bits 31:27 belong to the engine: in dither modes the kernel puts
  * the dither row (y) into R and the column (x) into G, else 0.  The
  * packet's colour and Z x increments apply to all its spans; TGA_SPANS_Z
@@ -207,6 +210,8 @@ struct drm_tga_pkt_state {
 #define TGA_SPANS_DATA			0x4
 #define TGA_SPANS_MASK			0x8
 #define TGA_SPANS_FG			0x10	/* fg: the flat colour of these spans */
+
+#define TGA_SPAN_FULL			0x8000	/* n flag, TGA_SPANS_MASK */
 
 struct drm_tga_pkt_spans {
 	__u32 flags;		/* TGA_SPANS_* */
